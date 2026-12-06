@@ -1593,7 +1593,20 @@ pub async fn submitpackage_async(
         .mempool
         .clone()
         .ok_or_else(|| rpc_error(ERR_MISC, "mempool not available"))?;
-    if arr.is_empty() || arr.len() > MempoolHub::max_package_count() {
+    submitpackage_hex_async(&mp, arr, max_feerate, max_burn, ctx.package_dialect).await
+}
+
+/// Core `submitpackage` on hex members, after its parameters are parsed.
+/// Esplora `POST /txs/package` answers with this too, because
+/// mempool/electrs relays bitcoind `submitpackage` there.
+pub async fn submitpackage_hex_async(
+    mp: &Arc<MempoolHub>,
+    hexes: &[Value],
+    max_feerate: u64,
+    max_burn: u64,
+    dialect: bool,
+) -> Result<Value, Value> {
+    if hexes.is_empty() || hexes.len() > MempoolHub::max_package_count() {
         return Err(rpc_error(
             ERR_INVALID_PARAMETER,
             format!(
@@ -1602,23 +1615,23 @@ pub async fn submitpackage_async(
             ),
         ));
     }
-    let txs = submitpackage_txs(ctx, arr, max_burn)?;
-    let mp_s = Arc::clone(&mp);
+    let txs = submitpackage_txs(hexes, max_burn, dialect)?;
+    let mp_s = Arc::clone(mp);
     let txs_s = txs.clone();
     if let Some(done) =
         rbitcoin_net::off_pool_budgeted(move || submitpackage_screen(&mp_s, &txs_s)).await?
     {
         return Ok(done);
     }
-    Ok(submitpackage_admit_async(&mp, txs, max_feerate).await)
+    Ok(submitpackage_admit_async(mp, txs, max_feerate).await)
 }
 
 /// Core `submitpackage` decode: each member's `maxburnamount` as it decodes,
 /// then the topology gate.
 fn submitpackage_txs(
-    ctx: &RpcContext,
     arr: &[Value],
     max_burn: u64,
+    dialect: bool,
 ) -> Result<Vec<Transaction>, Value> {
     let mut txs = Vec::with_capacity(arr.len());
     for v in arr {
@@ -1629,7 +1642,7 @@ fn submitpackage_txs(
         reject_burn_over_max(&tx, max_burn)?;
         txs.push(tx);
     }
-    if submitpackage_topology_disallowed(&txs, ctx.package_dialect) {
+    if submitpackage_topology_disallowed(&txs, dialect) {
         return Err(rpc_error(ERR_VERIFY_ERROR, PACKAGE_TOPOLOGY_DISALLOWED));
     }
     Ok(txs)

@@ -615,7 +615,7 @@ App `ServeLimits` always on (same model as Electrum).
 | `/mempool/removed` | dialect | `/mempool/removed` lists committed removals. Details follow. |
 | `POST /tx` | done | `POST /tx` broadcasts a transaction. Details follow. |
 | `POST /txs/test` | done | `POST /txs/test` tests transactions without admitting them. Details follow. |
-| `POST /txs/package` | done | JSON array of hex txs → `accept_package`; **503** without hub; max 25 txs |
+| `POST /txs/package` | done | JSON array of at most 25 hex txs, `?maxfeerate=` / `?maxburnamount=` in BTC, as mempool/electrs. Answers RPC `submitpackage`'s object (200 once evaluated, a failed member included); a request refused before evaluation is 400 `submitpackage RPC error: {…}`. **503** without hub |
 | electrs `/internal/*` | done | `POST /internal/txs`, `/internal/mempool/txs`, `/internal/block/:hash/txs`, `/internal/txs/outspends/*`, `/internal/address/*` and `/internal/scripthash/*` serve electrs internals. Details follow. |
 | Unix listen | done | `--esplora-listen` takes a filesystem path (mode **0660**) for public REST plus `/internal/*`. Details follow. |
 | Unknown path | 404 | plain body (including `/address-prefix`) |

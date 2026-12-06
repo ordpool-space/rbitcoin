@@ -27,6 +27,7 @@ rbitcoin-query = { workspace = true }
 rbitcoin-store = { workspace = true }
 rbitcoin-electrum = { workspace = true }
 rbitcoin-net = { workspace = true }
+rbitcoin-rpc = { workspace = true }
 rbitcoin-consensus = { workspace = true }
 bitcoin = { workspace = true }
 # Attribute only. cargo-mutants reads it; it does not change compiled code.

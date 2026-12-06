@@ -1726,8 +1726,18 @@ async fn body_at_max_is_not_413_and_300_slots_fit() {
     );
     codes(
         "post_tx_package",
-        handlers::post_tx_package(State(state(0, true)), at.clone()).await,
-        handlers::post_tx_package(State(state(0, true)), over.clone()).await,
+        handlers::post_tx_package(
+            State(state(0, true)),
+            AxumQuery(handlers::PackageQuery::default()),
+            at.clone(),
+        )
+        .await,
+        handlers::post_tx_package(
+            State(state(0, true)),
+            AxumQuery(handlers::PackageQuery::default()),
+            over.clone(),
+        )
+        .await,
     );
     #[cfg(unix)]
     {

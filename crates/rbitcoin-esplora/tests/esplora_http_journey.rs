@@ -488,12 +488,20 @@ async fn junk_paths_asof_and_post(addr: SocketAddr, genesis: &[u8; 32]) {
         assert_eq!(st, want, "{path}: {body}");
     }
 
+    let not_hex = format!("[\"{}\"]", "zz".repeat(60));
     for (path, body, want) in [
         ("/tx", &b"zz"[..], Some("invalid hex")),
         ("/tx", b"", None),
-        ("/txs/package", b"{}", Some("JSON array")),
+        ("/txs/package", b"{}", Some("invalid json")),
         ("/txs/package", b"not-json", Some("invalid json")),
-        ("/txs/package", b"[1]", Some("hex string")),
+        ("/txs/package", b"[1]", Some("invalid json")),
+        ("/txs/package", b"[\"00\"]", Some("Invalid transaction size for item 0")),
+        ("/txs/package", not_hex.as_bytes(), Some("Invalid transaction hex for item 0")),
+        (
+            "/txs/package",
+            b"[]",
+            Some(r#"submitpackage RPC error: {"code":-8,"message":"Array must contain between 1 and 25 transactions."}"#),
+        ),
     ] {
         let (st, resp) = http_post(addr, path, body).await;
         assert_eq!(st, 400, "{path}: {resp}");

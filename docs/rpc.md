@@ -491,7 +491,7 @@ A 3-gen chain admits when fees/policy allow. A later member that failed missing-
 
 `package_msg` / `tx-results` / `replaced-transactions`. `package_msg` is Core's bare reason, `unspent-dust` or `too-large-cluster`, when the package evaluation fails one of those rules (a child leaves its parent's ephemeral anchor unspent, or the package exceeds the cluster cap) and no member failed alone for another reason first. Otherwise it is `transaction failed` on any failed member.
 
-Members are checked one at a time (scripts, TRUC, ephemeral, RBF, cluster cap), while Core checks the package as a whole (TRUC, feerate, package RBF, cluster cap, ephemeral, then scripts), so a package that fails several rules, or a script, may report a different reason than Core ([`COMPAT.md`](../COMPAT.md)). Esplora `POST /txs/package` and Electrum `broadcast_package` still use atomic `accept_package` (all-or-nothing; child-fail rollback).
+Members are checked one at a time (scripts, TRUC, ephemeral, RBF, cluster cap), while Core checks the package as a whole (TRUC, feerate, package RBF, cluster cap, ephemeral, then scripts), so a package that fails several rules, or a script, may report a different reason than Core ([`COMPAT.md`](../COMPAT.md)). Esplora `POST /txs/package` runs this same `submitpackage` and answers its object. Electrum `broadcast_package` uses atomic `accept_package` (all-or-nothing; child-fail rollback).
 
 ### `gettxspendingprevout`
 

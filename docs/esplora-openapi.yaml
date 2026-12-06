@@ -969,23 +969,52 @@ paths:
   /txs/package:
     post:
       tags: [broadcast]
-      summary: Submit a package (atomic `accept_package`, not the RPC `submitpackage` path)
+      summary: Submit a package, as bitcoind `submitpackage` for mempool/electrs
+      description: |
+        Members are admitted as RPC `submitpackage` admits them, so a member
+        that passes stays in the pool when another fails. 200 carries
+        `submitpackage`'s object once the package is evaluated, a failed
+        member included. A request refused before evaluation (empty array,
+        undecodable member, `maxburnamount`, topology) is 400 with body
+        `submitpackage RPC error: {"code":…,"message":…}`.
+      parameters:
+        - name: maxfeerate
+          in: query
+          description: BTC/kvB. `0` means unlimited; omitted means 0.1.
+          schema: { type: number, minimum: 0 }
+        - name: maxburnamount
+          in: query
+          description: BTC. Omitted means 0.
+          schema: { type: number, minimum: 0 }
       requestBody:
         required: true
         content:
           application/json:
-            schema: { type: array, maxItems: 25, items: { type: string, description: raw tx hex } }
+            schema: { type: array, minItems: 1, maxItems: 25, items: { type: string, description: raw tx hex } }
       responses:
         "200":
-          description: Accepted txids
+          description: Core `submitpackage` result
           headers: { X-Powered-By: { $ref: "#/components/headers/PoweredBy" } }
           content:
             application/json:
               schema:
                 type: object
-                required: [txids]
+                required: [package_msg, tx-results, replaced-transactions]
                 properties:
-                  txids: { type: array, items: { $ref: "#/components/schemas/Hash" } }
+                  package_msg: { type: string, description: "`success`, or the reason the package failed" }
+                  tx-results:
+                    type: object
+                    description: One row per member, keyed by wtxid
+                    additionalProperties:
+                      type: object
+                      required: [txid]
+                      properties:
+                        txid: { $ref: "#/components/schemas/Hash" }
+                        other-wtxid: { $ref: "#/components/schemas/Hash" }
+                        vsize: { type: integer }
+                        fees: { type: object }
+                        error: { type: string, description: Present when this member was not admitted }
+                  replaced-transactions: { type: array, items: { $ref: "#/components/schemas/Hash" } }
         "400": { $ref: "#/components/responses/BadRequest" }
         "413": { $ref: "#/components/responses/TooLarge" }
         "503": { $ref: "#/components/responses/Unavailable" }

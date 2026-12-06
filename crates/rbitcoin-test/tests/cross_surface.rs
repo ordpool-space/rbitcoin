@@ -1094,6 +1094,21 @@ fn encode_tx(tx: &Transaction) -> String {
     rbitcoin_primitives::hex_encode(&raw)
 }
 
+/// A `submitpackage` result with `package_msg` and one row per member, keyed
+/// by wtxid and naming its txid.
+fn assert_package_rows(v: &Value, package_msg: &str, txs: &[&Transaction]) {
+    assert_eq!(v["package_msg"], package_msg, "{v}");
+    assert_eq!(
+        v["tx-results"].as_object().map(|m| m.len()),
+        Some(txs.len()),
+        "{v}"
+    );
+    for tx in txs {
+        let row = &v["tx-results"][tx.compute_wtxid().to_string()];
+        assert_eq!(row["txid"], tx.compute_txid().to_string(), "{v}");
+    }
+}
+
 fn acs_spend(prev: Txid, input_sat: u64, fee: u64, spk: ScriptBuf) -> Transaction {
     acs_spend_outputs(
         prev,
@@ -1953,7 +1968,17 @@ async fn esplora_broadcast_visible_in_rpc_and_electrum() {
     let td = TestDatadir::new().unwrap();
     let params = ChainParams::regtest();
     let genesis = bitcoin::blockdata::constants::genesis_block(bitcoin::Network::Regtest);
-    let (coinbase_txid, rpc_cb, pkg_cb, exact_cb, chain_cb, cpfp_cb, relay_cb, rpc_cpfp_cb) = {
+    let (
+        coinbase_txid,
+        rpc_cb,
+        pkg_cb,
+        exact_cb,
+        chain_cb,
+        cpfp_cb,
+        relay_cb,
+        rpc_cpfp_cb,
+        fail_cb,
+    ) = {
         let q = Query::open_or_create_tiny(td.store_path()).unwrap();
         accept_and_connect_block(&q, &params, Height::GENESIS, &genesis, Milestone::NONE).unwrap();
         let (_tip, _time, cbs) = pad_empty_from(
@@ -1963,11 +1988,11 @@ async fn esplora_broadcast_visible_in_rpc_and_electrum() {
             genesis.header.time,
             1,
             106,
-            8,
+            9,
         );
         q.flush().unwrap();
         (
-            cbs[0], cbs[1], cbs[2], cbs[3], cbs[4], cbs[5], cbs[6], cbs[7],
+            cbs[0], cbs[1], cbs[2], cbs[3], cbs[4], cbs[5], cbs[6], cbs[7], cbs[8],
         )
     };
 
@@ -2486,11 +2511,7 @@ async fn esplora_broadcast_visible_in_rpc_and_electrum() {
     let pkg_v: Value = serde_json::from_str(&body).unwrap_or_else(|e| {
         panic!("POST /txs/package json: {e} body={body}");
     });
-    assert_eq!(
-        pkg_v["txids"],
-        json!([pkg_parent_txid.clone(), pkg_child_txid.clone()]),
-        "{pkg_v}"
-    );
+    assert_package_rows(&pkg_v, "success", &[&pkg_parent, &pkg_child]);
 
     let submitted = jsonrpc(
         rpc_addr,
@@ -2508,7 +2529,7 @@ async fn esplora_broadcast_visible_in_rpc_and_electrum() {
     let (st, body) = http_post(esplora_addr, "/txs/package", &too_many).await;
     assert_eq!(st, 400, "{body}");
     assert!(
-        body.contains("package too large"),
+        body.contains("Exceeded maximum of 25 transactions"),
         "26-tx HTTP package: {body}"
     );
 
@@ -2526,11 +2547,7 @@ async fn esplora_broadcast_visible_in_rpc_and_electrum() {
     let (st, body) = http_post(esplora_addr, "/txs/package", &chain_body).await;
     assert_eq!(st, 200, "25-tx HTTP package: {body}");
     let chain_v: Value = serde_json::from_str(&body).unwrap();
-    assert_eq!(
-        chain_v["txids"].as_array().map(|a| a.len()),
-        Some(25),
-        "{chain_v}"
-    );
+    assert_package_rows(&chain_v, "success", &chain_txs.iter().collect::<Vec<_>>());
     let chain_last = chain_txs[24].compute_txid().to_string();
 
     const MAX_PKG_WU: u64 = 404_000;
@@ -2590,11 +2607,7 @@ async fn esplora_broadcast_visible_in_rpc_and_electrum() {
     let cpfp_v: Value = serde_json::from_str(&body).unwrap();
     let cpfp_parent_txid = cheap_parent.compute_txid().to_string();
     let cpfp_child_txid = cpfp_child.compute_txid().to_string();
-    assert_eq!(
-        cpfp_v["txids"],
-        json!([cpfp_parent_txid.clone(), cpfp_child_txid.clone()]),
-        "{cpfp_v}"
-    );
+    assert_package_rows(&cpfp_v, "success", &[&cheap_parent, &cpfp_child]);
 
     let entry = jsonrpc(rpc_addr, "getmempoolentry", json!([pkg_child_txid.clone()])).await;
     assert_eq!(entry["result"]["ancestorcount"], 2, "{entry}");
@@ -2874,6 +2887,50 @@ async fn esplora_broadcast_visible_in_rpc_and_electrum() {
         }
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
+
+    // `fail_cb` matures with the block above. mempool/electrs relays bitcoind
+    // `submitpackage`: a child that fails scripts is a 200 whose rows say the
+    // parent went in and the child did not.
+    let script_parent = acs_spend(
+        fail_cb,
+        50_0000_0000,
+        1_000,
+        ScriptBuf::from_bytes(vec![0x00]),
+    );
+    let script_child = acs_spend(
+        script_parent.compute_txid(),
+        50_0000_0000 - 1_000,
+        1_000,
+        ScriptBuf::from_bytes(vec![0x51]),
+    );
+    let fail_body = json!([encode_tx(&script_parent), encode_tx(&script_child)]).to_string();
+    let (st, body) = http_post(esplora_addr, "/txs/package", &fail_body).await;
+    assert_eq!(st, 200, "package with a script-failing child: {body}");
+    let fail_v: Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(fail_v["package_msg"], "transaction failed", "{fail_v}");
+    let parent_row = &fail_v["tx-results"][script_parent.compute_wtxid().to_string()];
+    assert_eq!(
+        parent_row["txid"],
+        script_parent.compute_txid().to_string(),
+        "{fail_v}"
+    );
+    assert!(parent_row["error"].is_null(), "{fail_v}");
+    let child_row = &fail_v["tx-results"][script_child.compute_wtxid().to_string()];
+    assert_eq!(
+        child_row["txid"],
+        script_child.compute_txid().to_string(),
+        "{fail_v}"
+    );
+    assert!(child_row["error"].is_string(), "{fail_v}");
+    let mem = jsonrpc(rpc_addr, "getrawmempool", json!([])).await;
+    assert!(
+        mempool_has(&mem, &script_parent.compute_txid().to_string()),
+        "{mem}"
+    );
+    assert!(
+        !mempool_has(&mem, &script_child.compute_txid().to_string()),
+        "{mem}"
+    );
     pin_broadcast_reject_matches_sendraw(
         rpc_addr,
         electrum_addr,

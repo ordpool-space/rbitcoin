@@ -973,6 +973,7 @@ dependencies = [
  "rbitcoin-net",
  "rbitcoin-primitives",
  "rbitcoin-query",
+ "rbitcoin-rpc",
  "rbitcoin-store",
  "serde",
  "serde_json",
