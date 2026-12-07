@@ -221,10 +221,21 @@ fn has_unqueried_taller_peer(st: &IbdWorkState, tip_h: u32) -> bool {
 /// unqueried. Neither does a proven header walk at the tip that no
 /// connected peer can extend. A 2-block connecting-header hole still holds
 /// exit.
+///
+/// At genesis only a live peer whose chain is genesis alone ends IBD (a fresh
+/// regtest), so peer death at height 0 is not success. That peer advertises
+/// height 0 and has answered headers empty, and the proven walk stands at
+/// genesis, which a network with a minimum-work floor never reaches there.
 #[inline]
 pub fn ibd_caught_up(st: &IbdWorkState, tip_h: u32) -> bool {
-    if tip_h == 0 || best_chain_remainder(st, tip_h) {
+    if best_chain_remainder(st, tip_h) {
         return false;
+    }
+    if tip_h == 0 {
+        return st.headers_done
+            && st.max_peer_height == 0
+            && st.slots.iter().any(|s| s.alive)
+            && super::header_walk::headers_complete(st, 0);
     }
     if super::header_walk::headers_complete(st, tip_h) {
         return true;

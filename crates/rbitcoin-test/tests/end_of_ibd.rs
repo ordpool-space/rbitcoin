@@ -1675,3 +1675,37 @@ async fn startup_tip_follow_journey() {
     deep_miner.shutdown().await;
     miner.shutdown().await;
 }
+
+/// A peer whose chain is the genesis block alone has nothing to download:
+/// IBD ends, Esplora opens, and the peer's next block is followed.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn end_of_ibd_genesis_peer() {
+    let wall = llvm_cov_wall(60, 120);
+    tokio::time::timeout(wall, genesis_peer_journey())
+        .await
+        .expect("end_of_ibd_genesis_peer wall");
+}
+
+async fn genesis_peer_journey() {
+    let miner_dir = TestDatadir::new().unwrap();
+    let miner = start_miner(miner_dir.path().as_path()).await;
+    load_chain(&miner, &[regtest_genesis()]);
+    assert_eq!(miner.tip_height().unwrap(), 0);
+
+    let dir = TestDatadir::new().unwrap();
+    let mut cfg = syncer_cfg(dir.path().as_path(), miner.local_addr);
+    cfg.listen.esplora = Some(rbitcoin_esplora::EsploraListen::Tcp(any_port()));
+    let node = spawn_run_p2p(cfg);
+    let (rpc, _) = wait_listeners(dir.path().as_path()).await;
+    published_listener(dir.path().as_path(), "esplora", Duration::from_secs(20)).await;
+    let info = jsonrpc(rpc, "getblockchaininfo", json!([])).await;
+    assert_eq!(info["result"]["initialblockdownload"], false, "{info}");
+
+    miner
+        .hub
+        .mine(1, ScriptBuf::from_bytes(vec![0x51]), vec![])
+        .unwrap();
+    let hash = miner.hub.tip_hash().unwrap().to_string();
+    wait_tip(rpc, 1, &hash).await;
+    stop_run_p2p(rpc, node).await;
+}
