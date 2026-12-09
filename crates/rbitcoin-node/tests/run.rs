@@ -1969,7 +1969,7 @@ fn sh_force_rebuild_opens_past_an_index_that_does_not_decode() {
     plant_regtest_genesis(&dir);
     let mut cfg = tiny_regtest(&dir);
     let store = cfg.store_layout().dir;
-    let shard = rbitcoin_store::scripthash::sh_shard_body_path(&store, 0);
+    let shard = rbitcoin_store::scripthash::ShFiles::CREATES.shard_body(&store, 0);
     // Keep the table header; zero the SHAL page under it.
     let mut raw = std::fs::read(&shard).unwrap();
     raw[rbitcoin_store::file::FILE_HEADER_LEN..].fill(0);

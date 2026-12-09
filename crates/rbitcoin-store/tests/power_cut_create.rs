@@ -3,7 +3,7 @@
 //! leaves, then opens again.
 
 use rbitcoin_store::file::FILE_HEADER_LEN;
-use rbitcoin_store::scripthash::{sh_ovf_body_path, sh_shard_body_path, ScriptHashTable};
+use rbitcoin_store::scripthash::{ScriptHashTable, ShFiles};
 use rbitcoin_store::spend_durable::SpendDurable;
 use rbitcoin_store::spender_table::{SpenderTable, SPENT_OVF_NAME};
 use rbitcoin_store::store::Store;
@@ -31,8 +31,8 @@ fn zero_file(path: &Path) {
 }
 
 fn bare_shard_and_ovf(dir: &Path) {
-    set_header_len(&sh_shard_body_path(dir, 0), FILE_HEADER_LEN as u64);
-    set_header_len(&sh_ovf_body_path(dir), FILE_HEADER_LEN as u64);
+    set_header_len(&ShFiles::CREATES.shard_body(dir, 0), FILE_HEADER_LEN as u64);
+    set_header_len(&ShFiles::CREATES.ovf_body(dir), FILE_HEADER_LEN as u64);
 }
 
 /// A shard body whose length is the bare header has no record a flush
@@ -77,7 +77,7 @@ fn a_bare_shard_header_under_a_dirty_mark_is_rebuilt() {
 #[test]
 fn create_syncs_each_shard_length_after_its_alloc_page() {
     let dir = tmp();
-    let shard = sh_shard_body_path(&dir, 0);
+    let shard = ShFiles::CREATES.shard_body(&dir, 0);
     rbitcoin_store::file::arm_sync_barrier_trace(std::slice::from_ref(&shard));
     drop(ScriptHashTable::create_tiny(&dir).unwrap());
     let lens: Vec<u64> = rbitcoin_store::file::take_sync_barrier_trace()
