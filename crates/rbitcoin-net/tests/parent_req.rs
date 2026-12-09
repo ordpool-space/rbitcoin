@@ -158,6 +158,40 @@ fn new_announcement_does_not_overtake_an_older_due_row() {
     assert_indexes_match_rows(&t);
 }
 
+/// Announcement order is per peer. One peer's due backlog does not hold
+/// another peer's request, and each peer is asked in its own order.
+#[test]
+fn announcement_order_is_kept_per_peer() {
+    let mut t = ParentTracker::new();
+    let from_a: Vec<[u8; 32]> = [0xa3, 0xa2, 0xa1].map(|b| [b; 32]).to_vec();
+    let from_c: Vec<[u8; 32]> = [0xc1, 0xc3, 0xc2].map(|b| [b; 32]).to_vec();
+    for (a, c) in from_a.iter().zip(&from_c) {
+        assert_eq!(
+            t.note_inv(InvSource::new(1, false), *a, 1_000, true),
+            ParentNote::Deferred
+        );
+        assert_eq!(
+            t.note_inv(InvSource::new(3, false), *c, 1_000, true),
+            ParentNote::Deferred
+        );
+    }
+    let due = 1_000 + NONPREF_PEER_TX_DELAY_SECS;
+    assert_eq!(
+        t.note_inv(InvSource::new(2, true), [0xb1; 32], due, true),
+        ParentNote::RequestNow,
+        "peer 1's due rows do not hold peer 2"
+    );
+    let asked = |t: &mut ParentTracker, peer| -> Vec<[u8; 32]> {
+        t.take_due(peer, due, |_, _| false)
+            .into_iter()
+            .map(|d| d.hash)
+            .collect()
+    };
+    assert_eq!(asked(&mut t, 3), from_c);
+    assert_eq!(asked(&mut t, 1), from_a);
+    assert_indexes_match_rows(&t);
+}
+
 /// Core `AddTxAnnouncement` adds its delays. A peer with a full request
 /// window and no relay permission that announces by txid while a
 /// wtxid-relay peer is connected waits for both, and for the
