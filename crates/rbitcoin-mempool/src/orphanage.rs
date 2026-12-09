@@ -337,7 +337,12 @@ impl Orphanage {
         }
     }
 
-    fn summarize_evictions(&mut self, now_ms: u64) {
+    /// Emit the INFO summary of the evictions since the last one, once
+    /// [`EVICTION_SUMMARY_MS`] has passed since that one. Every insert calls
+    /// it, and so does the mempool's periodic expiry tick, so evictions that
+    /// fall inside the window still get their line when no orphan follows.
+    #[doc(hidden)]
+    pub fn summarize_evictions(&mut self, now_ms: u64) {
         let total = self.evicted.total();
         if total == 0 {
             return;

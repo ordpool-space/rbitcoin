@@ -9946,3 +9946,50 @@ async fn async_child_of_an_invalid_parent_leaves_the_rejected_parent_line() {
         "{logs:?}"
     );
 }
+
+/// The periodic expiry tick emits a due orphanage eviction summary. The
+/// eviction lands inside the window after the previous summary and no orphan
+/// follows; the tick writes the line once, and the next tick writes nothing.
+#[test]
+fn expiry_tick_writes_a_due_orphan_eviction_summary_once() {
+    use rbitcoin_mempool::orphanage::{Orphanage, DEFAULT_ORPHAN_MAX_WEIGHT};
+    let (_store, q, _cbs) = pad_cbs(2);
+    let hub = MempoolHub::open(tmp(), Arc::clone(&q)).unwrap();
+    let parent = Txid::from_byte_array([0x31; 32]);
+    let missing: BTreeSet<Txid> = [parent].into_iter().collect();
+    let t0 = rbitcoin_mempool::accept::unix_ms() - 120_000;
+    {
+        let mut g = hub.lock_write();
+        g.orphanage = Orphanage::with_limits(DEFAULT_ORPHAN_MAX_WEIGHT, 1);
+        for (vout, at) in [(0, t0), (1, t0), (2, t0 + 1_000)] {
+            let tx = spend_vout(OutPoint::new(parent, vout), 1_000);
+            assert!(g.orphanage.insert_from_at(tx, missing.clone(), None, at));
+        }
+    }
+    let info = |logs: &[(rbitcoin_log::Level, String)]| -> Vec<String> {
+        logs.iter()
+            .filter(|(l, m)| *l == rbitcoin_log::Level::Info && m.contains("orphanage: evicted"))
+            .map(|(_, m)| m.clone())
+            .collect()
+    };
+    rbitcoin_log::capture_logs(true);
+    let _ = rbitcoin_log::take_logs();
+    let _ = hub.try_expire_stale();
+    let due = rbitcoin_log::take_logs();
+    let _ = hub.try_expire_stale();
+    let again = rbitcoin_log::take_logs();
+    rbitcoin_log::capture_logs(false);
+    let due = info(&due);
+    assert_eq!(due.len(), 1, "{due:?}");
+    assert!(
+        due[0].starts_with("orphanage: evicted 1 orphans in the last "),
+        "{}",
+        due[0]
+    );
+    assert!(
+        due[0].ends_with("(per-peer reserve 0, full 1, expired 0)"),
+        "{}",
+        due[0]
+    );
+    assert_eq!(info(&again), Vec::<String>::new());
+}

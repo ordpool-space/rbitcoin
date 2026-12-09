@@ -693,3 +693,45 @@ fn evictions_are_logged_with_a_reason_and_summarized_once_a_minute() {
         ]
     );
 }
+
+/// An eviction inside the window after a summary gets its line from the
+/// periodic tick once the window has passed, even when no orphan follows.
+#[test]
+fn eviction_summary_is_due_without_a_further_orphan() {
+    use rbitcoin_log::Level;
+    let parent = txid_n(31);
+    let t0 = 2_000_000u64;
+    let mut o = Orphanage::with_limits(DEFAULT_ORPHAN_MAX_WEIGHT, 1);
+    rbitcoin_log::capture_logs(true);
+    let _ = rbitcoin_log::take_logs();
+    assert!(o.insert_from_at(make_orphan(parent, 1), miss_one_parent(parent), None, t0));
+    assert!(o.insert_from_at(make_orphan(parent, 2), miss_one_parent(parent), None, t0));
+    assert!(o.insert_from_at(
+        make_orphan(parent, 3),
+        miss_one_parent(parent),
+        None,
+        t0 + 1_000
+    ));
+    let first = rbitcoin_log::take_logs();
+    o.summarize_evictions(t0 + EVICTION_SUMMARY_MS - 1);
+    let early = rbitcoin_log::take_logs();
+    o.summarize_evictions(t0 + EVICTION_SUMMARY_MS);
+    let due = rbitcoin_log::take_logs();
+    o.summarize_evictions(t0 + 2 * EVICTION_SUMMARY_MS);
+    let later = rbitcoin_log::take_logs();
+    rbitcoin_log::capture_logs(false);
+    assert_eq!(
+        orphanage_lines(&first, Level::Info),
+        vec![
+            "orphanage: evicted 1 orphans in the last 0 s (per-peer reserve 0, full 1, expired 0)"
+        ]
+    );
+    assert_eq!(orphanage_lines(&early, Level::Info), Vec::<String>::new());
+    assert_eq!(
+        orphanage_lines(&due, Level::Info),
+        vec![
+            "orphanage: evicted 1 orphans in the last 59 s (per-peer reserve 0, full 1, expired 0)"
+        ]
+    );
+    assert_eq!(orphanage_lines(&later, Level::Info), Vec::<String>::new());
+}
