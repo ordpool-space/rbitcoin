@@ -5819,6 +5819,7 @@ fn two_tables_in_one_store_keep_their_files_apart() {
     let dir = tmp();
     let other = ShFiles::new("shtest");
     let sh = script_hash(&[0x5a]);
+    let fresh = script_hash(&[0x5b]);
     let mine: Vec<Fk> = (1..=40u64).map(Fk).collect();
     let theirs: Vec<Fk> = (100..=103u64).map(Fk).collect();
     {
@@ -5833,13 +5834,14 @@ fn two_tables_in_one_store_keep_their_files_apart() {
         }
         a.seal_ingest().unwrap();
         b.seal_ingest().unwrap();
-        b.compact_sealed_ovf().unwrap();
         for fk in &mine[20..] {
             put_create(&a, rec(sh, fk.0, 0));
         }
         for fk in &theirs[2..] {
             put_create(&b, rec(sh, fk.0, 0));
         }
+        put_create(&a, rec(fresh, 7, 0));
+        put_create(&b, rec(fresh, 9, 0));
         a.flush().unwrap();
         b.flush().unwrap();
     }
@@ -5865,23 +5867,27 @@ fn two_tables_in_one_store_keep_their_files_apart() {
         v.sort();
         v
     };
-    assert_eq!(names("scripthash.ovf"), ["000000", "body", "ingest"]);
-    assert_eq!(
-        names("shtest.ovf"),
-        [
-            "000000.fuse8",
-            "000000.mphf",
-            "000000.val",
-            "body",
-            "ingest"
-        ]
-    );
+    let sealed = [
+        "000000",
+        "000000.fuse8",
+        "000000.idx",
+        "body",
+        "ingest",
+        "ingest.occ",
+    ];
+    assert_eq!(names("scripthash.ovf"), sealed);
+    assert_eq!(names("shtest.ovf"), sealed);
     let a = ScriptHashTable::open_with_scale(&dir, ShFiles::CREATES, HeadScale::Tiny).unwrap();
     let b = ScriptHashTable::open_with_scale(&dir, other, HeadScale::Tiny).unwrap();
     assert_eq!(a.create_fks(&sh).unwrap(), mine);
     assert_eq!(b.create_fks(&sh).unwrap(), theirs);
+    assert_eq!(a.create_fks(&fresh).unwrap(), [Fk(7)]);
+    assert_eq!(b.create_fks(&fresh).unwrap(), [Fk(9)]);
     assert_eq!(a.files(), ShFiles::CREATES);
     assert_eq!(b.files(), other);
     assert_eq!(ShFiles::CREATES.dirty(&dir), dir.join(SH_DIRTY_NAME));
-    assert_eq!(other.dirty(&dir), dir.join("shtest.dirty"));
+    let scope = b.begin_dirty_write().unwrap();
+    assert!(dir.join("shtest.dirty").is_file());
+    assert!(!dir.join(SH_DIRTY_NAME).exists());
+    drop(scope);
 }
