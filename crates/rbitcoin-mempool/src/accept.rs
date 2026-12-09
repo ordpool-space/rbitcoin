@@ -2585,7 +2585,9 @@ impl ActiveMempool {
     /// reconsiderable parent the same way). It stays parked: the relay admit
     /// erases it, and a failed pair leaves it waiting. A child that `peer`,
     /// the parent's sender, announced goes first, as in Core. `tried` skips a
-    /// child whose pair with `parent` already failed.
+    /// child whose pair with `parent` already failed. When `parent` carries
+    /// dust, only a child that spends it qualifies: any other child fails the
+    /// pair as `missing-ephemeral-spends`.
     pub fn pair_child(
         &self,
         parent: &Transaction,
@@ -2593,13 +2595,18 @@ impl ActiveMempool {
         tried: impl Fn(&Transaction) -> bool,
     ) -> Option<Transaction> {
         let pid = parent.compute_txid();
+        let has_dust = policy::dust_vouts(parent).next().is_some();
         let mut untried = self
             .orphanage
             .by_parent
             .get(&pid)?
             .iter()
             .filter_map(|id| self.orphanage.by_wtxid.get(id))
-            .filter(|e| e.missing.len() == 1 && !tried(&e.tx));
+            .filter(|e| {
+                e.missing.len() == 1
+                    && (!has_dust || policy::spends_dust_of(parent, &e.tx))
+                    && !tried(&e.tx)
+            });
         let mut other = None;
         let child = loop {
             let Some(e) = untried.next() else {
