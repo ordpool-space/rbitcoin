@@ -18,11 +18,13 @@
 //! entries per session.
 
 use crate::chain::ChainHub;
+use crate::error::NetError;
 use crate::peers::{LivePeer, PeerConnType};
 use crate::send_queue::PeerOutTx;
 use crate::tx_relay::parent_req::MAX_PARENT_ANN_PER_PEER;
 use bitcoin::hashes::Hash;
 use bitcoin::p2p::message::NetworkMessage;
+use bitcoin::p2p::message_blockdata::Inventory;
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Mutex;
@@ -158,33 +160,66 @@ pub fn maybe_queue_mempool_request(hub: &ChainHub, out_tx: &PeerOutTx, s: &LiveP
 /// Entries move only once every row the tracker holds for this peer has been
 /// requested: a moved entry is not delayed for an overloaded peer the way an
 /// older row was, and would otherwise be asked first.
-pub fn queue_backlog_getdata(hub: &ChainHub, s: &LivePeer, out_tx: &PeerOutTx) {
+///
+/// A txid entry can read the store (`MempoolHub::try_contains`), so a live
+/// node moves entries on the blocking pool. A stack hub (unit tests) moves
+/// them on the caller.
+pub async fn queue_backlog_getdata(
+    hub: &ChainHub,
+    s: &LivePeer,
+    out_tx: &PeerOutTx,
+) -> Result<(), NetError> {
     if !s.mempool_sync.sent() {
-        return;
-    }
-    let mut backlog = s.mempool_sync.backlog();
-    let dropped = backlog.take_dropped();
-    if dropped > 0 {
-        rbitcoin_log::info!(
-            "p2p: mempool reply from peer={} dropped {dropped} announcements over the backlog cap {}",
-            s.id,
-            hub.peer_mempool_backlog_cap()
-        );
-    }
-    if backlog.is_empty() {
-        return;
+        return Ok(());
     }
     let Some(mp) = hub.mempool() else {
-        return;
+        return Ok(());
     };
-    let relay = (mp.relay_enabled() || s.session_relay_perm()) && !hub.in_ibd();
-    if !relay {
-        backlog.queue = VecDeque::new();
-        return;
+    {
+        let mut backlog = s.mempool_sync.backlog();
+        let dropped = backlog.take_dropped();
+        if dropped > 0 {
+            rbitcoin_log::info!(
+                "p2p: mempool reply from peer={} dropped {dropped} announcements over the backlog cap {}",
+                s.id,
+                hub.peer_mempool_backlog_cap()
+            );
+        }
+        if backlog.is_empty() {
+            return Ok(());
+        }
+        let relay = (mp.relay_enabled() || s.session_relay_perm()) && !hub.in_ibd();
+        if !relay {
+            backlog.queue = VecDeque::new();
+            return Ok(());
+        }
     }
     if mp.peer_has_waiting_tx_requests(s.id) {
-        return;
+        return Ok(());
     }
+    let owned = hub
+        .shared_arc()
+        .zip(s.peer_hub().and_then(|peers| peers.get(s.id)));
+    let want = match owned {
+        Some((hub, s)) => tokio::task::spawn_blocking(move || {
+            let _region = crate::reactor::BlockingRegion::enter();
+            move_backlog(&hub, &s)
+        })
+        .await
+        .map_err(|_| NetError::Protocol("mempool backlog job join failed"))?,
+        None => move_backlog(hub, s),
+    };
+    if want.is_empty() {
+        return Ok(());
+    }
+    mp.note_getdata_tx(want.len() as u64);
+    out_tx.send(NetworkMessage::GetData(want))?;
+    Ok(())
+}
+
+fn move_backlog(hub: &ChainHub, s: &LivePeer) -> Vec<Inventory> {
+    crate::reactor::assert_not_reactor("mempool reply backlog");
+    let mut backlog = s.mempool_sync.backlog();
     let wtxid_peer_scan = std::cell::OnceCell::new();
     let mut want = Vec::new();
     for _ in 0..MAX_PARENT_ANN_PER_PEER {
@@ -219,10 +254,5 @@ pub fn queue_backlog_getdata(hub: &ChainHub, s: &LivePeer, out_tx: &PeerOutTx) {
     if backlog.is_empty() {
         backlog.queue = VecDeque::new();
     }
-    drop(backlog);
-    if want.is_empty() {
-        return;
-    }
-    mp.note_getdata_tx(want.len() as u64);
-    let _ = out_tx.send(NetworkMessage::GetData(want));
+    want
 }
