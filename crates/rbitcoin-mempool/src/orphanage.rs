@@ -24,6 +24,7 @@ pub const MAX_ORPHAN_TX_WEIGHT: u64 = 404_000;
 /// Drop an orphan this long after it was parked. Not a knob.
 pub const ORPHAN_EXPIRE_MS: u64 = 20 * 60 * 1000;
 /// Shortest gap between two INFO eviction summaries.
+#[doc(hidden)]
 pub const EVICTION_SUMMARY_MS: u64 = 60 * 1000;
 
 /// Orphans removed to make room or by age since the last INFO summary.
