@@ -816,43 +816,57 @@ fn count_spends(
     Ok(Some(out))
 }
 
-impl std::fmt::Display for ShCensus {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+impl ShCensus {
+    /// The report, one `name value` line each.
+    pub fn lines(&self) -> Vec<String> {
+        let mut out = Vec::new();
         let keys = self.keys_inline + self.keys_slab + self.keys_extent;
-        writeln!(f, "keys {keys}")?;
-        writeln!(f, "keys_inline {}", self.keys_inline)?;
-        writeln!(f, "keys_slab {}", self.keys_slab)?;
-        writeln!(f, "keys_extent {}", self.keys_extent)?;
-        writeln!(f, "keys_extent_unstamped {}", self.keys_extent_unstamped)?;
-        writeln!(f, "keys_extent_walked {}", self.keys_extent_walked)?;
-        writeln!(f, "walked_pages {}", self.walked_pages)?;
-        writeln!(f, "creates {}", self.creates)?;
-        writeln!(f, "keys_above_min_creates {}", self.above)?;
-        writeln!(f, "unknown {}", self.unknown)?;
-        writeln!(f, "segments_vanished {}", self.vanished)?;
-        writeln!(f, "overflow_unstable {}", self.ovf_unstable)?;
-        writeln!(f, "unsealed_shards {}", self.unsealed_shards)?;
+        out.push(format!("keys {keys}"));
+        out.push(format!("keys_inline {}", self.keys_inline));
+        out.push(format!("keys_slab {}", self.keys_slab));
+        out.push(format!("keys_extent {}", self.keys_extent));
+        out.push(format!(
+            "keys_extent_unstamped {}",
+            self.keys_extent_unstamped
+        ));
+        out.push(format!("keys_extent_walked {}", self.keys_extent_walked));
+        out.push(format!("walked_pages {}", self.walked_pages));
+        out.push(format!("creates {}", self.creates));
+        out.push(format!("keys_above_min_creates {}", self.above));
+        out.push(format!("unknown {}", self.unknown));
+        out.push(format!("segments_vanished {}", self.vanished));
+        out.push(format!("overflow_unstable {}", self.ovf_unstable));
+        out.push(format!("unsealed_shards {}", self.unsealed_shards));
         for (i, n) in self.hist.iter().enumerate() {
             if *n > 0 {
-                writeln!(f, "creates_from_{} {n}", 1u64 << i)?;
+                out.push(format!("creates_from_{} {n}", 1u64 << i));
             }
         }
         let total: u64 = self.files.iter().map(|(_, b)| b).sum();
-        writeln!(f, "scripthash_bytes {total}")?;
+        out.push(format!("scripthash_bytes {total}"));
         for (path, bytes) in &self.files {
-            writeln!(f, "file {path} {bytes}")?;
+            out.push(format!("file {path} {bytes}"));
         }
         match &self.spends {
             None => {}
-            Some(None) => writeln!(f, "spends unknown (Class A rewritten during the scan)")?,
+            Some(None) => out.push("spends unknown (Class A rewritten during the scan)".to_owned()),
             Some(Some(s)) => {
-                writeln!(f, "spends_stamp_creates {}", s.stamp_creates)?;
-                writeln!(f, "spends_input_loc_rows {}", s.loc_rows)?;
-                writeln!(f, "spends_inputs {}", s.inputs)?;
-                writeln!(f, "spends_edges {}", s.spend_edges)?;
-                writeln!(f, "spends_edges_strong {}", s.strong_spend_edges)?;
-                writeln!(f, "spends_unstamped_creates {}", s.unstamped)?;
+                out.push(format!("spends_stamp_creates {}", s.stamp_creates));
+                out.push(format!("spends_input_loc_rows {}", s.loc_rows));
+                out.push(format!("spends_inputs {}", s.inputs));
+                out.push(format!("spends_edges {}", s.spend_edges));
+                out.push(format!("spends_edges_strong {}", s.strong_spend_edges));
+                out.push(format!("spends_unstamped_creates {}", s.unstamped));
             }
+        }
+        out
+    }
+}
+
+impl std::fmt::Display for ShCensus {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        for line in self.lines() {
+            writeln!(f, "{line}")?;
         }
         Ok(())
     }
