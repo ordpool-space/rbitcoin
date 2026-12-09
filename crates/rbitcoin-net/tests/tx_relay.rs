@@ -5409,6 +5409,36 @@ fn invalid_anchor_spenders_do_not_hold_the_slot() {
     }
 }
 
+/// A child that leaves the parent's dust unspent cannot pair with it
+/// (`missing-ephemeral-spends`), so it is never the pair child, not even
+/// from the parent's sender. Of two waiting children from two peers, the
+/// one that spends the anchor comes in with the first parent delivery.
+#[test]
+fn the_pair_child_of_a_dust_parent_spends_the_dust() {
+    let (_store, q, cbs) = pad_cbs(12);
+    for (round, on_async) in [false, true].into_iter().enumerate() {
+        let hub = MempoolHub::open(tmp(), Arc::clone(&q)).unwrap();
+        hub.set_relay_enabled(true);
+        let base = round * 2;
+        let parent = zero_fee_anchor(cbs[base]);
+        let skips = v3_spend(
+            &[OutPoint::new(parent.compute_txid(), 0)],
+            vec![pay_true(COINBASE_SAT - 50_000)],
+        );
+        let spends = spend_anchor(&parent, cbs[base + 1], 50_000);
+        let err = from_peer(&hub, &skips, 7, on_async).expect_err("parked");
+        assert!(matches!(err, AcceptError::Orphaned { .. }), "{err:?}");
+        let err = from_peer(&hub, &spends, 8, on_async).expect_err("parked");
+        assert!(matches!(err, AcceptError::Orphaned { .. }), "{err:?}");
+
+        let r = from_peer(&hub, &parent, 7, on_async).expect("the pair admits");
+        assert_eq!(r.txid, parent.compute_txid());
+        assert!(hub.contains(&parent.compute_txid()));
+        assert!(hub.contains(&spends.compute_txid()));
+        assert!(!hub.contains(&skips.compute_txid()));
+    }
+}
+
 /// [`zero_fee_anchor`] grown to about `pad` vbytes by an OP_RETURN.
 fn padded_anchor(coin: Txid, pad: usize) -> Transaction {
     let mut parent = zero_fee_anchor(coin);
