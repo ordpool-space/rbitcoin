@@ -37,7 +37,7 @@
 //! the index again from the scan.
 
 use super::*;
-use crate::sh_spend_backfill::{throttle_wait, ShSpendBackfillThrottle};
+use crate::sh_spend_backfill::{throttle_wait, ShSpendBackfillThrottle, ShSpendPacer};
 use rbitcoin_store::scripthash::{ScriptHashTable, ShFiles};
 use rbitcoin_store::sh_census::{sh_census_paced, ShCensusOpts, DEFAULT_GROUP_CREATES};
 use rbitcoin_store::{script_hash, ScriptHashRecord};
@@ -47,20 +47,36 @@ use std::time::{Duration, Instant};
 
 /// Tracked scripts and the threshold, next to the scripthash head.
 pub const SH_SPEND_KEYS_NAME: &str = "scripthash_spend.keys";
-const SH_SPEND_KEYS_MAGIC: &[u8; 8] = b"SHSPKEY1";
+/// Records without a history mark.
+const SH_SPEND_KEYS_MAGIC_V1: &[u8; 8] = b"SHSPKEY1";
+const SH_SPEND_KEYS_MAGIC: &[u8; 8] = b"SHSPKEY2";
 /// Header: magic, threshold, scan done, record count.
 const SH_SPEND_KEYS_HEAD_LEN: usize = 8 + 4 + 1 + 4;
-/// Record: scripthash, `live_from`.
-const SH_SPEND_KEYS_RECORD_LEN: usize = 32 + 4;
+/// Record of `SHSPKEY1`: scripthash, `live_from`.
+const SH_SPEND_KEYS_RECORD_LEN_V1: usize = 32 + 4;
+/// Record: scripthash, `live_from`, history done (0 or 1).
+const SH_SPEND_KEYS_RECORD_LEN: usize = 32 + 4 + 1;
 /// Domain of the live-list key in the spend table.
 const SH_SPEND_LIVE_TAG: &[u8] = b"rbitcoin/sh-spend/live";
+/// Domain of the history-list key in the spend table.
+const SH_SPEND_HISTORY_TAG: &[u8] = b"rbitcoin/sh-spend/history";
 
 /// The spend table key of a script's live list: SHA256 of a tag and the
 /// scripthash, so the backfilled history of the same script can live under
 /// a key of its own in the same table.
 pub fn sh_spend_live_key(scripthash: &[u8; 32]) -> [u8; 32] {
-    let mut buf = Vec::with_capacity(SH_SPEND_LIVE_TAG.len() + 32);
-    buf.extend_from_slice(SH_SPEND_LIVE_TAG);
+    tagged_key(SH_SPEND_LIVE_TAG, scripthash)
+}
+
+/// The spend table key of a script's history: its spending transactions
+/// at or below `live_from`, filled by the backfill.
+pub fn sh_spend_history_key(scripthash: &[u8; 32]) -> [u8; 32] {
+    tagged_key(SH_SPEND_HISTORY_TAG, scripthash)
+}
+
+fn tagged_key(tag: &[u8], scripthash: &[u8; 32]) -> [u8; 32] {
+    let mut buf = Vec::with_capacity(tag.len() + 32);
+    buf.extend_from_slice(tag);
     buf.extend_from_slice(scripthash);
     script_hash(&buf)
 }
@@ -75,6 +91,8 @@ pub struct ShSpendKeys {
     pub scan_done: bool,
     /// Scripthash to `live_from`.
     pub keys: HashMap<[u8; 32], u32>,
+    /// Tracked scripts whose history list is complete.
+    pub history_done: HashSet<[u8; 32]>,
 }
 
 impl ShSpendKeys {
@@ -91,32 +109,49 @@ impl ShSpendKeys {
         for (key, live_from) in keys {
             buf.extend_from_slice(key);
             buf.extend_from_slice(&live_from.to_le_bytes());
+            buf.push(u8::from(self.history_done.contains(key)));
         }
         buf
     }
 
-    fn decode(buf: &[u8]) -> Option<Self> {
+    /// Decode `SHSPKEY2`, or `SHSPKEY1`, whose scripts have no history yet.
+    #[doc(hidden)]
+    pub fn decode(buf: &[u8]) -> Option<Self> {
         let head = buf.get(..SH_SPEND_KEYS_HEAD_LEN)?;
-        if &head[..8] != SH_SPEND_KEYS_MAGIC || head[12] > 1 {
+        let rec_len = match &head[..8] {
+            m if m == SH_SPEND_KEYS_MAGIC => SH_SPEND_KEYS_RECORD_LEN,
+            m if m == SH_SPEND_KEYS_MAGIC_V1 => SH_SPEND_KEYS_RECORD_LEN_V1,
+            _ => return None,
+        };
+        if head[12] > 1 {
             return None;
         }
         let u32_at =
             |b: &[u8], at: usize| u32::from_le_bytes([b[at], b[at + 1], b[at + 2], b[at + 3]]);
         let n = u32_at(head, 13) as usize;
         let body = &buf[SH_SPEND_KEYS_HEAD_LEN..];
-        if body.len() != n.checked_mul(SH_SPEND_KEYS_RECORD_LEN)? {
+        if body.len() != n.checked_mul(rec_len)? {
             return None;
         }
         let mut keys = HashMap::with_capacity(n);
-        for r in body.as_chunks::<SH_SPEND_KEYS_RECORD_LEN>().0 {
+        let mut history_done = HashSet::new();
+        for r in body.chunks_exact(rec_len) {
             let mut key = [0u8; 32];
             key.copy_from_slice(&r[..32]);
             keys.insert(key, u32_at(r, 32));
+            match r.get(36) {
+                None | Some(0) => {}
+                Some(1) => {
+                    history_done.insert(key);
+                }
+                Some(_) => return None,
+            }
         }
         Some(Self {
             threshold: u32_at(head, 8),
             scan_done: head[12] == 1,
             keys,
+            history_done,
         })
     }
 }
@@ -132,6 +167,14 @@ pub struct ShSpendWork {
     pub count_ns: AtomicU64,
     pub rows_ns: AtomicU64,
     pub append_ns: AtomicU64,
+    /// Scripts whose history the backfill completed.
+    pub history_keys: AtomicU64,
+    /// Spending transactions the backfill appended to histories.
+    pub history_postings: AtomicU64,
+    /// Disk reads of the process during the backfill's read passes.
+    pub history_read_bytes: AtomicU64,
+    /// Time in the backfill, sleeps for the read budget included.
+    pub history_ns: AtomicU64,
 }
 
 /// Counters of [`ShSpendWork`] at one moment.
@@ -144,6 +187,10 @@ pub struct ShSpendWorkSnapshot {
     pub count_ns: u64,
     pub rows_ns: u64,
     pub append_ns: u64,
+    pub history_keys: u64,
+    pub history_postings: u64,
+    pub history_read_bytes: u64,
+    pub history_ns: u64,
 }
 
 /// What `getindexinfo` shows of the index.
@@ -157,6 +204,13 @@ pub struct ShSpendInfo {
     pub tracked: u64,
     /// Bytes of the spend table and the keys file on disk.
     pub disk_bytes: u64,
+    /// Tracked scripts whose history is complete.
+    pub history_done: u64,
+    /// Tracked scripts whose history is not.
+    pub history_pending: u64,
+    /// The sequential pass under way: its scripts, the next fk it reads,
+    /// the last fk it reads, and its sorted runs on disk.
+    pub history_pass: Option<crate::sh_spend_history::ShSpendPassInfo>,
     pub work: ShSpendWorkSnapshot,
     /// Why the index is off for the rest of the run.
     pub disabled_reason: Option<String>,
@@ -186,6 +240,10 @@ pub struct ShSpendIndex {
     keys: RwLock<Option<ShSpendKeys>>,
     dirty: AtomicBool,
     disabled: Mutex<Option<String>>,
+    /// Creates per chunk and edges per run of the sequential pass; 0 is
+    /// the default.
+    pub(crate) pass_chunk: AtomicU64,
+    pub(crate) pass_spill: AtomicU64,
     pub work: ShSpendWork,
 }
 
@@ -218,6 +276,10 @@ impl ShSpendIndex {
             count_ns: l(&w.count_ns),
             rows_ns: l(&w.rows_ns),
             append_ns: l(&w.append_ns),
+            history_keys: l(&w.history_keys),
+            history_postings: l(&w.history_postings),
+            history_read_bytes: l(&w.history_read_bytes),
+            history_ns: l(&w.history_ns),
         }
     }
 }
@@ -489,28 +551,24 @@ impl Query {
         let Some(keys) = self.sh_spend.snapshot() else {
             return Ok(());
         };
-        let live: HashSet<[u8; 32]> = keys
-            .keys
-            .iter()
-            .filter(|(_, l)| **l < height.0)
-            .map(|(k, _)| *k)
+        // The block's spends sit in the live list of a script tracked from
+        // below it and in the history of one tracked from it or above.
+        let rows = self.sh_block_rows(tx_fks, |k| keys.keys.contains_key(k))?;
+        let groups: Vec<([u8; 32], Vec<Fk>)> = rows
+            .into_iter()
+            .filter(|(_, b)| !b.spends.is_empty())
+            .map(|(sh, b)| {
+                let key = if keys.keys[&sh] < height.0 {
+                    sh_spend_live_key(&sh)
+                } else {
+                    sh_spend_history_key(&sh)
+                };
+                (key, b.spends.iter().map(|s| s.spender_fk).collect())
+            })
             .collect();
-        if !live.is_empty() {
-            let rows = self.sh_block_rows(tx_fks, |k| live.contains(k))?;
-            let groups: Vec<([u8; 32], Vec<Fk>)> = rows
-                .into_iter()
-                .filter(|(_, b)| !b.spends.is_empty())
-                .map(|(sh, b)| {
-                    (
-                        sh_spend_live_key(&sh),
-                        b.spends.iter().map(|s| s.spender_fk).collect(),
-                    )
-                })
-                .collect();
-            if !groups.is_empty() {
-                table.unlink_creates_batch(&groups)?;
-                table.commit_deferred_empty_heads()?;
-            }
+        if !groups.is_empty() {
+            table.unlink_creates_batch(&groups)?;
+            table.commit_deferred_empty_heads()?;
         }
         let below = height.0.saturating_sub(1);
         let mut g = self.sh_spend.keys_write();
@@ -537,7 +595,7 @@ impl Query {
         }
     }
 
-    fn persist_sh_spend_inner(&self) -> Result<(), QueryError> {
+    pub(crate) fn persist_sh_spend_inner(&self) -> Result<(), QueryError> {
         if let Some(table) = self.sh_spend.table_read().as_ref() {
             table.flush()?;
         }
@@ -718,20 +776,413 @@ impl Query {
         let best = self.sh_indexed_through_height();
         let at_tip = best.is_some() && best == self.tip_height().map(|h| h.0);
         let scan_done = keys.as_ref().is_some_and(|k| k.scan_done);
+        let tracked = keys.as_ref().map_or(0, |k| k.keys.len() as u64);
+        let history_done = keys.as_ref().map_or(0, |k| {
+            k.history_done
+                .iter()
+                .filter(|sh| k.keys.contains_key(*sh))
+                .count() as u64
+        });
         Some(ShSpendInfo {
             synced: scan_done && at_tip && disabled_reason.is_none(),
             best_block_height: best.unwrap_or(0),
             threshold: keys.as_ref().map_or(0, |k| k.threshold),
             scan_done,
-            tracked: keys.as_ref().map_or(0, |k| k.keys.len() as u64),
+            tracked,
             disk_bytes: sh_spend_disk_bytes(self.store.path(), &self.sh_spend_keys_path()),
+            history_done,
+            history_pending: tracked - history_done,
+            history_pass: self.sh_spend_pass_info(),
             work: self.sh_spend.work_snapshot(),
             disabled_reason,
         })
     }
 }
 
-fn dir_bytes(p: &std::path::Path) -> u64 {
+/// Spending transactions appended to a history per appender-lock hold.
+const SH_SPEND_HISTORY_CHUNK: usize = 1 << 16;
+
+/// Pages a create costs the per-script backfill when none of its pages is
+/// shared or cached: one each of `create.loc`, `txout.body` and
+/// `spent.body`. Mainnet windows of the probe measured up to 2.79 pages per
+/// create in the band between 1e6 and 1e7 creates.
+pub const SH_SPEND_RANDOM_PAGES_PER_CREATE: u64 = 3;
+
+/// What the backfill of one script did.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ShSpendHistoryRun {
+    pub scripthash: [u8; 32],
+    /// `live_from` when the history was complete.
+    pub live_from: u32,
+    /// Strong creates at or below `live_from` that the pass read.
+    pub creates: u64,
+    /// Spending transactions in the history.
+    pub spenders: u64,
+    pub read_bytes: u64,
+    pub slept: Duration,
+    pub elapsed: Duration,
+}
+
+/// How a round fills the pending histories.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ShSpendHistoryPath {
+    /// One script at a time, its creates read where they lie.
+    PerScript,
+    /// One sequential pass over every output of the chain
+    /// ([`Query::sh_spend_history_pass`]).
+    Sequential,
+}
+
+/// The path for pending scripts with `pending_creates` creates: per
+/// script when those creates at [`SH_SPEND_RANDOM_PAGES_PER_CREATE`] pages
+/// of 4 KiB each read less than one sequential pass (`pass_bytes`), else
+/// the pass.
+pub fn sh_spend_history_path_for(pending_creates: u64, pass_bytes: u64) -> ShSpendHistoryPath {
+    let random_bytes = pending_creates
+        .saturating_mul(SH_SPEND_RANDOM_PAGES_PER_CREATE)
+        .saturating_mul(4096);
+    if random_bytes < pass_bytes {
+        ShSpendHistoryPath::PerScript
+    } else {
+        ShSpendHistoryPath::Sequential
+    }
+}
+
+/// What one backfill round did.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ShSpendHistoryRound {
+    /// The path the round took, `None` when nothing was pending.
+    pub path: Option<ShSpendHistoryPath>,
+    /// Scripts the per-script path completed.
+    pub runs: Vec<ShSpendHistoryRun>,
+    /// What the sequential pass did in this round.
+    pub pass: Option<crate::sh_spend_history::ShSpendPassRun>,
+    /// Stopped before every pending script was done.
+    pub stopped: bool,
+}
+
+impl Query {
+    /// The history of a tracked script: `live_from`, the list, and whether
+    /// it is complete. `None` when the script is not tracked.
+    pub fn sh_spend_history(
+        &self,
+        scripthash: &[u8; 32],
+    ) -> Result<Option<(u32, Vec<Fk>, bool)>, QueryError> {
+        let Some((live_from, done)) = self.sh_spend.keys_read().as_ref().and_then(|k| {
+            k.keys
+                .get(scripthash)
+                .map(|l| (*l, k.history_done.contains(scripthash)))
+        }) else {
+            return Ok(None);
+        };
+        let table = self.sh_spend.table_read();
+        let Some(table) = table.as_ref() else {
+            return Ok(None);
+        };
+        Ok(Some((
+            live_from,
+            table.create_fks(&sh_spend_history_key(scripthash))?,
+            done,
+        )))
+    }
+
+    /// What one sequential pass reads at most: `txout.body`, `spent.body`
+    /// and `spent.delta/` as they are allocated on disk.
+    pub fn sh_spend_pass_bytes(&self) -> u64 {
+        let dir = self.store.path();
+        dir_bytes(&dir.join("txout.body"))
+            + dir_bytes(&dir.join("spent.body"))
+            + dir_bytes(&dir.join(rbitcoin_store::spend_delta::SPEND_DELTA_DIR))
+    }
+
+    /// Size the sequential pass's chunks (creates) and runs (edges); 0
+    /// keeps the default.
+    #[doc(hidden)]
+    pub fn set_sh_spend_pass_sizes(&self, chunk: u64, spill: u64) {
+        self.sh_spend
+            .pass_chunk
+            .store(chunk, AtomicOrdering::Relaxed);
+        self.sh_spend
+            .pass_spill
+            .store(spill, AtomicOrdering::Relaxed);
+    }
+
+    /// One backfill round. A sequential pass that is under way goes on.
+    /// Otherwise the tracked scripts without a complete history go by the
+    /// path [`sh_spend_history_path_for`] picks for their creates and
+    /// [`Self::sh_spend_pass_bytes`]: per script fewest creates first, each
+    /// with a pacer of its own from `pacer`, or one new pass. Stops when a
+    /// pacer is cancelled. An error turns the index off.
+    pub fn sh_spend_backfill_round<'p>(
+        &self,
+        throttle: ShSpendBackfillThrottle,
+        pacer: &mut dyn FnMut() -> Box<dyn ShSpendPacer + 'p>,
+    ) -> ShSpendHistoryRound {
+        self.sh_spend_backfill_round_on(throttle, pacer, None)
+    }
+
+    /// [`Self::sh_spend_backfill_round`] on `path` instead of the chosen
+    /// one, when given.
+    #[doc(hidden)]
+    pub fn sh_spend_backfill_round_on<'p>(
+        &self,
+        throttle: ShSpendBackfillThrottle,
+        pacer: &mut dyn FnMut() -> Box<dyn ShSpendPacer + 'p>,
+        path: Option<ShSpendHistoryPath>,
+    ) -> ShSpendHistoryRound {
+        match self.sh_spend_backfill_round_inner(throttle, pacer, path) {
+            Ok(round) => round,
+            Err(e) => {
+                self.disable_sh_spend("backfill", &e);
+                ShSpendHistoryRound {
+                    stopped: true,
+                    ..ShSpendHistoryRound::default()
+                }
+            }
+        }
+    }
+
+    fn sh_spend_backfill_round_inner<'p>(
+        &self,
+        throttle: ShSpendBackfillThrottle,
+        pacer: &mut dyn FnMut() -> Box<dyn ShSpendPacer + 'p>,
+        force: Option<ShSpendHistoryPath>,
+    ) -> Result<ShSpendHistoryRound, QueryError> {
+        let mut round = ShSpendHistoryRound::default();
+        if self.sh_spend_pass_pending()? {
+            let mut p = pacer();
+            let run = self.sh_spend_history_pass(throttle, &mut *p)?;
+            round.path = Some(ShSpendHistoryPath::Sequential);
+            round.stopped = !run.done;
+            round.pass = Some(run);
+            return Ok(round);
+        }
+        let Some(keys) = self.sh_spend.snapshot() else {
+            return Ok(round);
+        };
+        let mut todo = Vec::new();
+        let mut sum = 0u64;
+        for sh in keys.keys.keys() {
+            if keys.history_done.contains(sh) {
+                continue;
+            }
+            let creates = self.store.scripthash.create_count(sh)?;
+            sum += u64::from(creates);
+            todo.push((creates, *sh));
+        }
+        if todo.is_empty() {
+            return Ok(round);
+        }
+        let path =
+            force.unwrap_or_else(|| sh_spend_history_path_for(sum, self.sh_spend_pass_bytes()));
+        round.path = Some(path);
+        if path == ShSpendHistoryPath::Sequential {
+            let mut scripts: Vec<[u8; 32]> = todo.into_iter().map(|(_, sh)| sh).collect();
+            scripts.sort_unstable();
+            self.sh_spend_pass_start(&scripts)?;
+            let mut p = pacer();
+            let run = self.sh_spend_history_pass(throttle, &mut *p)?;
+            round.stopped = !run.done;
+            round.pass = Some(run);
+            return Ok(round);
+        }
+        todo.sort_unstable();
+        for (_, sh) in todo {
+            let mut p = pacer();
+            if p.cancelled() || !self.sh_spend_index_enabled() {
+                round.stopped = true;
+                break;
+            }
+            match self.sh_spend_backfill_key_with(&sh, throttle, &mut *p, &mut || {})? {
+                Some(run) => round.runs.push(run),
+                None if p.cancelled() => {
+                    round.stopped = true;
+                    break;
+                }
+                None => {}
+            }
+        }
+        Ok(round)
+    }
+
+    /// Fill the history of one tracked script by its own creates: its
+    /// spending transactions at or below `live_from`. The list is emptied
+    /// first, so a run cut short starts over. The read pass is
+    /// [`Query::sh_spend_backfill_pass`] over the script's strong creates
+    /// at or below `live_from`, paced by `pacer`; `between` runs after it.
+    /// The spenders then go in through [`Self::sh_spend_history_append`].
+    /// `None` when the script is not tracked, its history is done, the
+    /// index is off, or the pass was cancelled.
+    #[doc(hidden)]
+    pub fn sh_spend_backfill_key_with(
+        &self,
+        scripthash: &[u8; 32],
+        throttle: ShSpendBackfillThrottle,
+        pacer: &mut dyn ShSpendPacer,
+        between: &mut dyn FnMut(),
+    ) -> Result<Option<ShSpendHistoryRun>, QueryError> {
+        let t0 = Instant::now();
+        let (live_from, view) = {
+            let _appender = self.sh.appender.lock().unwrap();
+            let Some(live_from) = self.sh_spend_live_from_pending(scripthash) else {
+                return Ok(None);
+            };
+            if !self.sh_spend_history_clear_locked(scripthash)? {
+                return Ok(None);
+            }
+            // Pinned under the lock: the watermark is at or above every
+            // `live_from` there.
+            let Some(view) = self.pin_sh_chain_view()? else {
+                return Ok(None);
+            };
+            (live_from, view)
+        };
+        let mut fks = self.strong_sh_creates(scripthash, &view)?;
+        let heights = self.store.tx_height_get_batch(&fks)?;
+        let mut at = heights.iter();
+        fks.retain(|_| at.next().copied().flatten().is_some_and(|h| h <= live_from));
+        let mut spenders: Vec<Fk> = Vec::new();
+        let pass =
+            self.sh_spend_backfill_pass(scripthash, &fks, &view, throttle, pacer, &mut |joined| {
+                for j in joined {
+                    spenders.extend_from_slice(&j.spender_fks);
+                }
+            })?;
+        if pass.cancelled {
+            return Ok(None);
+        }
+        between();
+        spenders.sort_unstable_by_key(|f| f.0);
+        spenders.dedup();
+        let Some(appended) = self.sh_spend_history_append(scripthash, &spenders)? else {
+            return Ok(None);
+        };
+        let Some(live_from) = self.sh_spend_history_mark_done(scripthash)? else {
+            return Ok(None);
+        };
+        let read_bytes = pass.io.map_or(0, |io| io.read_bytes);
+        let run = ShSpendHistoryRun {
+            scripthash: *scripthash,
+            live_from,
+            creates: pass.creates,
+            spenders: appended,
+            read_bytes,
+            slept: pass.slept,
+            elapsed: t0.elapsed(),
+        };
+        let work = &self.sh_spend.work;
+        work.history_read_bytes
+            .fetch_add(read_bytes, AtomicOrdering::Relaxed);
+        add_ns(&work.history_ns, t0);
+        rbitcoin_log::info!(
+            "sh-spend-index: history of script {} done live_from={} creates={} spenders={} \
+             read_bytes={} slept_ms={} elapsed_ms={}",
+            scripthash_hex(scripthash),
+            run.live_from,
+            run.creates,
+            run.spenders,
+            run.read_bytes,
+            run.slept.as_millis(),
+            run.elapsed.as_millis()
+        );
+        Ok(Some(run))
+    }
+
+    /// `live_from` of a tracked script whose history is not done.
+    pub(crate) fn sh_spend_live_from_pending(&self, scripthash: &[u8; 32]) -> Option<u32> {
+        let g = self.sh_spend.keys_read();
+        let k = g.as_ref()?;
+        if k.history_done.contains(scripthash) {
+            return None;
+        }
+        k.keys.get(scripthash).copied()
+    }
+
+    /// Empty a script's history list. The caller holds the appender lock.
+    /// `false` when the index is off.
+    pub(crate) fn sh_spend_history_clear_locked(
+        &self,
+        scripthash: &[u8; 32],
+    ) -> Result<bool, QueryError> {
+        let table_guard = self.sh_spend.table_read();
+        let Some(table) = table_guard.as_ref() else {
+            return Ok(false);
+        };
+        let key = sh_spend_history_key(scripthash);
+        let old = table.create_fks(&key)?;
+        if !old.is_empty() {
+            table.unlink_creates_batch(&[(key, old)])?;
+            table.commit_deferred_empty_heads()?;
+        }
+        Ok(true)
+    }
+
+    /// Append `spenders`, in ascending fk order, to a script's history, in
+    /// chunks under the appender lock, each one only while it is
+    /// confirmed-strong at or below the `live_from` of that moment: a
+    /// disconnect meanwhile lowered `live_from` and took the block's spends
+    /// out of the history, and they stay out. The appended count, `None`
+    /// when the script is no longer pending or the index is off.
+    pub(crate) fn sh_spend_history_append(
+        &self,
+        scripthash: &[u8; 32],
+        spenders: &[Fk],
+    ) -> Result<Option<u64>, QueryError> {
+        let key = sh_spend_history_key(scripthash);
+        let mut appended = 0u64;
+        for chunk in spenders.chunks(SH_SPEND_HISTORY_CHUNK) {
+            let _appender = self.sh.appender.lock().unwrap();
+            let Some(live_from) = self.sh_spend_live_from_pending(scripthash) else {
+                return Ok(None);
+            };
+            let table_guard = self.sh_spend.table_read();
+            let Some(table) = table_guard.as_ref() else {
+                return Ok(None);
+            };
+            let mut recs = Vec::with_capacity(chunk.len());
+            for fk in chunk {
+                if self.store.is_confirmed_strong_at(*fk, Some(live_from))? {
+                    recs.push(ScriptHashRecord::from_fk(key, *fk));
+                }
+            }
+            if !recs.is_empty() {
+                let (n, _) = table.put_create_batch_append(&recs)?;
+                appended += n as u64;
+            }
+        }
+        let work = &self.sh_spend.work;
+        work.history_postings
+            .fetch_add(appended, AtomicOrdering::Relaxed);
+        Ok(Some(appended))
+    }
+
+    /// Mark a script's history complete and write the keys file. Its
+    /// `live_from`, `None` when it is no longer tracked or the index is off.
+    pub(crate) fn sh_spend_history_mark_done(
+        &self,
+        scripthash: &[u8; 32],
+    ) -> Result<Option<u32>, QueryError> {
+        let _appender = self.sh.appender.lock().unwrap();
+        let mut g = self.sh_spend.keys_write();
+        let Some(k) = g.as_mut() else {
+            return Ok(None);
+        };
+        let Some(live_from) = k.keys.get(scripthash).copied() else {
+            return Ok(None);
+        };
+        k.history_done.insert(*scripthash);
+        drop(g);
+        self.sh_spend.dirty.store(true, AtomicOrdering::SeqCst);
+        self.persist_sh_spend_inner()?;
+        self.sh_spend
+            .work
+            .history_keys
+            .fetch_add(1, AtomicOrdering::Relaxed);
+        Ok(Some(live_from))
+    }
+}
+
+pub(crate) fn dir_bytes(p: &std::path::Path) -> u64 {
     let Ok(meta) = std::fs::symlink_metadata(p) else {
         return 0;
     };
@@ -759,12 +1210,18 @@ fn sh_spend_disk_bytes(dir: &std::path::Path, keys: &std::path::Path) -> u64 {
         + dir_bytes(&f.ovf_dir(dir))
         + dir_bytes(&f.dirty(dir))
         + dir_bytes(keys)
+        + dir_bytes(&dir.join(crate::sh_spend_history::SH_SPEND_PASS_DIR))
 }
 
 /// Remove every file of the index.
 fn remove_sh_spend_files(dir: &std::path::Path, keys: &std::path::Path) -> Result<(), QueryError> {
     let f = ShFiles::SPENDS;
-    for p in [f.body_dir(dir), f.head(dir), f.ovf_dir(dir)] {
+    for p in [
+        f.body_dir(dir),
+        f.head(dir),
+        f.ovf_dir(dir),
+        dir.join(crate::sh_spend_history::SH_SPEND_PASS_DIR),
+    ] {
         match std::fs::remove_dir_all(&p) {
             Err(e) if e.kind() == std::io::ErrorKind::NotADirectory => {
                 std::fs::remove_file(&p).map_err(|e| StoreError::io(&p, e))?

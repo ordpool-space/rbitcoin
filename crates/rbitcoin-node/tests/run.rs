@@ -4773,7 +4773,7 @@ async fn sigterm_ends_deferred_wallet_i2p_forward() {
 }
 
 #[test]
-fn sh_spend_scan_runs_only_with_the_flag_and_once() {
+fn sh_spend_thread_scans_once_then_backfills_until_stopped() {
     let (dir, q) = rbitcoin_query::testutil::tiny_query_labeled("node-sh-scan");
     let q = Arc::new(q);
     let stop = Arc::new(AtomicBool::new(false));
@@ -4799,13 +4799,24 @@ fn sh_spend_scan_runs_only_with_the_flag_and_once() {
     std::thread::sleep(Duration::from_millis(1100));
     assert!(!scan.is_finished(), "the scan waits for a watermark");
     q.set_sh_indexed_through_height(Some(0));
+    let t0 = std::time::Instant::now();
+    while !q.sh_spend.snapshot().expect("on").scan_done {
+        assert!(t0.elapsed() < Duration::from_secs(30), "the scan ends");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    // After the scan the thread runs backfill rounds until the stop.
+    std::thread::sleep(Duration::from_millis(600));
+    assert!(!scan.is_finished(), "the backfill keeps the thread");
+    stop.store(true, std::sync::atomic::Ordering::SeqCst);
     scan.join().unwrap();
     let keys = q.sh_spend.snapshot().expect("on");
     assert!(keys.scan_done && keys.keys.is_empty(), "{keys:?}");
-    assert!(
-        spawn_sh_spend_scan(&q, &config, &stop).is_none(),
-        "a scan that ended does not run again"
-    );
+    stop.store(false, std::sync::atomic::Ordering::SeqCst);
+    let again = spawn_sh_spend_scan(&q, &config, &stop)
+        .expect("after the scan the flag starts the backfill thread");
+    stop.store(true, std::sync::atomic::Ordering::SeqCst);
+    again.join().unwrap();
+    assert_eq!(q.sh_spend.snapshot().expect("on"), keys, "no second scan");
     drop(q);
     drop(dir);
 }

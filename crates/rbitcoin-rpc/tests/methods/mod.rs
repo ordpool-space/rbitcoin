@@ -753,7 +753,13 @@ fn getindexinfo_lists_the_spend_index_with_its_counters() {
             .clone();
         let disk = v["disk_bytes"].as_u64().expect("disk_bytes");
         assert!(disk > 0, "{v}");
-        for k in ["disk_bytes", "count_ms", "rows_ms", "append_ms"] {
+        for k in [
+            "disk_bytes",
+            "count_ms",
+            "rows_ms",
+            "append_ms",
+            "history_ms",
+        ] {
             v.as_object_mut().unwrap().remove(k);
         }
         v
@@ -768,6 +774,12 @@ fn getindexinfo_lists_the_spend_index_with_its_counters() {
         "scripts_counted": 3,
         "crossings": 0,
         "postings": 0,
+        "history_done": 0,
+        "history_pending": 0,
+        "history_pass": null,
+        "history_scripts_run": 0,
+        "history_postings": 0,
+        "history_read_bytes": 0,
         "disabled_reason": null,
     });
     assert_eq!(info(&ctx), waiting);

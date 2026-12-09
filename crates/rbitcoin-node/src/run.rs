@@ -3107,17 +3107,20 @@ pub fn spawn_sh_spend_probes(
     }
 }
 
-/// `--sh-spend-index`: the scan for scripts already above the threshold, on
-/// a thread of its own at the backfill's read budget. It waits until the
-/// scripthash index has a watermark, since the scan tracks from there. No
-/// thread without the flag or once a scan has ended. An error turns the
-/// index off.
+/// `--sh-spend-index`: on a thread of its own at the backfill's read
+/// budget, the scan for scripts already above the threshold, then the
+/// history backfill. It waits until the scripthash index has a watermark,
+/// since the scan tracks from there. The backfill runs rounds while the
+/// index is on: one right after the scan, then one every
+/// [`SH_SPEND_BACKFILL_EVERY`] for scripts tracked since. A round stopped
+/// by the shutdown resumes at the next start. No thread
+/// without the flag. An error turns the index off.
 pub fn spawn_sh_spend_scan(
     query: &Arc<Query>,
     config: &NodeConfig,
     stop: &Arc<AtomicBool>,
 ) -> Option<std::thread::JoinHandle<()>> {
-    if !config.sh_spend_index || query.sh_spend.snapshot().is_none_or(|k| k.scan_done) {
+    if !config.sh_spend_index || query.sh_spend.snapshot().is_none() {
         return None;
     }
     let (query, stop) = (Arc::clone(query), Arc::clone(stop));
@@ -3131,19 +3134,53 @@ pub fn spawn_sh_spend_scan(
                 }
                 std::thread::sleep(Duration::from_millis(500));
             }
-            info!(
-                "sh-spend-index: scan started, read budget {} KiB/s",
-                throttle.read_kib_s
-            );
-            if let Err(e) = query.sh_spend_activate(throttle, &stop) {
-                query.sh_spend_scan_failed(&e);
+            if query.sh_spend.snapshot().is_some_and(|k| !k.scan_done) {
+                info!(
+                    "sh-spend-index: scan started, read budget {} KiB/s",
+                    throttle.read_kib_s
+                );
+                if let Err(e) = query.sh_spend_activate(throttle, &stop) {
+                    query.sh_spend_scan_failed(&e);
+                    return;
+                }
             }
+            sh_spend_backfill_loop(&query, throttle, &stop);
         });
     match spawned {
         Ok(handle) => Some(handle),
         Err(e) => {
             warn!("sh-spend-index: scan spawn: {e}");
             None
+        }
+    }
+}
+
+/// Time between two history backfill rounds.
+pub const SH_SPEND_BACKFILL_EVERY: Duration = Duration::from_secs(60);
+
+/// History backfill rounds until `stop` or the index goes off.
+fn sh_spend_backfill_loop(
+    query: &Query,
+    throttle: rbitcoin_query::sh_spend_backfill::ShSpendBackfillThrottle,
+    stop: &AtomicBool,
+) {
+    while query.sh_spend_index_enabled() && !stop.load(Ordering::Relaxed) {
+        if query.sh_spend.snapshot().is_some_and(|k| k.scan_done) {
+            let round = query.sh_spend_backfill_round(throttle, &mut || {
+                Box::new(rbitcoin_query::sh_spend_backfill::ProcPacer::new(stop))
+            });
+            if let Some(path) = round.path {
+                info!(
+                    "sh-spend-index: backfill round path={:?} scripts_done={} stopped={}",
+                    path,
+                    round.runs.len() as u64 + round.pass.as_ref().map_or(0, |p| p.scripts_done),
+                    round.stopped
+                );
+            }
+        }
+        let until = Instant::now() + SH_SPEND_BACKFILL_EVERY;
+        while Instant::now() < until && !stop.load(Ordering::Relaxed) {
+            std::thread::sleep(Duration::from_millis(500));
         }
     }
 }

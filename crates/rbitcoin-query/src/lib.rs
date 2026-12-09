@@ -37,6 +37,7 @@ pub mod sh_builder;
 #[doc(hidden)]
 pub mod sh_degraded;
 pub mod sh_spend_backfill;
+pub mod sh_spend_history;
 pub mod sh_spend_index;
 #[doc(hidden)]
 pub mod sh_totals;

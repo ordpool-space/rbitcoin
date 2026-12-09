@@ -1866,6 +1866,19 @@ pub fn getindexinfo(ctx: &RpcContext, params: &RpcParams) -> Result<Value, Value
             "count_ms": ms(i.work.count_ns),
             "rows_ms": ms(i.work.rows_ns),
             "append_ms": ms(i.work.append_ns),
+            "history_done": i.history_done,
+            "history_pending": i.history_pending,
+            "history_pass": i.history_pass.as_ref().map(|p| json!({
+                "scripts": p.scripts,
+                "next_fk": p.next_fk,
+                "last_fk": p.last_fk,
+                "runs": p.runs,
+                "merging": p.merging,
+            })),
+            "history_scripts_run": i.work.history_keys,
+            "history_postings": i.work.history_postings,
+            "history_read_bytes": i.work.history_read_bytes,
+            "history_ms": ms(i.work.history_ns),
             "disabled_reason": i.disabled_reason,
         })
     });

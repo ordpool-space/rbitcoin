@@ -641,8 +641,35 @@ Spends at or below it are the script's history.
   script the block paid that is not tracked and now has more creates than
   the threshold is tracked from that block (`sh-spend-index: script … crossed
   … creates at height …`). Then the block's spends of tracked scripts are
-  appended. A disconnect removes them and lowers every `live_from` at or
-  above the block.
+  appended. A disconnect removes them from the live lists, removes the block's
+  spends of scripts tracked from the block or above from their histories,
+  and lowers every `live_from` at or above the block.
+- **History backfill:** after the scan, the same thread fills each tracked
+  script's history list: its spending transactions at or below
+  `live_from`, at `--sh-spend-backfill-read-kib-s`. A round takes the
+  tracked scripts whose history is not complete and picks one of two
+  paths. Per script, fewest creates first, each script read as an unpaged
+  join reads it, when their creates at 3 pages of 4 KiB each come to less
+  than one sequential pass; otherwise one sequential pass for all of them.
+  The pass reads `txout.body` once in fk order, hashes every output
+  script, and for each output paying one of its scripts reads the spend
+  slot (spend delta first, `spent.body` where a fold wrote, `spent.ovf`
+  for a multi-spender slot). It keeps each spender in the best chain at or
+  below the script's `live_from` of that moment, and sorts them through
+  run files of 12 bytes per spender in `store/scripthash_spend.pass/`.
+  After the last create it merges the runs script by script into the
+  history lists, each spender checked again against the `live_from` of
+  that moment, so a disconnect during the backfill cannot leave a spend
+  above `live_from` in a history. The pass is resumable: its state file
+  moves after each synced run, and a restart reads again from the first
+  create whose spenders were only in memory; in the merge, a script
+  already complete is skipped and any other is emptied and filled again.
+  The pass covers the scripts pending when it started; scripts tracked
+  later go in a later round, a round every 60 s. Each per-script history
+  logs
+  `sh-spend-index: history of script … done live_from=… creates=… spenders=… read_bytes=… slept_ms=… elapsed_ms=…`,
+  the pass one line per run and
+  `sh-spend-index: history pass done creates=… outs=… edges=… runs=… run_bytes=… scripts_done=… spenders=… read_bytes=… slept_ms=… elapsed_ms=…`.
 - **Restart:** the keys file is written before the scripthash `include_hwm`
   moves, and a replayed block adds nothing twice.
 - **Errors:** an error in this index never stops the chain or the create
@@ -670,6 +697,10 @@ Spends at or below it are the script's history.
 | `crossings` | scripts tracked by a block since the start |
 | `postings` | spending transactions appended since the start |
 | `count_ms`, `rows_ms`, `append_ms` | time in those counts, in reading the blocks' spends, and in appending them |
+| `history_done` | tracked scripts whose history is complete |
+| `history_pending` | tracked scripts whose history is not |
+| `history_pass` | the sequential pass under way, else `null`: its `scripts`, the `next_fk` it reads, its `last_fk`, its `runs` on disk, and `merging` once it has read its last create |
+| `history_scripts_run`, `history_postings`, `history_read_bytes`, `history_ms` | since the start: histories completed, spending transactions appended to them, the process's disk reads during the backfill, and its time, sleeps included |
 | `disabled_reason` | why the index is off, or `null` |
 
 ## Scripthash spend backfill probe (dry run)

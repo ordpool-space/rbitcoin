@@ -7,8 +7,14 @@
 
 use rbitcoin_primitives::{Fk, Height};
 use rbitcoin_query::scripthash::{lift_max_sh_creates, ShJoinNeed};
-use rbitcoin_query::sh_spend_backfill::ShSpendBackfillThrottle;
-use rbitcoin_query::sh_spend_index::{sh_spend_live_key, ShSpendKeys, SH_SPEND_KEYS_NAME};
+use rbitcoin_query::sh_spend_backfill::{ProcIo, ShSpendBackfillThrottle, ShSpendPacer};
+use rbitcoin_query::sh_spend_history::{
+    ShSpendPassState, SH_SPEND_PASS_DIR, SH_SPEND_PASS_EDGE_LEN,
+};
+use rbitcoin_query::sh_spend_index::{
+    sh_spend_live_key, ShSpendHistoryPath, ShSpendHistoryRound, ShSpendKeys, SH_SPEND_KEYS_NAME,
+    SH_SPEND_RANDOM_PAGES_PER_CREATE,
+};
 use rbitcoin_query::testutil::{fixture_header, tiny_query_labeled, FixtureChain, TempDir};
 use rbitcoin_query::{Query, TxApply};
 use rbitcoin_store::scripthash::ShFiles;
@@ -467,4 +473,663 @@ fn live_key_is_its_own_key() {
     let sh = script_hash(A);
     assert_ne!(sh_spend_live_key(&sh), sh);
     assert_ne!(sh_spend_live_key(&sh), sh_spend_live_key(&script_hash(B)));
+}
+
+/// The best-chain transactions spending an output of `script` at heights
+/// at or below `live_from`, from the full join with the cap lifted: the
+/// reference for a history.
+fn joined_spenders_at_or_below(q: &Query, script: &[u8], live_from: u32) -> Vec<Fk> {
+    let all = joined_spenders_above(q, script, 0);
+    let mut below = std::collections::HashSet::new();
+    for h in 0..=live_from {
+        below.extend(q.block_tx_fks(Height(h)).unwrap());
+    }
+    all.into_iter().filter(|fk| below.contains(fk)).collect()
+}
+
+fn history(q: &Query, script: &[u8]) -> Option<(u32, Vec<Fk>, bool)> {
+    q.sh_spend_history(&script_hash(script)).unwrap()
+}
+
+/// A pacer without a clock or read counters that never sleeps.
+struct Free(std::sync::Arc<AtomicBool>);
+
+impl ShSpendPacer for Free {
+    fn io(&mut self) -> Option<ProcIo> {
+        None
+    }
+    fn elapsed(&mut self) -> std::time::Duration {
+        std::time::Duration::ZERO
+    }
+    fn sleep(&mut self, _: std::time::Duration) {}
+    fn cancelled(&self) -> bool {
+        self.0.load(std::sync::atomic::Ordering::SeqCst)
+    }
+}
+
+fn free() -> Free {
+    Free(std::sync::Arc::new(AtomicBool::new(false)))
+}
+
+/// A round on the per-script path.
+fn round(q: &Query) -> ShSpendHistoryRound {
+    q.sh_spend_backfill_round_on(
+        ShSpendBackfillThrottle::default(),
+        &mut || Box::new(free()),
+        Some(ShSpendHistoryPath::PerScript),
+    )
+}
+
+/// A round on the sequential path, its pacer from `pacer`.
+fn pass_round<'p>(
+    q: &Query,
+    pacer: &mut dyn FnMut() -> Box<dyn ShSpendPacer + 'p>,
+) -> ShSpendHistoryRound {
+    q.sh_spend_backfill_round_on(
+        ShSpendBackfillThrottle::default(),
+        pacer,
+        Some(ShSpendHistoryPath::Sequential),
+    )
+}
+
+/// A pacer that turns cancelled from its `after`-th question on.
+struct StopAfter {
+    asked: std::cell::Cell<u32>,
+    after: u32,
+}
+
+impl ShSpendPacer for StopAfter {
+    fn io(&mut self) -> Option<ProcIo> {
+        None
+    }
+    fn elapsed(&mut self) -> std::time::Duration {
+        std::time::Duration::ZERO
+    }
+    fn sleep(&mut self, _: std::time::Duration) {}
+    fn cancelled(&self) -> bool {
+        self.asked.set(self.asked.get() + 1);
+        self.asked.get() >= self.after
+    }
+}
+
+fn stop_after(after: u32) -> StopAfter {
+    StopAfter {
+        asked: std::cell::Cell::new(0),
+        after,
+    }
+}
+
+/// The history is the full join's spenders at or below `live_from`, and
+/// history and live list together are all of the join's spenders. The
+/// chain has an output of A spent by a transaction a disconnect took out
+/// and again by one in the replacement block, so its spend slot names two
+/// spenders (the multi-spender list) and only the best-chain one counts;
+/// a transaction spending three outputs of A counts once, and a create
+/// spent in its own block at `live_from` is history.
+#[test]
+fn history_is_the_join_up_to_live_from() {
+    let (_dir, q) = new_query("shsi-hist");
+    let mut g = Gen::default();
+    g.first(&q);
+    let a = g.pay_each(&q, A, 30);
+    g.spend(&q, &[a[0]], 1);
+    g.disconnect(&q);
+    g.spend(&q, &[a[0], a[1]], 1);
+    g.spend(&q, &a[2..5], 3);
+    g.spend(&q, &a[5..8], 1);
+    // The last block before the scan pays A and spends that output: a
+    // create at `live_from` with its spend there.
+    let cb = g.tx(&[], &[(10_000, C)]);
+    let pay = g.tx(&[(cb.tx.txid, 0)], &[(1_000, A)]);
+    let spend = g.tx(&[(pay.tx.txid, 0)], &[(900, C)]);
+    g.block(&q, &[cb, pay, spend]);
+    let a0 = q.tx_fk_by_txid(&a[0]).unwrap().unwrap();
+    let a0_spenders = q.store().spenders_create(a0, 0).unwrap();
+    assert_eq!(a0_spenders.len(), 2, "{a0_spenders:?}");
+    let (multi, _, _) = q.store().txs.get_output_spender_meta(a0, 0).unwrap();
+    assert!(multi, "a0's slot is a multi-spender slot");
+
+    q.set_sh_spend_index(true).unwrap();
+    let stop = AtomicBool::new(false);
+    let scan = q
+        .sh_spend_activate(ShSpendBackfillThrottle::default(), &stop)
+        .unwrap()
+        .expect("scan ran");
+    let l = scan.live_from;
+    g.spend(&q, &a[8..10], 1);
+    assert_eq!(history(&q, A), Some((l, vec![], false)));
+
+    let r = round(&q);
+    assert!(!r.stopped);
+    assert_eq!(r.path, Some(ShSpendHistoryPath::PerScript));
+    let ran: Vec<[u8; 32]> = r.runs.iter().map(|run| run.scripthash).collect();
+    assert!(ran.contains(&script_hash(A)), "{ran:?}");
+    let (hl, hist, done) = history(&q, A).unwrap();
+    assert!(done);
+    assert_eq!(hl, l);
+    let want = joined_spenders_at_or_below(&q, A, l);
+    assert_eq!(hist, want);
+    assert_eq!(
+        hist.len(),
+        2 + 1 + 3 + 1,
+        "a0 and a1 one each, a2..a4 in one tx, a5..a7 one each, the last block's"
+    );
+    let run = r
+        .runs
+        .iter()
+        .find(|run| run.scripthash == script_hash(A))
+        .unwrap();
+    assert_eq!(run.spenders, hist.len() as u64);
+    assert_eq!(run.creates, 31);
+    let (_, live_list) = live(&q, A).unwrap();
+    let mut both: Vec<Fk> = hist.iter().chain(live_list.iter()).copied().collect();
+    both.sort_unstable_by_key(|f| f.0);
+    assert_eq!(both, joined_spenders_above(&q, A, 0));
+    let info = q.sh_spend_info().unwrap();
+    assert_eq!(info.history_done, info.tracked);
+    assert_eq!(info.history_pending, 0);
+    assert_eq!(
+        info.work.history_postings,
+        r.runs.iter().map(|x| x.spenders).sum::<u64>()
+    );
+    assert_eq!(info.work.history_keys, r.runs.len() as u64);
+    assert_eq!(round(&q).runs, vec![], "a done history is not read again");
+}
+
+/// A disconnect between the read pass and the appends lowers `live_from`
+/// below the block that held spends the pass read: they stay out, and the
+/// history stays the join at or below the lowered `live_from`. A later
+/// disconnect of a block at or below it takes its spends out of a done
+/// history.
+#[test]
+fn reorg_during_and_after_a_backfill_keeps_history_at_or_below_live_from() {
+    let (_dir, q) = new_query("shsi-hist-reorg");
+    let mut g = Gen::default();
+    g.first(&q);
+    let a = g.pay_each(&q, A, 30);
+    g.spend(&q, &a[..2], 1);
+    g.spend(&q, &a[2..4], 1);
+    let top = g.spend(&q, &a[4..6], 1);
+    q.set_sh_spend_index(true).unwrap();
+    let stop = AtomicBool::new(false);
+    let l = q
+        .sh_spend_activate(ShSpendBackfillThrottle::default(), &stop)
+        .unwrap()
+        .expect("scan ran")
+        .live_from;
+    assert_eq!(l, top);
+    let read_before = joined_spenders_at_or_below(&q, A, l);
+    assert_eq!(read_before.len(), 6);
+
+    let mut p = free();
+    let run = q
+        .sh_spend_backfill_key_with(
+            &script_hash(A),
+            ShSpendBackfillThrottle::default(),
+            &mut p,
+            &mut || {
+                g.disconnect(&q);
+                g.spend(&q, &a[10..12], 1);
+            },
+        )
+        .unwrap()
+        .expect("history done");
+    let (hl, hist, done) = history(&q, A).unwrap();
+    assert!(done);
+    assert_eq!(hl, top - 1, "lowered by the disconnect");
+    assert_eq!(run.live_from, hl);
+    assert_eq!(hist, joined_spenders_at_or_below(&q, A, hl));
+    assert_eq!(
+        hist.len(),
+        4,
+        "the disconnected block's two spends stay out"
+    );
+    assert!(hist.iter().all(|fk| read_before.contains(fk)));
+
+    g.disconnect(&q);
+    g.disconnect(&q);
+    let (hl, hist, done) = history(&q, A).unwrap();
+    assert!(done);
+    assert_eq!(hl, top - 2);
+    assert_eq!(hist, joined_spenders_at_or_below(&q, A, hl));
+    assert_eq!(hist.len(), 2);
+}
+
+/// A complete history is marked in the keys file and survives a reopen;
+/// a script cut short is not marked, and its next run empties what it had
+/// and starts over. A keys file of the first format reads with no history.
+#[test]
+fn history_marks_survive_a_reopen_and_a_cut_short_run_starts_over() {
+    let (dir, q) = new_query("shsi-hist-reopen");
+    let mut g = Gen::default();
+    g.first(&q);
+    let a = g.pay_each(&q, A, 30);
+    g.spend(&q, &a[..3], 1);
+    q.set_sh_spend_index(true).unwrap();
+    let stop = AtomicBool::new(false);
+    q.sh_spend_activate(ShSpendBackfillThrottle::default(), &stop)
+        .unwrap()
+        .expect("scan ran");
+    let mut cut = free();
+    cut.0.store(true, std::sync::atomic::Ordering::SeqCst);
+    assert_eq!(
+        q.sh_spend_backfill_key_with(
+            &script_hash(A),
+            ShSpendBackfillThrottle::default(),
+            &mut cut,
+            &mut || {}
+        )
+        .unwrap(),
+        None,
+        "cancelled before its first wave"
+    );
+    assert!(!history(&q, A).unwrap().2);
+    let r = round(&q);
+    assert!(!r.stopped);
+    let (_, hist, done) = history(&q, A).unwrap();
+    assert!(done);
+    assert_eq!(hist.len(), 3);
+    let keys = q.sh_spend.snapshot().unwrap();
+    assert!(keys.history_done.contains(&script_hash(A)));
+    drop(q);
+
+    let q = Query::open_or_create_tiny(dir.path()).unwrap();
+    q.set_max_sh_creates(T);
+    q.set_sh_spend_index(true).unwrap();
+    assert_eq!(q.sh_spend.snapshot().unwrap(), keys);
+    assert_eq!(
+        history(&q, A).unwrap(),
+        (keys.keys[&script_hash(A)], hist, true)
+    );
+    assert_eq!(round(&q).runs, vec![]);
+
+    // The same tracked set in the first format: one record of 36 bytes
+    // per script, no history marks.
+    let mut v1 = b"SHSPKEY1".to_vec();
+    v1.extend_from_slice(&keys.threshold.to_le_bytes());
+    v1.push(u8::from(keys.scan_done));
+    v1.extend_from_slice(&(keys.keys.len() as u32).to_le_bytes());
+    let mut sorted: Vec<_> = keys.keys.iter().collect();
+    sorted.sort_unstable();
+    for (sh, l) in sorted {
+        v1.extend_from_slice(sh);
+        v1.extend_from_slice(&l.to_le_bytes());
+    }
+    let old = ShSpendKeys::decode(&v1).expect("first format decodes");
+    assert_eq!(old.keys, keys.keys);
+    assert!(old.history_done.is_empty());
+    let mut bad = keys.encode();
+    let last = bad.len() - 1;
+    bad[last] = 2;
+    assert_eq!(ShSpendKeys::decode(&bad), None, "a history mark is 0 or 1");
+
+    // A keys file that lost the mark and names a lower `live_from`, as a
+    // crash before a lowered `live_from` was marked done leaves it: the run
+    // drops the list it finds instead of keeping spends above the new mark.
+    let (l, list, _) = history(&q, A).unwrap();
+    let a_block = q.tip_height().unwrap().0;
+    assert_eq!(l, a_block);
+    drop(q);
+    let mut lowered = keys.clone();
+    lowered.history_done.clear();
+    *lowered.keys.get_mut(&script_hash(A)).unwrap() = l - 1;
+    std::fs::write(dir.path().join(SH_SPEND_KEYS_NAME), lowered.encode()).unwrap();
+    let q = Query::open_or_create_tiny(dir.path()).unwrap();
+    q.set_max_sh_creates(T);
+    q.set_sh_spend_index(true).unwrap();
+    assert_eq!(history(&q, A).unwrap(), (l - 1, list, false));
+    round(&q);
+    let (_, hist, done) = history(&q, A).unwrap();
+    assert!(done);
+    assert_eq!(hist, joined_spenders_at_or_below(&q, A, l - 1));
+    assert_eq!(hist, vec![], "the spends were in the block at the old mark");
+}
+
+/// On the per-script path scripts go fewest creates first.
+#[test]
+fn per_script_path_goes_fewest_creates_first() {
+    let (_dir, q) = new_query("shsi-hist-order");
+    let mut g = Gen::default();
+    g.first(&q);
+    let a = g.pay_each(&q, A, 30);
+    let b = g.pay_each(&q, B, 20);
+    g.spend(&q, &[a[0], b[0]], 1);
+    q.set_sh_spend_index(true).unwrap();
+    let stop = AtomicBool::new(false);
+    q.sh_spend_activate(ShSpendBackfillThrottle::default(), &stop)
+        .unwrap()
+        .expect("scan ran");
+    let c_creates = q.store().scripthash.create_count(&script_hash(C)).unwrap();
+    assert!(c_creates > 30, "{c_creates}");
+    let r = round(&q);
+    assert_eq!(r.path, Some(ShSpendHistoryPath::PerScript));
+    let order: Vec<[u8; 32]> = r.runs.iter().map(|run| run.scripthash).collect();
+    assert_eq!(order, vec![script_hash(B), script_hash(A), script_hash(C)]);
+    let info = q.sh_spend_info().unwrap();
+    assert_eq!(info.tracked, 3);
+    assert_eq!(info.history_done, 3);
+    assert_eq!(info.history_pending, 0);
+    for s in [A, B, C] {
+        let (l, hist, done) = history(&q, s).unwrap();
+        assert!(done);
+        assert_eq!(hist, joined_spenders_at_or_below(&q, s, l));
+    }
+    assert_eq!(round(&q).path, None, "nothing pending");
+}
+
+/// The path rule: per script while the pending creates at three pages
+/// of 4 KiB each read less than one pass, the pass from there on.
+#[test]
+fn history_path_is_per_script_below_one_pass() {
+    use rbitcoin_query::sh_spend_index::sh_spend_history_path_for as path;
+    assert_eq!(SH_SPEND_RANDOM_PAGES_PER_CREATE * 4096, 12_288);
+    assert_eq!(path(0, 1), ShSpendHistoryPath::PerScript);
+    assert_eq!(path(99, 12_288 * 100), ShSpendHistoryPath::PerScript);
+    assert_eq!(path(100, 12_288 * 100), ShSpendHistoryPath::Sequential);
+    assert_eq!(path(1, 0), ShSpendHistoryPath::Sequential);
+    assert_eq!(path(u64::MAX, u64::MAX), ShSpendHistoryPath::Sequential);
+    // Mainnet sizes of 2026-12-09: txout.body, spent.body, spent.delta/.
+    let mainnet = 110_595_407_872 + 32_406_761_472 + 4_191_895_696u64;
+    assert_eq!(path(11_978_000, mainnet), ShSpendHistoryPath::PerScript);
+    assert_eq!(path(11_979_000, mainnet), ShSpendHistoryPath::Sequential);
+}
+
+/// The chain of [`history_is_the_join_up_to_live_from`] plus a second
+/// tracked script and an output whose only spender left the best chain:
+/// A has a multi-spender slot, one transaction spending three of its
+/// outputs, a create spent in its own block, and a slot naming a spender
+/// no block holds any more. Returns the scan's `live_from`.
+fn pass_chain(q: &Query, g: &mut Gen) -> (Vec<[u8; 32]>, u32) {
+    g.first(q);
+    let a = g.pay_each(q, A, 30);
+    let b = g.pay_each(q, B, 20);
+    g.spend(q, &[a[0]], 1);
+    g.disconnect(q);
+    g.spend(q, &[a[0], a[1], b[0]], 1);
+    g.spend(q, &a[2..5], 3);
+    g.spend(q, &[a[20]], 1);
+    g.disconnect(q);
+    g.spend(q, &a[5..8], 1);
+    let cb = g.tx(&[], &[(10_000, C)]);
+    let pay = g.tx(&[(cb.tx.txid, 0)], &[(1_000, A)]);
+    let spend = g.tx(&[(pay.tx.txid, 0)], &[(900, C)]);
+    g.block(q, &[cb, pay, spend]);
+    let a0 = q.tx_fk_by_txid(&a[0]).unwrap().unwrap();
+    assert_eq!(q.store().spenders_create(a0, 0).unwrap().len(), 2);
+    assert!(q.store().txs.get_output_spender_meta(a0, 0).unwrap().0);
+    let a20 = q.tx_fk_by_txid(&a[20]).unwrap().unwrap();
+    let (_, field, _) = q.store().txs.get_output_spender_meta(a20, 0).unwrap();
+    assert!(
+        field.is_null()
+            || !q
+                .store()
+                .is_confirmed_strong_at(field, q.tip_height().map(|h| h.0))
+                .unwrap(),
+        "a20's slot names no best-chain spender"
+    );
+    q.set_sh_spend_index(true).unwrap();
+    let stop = AtomicBool::new(false);
+    let l = q
+        .sh_spend_activate(ShSpendBackfillThrottle::default(), &stop)
+        .unwrap()
+        .expect("scan ran")
+        .live_from;
+    (a, l)
+}
+
+/// Outputs of `script` times their best-chain spenders at or below
+/// `live_from`, from the full join.
+fn joined_edges_at_or_below(q: &Query, script: &[u8], live_from: u32) -> u64 {
+    let sh = script_hash(script);
+    let view = q.pin_sh_chain_view().unwrap().expect("sh view");
+    let joined = {
+        let _lift = lift_max_sh_creates();
+        q.sh_join(&sh, ShJoinNeed::BALANCE, None, &view).unwrap()
+    };
+    let mut below = std::collections::HashSet::new();
+    for h in 0..=live_from {
+        below.extend(q.block_tx_fks(Height(h)).unwrap());
+    }
+    joined
+        .iter()
+        .flat_map(|o| o.spender_fks.iter())
+        .filter(|fk| below.contains(fk))
+        .count() as u64
+}
+
+fn assert_histories_are_the_join(q: &Query) {
+    for s in [A, B, C] {
+        let (l, hist, done) = history(q, s).unwrap();
+        assert!(done, "{s:?}");
+        assert_eq!(hist, joined_spenders_at_or_below(q, s, l), "{s:?}");
+    }
+}
+
+/// The sequential pass gives every pass script the full join's spenders
+/// at or below its `live_from`, over many chunks and runs: chunks of 7
+/// creates, a run every 3 edges.
+#[test]
+fn pass_history_is_the_join_up_to_live_from() {
+    let (dir, q) = new_query("shsi-pass");
+    let mut g = Gen::default();
+    let (a, l) = pass_chain(&q, &mut g);
+    g.spend(&q, &a[8..10], 1);
+    q.set_sh_spend_pass_sizes(7, 3);
+    let r = pass_round(&q, &mut || Box::new(free()));
+    assert_eq!(r.path, Some(ShSpendHistoryPath::Sequential));
+    assert!(!r.stopped);
+    let pass = r.pass.expect("pass ran");
+    assert!(pass.done);
+    assert_eq!(pass.scripts_done, 3);
+    assert!(pass.runs > 2, "{pass:?}");
+    assert_eq!(pass.run_bytes % SH_SPEND_PASS_EDGE_LEN as u64, 0);
+    // Every output of the chain paying a pass script, read through the
+    // per-tx reader, the outputs of disconnected blocks included.
+    let pass_scripts = [script_hash(A), script_hash(B), script_hash(C)];
+    let last = q.store().fence_max_connected_fk();
+    let mut outs = 0u64;
+    for fk in 1..=last {
+        for o in q.tx_output_run_class_a(Fk(fk)).unwrap() {
+            outs += u64::from(pass_scripts.contains(&script_hash(&o.script)));
+        }
+    }
+    assert_eq!(pass.outs, outs);
+    // An edge per output and best-chain spender at or below `live_from`:
+    // the slot's spender that left the best chain and the replaced one in
+    // the multi-spender list are not edges.
+    let edges: u64 = [A, B, C]
+        .iter()
+        .map(|s| joined_edges_at_or_below(&q, s, history(&q, s).unwrap().0))
+        .sum();
+    assert_eq!(pass.edges, edges);
+    assert_histories_are_the_join(&q);
+    let (hl, hist, _) = history(&q, A).unwrap();
+    assert_eq!(hl, l);
+    assert_eq!(hist.len(), 2 + 1 + 3 + 1);
+    assert_eq!(
+        pass.spenders,
+        [A, B, C]
+            .iter()
+            .map(|s| history(&q, s).unwrap().1.len() as u64)
+            .sum::<u64>()
+    );
+    let (_, live_list) = live(&q, A).unwrap();
+    let mut both: Vec<Fk> = hist.iter().chain(live_list.iter()).copied().collect();
+    both.sort_unstable_by_key(|f| f.0);
+    assert_eq!(both, joined_spenders_above(&q, A, 0));
+    assert!(!dir.path().join(SH_SPEND_PASS_DIR).exists());
+    let info = q.sh_spend_info().unwrap();
+    assert_eq!((info.history_done, info.history_pending), (3, 0));
+    assert_eq!(info.history_pass, None);
+    assert_eq!(info.work.history_postings, pass.spenders);
+    assert_eq!(pass_round(&q, &mut || Box::new(free())).path, None);
+}
+
+/// A pass stopped while it reads resumes from its state, and a disconnect before the merge lowers `live_from` below the block
+/// whose spends the pass read: they stay out.
+#[test]
+fn pass_resumes_after_a_stop_in_the_read() {
+    let (dir, q) = new_query("shsi-pass-read");
+    let state_file = dir.path().join(SH_SPEND_PASS_DIR).join("state");
+    let mut g = Gen::default();
+    let (a, _) = pass_chain(&q, &mut g);
+    let top = g.spend(&q, &a[10..12], 1);
+    // Tracked again at the new tip: `live_from` is `top` for every script.
+    q.set_sh_spend_index(false).unwrap();
+    std::fs::remove_file(dir.path().join(SH_SPEND_KEYS_NAME)).unwrap();
+    q.set_sh_spend_index(true).unwrap();
+    let stop = AtomicBool::new(false);
+    let l = q
+        .sh_spend_activate(ShSpendBackfillThrottle::default(), &stop)
+        .unwrap()
+        .expect("scan ran")
+        .live_from;
+    assert_eq!(l, top);
+    q.set_sh_spend_pass_sizes(7, 3);
+    let r = pass_round(&q, &mut || Box::new(stop_after(4)));
+    assert!(r.stopped);
+    let pass = r.pass.unwrap();
+    assert!(!pass.done);
+    assert_eq!(pass.scripts_done, 0);
+    let info = q
+        .sh_spend_info()
+        .unwrap()
+        .history_pass
+        .expect("pass under way");
+    assert!(!info.merging);
+    assert!(info.runs >= 1, "{info:?}");
+    assert!(info.next_fk > 1 && info.next_fk <= info.last_fk, "{info:?}");
+    for s in [A, B, C] {
+        assert!(!history(&q, s).unwrap().2);
+    }
+    let keys_on_disk =
+        ShSpendKeys::decode(&std::fs::read(dir.path().join(SH_SPEND_KEYS_NAME)).unwrap()).unwrap();
+    for sh in &on_disk_scripts(&state_file) {
+        assert!(
+            keys_on_disk.keys.contains_key(sh),
+            "the keys file names every pass script"
+        );
+    }
+    let on_disk = ShSpendPassState::decode(&std::fs::read(&state_file).unwrap()).unwrap();
+    assert_eq!(on_disk.next_fk, info.next_fk);
+    assert_eq!(on_disk.runs, info.runs);
+    // The next round reads the state from disk and goes on from its next
+    // fk; the edges read after the last run were only in RAM.
+    g.disconnect(&q);
+    let r = pass_round(&q, &mut || Box::new(free()));
+    assert!(r.pass.unwrap().done);
+    let (hl, hist, _) = history(&q, A).unwrap();
+    assert_eq!(hl, top - 1);
+    assert_histories_are_the_join(&q);
+    assert_eq!(
+        hist.len(),
+        2 + 1 + 3 + 1,
+        "the disconnected block's spends stay out"
+    );
+}
+
+/// A pass stopped in its merge keeps the scripts it completed, empties a
+/// script it starts again, and a disconnect of a block at or below
+/// `live_from` takes the block's spends out of the completed histories.
+#[test]
+fn pass_resumes_after_a_stop_in_the_merge() {
+    let (_dir, q) = new_query("shsi-pass-merge");
+    let mut g = Gen::default();
+    let (a, l) = pass_chain(&q, &mut g);
+    // One chunk for the whole chain: the read asks once, the merge once
+    // per script; the third question stops it after the first script.
+    q.set_sh_spend_pass_sizes(1 << 20, 1 << 20);
+    let r = pass_round(&q, &mut || Box::new(stop_after(3)));
+    let pass = r.pass.unwrap();
+    assert!(!pass.done);
+    assert_eq!(pass.scripts_done, 1);
+    assert!(q.sh_spend_info().unwrap().history_pass.unwrap().merging);
+    let done: Vec<bool> = [A, B, C]
+        .iter()
+        .map(|s| history(&q, s).unwrap().2)
+        .collect();
+    assert_eq!(done.iter().filter(|d| **d).count(), 1, "{done:?}");
+    g.disconnect(&q);
+    let r = pass_round(&q, &mut || Box::new(free()));
+    let pass = r.pass.unwrap();
+    assert!(pass.done);
+    assert_eq!(pass.scripts_done, 2);
+    let (hl, hist, _) = history(&q, A).unwrap();
+    assert_eq!(hl, l - 1);
+    assert_eq!(hist.len(), 2 + 1 + 3, "the last block's spend is gone");
+    assert_histories_are_the_join(&q);
+    let _ = a;
+}
+
+fn on_disk_scripts(state_file: &std::path::Path) -> Vec<[u8; 32]> {
+    ShSpendPassState::decode(&std::fs::read(state_file).unwrap())
+        .unwrap()
+        .scripts
+}
+
+/// A history list the merge finds filled is emptied before it is filled
+/// again: here A's complete history, from before a keys file that lost its
+/// mark and names a lower `live_from`.
+#[test]
+fn pass_empties_a_history_it_fills() {
+    let (dir, q) = new_query("shsi-pass-clear");
+    let mut g = Gen::default();
+    let (_, l) = pass_chain(&q, &mut g);
+    round(&q);
+    let (_, before, done) = history(&q, A).unwrap();
+    assert!(done);
+    assert_eq!(before.len(), 2 + 1 + 3 + 1);
+    let mut keys = q.sh_spend.snapshot().unwrap();
+    keys.history_done.clear();
+    *keys.keys.get_mut(&script_hash(A)).unwrap() = l - 1;
+    q.set_sh_spend_index(false).unwrap();
+    std::fs::write(dir.path().join(SH_SPEND_KEYS_NAME), keys.encode()).unwrap();
+    q.set_sh_spend_index(true).unwrap();
+    assert_eq!(history(&q, A).unwrap(), (l - 1, before, false));
+    let r = pass_round(&q, &mut || Box::new(free()));
+    assert!(r.pass.unwrap().done);
+    let (_, hist, done) = history(&q, A).unwrap();
+    assert!(done);
+    assert_eq!(
+        hist.len(),
+        2 + 1 + 3,
+        "the spend in the block at the old mark is gone"
+    );
+    assert_histories_are_the_join(&q);
+}
+
+/// The pass state: a round trip, and a file that is not one.
+#[test]
+fn pass_state_decodes_only_its_own_format() {
+    let s = ShSpendPassState {
+        last_fk: 9,
+        next_fk: 4,
+        runs: 2,
+        scripts: vec![[1; 32], [2; 32]],
+    };
+    assert_eq!(ShSpendPassState::decode(&s.encode()), Some(s.clone()));
+    let mut bad = s.encode();
+    bad[0] ^= 1;
+    assert_eq!(ShSpendPassState::decode(&bad), None, "magic");
+    let mut bad = s.encode();
+    bad.pop();
+    assert_eq!(ShSpendPassState::decode(&bad), None, "length");
+    let unsorted = ShSpendPassState {
+        scripts: vec![[2; 32], [1; 32]],
+        ..s
+    };
+    assert_eq!(ShSpendPassState::decode(&unsorted.encode()), None, "order");
+}
+
+/// The history key of a script is neither the script's key nor its live key.
+#[test]
+fn history_key_is_its_own_key() {
+    let sh = script_hash(A);
+    let h = rbitcoin_query::sh_spend_index::sh_spend_history_key(&sh);
+    assert_ne!(h, sh);
+    assert_ne!(h, sh_spend_live_key(&sh));
+    assert_ne!(
+        h,
+        rbitcoin_query::sh_spend_index::sh_spend_history_key(&script_hash(B))
+    );
 }
