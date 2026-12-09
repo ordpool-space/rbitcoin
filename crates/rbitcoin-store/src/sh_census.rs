@@ -16,7 +16,10 @@
 //! - An extent's last page is read between two reads of its head word; a
 //!   moved word, a short read, or a page that is no extent page counts as
 //!   `unknown`. An extent page without a stamped count counts as
-//!   `keys_extent_unstamped`, outside `creates`.
+//!   `keys_extent_unstamped`, outside `creates`; with `walk_unstamped` its
+//!   page chain is walked instead (`keys_extent_walked`), and a chain that
+//!   does not decode or end at the last page, or a head word that moved
+//!   during the walk, counts as `unknown`.
 //! - The overflow layers (ingest, L0 segments, L1) are rescanned when a
 //!   file of theirs appears or goes during the pass, up to [`OVF_TRIES`]
 //!   times;
@@ -35,7 +38,8 @@
 //!   the node's memory near the tip.
 //!
 //! Memory is fixed: at most [`CENSUS_BUF`] bytes per open stream (two for
-//! a head scan, four for the spend scan), a 4 KiB page, 33 histogram
+//! a head scan, four for the spend scan), a 4 KiB page, the walk window of
+//! 256 KiB, 33 histogram
 //! counters, and the list of scripthash file names with their sizes.
 
 use crate::error::StoreError;
@@ -57,6 +61,11 @@ const OVF_BACKOFF: Duration = Duration::from_millis(200);
 const SHSR_HEADER_LEN: u64 = 32;
 const SHSR_MAGIC: &[u8; 4] = b"SHSR";
 const FILE_MAGIC: &[u8; 4] = b"RBT1";
+/// Bytes read at once while walking an extent's page chain. An extent's
+/// pages are contiguous, so one read usually covers many of them.
+const WALK_WINDOW: usize = 256 << 10;
+/// A progress line per this many walked extents.
+const WALK_NOTE_EVERY: u64 = 1000;
 /// Creates per `input.off` checkpoint.
 const INPUT_WINDOW: u64 = 1024;
 
@@ -67,6 +76,9 @@ pub struct ShCensusOpts {
     pub min_creates: u32,
     /// Also scan `input.loc`, `input.off`, `input.body`, and `strong_tx.body`.
     pub count_spends: bool,
+    /// Count an extent whose last page has no stamped count by walking its
+    /// page chain, instead of reporting it apart as unstamped.
+    pub walk_unstamped: bool,
 }
 
 /// Spend edges of Class A through the census stamp.
@@ -91,10 +103,16 @@ pub struct ShCensus {
     pub keys_inline: u64,
     pub keys_slab: u64,
     pub keys_extent: u64,
+    /// Extents with no stamped count, not walked and outside `creates`.
     pub keys_extent_unstamped: u64,
-    /// Sum of the create counts of inline, slab, and stamped extent keys.
+    /// Extents with no stamped count, counted by walking their pages. They
+    /// are part of `keys_extent`, `creates`, `above` and `hist`.
+    pub keys_extent_walked: u64,
+    /// Pages read by those walks.
+    pub walked_pages: u64,
+    /// Sum of the create counts of inline, slab, and stamped or walked extent keys.
     pub creates: u64,
-    /// Keys with more creates than `min_creates`, unstamped extents excluded.
+    /// Keys with more creates than `min_creates`, unwalked unstamped extents excluded.
     pub above: u64,
     /// Head words that could not be read consistently.
     pub unknown: u64,
@@ -188,6 +206,7 @@ struct WordAt<'a> {
 struct Census<'a> {
     out: ShCensus,
     min_creates: u32,
+    walk_unstamped: bool,
     progress: &'a mut dyn FnMut(&str),
     started: Instant,
 }
@@ -246,7 +265,27 @@ impl Census<'_> {
                     return;
                 }
                 let n = sh_page_extent_creates(&page);
-                if n == 0 {
+                if n == 0 && self.walk_unstamped {
+                    let walked = body.and_then(|f| walk_extent(f, last_page, &page));
+                    let still = pread_ro(at.file, at.off, &mut again).unwrap_or(false)
+                        && u64::from_le_bytes(again) == word;
+                    match walked {
+                        Some((creates, pages)) if still => {
+                            self.out.keys_extent += 1;
+                            self.out.keys_extent_walked += 1;
+                            self.out.walked_pages += pages;
+                            self.count_key(u32::try_from(creates).unwrap_or(u32::MAX));
+                            if self.out.keys_extent_walked.is_multiple_of(WALK_NOTE_EVERY) {
+                                let what = format!(
+                                    "walked {} unstamped extents, {} pages",
+                                    self.out.keys_extent_walked, self.out.walked_pages
+                                );
+                                self.note(&what);
+                            }
+                        }
+                        _ => self.out.unknown += 1,
+                    }
+                } else if n == 0 {
                     self.out.keys_extent_unstamped += 1;
                 } else {
                     self.out.keys_extent += 1;
@@ -520,6 +559,59 @@ fn overflow_heads(c: &mut Census<'_>, store: &Path) -> Result<(), StoreError> {
     Ok(())
 }
 
+/// Creates and pages of the list whose last page is `last`, at
+/// `last_page`: the `n_fks` of every page from the list's first page along
+/// the `next` links. Entries are strictly increasing across pages, so the
+/// sum is the create count. `None` when a page does not read or decode, the
+/// chain exceeds [`crate::scripthash::SH_PAGE_CHAIN_MAX`] pages, or it ends
+/// anywhere but at `last_page`: a writer moved the list under the walk.
+fn walk_extent(body: &File, last_page: u64, last: &[u8; SH_PAGE_SIZE]) -> Option<(u64, u64)> {
+    use crate::scripthash_pages::{
+        sh_page_first_off, sh_page_n_fks, sh_page_next, SH_PAGE_DELTA_VER, SH_PAGE_EXTENT_VER,
+        SH_PAGE_OFF_VER,
+    };
+    let mut off = sh_page_first_off(last).ok()?;
+    let mut window = vec![0u8; WALK_WINDOW];
+    let mut win_off = 0u64;
+    let mut win_len = 0usize;
+    let mut creates = 0u64;
+    let mut pages = 0u64;
+    while off != 0 {
+        pages += 1;
+        if pages > u64::from(crate::scripthash::SH_PAGE_CHAIN_MAX) {
+            return None;
+        }
+        let inside = off >= win_off && off - win_off + SH_PAGE_SIZE as u64 <= win_len as u64;
+        if !inside {
+            win_off = off;
+            win_len = 0;
+            while win_len < WALK_WINDOW {
+                match pread_some(body, win_off + win_len as u64, &mut window[win_len..]) {
+                    Ok(0) => break,
+                    Ok(n) => win_len += n,
+                    Err(_) => return None,
+                }
+            }
+            if win_len < SH_PAGE_SIZE {
+                return None;
+            }
+        }
+        let at = (off - win_off) as usize;
+        let page: &[u8; SH_PAGE_SIZE] = window[at..at + SH_PAGE_SIZE].try_into().ok()?;
+        let ver = page[SH_PAGE_OFF_VER];
+        if ver != SH_PAGE_DELTA_VER && ver != SH_PAGE_EXTENT_VER {
+            return None;
+        }
+        creates += u64::from(sh_page_n_fks(page).ok()?);
+        let next = sh_page_next(page).ok()?;
+        if next == 0 && off != last_page {
+            return None;
+        }
+        off = next;
+    }
+    (pages > 0).then_some((creates, pages))
+}
+
 /// Census of the scripthash index under `store` (the `store/` directory of
 /// a datadir). `cold` is the store directory of `--datadir-cold`, where the
 /// `input.*` files live when it is set. `progress` gets a line per shard,
@@ -536,11 +628,19 @@ pub fn sh_census(
             ..ShCensus::default()
         },
         min_creates: opts.min_creates,
+        walk_unstamped: opts.walk_unstamped,
         progress,
         started: Instant::now(),
     };
     main_heads(&mut c, store)?;
     overflow_heads(&mut c, store)?;
+    if opts.walk_unstamped {
+        let what = format!(
+            "walked {} unstamped extents, {} pages",
+            c.out.keys_extent_walked, c.out.walked_pages
+        );
+        c.note(&what);
+    }
     c.out.files = sh_files(store)?;
     if opts.count_spends {
         c.out.spends = Some(count_spends(store, cold.unwrap_or(store), &mut c)?);
@@ -724,6 +824,8 @@ impl std::fmt::Display for ShCensus {
         writeln!(f, "keys_slab {}", self.keys_slab)?;
         writeln!(f, "keys_extent {}", self.keys_extent)?;
         writeln!(f, "keys_extent_unstamped {}", self.keys_extent_unstamped)?;
+        writeln!(f, "keys_extent_walked {}", self.keys_extent_walked)?;
+        writeln!(f, "walked_pages {}", self.walked_pages)?;
         writeln!(f, "creates {}", self.creates)?;
         writeln!(f, "keys_above_min_creates {}", self.above)?;
         writeln!(f, "unknown {}", self.unknown)?;

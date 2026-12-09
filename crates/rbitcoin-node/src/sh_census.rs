@@ -19,16 +19,19 @@ pub struct ShCensusArgs {
     pub datadir_cold: Option<PathBuf>,
     pub min_creates: u32,
     pub count_spends: bool,
+    pub walk_unstamped: bool,
 }
 
 pub fn sh_census_usage() -> String {
     format!(
         "usage: rbitcoin-node {SH_CENSUS_CMD} --datadir PATH [--datadir-cold PATH] \
-         [--min-creates N] [--count-spends]\n\
+         [--min-creates N] [--count-spends] [--walk-unstamped]\n\
          Reads the scripthash index of PATH/store without opening the store: no lock, \
          no write. Prints key and create counts, keys above --min-creates (default {}), \
          the scripthash file sizes, and with --count-spends the spend edges of \
-         input.body. Progress goes to stderr.\n",
+         input.body. With --walk-unstamped an extent list with no stamped count is \
+         counted by walking its pages instead of being reported apart. Progress goes \
+         to stderr.\n",
         rbitcoin_query::DEFAULT_MAX_SH_CREATES,
     )
 }
@@ -39,6 +42,7 @@ pub fn parse_sh_census_args(args: &[OsString]) -> Result<ShCensusArgs, String> {
     let mut datadir_cold = None;
     let mut min_creates = rbitcoin_query::DEFAULT_MAX_SH_CREATES;
     let mut count_spends = false;
+    let mut walk_unstamped = false;
     let mut i = 0;
     while i < args.len() {
         let arg = args[i].to_string_lossy().into_owned();
@@ -64,6 +68,7 @@ pub fn parse_sh_census_args(args: &[OsString]) -> Result<ShCensusArgs, String> {
                     .map_err(|e| format!("--min-creates: {e}"))?;
             }
             "--count-spends" if inline.is_none() => count_spends = true,
+            "--walk-unstamped" if inline.is_none() => walk_unstamped = true,
             _ => return Err(format!("unknown argument {arg}")),
         }
         i += 1;
@@ -73,6 +78,7 @@ pub fn parse_sh_census_args(args: &[OsString]) -> Result<ShCensusArgs, String> {
         datadir_cold,
         min_creates,
         count_spends,
+        walk_unstamped,
     })
 }
 
@@ -99,6 +105,7 @@ pub fn sh_census_main(args: &[OsString]) -> ExitCode {
     let opts = ShCensusOpts {
         min_creates: a.min_creates,
         count_spends: a.count_spends,
+        walk_unstamped: a.walk_unstamped,
     };
     let mut progress = |line: &str| eprintln!("{line}");
     match sh_census(&store, cold.as_deref(), opts, &mut progress) {

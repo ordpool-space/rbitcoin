@@ -15,6 +15,7 @@ fn census(dir: &Path, min_creates: u32, count_spends: bool) -> ShCensus {
     let opts = ShCensusOpts {
         min_creates,
         count_spends,
+        walk_unstamped: false,
     };
     sh_census(dir, None, opts, &mut |_| {}).unwrap()
 }
@@ -377,6 +378,7 @@ fn census_reports_spends_unknown_when_the_last_window_changes() {
     let opts = ShCensusOpts {
         min_creates: 256,
         count_spends: true,
+        walk_unstamped: false,
     };
     let c = sh_census(&dir, None, opts, &mut |line| {
         if line.contains("checking the last window") {
@@ -400,6 +402,7 @@ fn census_reads_inputs_from_the_cold_store() {
     let opts = ShCensusOpts {
         min_creates: 256,
         count_spends: true,
+        walk_unstamped: false,
     };
     let s = sh_census(&dir, Some(&cold), opts, &mut |_| {})
         .unwrap()
@@ -432,6 +435,7 @@ fn census_rescans_overflow_sealed_during_the_pass() {
     let opts = ShCensusOpts {
         min_creates: 256,
         count_spends: false,
+        walk_unstamped: false,
     };
     let (mut sealed, mut rescans) = (false, 0);
     let c = sh_census(&dir, None, opts, &mut |line| {
@@ -448,6 +452,165 @@ fn census_rescans_overflow_sealed_during_the_pass() {
     assert_eq!(rescans, 1);
     assert_eq!(keys(&c), (all.len() + late.len()) as u64);
     assert!(!c.ovf_unstable);
+    drop(t);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// One key of `n` creates whose fks are `gap` apart, written in batches of
+/// `batch` so the list grows past its first extent into a linked tail.
+fn spread_key(t: &ScriptHashTable, tag: u8, n: u64, gap: u64, batch: usize) -> [u8; 32] {
+    let sh = script_hash(&[0xc7, tag]);
+    let recs: Vec<_> = (1..=n)
+        .map(|i| ScriptHashRecord::from_fk(sh, Fk(i * gap)))
+        .collect();
+    for chunk in recs.chunks(batch) {
+        t.put_create_batch_append(chunk).unwrap();
+    }
+    sh
+}
+
+/// Clear the count stamped on a key's last extent page.
+fn unstamp(t: &ScriptHashTable, sh: &[u8; 32]) {
+    let rbitcoin_store::scripthash_layout::ShHeadValue::Extent { last_page } =
+        t.head_value(sh).unwrap().unwrap()
+    else {
+        panic!("extent");
+    };
+    let body = t.body_for(sh, t.key_home(sh).unwrap());
+    let mut page = [0u8; rbitcoin_store::scripthash_pages::SH_PAGE_SIZE];
+    body.read_at(last_page, &mut page).unwrap();
+    rbitcoin_store::scripthash_pages::sh_page_set_extent_creates(&mut page, 0);
+    body.write_at(last_page, &page).unwrap();
+}
+
+#[test]
+fn census_walks_unstamped_extents_when_asked() {
+    let dir = tmp("sh-census-walk");
+    let t = ScriptHashTable::create_tiny(&dir).unwrap();
+    let all = fill(&t, 0);
+    // 3-byte gaps: about 1350 creates per page, so several pages, and
+    // batches of 700 make the list grow page by page past its extent.
+    let wide = spread_key(&t, 1, 9000, 1 << 15, 700);
+    let one_batch = spread_key(&t, 2, 4000, 1 << 15, 4000);
+    t.flush().unwrap();
+    let n_wide = t.create_count(&wide).unwrap();
+    let n_one = t.create_count(&one_batch).unwrap();
+    assert_eq!((n_wide, n_one), (9000, 4000));
+    for sh in [&all[4], &wide, &one_batch] {
+        unstamp(&t, sh);
+    }
+    t.flush().unwrap();
+    let opts = |walk_unstamped| ShCensusOpts {
+        min_creates: 5000,
+        count_spends: false,
+        walk_unstamped,
+    };
+    let skip = sh_census(&dir, None, opts(false), &mut |_| {}).unwrap();
+    assert_eq!(skip.keys_extent_unstamped, 3);
+    assert_eq!(skip.keys_extent_walked, 0);
+    assert_eq!(skip.creates, 1 + 2 + 5 + 300);
+    assert_eq!(skip.above, 0);
+    let mut lines = Vec::new();
+    let walk = sh_census(&dir, None, opts(true), &mut |l| lines.push(l.to_owned())).unwrap();
+    assert_eq!(walk.keys_extent_unstamped, 0);
+    assert_eq!(walk.keys_extent_walked, 3);
+    assert_eq!(walk.keys_extent, 4);
+    assert_eq!(walk.creates, 1 + 2 + 5 + 300 + 600 + 9000 + 4000);
+    assert_eq!(walk.above, 1);
+    assert_eq!(walk.hist[(9000u32).ilog2() as usize], 1);
+    assert_eq!(walk.hist[(4000u32).ilog2() as usize], 1);
+    assert_eq!(walk.unknown, 0);
+    assert!(walk.walked_pages > 3, "{}", walk.walked_pages);
+    assert!(lines.iter().any(|l| l.contains("walked")), "{lines:?}");
+    drop(t);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn census_counts_a_broken_walk_as_unknown() {
+    let dir = tmp("sh-census-walk-broken");
+    let t = ScriptHashTable::create_tiny(&dir).unwrap();
+    let wide = spread_key(&t, 1, 9000, 1 << 15, 700);
+    t.flush().unwrap();
+    unstamp(&t, &wide);
+    // Break the version byte of the list's first page: the walk cannot
+    // decode it.
+    let rbitcoin_store::scripthash_layout::ShHeadValue::Extent { last_page } =
+        t.head_value(&wide).unwrap().unwrap()
+    else {
+        panic!("extent");
+    };
+    let body = t.body_for(&wide, t.key_home(&wide).unwrap());
+    let mut page = [0u8; rbitcoin_store::scripthash_pages::SH_PAGE_SIZE];
+    body.read_at(last_page, &mut page).unwrap();
+    let first = rbitcoin_store::scripthash_pages::sh_page_first_off(
+        rbitcoin_store::scripthash_pages::sh_page_as_array(&page).unwrap(),
+    )
+    .unwrap();
+    let mut first_page = [0u8; rbitcoin_store::scripthash_pages::SH_PAGE_SIZE];
+    body.read_at(first, &mut first_page).unwrap();
+    first_page[0] = 0x7f;
+    body.write_at(first, &first_page).unwrap();
+    t.flush().unwrap();
+    let c = sh_census(
+        &dir,
+        None,
+        ShCensusOpts {
+            min_creates: 5000,
+            count_spends: false,
+            walk_unstamped: true,
+        },
+        &mut |_| {},
+    )
+    .unwrap();
+    assert_eq!(c.unknown, 1);
+    assert_eq!(c.keys_extent_walked, 0);
+    assert_eq!(c.creates, 0);
+    drop(t);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn census_counts_a_walk_ending_on_another_list_as_unknown() {
+    use rbitcoin_store::scripthash_pages::{
+        sh_page_as_array, sh_page_first_off, sh_page_set_last, SH_PAGE_SIZE,
+    };
+    let dir = tmp("sh-census-walk-elsewhere");
+    let t = ScriptHashTable::create_tiny(&dir).unwrap();
+    let wide = spread_key(&t, 1, 9000, 1 << 15, 700);
+    let other = spread_key(&t, 2, 4000, 1 << 15, 4000);
+    t.flush().unwrap();
+    unstamp(&t, &wide);
+    let last_of = |sh: &[u8; 32]| match t.head_value(sh).unwrap().unwrap() {
+        rbitcoin_store::scripthash_layout::ShHeadValue::Extent { last_page } => last_page,
+        _ => panic!("extent"),
+    };
+    let body = t.body_for(&wide, t.key_home(&wide).unwrap());
+    let mut page = [0u8; SH_PAGE_SIZE];
+    body.read_at(last_of(&other), &mut page).unwrap();
+    let other_first = sh_page_first_off(sh_page_as_array(&page).unwrap()).unwrap();
+    // The wide list's last page names the other list's first page: the
+    // walk decodes cleanly but ends on the other list's last page.
+    let wide_last = last_of(&wide);
+    body.read_at(wide_last, &mut page).unwrap();
+    let mut arr = *sh_page_as_array(&page).unwrap();
+    sh_page_set_last(&mut arr, other_first).unwrap();
+    body.write_at(wide_last, &arr).unwrap();
+    t.flush().unwrap();
+    let c = sh_census(
+        &dir,
+        None,
+        ShCensusOpts {
+            min_creates: 5000,
+            count_spends: false,
+            walk_unstamped: true,
+        },
+        &mut |_| {},
+    )
+    .unwrap();
+    assert_eq!(c.unknown, 1);
+    assert_eq!(c.keys_extent_walked, 0);
+    assert_eq!(c.creates, 4000);
     drop(t);
     let _ = std::fs::remove_dir_all(&dir);
 }

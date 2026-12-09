@@ -2468,24 +2468,28 @@ fn sh_census_args_parse_and_refuse() {
             "--datadir-cold=/c",
             "--min-creates",
             "7",
-            "--count-spends"
+            "--count-spends",
+            "--walk-unstamped"
         ])),
         Ok(ShCensusArgs {
             datadir: PathBuf::from("/d"),
             datadir_cold: Some(PathBuf::from("/c")),
             min_creates: 7,
             count_spends: true,
+            walk_unstamped: true,
         })
     );
     let plain = parse_sh_census_args(&os(&["--datadir=/d"])).unwrap();
     assert_eq!(plain.min_creates, rbitcoin_query::DEFAULT_MAX_SH_CREATES);
     assert!(!plain.count_spends);
+    assert!(!plain.walk_unstamped);
     for bad in [
         &[][..],
         &["--min-creates", "3"],
         &["--datadir"],
         &["--datadir", "/d", "--min-creates", "x"],
         &["--datadir", "/d", "--count-spends=1"],
+        &["--datadir", "/d", "--walk-unstamped=1"],
         &["--datadir", "/d", "--network", "regtest"],
     ] {
         assert!(parse_sh_census_args(&os(bad)).is_err(), "{bad:?}");
@@ -2530,7 +2534,12 @@ fn sh_census_subcommand_reads_without_writing() {
         s.flush().unwrap();
     }
     let out = std::process::Command::new(env!("CARGO_BIN_EXE_rbitcoin-node"))
-        .args(["sh-census", "--count-spends", "--datadir"])
+        .args([
+            "sh-census",
+            "--count-spends",
+            "--walk-unstamped",
+            "--datadir",
+        ])
         .arg(&datadir)
         .output()
         .unwrap();
@@ -2538,6 +2547,10 @@ fn sh_census_subcommand_reads_without_writing() {
     let stderr = String::from_utf8_lossy(&out.stderr);
     assert!(out.status.success(), "{:?} {stderr}", out.status);
     assert!(stdout.lines().any(|l| l == "keys 1"), "{stdout}");
+    assert!(
+        stdout.lines().any(|l| l == "keys_extent_walked 0"),
+        "{stdout}"
+    );
     assert!(stdout.lines().any(|l| l == "creates 1"), "{stdout}");
     assert!(stdout.contains("spends_stamp_creates "), "{stdout}");
     assert!(stderr.contains("sh-census: overflow ingest"), "{stderr}");
