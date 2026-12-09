@@ -9870,3 +9870,79 @@ fn dropped_orphans_leave_a_debug_line() {
         .orphanage
         .contains_wtxid(&orphan.compute_wtxid()));
 }
+
+/// A parent the pool holds as invalid (for example `InputsDuplicate`) turns
+/// the child's admit into `MissingPrevout`, not `Orphaned`. The drop still
+/// leaves the rejected-parent DEBUG line, and the error is unchanged.
+#[test]
+fn child_of_an_invalid_parent_leaves_the_rejected_parent_line() {
+    let (_store, q, _cbs) = pad_cbs(2);
+    let hub = MempoolHub::open(tmp(), Arc::clone(&q)).unwrap();
+    hub.set_relay_enabled(true);
+    let invalid = Txid::from_byte_array([0x24; 32]);
+    hub.lock_write().note_invalid(invalid);
+    let child = spend_vout(OutPoint::new(invalid, 0), 1_000);
+    rbitcoin_log::capture_logs(true);
+    let _ = rbitcoin_log::take_logs();
+    let err = hub
+        .admit_from(&child, TxOrigin::Relay(Some(4)))
+        .unwrap_err();
+    let logs = rbitcoin_log::take_logs();
+    rbitcoin_log::capture_logs(false);
+    assert!(
+        matches!(err, AcceptError::MissingPrevout(op) if op.txid == invalid),
+        "{err:?}"
+    );
+    assert_eq!(
+        txrelay_debug(&logs, "recently rejected"),
+        vec![format!(
+            "txrelay: drop {} (wtxid={}): parent {invalid} was recently rejected",
+            child.compute_txid(),
+            child.compute_wtxid()
+        )]
+    );
+}
+
+/// The async admit leaves the same line. Its failure tail runs on the one
+/// `rbtc-off-pool` thread, so the capture is switched on there.
+#[tokio::test]
+async fn async_child_of_an_invalid_parent_leaves_the_rejected_parent_line() {
+    let (_store, q, _cbs) = pad_cbs(2);
+    let hub = MempoolHub::open(tmp(), Arc::clone(&q)).unwrap();
+    hub.set_relay_enabled(true);
+    let invalid = Txid::from_byte_array([0x25; 32]);
+    hub.lock_write().note_invalid(invalid);
+    let child = spend_vout(OutPoint::new(invalid, 0), 1_000);
+    rbitcoin_net::reactor::off_pool(|| {
+        rbitcoin_log::capture_logs(true);
+        let _ = rbitcoin_log::take_logs();
+    })
+    .await;
+    let err = hub
+        .accept_tx_from_async(child.clone(), TxOrigin::Relay(Some(4)))
+        .await
+        .unwrap_err();
+    let logs = rbitcoin_net::reactor::off_pool(|| {
+        let logs = rbitcoin_log::take_logs();
+        rbitcoin_log::capture_logs(false);
+        logs
+    })
+    .await;
+    assert!(
+        matches!(err, AcceptError::MissingPrevout(op) if op.txid == invalid),
+        "{err:?}"
+    );
+    let drop_line = format!(
+        "txrelay: drop {} (wtxid={}): parent {invalid} was recently rejected",
+        child.compute_txid(),
+        child.compute_wtxid()
+    );
+    assert_eq!(
+        txrelay_debug(&logs, "recently rejected")
+            .into_iter()
+            .filter(|l| *l == drop_line)
+            .count(),
+        1,
+        "{logs:?}"
+    );
+}
