@@ -5725,7 +5725,7 @@ fn collect_inv_items(
     let wtxid_peer_scan = std::cell::OnceCell::new();
     let mut backlog = session
         .filter(|s| s.mempool_sync.sent())
-        .map(|s| s.mempool_sync.backlog());
+        .map(|s| (s.mempool_sync.backlog(), hub.peer_mempool_backlog_cap()));
     for item in items {
         match item {
             Inventory::Block(h) | Inventory::WitnessBlock(h) => blocks.push(*h),
@@ -5798,12 +5798,15 @@ fn collect_inv_items(
 /// announcement queues behind them, so the tracker sees the peer's
 /// announcements in the order they arrived.
 fn wait_in_backlog(
-    backlog: &mut Option<std::sync::MutexGuard<'_, crate::mempool_sync::Backlog>>,
+    backlog: &mut Option<(
+        std::sync::MutexGuard<'_, crate::mempool_sync::Backlog>,
+        usize,
+    )>,
     ann: crate::mempool_sync::WaitingAnn,
 ) -> bool {
     match backlog {
-        Some(b) if !b.is_empty() => {
-            b.push(ann);
+        Some((b, cap)) if !b.is_empty() => {
+            b.push(ann, *cap);
             true
         }
         _ => false,
@@ -5813,7 +5816,10 @@ fn wait_in_backlog(
 /// An announcement over the tracker cap waits in the backlog of a peer we
 /// sent `mempool`. From any other peer it marks the inv for a disconnect.
 fn note_capped(
-    backlog: &mut Option<std::sync::MutexGuard<'_, crate::mempool_sync::Backlog>>,
+    backlog: &mut Option<(
+        std::sync::MutexGuard<'_, crate::mempool_sync::Backlog>,
+        usize,
+    )>,
     capped: bool,
     ann: crate::mempool_sync::WaitingAnn,
     parent_capped: &mut bool,
@@ -5822,7 +5828,7 @@ fn note_capped(
         return;
     }
     match backlog {
-        Some(b) => b.push(ann),
+        Some((b, cap)) => b.push(ann, *cap),
         None => *parent_capped = true,
     }
 }

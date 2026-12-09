@@ -627,6 +627,9 @@ pub struct NodeConfig {
     /// relay turns on (`--peer-mempool-sync`, default off). The peer needs
     /// Core's `whitelist=mempool@<addr>` for this node.
     pub peer_mempool_sync: bool,
+    /// The peers' Core `-maxmempool` in MB (`--peer-mempool-max-mb`, default
+    /// 300). Bounds the entries of a `mempool` reply one session keeps.
+    pub peer_mempool_max_mb: u64,
     /// `--check-blocks` window. `None` = store default (6). `<= 0` means the whole chain.
     pub check_blocks: Option<i64>,
     /// How often a down `--connect` / `addnode` target is tried again.
@@ -754,6 +757,7 @@ impl Default for NodeConfig {
             block_min_tx_fee_btc: None,
             prefill_compact: true,
             peer_mempool_sync: false,
+            peer_mempool_max_mb: rbitcoin_net::mempool_sync::CORE_DEFAULT_MAX_MEMPOOL_MB,
             check_blocks: None,
             connect_redial: rbitcoin_net::REDIAL_INTERVAL,
             stale_tip: Duration::from_secs(600),
@@ -2054,6 +2058,17 @@ impl NodeConfig {
             "blocks_only" => self.mempool.blocksonly = conf_bool("blocks_only", val)?,
             "prefill_compact" => self.prefill_compact = conf_bool("prefill_compact", val)?,
             "peer_mempool_sync" => self.peer_mempool_sync = conf_bool("peer_mempool_sync", val)?,
+            "peer_mempool_max_mb" => {
+                let mb: u64 = val
+                    .parse()
+                    .map_err(|e| NodeError::Config(format!("conf peer_mempool_max_mb: {e}")))?;
+                if mb == 0 {
+                    return Err(NodeError::Config(
+                        "conf peer_mempool_max_mb: must be at least 1".into(),
+                    ));
+                }
+                self.peer_mempool_max_mb = mb;
+            }
             "min_relay_tx_fee" => {
                 if val.is_empty() {
                     return Err(NodeError::Config(
