@@ -9594,6 +9594,46 @@ async fn inbound_tx_inv_is_asked_after_the_nonpref_delay() {
     assert_eq!(getdata(&mut rx), vec![Inventory::WTx(wtxid)]);
 }
 
+/// A peer announces a parent before its child (Core sorts its inv by
+/// ancestor count). The getdata after the inbound delay asks in that order,
+/// whatever the hashes' byte order, so the child does not arrive first.
+#[tokio::test]
+async fn inbound_tx_burst_is_asked_in_announcement_order() {
+    use bitcoin::hashes::Hash;
+
+    let (dir, hub) = rbitcoin_net::chain::tiny_regtest_hub_labeled("inbound-tx-order");
+    hub.ensure_genesis().unwrap();
+    let t = hub.tip_header().unwrap().time;
+    hub.clock.set_mock(i64::from(t) + 1);
+    let mp =
+        rbitcoin_net::tx_relay::MempoolHub::open(dir.join("mp"), std::sync::Arc::clone(&hub.query))
+            .unwrap();
+    mp.set_relay_enabled(true);
+    assert!(hub.attach_mempool(mp).is_ok());
+    let peers = rbitcoin_net::peers::PeerHub::new();
+    peers.set_mock_now(10_000);
+    let peer = inbound_peer(&peers);
+    peer.set_wtxid_relay();
+    let (out_tx, mut rx) = peer_out_channel();
+    let mut follow = PeerFollowState::new();
+    let announced: Vec<Inventory> = [0x5c, 0x5b, 0x5a]
+        .into_iter()
+        .map(|b| Inventory::WTx(bitcoin::Wtxid::from_byte_array([b; 32])))
+        .collect();
+    on_inv(&hub, &out_tx, &mut follow, Some(&peer), &announced)
+        .await
+        .unwrap();
+    peers.set_mock_now(10_000 + rbitcoin_net::tx_relay::NONPREF_PEER_TX_DELAY_SECS);
+    rbitcoin_net::peer::queue_due_parent_getdata(&hub, &peer, &out_tx);
+    let mut want = Vec::new();
+    while let Ok(out) = rx.try_recv() {
+        if let NetworkMessage::GetData(v) = out.expect_msg() {
+            want.extend(v);
+        }
+    }
+    assert_eq!(want, announced);
+}
+
 #[tokio::test]
 async fn inv_getdata_charges_send_budget() {
     use bitcoin::hashes::Hash;
