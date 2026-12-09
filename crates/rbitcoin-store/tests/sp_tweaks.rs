@@ -681,6 +681,51 @@ fn a_put_failing_after_the_body_length_keeps_the_old_tip_readable() {
     assert!(on_disk > old_len, "the rollback shortened the body header");
 }
 
+/// A truncate to no slots whose cut fails poisons the pair, so a put
+/// refuses until reopen fits the two lengths.
+#[test]
+#[cfg(debug_assertions)]
+fn a_failed_truncate_to_empty_refuses_the_next_put() {
+    let dir = tmp_dir();
+    let t = SpTweaksTable::create(&dir, Height(0)).unwrap();
+    put_heights(&t, 2);
+    {
+        let inner = t.inner.lock().unwrap();
+        let body = &inner.segs[0].body;
+        rbitcoin_store::io_handle::arm_fail_flush(body.io_handle(), 1);
+    }
+    assert!(t.truncate_through_tip(None).is_err());
+    assert!(matches!(
+        t.put_block(t.next_height(), &[None]),
+        Err(StoreError::Rejected(_))
+    ));
+}
+
+/// A body an older truncate grew far past the last record is cut back to
+/// the record without reading the whole tail: the trim reads at most one
+/// record's cap.
+#[test]
+#[cfg(debug_assertions)]
+fn trim_of_a_grown_body_reads_at_most_one_record() {
+    let dir = tmp_dir();
+    put_heights(&SpTweaksTable::create(&dir, Height(0)).unwrap(), 2);
+    let body = SpTweaksTable::seg_dirs(&dir).body_path(0);
+    let t = SpTweaksTable::open(&dir).unwrap();
+    let end = t.body_logical_len();
+    drop(t);
+    let grown = 64u64 << 20;
+    set_file_hwm(&body, grown);
+    let t = SpTweaksTable::open(&dir).unwrap();
+    // One block of two outputs: a 33-byte tweak and an empty slot.
+    let off = end - 35;
+    rbitcoin_store::io_handle::arm_fail_pread_len((grown - off) as usize, 1);
+    let trimmed = t.trim_last_record(2);
+    rbitcoin_store::io_handle::disarm_fail_pread_len();
+    assert_eq!(trimmed.unwrap(), TrimLast::Cut);
+    assert_eq!(t.body_logical_len(), end);
+    assert!(t.get_block(Height(1), 2).unwrap().is_some());
+}
+
 /// A new table's `meta` and its two directories are durable before the
 /// first put can return. A put syncs only the segment files and their own
 /// directories.
@@ -800,4 +845,125 @@ fn sp_tweaks_legacy_files_present_either_file() {
     assert!(SpTweaksTable::legacy_files_present(&dir));
     fs::remove_file(SpTweaksTable::body_dir(&dir)).unwrap();
     assert!(!SpTweaksTable::legacy_files_present(&dir));
+}
+
+const PAST_BODY: u32 = 16 << 20;
+
+fn put_heights(t: &SpTweaksTable, n: u32) {
+    let mut tweak = [0u8; 33];
+    tweak[0] = 0x02;
+    for h in 0..n {
+        tweak[32] = h as u8;
+        t.put_block(Height(h), &[Some(tweak), None]).unwrap();
+    }
+}
+
+/// Damage idx slot `ix`'s offset, as bit rot would.
+fn poke_off(dir: &Path, ix: u64, v: u32) {
+    let idx = SpTweaksTable::seg_dirs(dir).idx_path(0);
+    let mut f = fs::OpenOptions::new().write(true).open(idx).unwrap();
+    f.seek(SeekFrom::Start(FILE_HEADER_LEN as u64 + ix * 4))
+        .unwrap();
+    f.write_all(&v.to_le_bytes()).unwrap();
+}
+
+fn body_file_len(dir: &Path) -> u64 {
+    fs::metadata(SpTweaksTable::seg_dirs(dir).body_path(0))
+        .unwrap()
+        .len()
+}
+
+/// A truncate whose cut slot is damaged does not grow the body, and keeps
+/// exactly the slots asked for (issue 2364). That slot also ended the kept
+/// record, so only that record reads `Corrupt`.
+#[test]
+fn a_damaged_cut_offset_does_not_grow_the_body() {
+    let dir = tmp_dir();
+    put_heights(&SpTweaksTable::create(&dir, Height(0)).unwrap(), 4);
+    poke_off(&dir, 2, PAST_BODY);
+    let t = SpTweaksTable::open(&dir).unwrap();
+    t.truncate_above(Height(1)).unwrap();
+    assert!(t.body_logical_len() < u64::from(PAST_BODY));
+    assert!(body_file_len(&dir) < u64::from(PAST_BODY));
+    assert!(t.get_block(Height(0), 2).unwrap().is_some());
+    assert!(matches!(
+        t.get_block(Height(1), 2),
+        Err(StoreError::Corrupt(_))
+    ));
+    assert!(t.get_block(Height(2), 2).unwrap().is_none());
+}
+
+/// A cut slot damaged below the kept record's start does not cut the
+/// earlier records. The kept record's end lived in that slot, so only it
+/// reads `Corrupt`.
+#[test]
+fn a_cut_offset_below_the_kept_record_keeps_the_earlier_records() {
+    let dir = tmp_dir();
+    put_heights(&SpTweaksTable::create(&dir, Height(0)).unwrap(), 4);
+    poke_off(&dir, 2, FILE_HEADER_LEN as u32);
+    let t = SpTweaksTable::open(&dir).unwrap();
+    t.truncate_above(Height(1)).unwrap();
+    assert!(t.get_block(Height(0), 2).unwrap().is_some());
+    assert!(matches!(
+        t.get_block(Height(1), 2),
+        Err(StoreError::Corrupt(_))
+    ));
+    assert!(t.get_block(Height(2), 2).unwrap().is_none());
+}
+
+/// A record longer than the 32 MiB cap is `Corrupt` before a buffer is
+/// sized from it, even when the body holds it.
+#[test]
+fn a_range_read_of_a_record_over_the_size_cap_is_corrupt() {
+    let dir = tmp_dir();
+    put_heights(&SpTweaksTable::create(&dir, Height(0)).unwrap(), 4);
+    set_file_hwm(&SpTweaksTable::seg_dirs(&dir).body_path(0), 64 << 20);
+    let t = SpTweaksTable::open(&dir).unwrap();
+    assert!(matches!(
+        t.read_height_bytes_range(Height(3), 1),
+        Err(StoreError::Corrupt("sp_tweaks record too long"))
+    ));
+}
+
+/// A last slot damaged below the previous record's start is dropped unread
+/// and leaves the body. The next fit cuts the previous record to `n_tx`.
+#[test]
+fn trim_of_a_last_offset_below_the_previous_record_drops_it_unread() {
+    let dir = tmp_dir();
+    put_heights(&SpTweaksTable::create(&dir, Height(0)).unwrap(), 3);
+    let len = SpTweaksTable::open(&dir).unwrap().body_logical_len();
+    poke_off(&dir, 2, FILE_HEADER_LEN as u32);
+    let t = SpTweaksTable::open(&dir).unwrap();
+    assert!(matches!(t.trim_last_record(2).unwrap(), TrimLast::Dropped));
+    assert_eq!(t.body_logical_len(), len);
+    assert!(matches!(t.trim_last_record(2).unwrap(), TrimLast::Cut));
+    assert!(t.get_block(Height(1), 2).unwrap().is_some());
+    assert!(t.get_block(Height(0), 2).unwrap().is_some());
+}
+
+/// The startup fit of a torn last slot whose offset is past the body end
+/// drops that slot without growing the body.
+#[test]
+fn trim_of_a_last_offset_past_the_body_does_not_grow_it() {
+    let dir = tmp_dir();
+    put_heights(&SpTweaksTable::create(&dir, Height(0)).unwrap(), 2);
+    poke_off(&dir, 1, PAST_BODY);
+    let t = SpTweaksTable::open(&dir).unwrap();
+    assert!(matches!(t.trim_last_record(2).unwrap(), TrimLast::Dropped));
+    assert!(t.body_logical_len() < u64::from(PAST_BODY));
+    assert!(body_file_len(&dir) < u64::from(PAST_BODY));
+}
+
+/// A range read whose end offset is past the body is `Corrupt` before it
+/// sizes a buffer from that offset.
+#[test]
+fn a_range_read_past_the_body_is_corrupt() {
+    let dir = tmp_dir();
+    put_heights(&SpTweaksTable::create(&dir, Height(0)).unwrap(), 4);
+    poke_off(&dir, 2, PAST_BODY);
+    let t = SpTweaksTable::open(&dir).unwrap();
+    assert!(matches!(
+        t.read_height_bytes_range(Height(1), 1),
+        Err(StoreError::Corrupt("sp_tweaks off past body"))
+    ));
 }

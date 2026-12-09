@@ -4397,6 +4397,71 @@ fn open_tail_snapshot_generation_and_zero_rebuilds() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+fn numbered_txs(from: u64, to: u64) -> Vec<TxRecord> {
+    (from..=to)
+        .map(|i| {
+            let mut txid = [0u8; 32];
+            txid[0] = i as u8;
+            TxRecord {
+                txid,
+                version: 1,
+                locktime: 0,
+                input_count: 0,
+                output_count: 0,
+            }
+        })
+        .collect()
+}
+
+fn assert_finds(t: &TxTable, n: u64, what: &str) {
+    for i in 1..=n {
+        let mut txid = [0u8; 32];
+        txid[0] = i as u8;
+        assert_eq!(
+            t.probe_body_match_fk(&txid).unwrap(),
+            Some(Fk(i)),
+            "{what} fk={i}"
+        );
+    }
+}
+
+/// A snapshot that runs out of space keeps the last good image, and the
+/// next open still starts: it rebuilds the tail and cannot write a snapshot
+/// either (issue 2370).
+#[test]
+fn full_disk_snapshot_keeps_the_old_image_and_open_still_starts() {
+    use rbitcoin_store::address_head::{clear_snapshot_full, set_snapshot_full};
+    let dir = tempfile_dir("head-snap-full");
+    let oa = dir.join("tx.head").join("000000");
+    {
+        let t = create_tiny(&dir);
+        t.put_full_batch_indexed(&meta_only_items(&numbered_txs(1, 4)), true)
+            .unwrap();
+        t.flush_head().unwrap();
+        let good = std::fs::read(&oa).unwrap();
+        t.put_full_batch_indexed(&meta_only_items(&numbered_txs(5, 8)), true)
+            .unwrap();
+        set_snapshot_full(&oa);
+        assert!(t.flush_head().is_err(), "a full disk fails the snapshot");
+        assert!(std::fs::read(&oa).unwrap() == good, "the old image stays");
+        assert!(!rbitcoin_store::file::tmp_sidecar_path(&oa).exists());
+    }
+    {
+        let t = TxTable::open_tiny(&dir).expect("open rebuilds the tail on a full disk");
+        assert_finds(&t, 8, "rebuilt tail");
+        clear_snapshot_full(&oa);
+        t.flush_head().unwrap();
+    }
+    let t = TxTable::open_tiny(&dir).unwrap();
+    assert_eq!(
+        t.head.open_tail_rebuild_from().unwrap(),
+        None,
+        "snapshot loads"
+    );
+    assert_finds(&t, 8, "loaded snapshot");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// A tail persisted at `max_keys` with no image must refill and open.
 /// Rolling first rejects every fk in the old span.
 #[test]

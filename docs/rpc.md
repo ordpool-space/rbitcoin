@@ -517,7 +517,7 @@ A block whose parent is marked invalid is `bad-prevblk` (Core `AcceptBlockHeader
 
 All networks. Requires `--block-filter-index`. `filtertype` `basic` only (anything else is `-5`).
 
-Returns `filter` and `header` hex. A sealed best-chain height uses the index. One block whose parent filter header is already sealed (genesis uses the zero prev-header) is built from the stored body.
+Returns `filter` and `header` hex. `header` is in display (reversed) byte order, like block hashes and txids, matching Core. A sealed best-chain height uses the index. One block whose parent filter header is already sealed (genesis uses the zero prev-header) is built from the stored body.
 
 A stale branch is rebuilt back to that sealed fork point, at most 10,000 stale blocks. A longer branch is -1 “Filter not found. Stale branch is deeper than 10000 blocks.” (Core stores every connected block's filter and has no such limit).
 
