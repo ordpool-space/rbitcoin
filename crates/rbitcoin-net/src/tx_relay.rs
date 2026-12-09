@@ -4099,8 +4099,11 @@ impl MempoolHub {
     /// guard, so it only reads the recent rejects; the caller records a key
     /// after the guard drops.
     ///
-    /// A peer's child pairs only with a parent whose dust output it spends.
-    /// A peer's child of any other low-fee parent waits in the orphanage
+    /// A peer's child pairs with a parent that failed only on fee. The parent
+    /// must clear the static min relay feerate on its own unless it is TRUC
+    /// or the child spends its dust output
+    /// ([`rbitcoin_mempool::ActiveMempool::parent_clears_min_relay`]); a
+    /// peer's child of any other parent below it waits in the orphanage
     /// (Core functional `p2p_orphan_handling.py`). A peer pair that already
     /// failed, or a parent that failed inside an earlier pair, is not tried
     /// again until the next block clears the recent rejects, as Core's
@@ -4120,25 +4123,25 @@ impl MempoolHub {
                 None => PairLookup::Skip,
             };
         }
-        // The key and the dust check come before the coin reads in
+        // The key check comes before the coin reads in
         // `try_one_parent_package`, so a remembered pair costs no store read.
         let Some(parent) = missing.first().and_then(|p| g.extra_by_txid(*p)) else {
             return PairLookup::Skip;
         };
-        if !rbitcoin_consensus::policy::spends_dust_of(parent, child) {
-            return PairLookup::Skip;
-        }
         let key = package_hash(parent, child);
         if self.try_recent_reject(&parent.compute_wtxid()) || self.try_recent_reject(&key) {
             return PairLookup::Skip;
         }
+        let dust = rbitcoin_consensus::policy::spends_dust_of(parent, child);
         match g.try_one_parent_package(child, missing, utxo) {
-            Some(parent) => PairLookup::Try(parent, Some(key)),
-            None => PairLookup::Remember(key),
+            Some(parent) if dust || g.parent_clears_min_relay(&parent, utxo) => {
+                PairLookup::Try(parent, Some(key))
+            }
+            _ => PairLookup::Remember(key),
         }
     }
 
-    /// A peer's 0-fee parent whose child arrived first and waits in the
+    /// A peer's low-fee parent whose child arrived first and waits in the
     /// orphanage: admit both as 1p1c, through the same path as when the
     /// child arrives second. Returns the parent's result.
     fn admit_with_waiting_spender(
@@ -4188,9 +4191,8 @@ impl MempoolHub {
         }
     }
 
-    /// The one parked child that spends the dust output of a peer's parent
-    /// that failed only the minimum relay fee. It stays parked until the
-    /// pair's relay admit erases it.
+    /// The one parked child of a peer's parent that failed only on fee. It
+    /// stays parked until the pair's relay admit erases it.
     fn waiting_spender(
         &self,
         parent: &Transaction,
@@ -4205,8 +4207,7 @@ impl MempoolHub {
         if !fee_only {
             return None;
         }
-        rbitcoin_consensus::policy::dust_vouts(parent).next()?;
-        self.lock_read().dust_spender(parent, peer, |child| {
+        self.lock_read().pair_child(parent, peer, |child| {
             self.try_recent_reject(&package_hash(parent, child))
         })
     }

@@ -2580,14 +2580,13 @@ impl ActiveMempool {
         Ok(accepted)
     }
 
-    /// One parked orphan that waits only on `parent` and spends its dust
-    /// output, to be admitted with `parent` as 1p1c (Core finds the orphan
-    /// child of a reconsiderable parent the same way). It stays parked: the
-    /// relay admit erases it, and a failed pair leaves it waiting. A child
-    /// that `peer`, the parent's sender, announced goes first, as in Core's
-    /// `Find1P1CPackage`. `tried` skips a child whose pair with `parent`
-    /// already failed.
-    pub fn dust_spender(
+    /// One parked orphan that waits only on `parent`, to be admitted with
+    /// `parent` as 1p1c (Core `Find1P1CPackage` finds the orphan child of a
+    /// reconsiderable parent the same way). It stays parked: the relay admit
+    /// erases it, and a failed pair leaves it waiting. A child that `peer`,
+    /// the parent's sender, announced goes first, as in Core. `tried` skips a
+    /// child whose pair with `parent` already failed.
+    pub fn pair_child(
         &self,
         parent: &Transaction,
         peer: u64,
@@ -2600,9 +2599,7 @@ impl ActiveMempool {
             .get(&pid)?
             .iter()
             .filter_map(|id| self.orphanage.by_wtxid.get(id))
-            .filter(|e| {
-                e.missing.len() == 1 && policy::spends_dust_of(parent, &e.tx) && !tried(&e.tx)
-            });
+            .filter(|e| e.missing.len() == 1 && !tried(&e.tx));
         let mut other = None;
         let child = loop {
             let Some(e) = untried.next() else {
@@ -3008,12 +3005,12 @@ impl ActiveMempool {
             {
                 Some(AcceptFailureRecord::Invalid(tx.compute_txid()))
             }
-            AcceptError::Policy("min relay fee") => Some(AcceptFailureRecord::Extra),
-            // Under the rolling floor, keep only an anchor parent: a dust
-            // output reaches the fee check only on a 0-fee tx, and its child
-            // pays for both (1p1c). Other sub-floor txs stay out of the
-            // small extra pool.
-            AcceptError::Policy("mempool min fee") if policy::dust_vouts(tx).next().is_some() => {
+            // A fee failure is reconsiderable (Core `TX_RECONSIDERABLE` from
+            // `CheckFeeRate`): a child that pays for both can still bring the
+            // body in as 1p1c. Whether the parent may enter that way is
+            // decided when the pair is tried
+            // ([`Self::parent_clears_min_relay`]).
+            AcceptError::Policy("min relay fee") | AcceptError::Policy("mempool min fee") => {
                 Some(AcceptFailureRecord::Extra)
             }
             _ => None,
@@ -3101,6 +3098,29 @@ impl ActiveMempool {
             return None;
         }
         Some(parent)
+    }
+
+    /// Whether a peer's 1p1c parent may enter on its child's fee. Core
+    /// `PreChecks` (`validation.cpp:945-956`) refuses a tx below the static
+    /// min relay feerate even as a package member, as `TX_MEMPOOL_POLICY`;
+    /// only a TRUC (version 3) tx is exempt. A package feerate lifts a parent
+    /// only between that and the rolling floor (`CheckFeeRate`,
+    /// `TX_RECONSIDERABLE`). `false` when a parent coin does not resolve.
+    #[doc(hidden)]
+    pub fn parent_clears_min_relay(&self, parent: &Transaction, utxos: &impl UtxoProvider) -> bool {
+        if parent.version.0 == policy::TRUC_VERSION {
+            return true;
+        }
+        let prev: Option<Vec<TxOut>> = parent
+            .input
+            .iter()
+            .map(|i| utxos.get_coin(&i.previous_output).map(|c| c.txout))
+            .collect();
+        let Some(prev) = prev else {
+            return false;
+        };
+        fee_and_adjusted_weight(parent, &prev, self.graph.bytes_per_sigop())
+            .is_some_and(|(fee, w)| policy::meets_min_relay_fee_at(fee, w, self.min_relay_sat_kvb))
     }
 
     /// Combined parent+child fee must meet the mempool fee floor, the rolling

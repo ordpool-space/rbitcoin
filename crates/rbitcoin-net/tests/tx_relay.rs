@@ -9813,3 +9813,110 @@ fn chain_tip_ctx_misses_cache_on_a_same_height_reorg() {
     assert_eq!(again.height, second.height);
     assert_eq!(again.mtp, second.mtp);
 }
+
+fn v2_spend(prevs: &[OutPoint], outputs: Vec<TxOut>) -> Transaction {
+    let mut tx = v3_spend(prevs, outputs);
+    tx.version = Version::TWO;
+    tx
+}
+
+/// A low-fee parent and the child that pays for it, from peers, `fee_p` and
+/// `fee_c` in sat. The parent has one output, so it carries no dust.
+fn cpfp_pair(coin: Txid, fee_p: u64, fee_c: u64, v3: bool) -> (Transaction, Transaction) {
+    let spend = if v3 { v3_spend } else { v2_spend };
+    let parent = spend(
+        &[OutPoint::new(coin, 0)],
+        vec![pay_true(COINBASE_SAT - fee_p)],
+    );
+    let child = spend(
+        &[OutPoint::new(parent.compute_txid(), 0)],
+        vec![pay_true(COINBASE_SAT - fee_p - fee_c)],
+    );
+    (parent, child)
+}
+
+/// Core 1p1c (`p2p_opportunistic_1p1c.py`): a parent that clears the static
+/// min relay feerate but not the rolling floor fails `CheckFeeRate` as
+/// `TX_RECONSIDERABLE`, and a child that pays for both brings it in, in
+/// either arrival order. The pair also forms when two peers sent the two
+/// halves. 100 sat clears 0.1 sat/vB on any tx under 1,000 vB.
+#[test]
+fn peer_cpfp_pair_under_the_rolling_floor_admits_in_either_order() {
+    let (_store, q, cbs) = pad_cbs(12);
+    for (round, on_async) in [false, true].into_iter().enumerate() {
+        let hub = MempoolHub::open(tmp(), Arc::clone(&q)).unwrap();
+        hub.set_relay_enabled(true);
+        hub.lock_write().note_evicted_feerate(5_000);
+        let base = round * 4;
+
+        let (parent, child) = cpfp_pair(cbs[base], 100, 50_000, false);
+        let err = from_peer(&hub, &parent, 7, on_async).expect_err("alone");
+        assert!(
+            matches!(err, AcceptError::Policy("mempool min fee")),
+            "{err:?}"
+        );
+        from_peer(&hub, &child, 8, on_async).expect("parent first");
+        assert!(hub.contains(&parent.compute_txid()));
+        assert!(hub.contains(&child.compute_txid()));
+
+        let (parent, child) = cpfp_pair(cbs[base + 1], 100, 50_000, false);
+        let err = from_peer(&hub, &child, 8, on_async).expect_err("orphan");
+        assert!(matches!(err, AcceptError::Orphaned { .. }), "{err:?}");
+        let r = from_peer(&hub, &parent, 7, on_async).expect("child first");
+        assert_eq!(r.txid, parent.compute_txid());
+        assert!(hub.contains(&parent.compute_txid()));
+        assert!(hub.contains(&child.compute_txid()));
+        assert_eq!(hub.orphan_count(), 0);
+    }
+}
+
+/// Core `PreChecks` (`validation.cpp:945-956`): a parent that is not TRUC
+/// and pays below the static min relay feerate does not enter, not even with
+/// a child that pays for both. Its child waits in the orphanage, at the
+/// static floor (`min relay fee`) and under a raised one (`mempool min fee`).
+/// A TRUC parent is exempt and enters as 1p1c.
+#[test]
+fn peer_child_of_a_parent_below_min_relay_waits() {
+    let (_store, q, cbs) = pad_cbs(12);
+    for (round, (on_async, raised)) in [(false, false), (true, false), (false, true), (true, true)]
+        .into_iter()
+        .enumerate()
+    {
+        let hub = MempoolHub::open(tmp(), Arc::clone(&q)).unwrap();
+        hub.set_relay_enabled(true);
+        if raised {
+            hub.lock_write().note_evicted_feerate(5_000);
+        }
+        let reason = if raised {
+            "mempool min fee"
+        } else {
+            "min relay fee"
+        };
+        let base = round * 3;
+
+        let (parent, child) = cpfp_pair(cbs[base], 0, 50_000, false);
+        let err = from_peer(&hub, &parent, 7, on_async).expect_err("alone");
+        assert!(
+            matches!(err, AcceptError::Policy(r) if r == reason),
+            "{err:?}"
+        );
+        let err = from_peer(&hub, &child, 8, on_async).expect_err("parent first");
+        assert!(matches!(err, AcceptError::Orphaned { .. }), "{err:?}");
+        assert!(!hub.contains(&parent.compute_txid()));
+        assert!(!hub.contains(&child.compute_txid()));
+
+        let (parent, child) = cpfp_pair(cbs[base + 1], 0, 50_000, false);
+        let err = from_peer(&hub, &child, 8, on_async).expect_err("orphan");
+        assert!(matches!(err, AcceptError::Orphaned { .. }), "{err:?}");
+        from_peer(&hub, &parent, 7, on_async).expect_err("child first");
+        assert!(!hub.contains(&parent.compute_txid()));
+        assert!(!hub.contains(&child.compute_txid()));
+        assert_eq!(hub.orphan_count(), 2);
+
+        let (parent, child) = cpfp_pair(cbs[base + 2], 0, 50_000, true);
+        from_peer(&hub, &parent, 7, on_async).expect_err("alone");
+        from_peer(&hub, &child, 8, on_async).expect("TRUC parent first");
+        assert!(hub.contains(&parent.compute_txid()));
+        assert!(hub.contains(&child.compute_txid()));
+    }
+}
