@@ -510,6 +510,9 @@ pub struct NodeConfig {
     /// Keep the chain stats of scripts above `max_sh_creates` so Esplora
     /// answers their stats. Default **off**.
     pub sh_totals: bool,
+    /// Keep the spending transactions of scripts above `max_sh_creates`
+    /// (`--sh-spend-index`). Default **off**.
+    pub sh_spend_index: bool,
     /// Dry runs of the scripthash spend backfill after catch-up, one per
     /// `--sh-spend-backfill-probe RANK:N`. Empty runs none.
     pub sh_spend_backfill_probes: Vec<rbitcoin_query::sh_spend_backfill::ShSpendProbe>,
@@ -710,6 +713,7 @@ impl Default for NodeConfig {
             max_sh_creates: rbitcoin_query::DEFAULT_MAX_SH_CREATES,
             heavy_sh_creates: rbitcoin_query::DEFAULT_HEAVY_SH_CREATES,
             sh_totals: false,
+            sh_spend_index: false,
             sh_spend_backfill_probes: Vec::new(),
             sh_spend_backfill_throttle: Default::default(),
             electrum_max_subs: rbitcoin_electrum::DEFAULT_MAX_SCRIPTHASH_SUBS,
@@ -1034,6 +1038,16 @@ impl NodeConfig {
     /// A spend backfill probe ranks the keys above `--max-sh-creates` in
     /// the scripthash index, so it needs both.
     fn validate_sh_spend_backfill(&self) -> Result<(), NodeError> {
+        if self.sh_spend_index && !self.shindex {
+            return Err(NodeError::Config(
+                "--sh-spend-index needs --sh-index".into(),
+            ));
+        }
+        if self.sh_spend_index && self.max_sh_creates == 0 {
+            return Err(NodeError::Config(
+                "--sh-spend-index needs --max-sh-creates above 0".into(),
+            ));
+        }
         if self.sh_spend_backfill_probes.is_empty() {
             return Ok(());
         }
@@ -1785,6 +1799,7 @@ impl NodeConfig {
             }
             "sp_tweaks" => self.sptweaks = conf_bool("sp_tweaks", val)?,
             "sh_totals" => self.sh_totals = conf_bool("sh_totals", val)?,
+            "sh_spend_index" => self.sh_spend_index = conf_bool("sh_spend_index", val)?,
             "sh_spend_backfill_probe" => {
                 let probe = rbitcoin_query::sh_spend_backfill::ShSpendProbe::parse(val)
                     .map_err(|e| NodeError::Config(format!("conf sh_spend_backfill_probe: {e}")))?;

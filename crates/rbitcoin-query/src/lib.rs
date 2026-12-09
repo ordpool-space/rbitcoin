@@ -37,6 +37,7 @@ pub mod sh_builder;
 #[doc(hidden)]
 pub mod sh_degraded;
 pub mod sh_spend_backfill;
+pub mod sh_spend_index;
 #[doc(hidden)]
 pub mod sh_totals;
 #[doc(hidden)]
@@ -729,6 +730,7 @@ pub struct Query {
     pub sh_degraded: sh_degraded::ShDegraded,
     /// Kept chain stats of large scripts (`--sh-totals`). See [`sh_totals`].
     pub sh_totals: sh_totals::ShTotals,
+    pub sh_spend: sh_spend_index::ShSpendIndex,
     pub block_filter_enabled: std::sync::atomic::AtomicBool,
     /// Confirm appends filter and tweak rows. Set by `prepare_live_indexes`
     /// when every enabled index is contiguous with the tip. Load reads it;
@@ -1196,6 +1198,7 @@ impl Query {
             sh_force_rebuild: std::sync::atomic::AtomicBool::new(false),
             sh_degraded: sh_degraded::ShDegraded::default(),
             sh_totals: sh_totals::ShTotals::default(),
+            sh_spend: sh_spend_index::ShSpendIndex::default(),
             block_filter_enabled: std::sync::atomic::AtomicBool::new(false),
             index_live: std::sync::atomic::AtomicBool::new(false),
             tweak_follow: std::sync::atomic::AtomicBool::new(false),

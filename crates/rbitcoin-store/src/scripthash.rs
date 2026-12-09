@@ -53,6 +53,8 @@ pub struct ShFiles {
 impl ShFiles {
     /// The create postings (`--sh-index`).
     pub const CREATES: Self = Self::new("scripthash");
+    /// The spend postings of scripts above the cap (`--sh-spend-index`).
+    pub const SPENDS: Self = Self::new("scripthash_spend");
 
     #[doc(hidden)]
     pub const fn new(base: &'static str) -> Self {
@@ -2175,6 +2177,28 @@ impl ScriptHashTable {
             return Ok(Vec::new());
         };
         self.collect_entries_from(self.body_for(scripthash, KeyHome::from(home)), &val)
+    }
+
+    /// The oldest fks of a scripthash's list: the whole list when it is
+    /// inline or a slab, the first page of an extent (one page read past the
+    /// last one). Empty for an absent key.
+    pub fn first_create_fks(&self, scripthash: &[u8; 32]) -> Result<Vec<Fk>, StoreError> {
+        let Some((val, home)) = self.locate_head(scripthash)? else {
+            return Ok(Vec::new());
+        };
+        let body = self.body_for(scripthash, KeyHome::from(home));
+        let ShHeadValue::Extent { last_page } = val else {
+            return self.collect_entries_from(body, &val);
+        };
+        let mut page = [0u8; SH_PAGE_SIZE];
+        body.read_at(last_page, &mut page)?;
+        let first = crate::scripthash_pages::sh_page_first_off(&page)?;
+        if first != last_page {
+            body.read_at(first, &mut page)?;
+        }
+        let mut out = Vec::new();
+        crate::scripthash_pages::sh_page_entries_into(&page, &mut out)?;
+        Ok(out)
     }
 
     /// Live creates for a scripthash (oldest → newest).

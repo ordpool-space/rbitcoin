@@ -1354,6 +1354,7 @@ impl Query {
         unindex_sh_ram_head(&mut self.sh.ram_head.lock().unwrap(), job);
         drop(publish);
         self.advance_sh_totals(job.height, job.header_fk);
+        self.sh_spend_apply(job.height, job.header_fk, &job.records);
         self.set_sh_indexed_through_height(Some(job.height.0));
         self.sh
             .applied_max_fk
@@ -1394,6 +1395,7 @@ impl Query {
         crate::note_confirm(&st.sh_sync_ns, t0.elapsed().as_nanos() as u64);
         crate::note_confirm(&st.sh_sync_n, 1);
         self.persist_sh_totals();
+        self.persist_sh_spend();
         self.store.scripthash.note_include_hwm(want)?;
         self.sh_run.publish_seal_watermark(want)?;
         *last = std::time::Instant::now();
@@ -1736,6 +1738,7 @@ impl Query {
             .unwrap_or([0u8; 32]);
         let tx_fks = self.block_tx_fks(height)?;
         self.undo_sh_totals(height, hash, &tx_fks);
+        self.sh_spend_undo(height, &tx_fks);
 
         // SH is optional: a fault here degrades the index, it never fails the
         // disconnect. While degraded the unlink is skipped; the rebuild reads

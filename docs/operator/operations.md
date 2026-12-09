@@ -106,6 +106,7 @@ Clean smoke:
 | `--max-sh-creates N` | `max_sh_creates=` | **10000**: unpaged SH join above N is refused (503 / JSON-RPC error). **0** is unlimited. A newest-first page of a script with no more creates than the page limit still returns. Any other newest-first page, including the first page of a script above the cap, and a `from_height` window, take the cap and, above it, are refused. |
 | `--heavy-sh-creates N` | `heavy_sh_creates=` | **10000**: an unpaged SH join above N waits until no other such join runs, across every Electrum and Esplora client. **0** turns the wait off. Matters once `--max-sh-creates` is raised above it. NixOS `services.rbitcoin.heavyShCreates` (null omits the flag) |
 | `--sh-totals` | `sh_totals=` | **off**: keep the chain stats of scripts above `--max-sh-creates` in `store/scripthash.totals`, so Esplora `/address` and `/scripthash` stats answer instead of 503. A script is seeded once from the full join (under `--heavy-sh-creates`) when first asked for, then moved per block. At most 4096 scripts. Needs `--sh-index` |
+| `--sh-spend-index` | `sh_spend_index=` | **off**: keep, for each script above `--max-sh-creates`, the transactions that spend its outputs, in `store/scripthash_spend.*`. See [Scripthash spend index](#scripthash-spend-index). Needs `--sh-index` and `--max-sh-creates` above 0 |
 | `--sp-tweaks` | `sp_tweaks=` | **off** — thin BIP-352 tweak index (`sp_tweaks.*`). IBD seals it from the taproot origin when the flag is on from the start. A later enable still materializes after catch-up on `rbtc-idx-wb` (with block filters, one read of Class A). New tips are sealed on the confirm write thread once the watermark has caught the chain. Heights not yet sealed are served by the naive walk. With `--prune-seqsigwit`, a later enable is allowed before taproot, and after taproot once every height from that origin through the dropped range is sealed or still inside the keep window (`--prune-seqsigwit-keep-heights`, default 288). It is refused when the watermark does not already cover every height that has been dropped or will be dropped. Prune can be turned on after the index is built when that watermark already covers every height the cut will drop. Confirm then seals tweaks from the wire block even when the filter watermark is behind. Omitting this flag while the index files exist and `--prune-seqsigwit` is on logs how many blocks remain before the index cannot be enabled again. A caught-up index has the keep depth (default 288). The error that refuses a first enable over a short index says to delete `store/sp_tweaks.idx` and `store/sp_tweaks.body`, to catch the index up without `--prune-seqsigwit` and then turn prune on, or to raise `--prune-seqsigwit-keep-heights` until the index covers the drop. An interrupted cut, while the witness stem still names rows, says to restart with a wider keep or to delete those index files. A proposed advance on a stem that is already cut, when the witness that the index still covers is on disk, says to raise `--prune-seqsigwit-keep-heights` until the index covers the drop, or to delete those index files. Raising the keep does not bring back witness the recorded prune height already dropped. Once the index is at or below that recorded height, the error says only to delete the index. An unpruned node logs a tweak enable failure and still starts. With prune on, a silent-payment scan and `blockchain.tweaks.subscribe` read the sealed index. An unsealed tip still in the keep window is built from that window. A height the index does not cover is an error. Neither falls through to the witness walk. Unpruned, a later enable still backfills on `rbtc-idx-wb` from `seqsigwit.body` |
 | `--sp-tweaks-dust SATS` | `sp_tweaks_dust=` | **1000** — omit served P2TR outs with `value <= SATS` (`0` = serve all; **545** matches Cake electrs at its 546 floor) |
 | `--electrum-listen [ADDR]` | `electrum_listen=` | disabled; omit ADDR → `127.0.0.1:50001`. Address/scripthash methods need `--sh-index` |
@@ -612,6 +613,64 @@ four for the spend scan (`input.loc`, `input.off`, `input.body`,
 `scripthash*` file names with their sizes. Progress lines go to stderr: one
 per main shard, per overflow file and pass, per 1000 walked lists, and per
 GiB of `input.body`.
+
+## Scripthash spend index
+
+`rbitcoin-node --sh-index --sh-spend-index [--sh-spend-backfill-read-kib-s N]`
+
+For each script with more creates than a threshold, the node keeps the
+transactions that spend the script's outputs: a second scripthash table,
+`store/scripthash_spend.{body,head,ovf}`, and the tracked scripts in
+`store/scripthash_spend.keys`. The threshold is `--max-sh-creates` when the
+index is first built and stays with the index.
+
+A tracked script has a height `live_from`. Its live list holds the
+best-chain transactions spending its outputs at heights above `live_from`.
+Spends at or below it are the script's history.
+
+- **First start with the flag:** the index starts empty and the node runs
+  normally. After `node: catch-up complete` a thread of its own scans the
+  scripthash heads for scripts above the threshold, at
+  `--sh-spend-backfill-read-kib-s` (default 1024) of reads averaged from its
+  start, and names each one's script. Blocks keep connecting meanwhile. When
+  the scan ends, the scripts it found are tracked from the scripthash
+  watermark of that moment, and it logs
+  `sh-spend-index: scan done keys_above=… threshold=… unresolved=… added=… live_from=… read_bytes=… elapsed_ms=…`.
+  A script it cannot name (`unresolved`) is tracked when a later block pays it.
+- **Per block:** after the write-behind appends a block's creates, every
+  script the block paid that is not tracked and now has more creates than
+  the threshold is tracked from that block (`sh-spend-index: script … crossed
+  … creates at height …`). Then the block's spends of tracked scripts are
+  appended. A disconnect removes them and lowers every `live_from` at or
+  above the block.
+- **Restart:** the keys file is written before the scripthash `include_hwm`
+  moves, and a replayed block adds nothing twice.
+- **Errors:** an error in this index never stops the chain or the create
+  index. The index turns off for the rest of the run with a WARN line naming
+  the error, `getindexinfo` shows `disabled_reason`, and the keys file is
+  removed. The next start then builds the index from scratch, as on its first
+  start: the scan reads every scripthash head again at the read budget (the
+  scan's INFO line gives its bytes and time), and every live list starts
+  again at the new `live_from`.
+- **Turning it off:** start without the flag and delete
+  `store/scripthash_spend.*`. Nothing else reads these files.
+
+`getindexinfo "scripthashspendindex"`:
+
+| Field | Meaning |
+|---|---|
+| `synced` | the scan ended, the write-behind is at the tip, and the index is on |
+| `best_block_height` | the scripthash watermark |
+| `threshold` | scripts with more creates are tracked |
+| `scan_done` | the scan for scripts already above the threshold ended |
+| `tracked_scripts` | scripts tracked |
+| `disk_bytes` | allocated bytes of `store/scripthash_spend.*` |
+| `blocks` | blocks the index saw since the start |
+| `scripts_counted` | untracked scripts whose create count was read after an append |
+| `crossings` | scripts tracked by a block since the start |
+| `postings` | spending transactions appended since the start |
+| `count_ms`, `rows_ms`, `append_ms` | time in those counts, in reading the blocks' spends, and in appending them |
+| `disabled_reason` | why the index is off, or `null` |
 
 ## Scripthash spend backfill probe (dry run)
 

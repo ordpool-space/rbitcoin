@@ -305,7 +305,9 @@ impl Query {
 
     /// The script of a listed key: the one output script hash every one of
     /// its first creates pays whose create list in the scripthash table
-    /// starts with `listed`. `None` when no single script does.
+    /// starts like `listed`, the oldest fks of the key's list. A candidate's
+    /// list is compared by its first page, so `listed` may be the whole list
+    /// or only its start. `None` when no single script matches.
     pub fn sh_of_listed_creates(&self, listed: &[Fk]) -> Result<Option<[u8; 32]>, QueryError> {
         let head = &listed[..listed.len().min(SH_OF_LIST_CREATES)];
         if head.is_empty() {
@@ -325,8 +327,9 @@ impl Query {
         }
         let mut found = None;
         for sh in common.unwrap_or_default() {
-            let table = self.store.scripthash.create_fks(&sh)?;
-            if table.len() >= listed.len() && table[..listed.len()] == *listed {
+            let first = self.store.scripthash.first_create_fks(&sh)?;
+            let n = first.len().min(listed.len());
+            if n > 0 && first[..n] == listed[..n] {
                 if found.is_some() {
                     return Ok(None);
                 }

@@ -733,6 +733,59 @@ fn getindexinfo_lists_the_scripthash_index_only_with_sh_index() {
     );
 }
 
+#[test]
+fn getindexinfo_lists_the_spend_index_with_its_counters() {
+    let (ctx, _dir, _hub) = ctx_regtest_hub();
+    dispatch(&ctx, "generate", vec![json!(2)]).unwrap();
+    let name = json!("scripthashspendindex");
+    assert_eq!(
+        dispatch(&ctx, "getindexinfo", vec![name.clone()]).unwrap(),
+        json!({})
+    );
+
+    ctx.query.set_sh_spend_index(true).unwrap();
+    dispatch(&ctx, "generate", vec![json!(3)]).unwrap();
+    ctx.query.apply_sh_pending().unwrap();
+    let tip = dispatch(&ctx, "getblockcount", vec![]).unwrap();
+    let info = |ctx: &RpcContext| {
+        let mut v = dispatch(ctx, "getindexinfo", vec![name.clone()]).unwrap()
+            ["scripthashspendindex"]
+            .clone();
+        let disk = v["disk_bytes"].as_u64().expect("disk_bytes");
+        assert!(disk > 0, "{v}");
+        for k in ["disk_bytes", "count_ms", "rows_ms", "append_ms"] {
+            v.as_object_mut().unwrap().remove(k);
+        }
+        v
+    };
+    let waiting = json!({
+        "synced": false,
+        "best_block_height": tip,
+        "threshold": ctx.query.max_sh_creates(),
+        "scan_done": false,
+        "tracked_scripts": 0,
+        "blocks": 3,
+        "scripts_counted": 3,
+        "crossings": 0,
+        "postings": 0,
+        "disabled_reason": null,
+    });
+    assert_eq!(info(&ctx), waiting);
+
+    let stop = std::sync::atomic::AtomicBool::new(false);
+    let throttle = rbitcoin_query::sh_spend_backfill::ShSpendBackfillThrottle::default();
+    let scan = ctx
+        .query
+        .sh_spend_activate(throttle, &stop)
+        .unwrap()
+        .expect("scan ran");
+    assert_eq!((scan.listed, scan.added), (0, 0));
+    let mut done = waiting;
+    done["synced"] = json!(true);
+    done["scan_done"] = json!(true);
+    assert_eq!(info(&ctx), done);
+}
+
 fn scripthash_index_info(ctx: &RpcContext) -> Value {
     let named = dispatch(ctx, "getindexinfo", vec![json!("scripthashindex")]).unwrap();
     named["scripthashindex"].clone()

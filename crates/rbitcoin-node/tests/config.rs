@@ -1436,3 +1436,23 @@ fn sh_spend_backfill_flags_apply_and_validate() {
         "{err}"
     );
 }
+
+#[test]
+fn sh_spend_index_needs_the_scripthash_index_and_a_cap() {
+    let mut c = NodeConfig::default().with_datadir(tmp());
+    assert!(!c.sh_spend_index);
+    c.apply_kv("sh_spend_index", "1").unwrap();
+    assert!(c.sh_spend_index);
+    let err = c.validate().unwrap_err().to_string();
+    assert!(err.contains("--sh-spend-index needs --sh-index"), "{err}");
+    c.apply_kv("sh_index", "1").unwrap();
+    c.validate().expect("spend index with --sh-index");
+    c.apply_kv("max_sh_creates", "0").unwrap();
+    let err = c.validate().unwrap_err().to_string();
+    assert!(
+        err.contains("--sh-spend-index needs --max-sh-creates above 0"),
+        "{err}"
+    );
+    c.apply_kv("sh_spend_index", "0").unwrap();
+    c.validate().expect("off");
+}

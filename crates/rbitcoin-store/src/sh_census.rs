@@ -130,6 +130,28 @@ impl LargeKey {
     pub fn create_fks(&self) -> Option<Vec<rbitcoin_primitives::Fk>> {
         load_list(&self.list)
     }
+
+    /// The oldest fks of the key's list: the slab, or the first page of the
+    /// extent. `None` when the list does not read.
+    pub fn first_create_fks(&self) -> Option<Vec<rbitcoin_primitives::Fk>> {
+        match &self.list {
+            ListAt::Slab { .. } => load_list(&self.list),
+            ListAt::Extent { body, last_page } => {
+                let f = File::open(body).ok()?;
+                let mut page = [0u8; SH_PAGE_SIZE];
+                if !pread_ro(&f, *last_page, &mut page).ok()? {
+                    return None;
+                }
+                let first = crate::scripthash_pages::sh_page_first_off(&page).ok()?;
+                if first != *last_page && !pread_ro(&f, first, &mut page).ok()? {
+                    return None;
+                }
+                let mut out = Vec::new();
+                crate::scripthash_pages::sh_page_entries_into(&page, &mut out).ok()?;
+                Some(out)
+            }
+        }
+    }
 }
 
 /// The large-key spend scan.
@@ -277,6 +299,11 @@ struct Census<'a> {
     cur_body: PathBuf,
     progress: &'a mut dyn FnMut(&str),
     started: Instant,
+    /// Bytes the head scan has read so far, for `pace`.
+    read_bytes: u64,
+    /// Called after each chunk of head words with `read_bytes`; `false`
+    /// stops the census.
+    pace: &'a mut dyn FnMut(u64) -> bool,
 }
 
 impl Census<'_> {
@@ -333,6 +360,7 @@ impl Census<'_> {
             ShHeadValue::Extent { last_page } => {
                 let mut page = [0u8; SH_PAGE_SIZE];
                 let read = body.is_some_and(|f| pread_ro(f, last_page, &mut page).unwrap_or(false));
+                self.read_bytes += SH_PAGE_SIZE as u64 + 8;
                 let mut again = [0u8; 8];
                 let same = pread_ro(at.file, at.off, &mut again).unwrap_or(false)
                     && u64::from_le_bytes(again) == word;
@@ -351,6 +379,7 @@ impl Census<'_> {
                         && u64::from_le_bytes(again) == word;
                     match walked {
                         Some((creates, pages)) if still => {
+                            self.read_bytes += pages * SH_PAGE_SIZE as u64;
                             self.out.keys_extent += 1;
                             self.out.keys_extent_walked += 1;
                             self.out.walked_pages += pages;
@@ -400,6 +429,7 @@ impl Census<'_> {
             let off = first + i * stride as u64;
             let ok_a = pread_ro(f, off, &mut a[..len]).map_err(|e| StoreError::io(path, e))?;
             let ok_b = pread_ro(f, off, &mut b[..len]).map_err(|e| StoreError::io(path, e))?;
+            self.read_bytes += 2 * len as u64;
             if !ok_a || !ok_b {
                 self.out.unknown += 1;
                 return Ok(());
@@ -420,6 +450,9 @@ impl Census<'_> {
                 self.value(word_at(&a, rec + word_off), at, body);
             }
             i += take;
+            if !(self.pace)(self.read_bytes) {
+                return Err(StoreError::Cancelled("sh-census"));
+            }
         }
         Ok(())
     }
@@ -720,6 +753,19 @@ pub fn sh_census(
     opts: ShCensusOpts,
     progress: &mut dyn FnMut(&str),
 ) -> Result<ShCensus, StoreError> {
+    sh_census_paced(store, cold, opts, progress, &mut |_| true)
+}
+
+/// [`sh_census`] with `pace` called after each chunk of head words with the
+/// bytes the head scan has read so far. It may sleep to hold a read budget;
+/// returning `false` ends the census with `Cancelled`.
+pub fn sh_census_paced(
+    store: &Path,
+    cold: Option<&Path>,
+    opts: ShCensusOpts,
+    progress: &mut dyn FnMut(&str),
+    pace: &mut dyn FnMut(u64) -> bool,
+) -> Result<ShCensus, StoreError> {
     let mut c = Census {
         out: ShCensus {
             hist: vec![0; 33],
@@ -731,6 +777,8 @@ pub fn sh_census(
         cur_body: PathBuf::new(),
         progress,
         started: Instant::now(),
+        read_bytes: 0,
+        pace,
     };
     main_heads(&mut c, store)?;
     overflow_heads(&mut c, store)?;

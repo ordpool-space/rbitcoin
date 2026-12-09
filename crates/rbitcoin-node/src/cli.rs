@@ -387,7 +387,7 @@ pub fn operator_usage() -> String {
     [--i2p-sam [HOST:PORT]] [--i2p-accept-incoming] \\\n\
     [--electrum-listen ADDR] [--esplora-listen ADDR] [--electrum-onion[=0|1]] [--esplora-onion[=0|1]] [--electrum-i2p[=0|1]] [--esplora-i2p[=0|1]] [--health-listen [ADDR]] [--metrics] \\\n\
     [--sv2-tp-listen ADDR] [--sv2-tp-authority-sec KEY] [--sv2-tp-authority-sec-file PATH] [--sv2-tp-cert-validity SECS] [--sv2-tp-stale-grace SECS] [--sv2-tp-idle-timeout SECS] [--sv2-tp-fee-delta SATS] [--sv2-tp-template-interval SECS] [--sv2-tp-netgroup-sessions N] \\\n\
-    [--sh-index] [--block-filter-index] [--prune-seqsigwit] [--prune-seqsigwit-keep-heights N] [--prune-seqsigwit-ram-threshold-bytes N] [--datadir-hdd] [--store-read-budget N] [--sp-tweaks] [--sp-tweaks-dust SATS] [--max-sh-creates N] [--heavy-sh-creates N] [--sh-totals] [--sh-spend-backfill-probe RANK:N] [--sh-spend-backfill-read-kib-s N] [--sh-spend-backfill-pause-ms N] [--electrum-max-subs N] [--electrum-max-sp-subs N] [--electrum-idle-timeout SECS] [--esplora-max-inflight N] [--esplora-min-drain-rate BYTES] [--esplora-block-template] \\\n\
+    [--sh-index] [--block-filter-index] [--prune-seqsigwit] [--prune-seqsigwit-keep-heights N] [--prune-seqsigwit-ram-threshold-bytes N] [--datadir-hdd] [--store-read-budget N] [--sp-tweaks] [--sp-tweaks-dust SATS] [--max-sh-creates N] [--heavy-sh-creates N] [--sh-totals] [--sh-spend-index] [--sh-spend-backfill-probe RANK:N] [--sh-spend-backfill-read-kib-s N] [--sh-spend-backfill-pause-ms N] [--electrum-max-subs N] [--electrum-max-sp-subs N] [--electrum-idle-timeout SECS] [--esplora-max-inflight N] [--esplora-min-drain-rate BYTES] [--esplora-block-template] \\\n\
     [--rpc] [--rpc-listen [ADDR]] [--rest] [--rpc-socket PATH] [--rpc-token-file PATH] [--rpc-cookie-file PATH] [--rpc-cookie-perms owner|group|all] [--rpc-work-queue N] [--rpc-client-version N] \\\n\
     [--milestone HEIGHT] \\\n\
     [--max-outbound N] [--max-inbound N] \\\n\
@@ -461,6 +461,7 @@ Block filters: --block-filter-index (default off) builds BIP158 basic filters. I
   --max-sh-creates N refuses an unpaged Electrum/Esplora join with more than N creates (default 10000; 0 = unlimited). A newest-first page of a script with no more creates than the page limit is still served. Any other newest-first page, including the first page of a script above the cap, and a from_height window, take the cap: above it, Esplora answers 503.\n\
   --heavy-sh-creates N runs unpaged Electrum/Esplora joins with more than N creates one at a time across the node (default 10000; 0 = no limit). Lighter joins stay parallel.\n\
   --sh-totals keeps the chain stats of scripts above --max-sh-creates, so Esplora /address and /scripthash answer their stats instead of 503 (needs --sh-index). Each script is seeded once from the full join when first asked for, then moved per block (file scripthash.totals).\n\
+  --sh-spend-index keeps, for each script above --max-sh-creates, the transactions that spend its outputs (needs --sh-index; files store/scripthash_spend.*). Scripts already above are found by a background scan after catch-up, at the --sh-spend-backfill-read-kib-s budget; a script that crosses later is tracked from that block. getindexinfo scripthashspendindex shows its state.\n\
   --sh-spend-backfill-probe RANK:N (repeatable, needs --sh-index) runs, after catch-up, one dry run of the scripthash spend backfill over the first N creates of the script ranked RANK by creates among those above --max-sh-creates (1 = fewest). It writes nothing and logs one line: reads, time, pages per create and per second. Finding the rank reads every scripthash head once, without the budget.\n\
   --sh-spend-backfill-read-kib-s N caps the spend backfill at N KiB/s of process disk reads, averaged from its start (default 1024).\n\
   --sh-spend-backfill-pause-ms N sleeps N ms after each wave of the spend backfill (default 0).\n\
@@ -552,6 +553,7 @@ pub fn is_bool_key(key: &str) -> bool {
             | "datadir_hdd"
             | "sp_tweaks"
             | "sh_totals"
+            | "sh_spend_index"
             | "esplora_block_template"
             | "electrum_onion"
             | "esplora_onion"

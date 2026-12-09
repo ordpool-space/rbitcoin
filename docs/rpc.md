@@ -567,6 +567,8 @@ With `--sh-index`, also `scripthashindex` (our name; Core has no such index): `b
 
 Without `--sh-index`, `getindexinfo "scripthashindex"` is `{}`.
 
+With `--sh-spend-index`, also `scripthashspendindex` (ours as well): `synced` once its scan for scripts above the threshold ended and the scripthash watermark is at the tip, `best_block_height` that watermark, and the counters of the index. The fields are listed in [`operator/operations.md`](operator/operations.md#scripthash-spend-index).
+
 ### `getchaintips`
 
 All networks. Active + archive `valid-fork` + held `valid-headers` + header-only (`submitheader` / P2P headers). Invalid body after a known header marks that branch `invalid`.

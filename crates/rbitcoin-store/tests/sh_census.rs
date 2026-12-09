@@ -842,3 +842,96 @@ fn census_reports_a_large_key_whose_list_does_not_read() {
     );
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// `first_create_fks` reads the oldest page of a list: the whole list of a
+/// slab, the first page of an extent, from the table and from the census's
+/// large keys alike.
+#[test]
+fn first_create_fks_is_the_head_of_the_list() {
+    let dir = tmp("sh-census-first");
+    let t = ScriptHashTable::create_tiny(&dir).unwrap();
+    let all = fill(&t, 0);
+    let wide = spread_key(&t, 1, 9000, 1 << 15, 700);
+    t.flush().unwrap();
+    let full = t.create_fks(&wide).unwrap();
+    let first = t.first_create_fks(&wide).unwrap();
+    assert!(
+        !first.is_empty() && first.len() < full.len(),
+        "{}",
+        first.len()
+    );
+    assert_eq!(first[..], full[..first.len()]);
+    assert_eq!(
+        t.first_create_fks(&all[3]).unwrap(),
+        t.create_fks(&all[3]).unwrap()
+    );
+    assert_eq!(t.first_create_fks(&script_hash(&[0xc8])).unwrap(), vec![]);
+
+    let opts = ShCensusOpts {
+        min_creates: 200,
+        count_spends: false,
+        walk_unstamped: true,
+        large_key_spends: false,
+        list_large_keys: true,
+        group_creates: DEFAULT_GROUP_CREATES,
+    };
+    let c = sh_census(&dir, None, opts, &mut |_| {}).unwrap();
+    let mut got: Vec<_> = c
+        .large_keys
+        .iter()
+        .map(|k| (k.creates, k.first_create_fks().unwrap()))
+        .collect();
+    got.sort_by_key(|g| g.0);
+    let mut want = vec![
+        (300, t.create_fks(&all[3]).unwrap()),
+        (600, t.first_create_fks(&all[4]).unwrap()),
+        (9000, first),
+    ];
+    want.sort_by_key(|w| w.0);
+    assert_eq!(got, want);
+    drop(t);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// The census hands its read bytes to `pace` after each chunk, and a `pace`
+/// that returns `false` ends it with `Cancelled`.
+#[test]
+fn paced_census_reports_its_reads_and_stops_on_false() {
+    use rbitcoin_store::sh_census::sh_census_paced;
+    let dir = tmp("sh-census-pace");
+    let t = ScriptHashTable::create_tiny(&dir).unwrap();
+    fill(&t, 3000);
+    spread_key(&t, 1, 9000, 1 << 15, 700);
+    t.flush().unwrap();
+    let opts = || ShCensusOpts {
+        min_creates: 5000,
+        count_spends: false,
+        walk_unstamped: true,
+        large_key_spends: false,
+        list_large_keys: true,
+        group_creates: DEFAULT_GROUP_CREATES,
+    };
+    let mut seen = Vec::new();
+    let c = sh_census_paced(&dir, None, opts(), &mut |_| {}, &mut |b| {
+        seen.push(b);
+        true
+    })
+    .unwrap();
+    assert_eq!(c.above, 1);
+    assert!(seen.len() > 1, "{seen:?}");
+    assert!(seen.windows(2).all(|w| w[0] <= w[1]), "{seen:?}");
+    assert!(seen[0] > 0);
+    let mut calls = 0;
+    let err = sh_census_paced(&dir, None, opts(), &mut |_| {}, &mut |_| {
+        calls += 1;
+        false
+    })
+    .unwrap_err();
+    assert!(
+        matches!(err, rbitcoin_store::StoreError::Cancelled(_)),
+        "{err}"
+    );
+    assert_eq!(calls, 1);
+    drop(t);
+    let _ = std::fs::remove_dir_all(&dir);
+}

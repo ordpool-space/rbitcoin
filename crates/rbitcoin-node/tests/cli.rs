@@ -940,6 +940,9 @@ fn max_sh_creates_and_esplora_block_template_cli_hyphens() {
     assert!(!omitted.sh_totals);
     assert!(ready_config(["rbitcoin-node", "--sh-totals"]).sh_totals);
     assert!(!ready_config(["rbitcoin-node", "--sh-totals=0"]).sh_totals);
+    assert!(!omitted.sh_spend_index);
+    assert!(ready_config(["rbitcoin-node", "--sh-index", "--sh-spend-index"]).sh_spend_index);
+    assert!(!ready_config(["rbitcoin-node", "--sh-index", "--sh-spend-index=0"]).sh_spend_index);
     assert!(omitted.sh_spend_backfill_probes.is_empty());
     let probes = ready_config([
         "rbitcoin-node",

@@ -4773,6 +4773,44 @@ async fn sigterm_ends_deferred_wallet_i2p_forward() {
 }
 
 #[test]
+fn sh_spend_scan_runs_only_with_the_flag_and_once() {
+    let (dir, q) = rbitcoin_query::testutil::tiny_query_labeled("node-sh-scan");
+    let q = Arc::new(q);
+    let stop = Arc::new(AtomicBool::new(false));
+    let mut config = NodeConfig::default();
+    assert!(
+        spawn_sh_spend_scan(&q, &config, &stop).is_none(),
+        "no flag, no thread"
+    );
+    config.sh_spend_index = true;
+    q.set_sh_index_enabled(true);
+    q.set_sh_indexed_through_height(None);
+    q.set_sh_spend_index(true).unwrap();
+    let waiting = spawn_sh_spend_scan(&q, &config, &stop).expect("the flag starts the scan");
+    stop.store(true, std::sync::atomic::Ordering::SeqCst);
+    waiting.join().unwrap();
+    assert!(
+        !q.sh_spend.snapshot().unwrap().scan_done,
+        "no watermark yet: the scan waits, and a stop ends the wait"
+    );
+    stop.store(false, std::sync::atomic::Ordering::SeqCst);
+    let scan = spawn_sh_spend_scan(&q, &config, &stop).expect("the flag starts the scan");
+    // Two of the thread's 500 ms polls: it still waits for a watermark.
+    std::thread::sleep(Duration::from_millis(1100));
+    assert!(!scan.is_finished(), "the scan waits for a watermark");
+    q.set_sh_indexed_through_height(Some(0));
+    scan.join().unwrap();
+    let keys = q.sh_spend.snapshot().expect("on");
+    assert!(keys.scan_done && keys.keys.is_empty(), "{keys:?}");
+    assert!(
+        spawn_sh_spend_scan(&q, &config, &stop).is_none(),
+        "a scan that ended does not run again"
+    );
+    drop(q);
+    drop(dir);
+}
+
+#[test]
 fn sh_spend_probes_run_only_with_the_flag() {
     use rbitcoin_query::sh_spend_backfill::ShSpendProbe;
     let (dir, q) = rbitcoin_query::testutil::tiny_query_labeled("node-sh-probe");

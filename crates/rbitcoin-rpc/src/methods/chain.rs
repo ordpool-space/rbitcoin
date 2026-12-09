@@ -1816,6 +1816,9 @@ const BASIC_FILTER_INDEX: &str = "basic block filter index";
 /// Our name for the `--sh-index` scripthash history index. Core has none.
 const SCRIPTHASH_INDEX: &str = "scripthashindex";
 
+/// Our name for the `--sh-spend-index` spend postings of large scripts.
+const SCRIPTHASH_SPEND_INDEX: &str = "scripthashspendindex";
+
 pub fn getindexinfo(ctx: &RpcContext, params: &RpcParams) -> Result<Value, Value> {
     params.reject_unknown(&["index_name"])?;
     let tip = ctx.query.tip_height().map(|h| h.0).unwrap_or(0);
@@ -1847,12 +1850,34 @@ pub fn getindexinfo(ctx: &RpcContext, params: &RpcParams) -> Result<Value, Value
             "best_block_height": served.map_or(0, |(height, _)| height),
         })
     });
+    let spend = ctx.query.sh_spend_info().map(|i| {
+        let ms = |ns: u64| ns / 1_000_000;
+        json!({
+            "synced": i.synced,
+            "best_block_height": i.best_block_height,
+            "threshold": i.threshold,
+            "scan_done": i.scan_done,
+            "tracked_scripts": i.tracked,
+            "disk_bytes": i.disk_bytes,
+            "blocks": i.work.blocks,
+            "scripts_counted": i.work.counted,
+            "crossings": i.work.crossings,
+            "postings": i.work.postings,
+            "count_ms": ms(i.work.count_ns),
+            "rows_ms": ms(i.work.rows_ns),
+            "append_ms": ms(i.work.append_ns),
+            "disabled_reason": i.disabled_reason,
+        })
+    });
     let mut all = json!({ "txindex": txindex });
     if let Some(f) = filters {
         all[BASIC_FILTER_INDEX] = f;
     }
     if let Some(s) = scripthash {
         all[SCRIPTHASH_INDEX] = s;
+    }
+    if let Some(s) = spend {
+        all[SCRIPTHASH_SPEND_INDEX] = s;
     }
     match params.get(0, "index_name") {
         None | Some(Value::Null) => Ok(all),

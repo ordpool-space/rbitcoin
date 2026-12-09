@@ -1367,6 +1367,7 @@ pub async fn run_p2p(config: NodeConfig) -> Result<(), NodeError> {
                         sh_tip_ready
                     );
                     let _probes = spawn_sh_spend_probes(&node.hub.query, &config, &shutdown.flag);
+                    let _scan = spawn_sh_spend_scan(&node.hub.query, &config, &shutdown.flag);
                 }
                 Err(e) => shutdown.fail(e),
             }
@@ -2838,6 +2839,7 @@ pub fn apply_startup_index_mode(
     query.set_max_sh_creates(config.max_sh_creates);
     query.set_heavy_sh_creates(config.heavy_sh_creates);
     query.set_sh_totals(config.sh_totals);
+    query.set_sh_spend_index(config.sh_spend_index)?;
     query.set_seqsigwit_ram_threshold_bytes(config.prune_seqsigwit_ram_threshold_bytes)?;
     startup_seqsigwit_keep(query, config, taproot_height)?;
     if config.prune_seqsigwit {
@@ -3100,6 +3102,47 @@ pub fn spawn_sh_spend_probes(
         Ok(handle) => Some(handle),
         Err(e) => {
             warn!("sh-spend-backfill probe: spawn: {e}");
+            None
+        }
+    }
+}
+
+/// `--sh-spend-index`: the scan for scripts already above the threshold, on
+/// a thread of its own at the backfill's read budget. It waits until the
+/// scripthash index has a watermark, since the scan tracks from there. No
+/// thread without the flag or once a scan has ended. An error turns the
+/// index off.
+pub fn spawn_sh_spend_scan(
+    query: &Arc<Query>,
+    config: &NodeConfig,
+    stop: &Arc<AtomicBool>,
+) -> Option<std::thread::JoinHandle<()>> {
+    if !config.sh_spend_index || query.sh_spend.snapshot().is_none_or(|k| k.scan_done) {
+        return None;
+    }
+    let (query, stop) = (Arc::clone(query), Arc::clone(stop));
+    let throttle = config.sh_spend_backfill_throttle;
+    let spawned = std::thread::Builder::new()
+        .name("sh-spend-scan".into())
+        .spawn(move || {
+            while query.sh_indexed_through_height().is_none() {
+                if stop.load(std::sync::atomic::Ordering::Relaxed) {
+                    return;
+                }
+                std::thread::sleep(Duration::from_millis(500));
+            }
+            info!(
+                "sh-spend-index: scan started, read budget {} KiB/s",
+                throttle.read_kib_s
+            );
+            if let Err(e) = query.sh_spend_activate(throttle, &stop) {
+                query.sh_spend_scan_failed(&e);
+            }
+        });
+    match spawned {
+        Ok(handle) => Some(handle),
+        Err(e) => {
+            warn!("sh-spend-index: scan spawn: {e}");
             None
         }
     }
