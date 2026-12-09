@@ -1604,7 +1604,7 @@ impl Query {
 
     /// The stored genesis coinbase, once [`Query::set_genesis_coinbase_txid`]
     /// named it and the genesis block is stored.
-    fn genesis_coinbase_fk(&self) -> Result<Option<Fk>, QueryError> {
+    pub(crate) fn genesis_coinbase_fk(&self) -> Result<Option<Fk>, QueryError> {
         if let Some(fk) = self.genesis_coinbase_fk.get() {
             return Ok(Some(*fk));
         }

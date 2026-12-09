@@ -37,6 +37,8 @@ pub mod sh_builder;
 #[doc(hidden)]
 pub mod sh_degraded;
 #[doc(hidden)]
+pub mod sh_totals;
+#[doc(hidden)]
 pub mod soft_densify;
 #[doc(hidden)]
 pub mod sp_tweaks;
