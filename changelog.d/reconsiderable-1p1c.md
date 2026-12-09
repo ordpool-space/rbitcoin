@@ -7,3 +7,5 @@ Fixed
   peer or two. A parent below the static min relay feerate still enters
   only as TRUC or beside a child that spends its dust output, as Core
   `PreChecks` allows.
+  A parent that carries dust pairs only with a waiting child that spends
+  it, so a child that skips the dust does not take the pair's slot.
