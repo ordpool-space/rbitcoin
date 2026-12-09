@@ -116,6 +116,7 @@ fn operator_conf_and_argv() {
     for flag in [
         "--prefill-compact",
         "--peer-mempool-sync",
+        "--peer-mempool-max-mb",
         "--limit-cluster-count",
         "--limit-cluster-size",
         "--min-relay-tx-fee",
@@ -528,6 +529,14 @@ fn operator_conf_and_argv() {
     let mut sync_conf = NodeConfig::default();
     sync_conf.apply_kv("peer_mempool_sync", "1").unwrap();
     assert!(sync_conf.peer_mempool_sync);
+    assert_eq!(sync_conf.peer_mempool_max_mb, 300);
+    sync_conf.apply_kv("peer_mempool_max_mb", "1000").unwrap();
+    assert_eq!(sync_conf.peer_mempool_max_mb, 1000);
+    assert!(sync_conf.apply_kv("peer_mempool_max_mb", "0").is_err());
+    assert_eq!(
+        ready_config(["rbitcoin-node", "--peer-mempool-max-mb", "500"]).peer_mempool_max_mb,
+        500
+    );
     for (arg, stored, window) in [
         ("--check-blocks=6", 6, 6),
         ("--check-blocks=0", 0, 0),

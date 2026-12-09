@@ -5,7 +5,6 @@ use bitcoin::hashes::Hash;
 use bitcoin::p2p::message::NetworkMessage;
 use bitcoin::p2p::message_blockdata::Inventory;
 use rbitcoin_net::chain::ChainHub;
-use rbitcoin_net::mempool_sync::MEMPOOL_SYNC_BACKLOG_CAP;
 use rbitcoin_net::peer::{on_heartbeat, on_inv, PeerFollowState};
 use rbitcoin_net::peers::{LivePeer, PeerConnType, PeerHub};
 use rbitcoin_net::send_queue::{PeerOutRx, PeerOutTx};
@@ -284,7 +283,10 @@ async fn reply_backlog_is_capped() {
     let (out_tx, _rx) = rbitcoin_net::send_queue::peer_out_channel();
     let mut follow = PeerFollowState::new();
     heartbeat(&hub, &out_tx, &mut follow, &p).await;
-    let total = (MAX_PARENT_ANN_PER_PEER + MEMPOOL_SYNC_BACKLOG_CAP + 7) as u32;
+    hub.set_peer_mempool_max_mb(1);
+    let cap = hub.peer_mempool_backlog_cap();
+    assert_eq!(cap, 1_712, "1,000,000 / 584");
+    let total = (MAX_PARENT_ANN_PER_PEER + cap + 7) as u32;
     let hashes = reply(total);
     for chunk in hashes.chunks(50_000) {
         on_inv(&hub, &out_tx, &mut follow, Some(&p), &inv(chunk))
@@ -294,7 +296,8 @@ async fn reply_backlog_is_capped() {
     assert!(!p.disconnect_requested());
     {
         let mut backlog = p.mempool_sync.backlog();
-        assert_eq!(backlog.len(), MEMPOOL_SYNC_BACKLOG_CAP);
+        assert_eq!(backlog.len(), cap);
+        assert!(backlog.capacity() <= cap, "allocation stays within the cap");
         assert_eq!(backlog.take_dropped(), 7);
     }
     hub.mempool().unwrap().set_relay_enabled(false);
@@ -351,4 +354,12 @@ async fn txid_reply_over_the_cap_waits_and_is_asked() {
         heartbeat(&hub, &out_tx, &mut follow, &p).await;
     }
     assert!(order == hashes, "every txid asked, in announcement order");
+}
+
+/// Core's default `-maxmempool` of 300 MB holds at most 300,000,000 / 584
+/// transactions on a 64-bit peer (`rbitcoin_net::mempool_sync::CORE_MIN_MEMPOOL_ENTRY_BYTES`).
+#[test]
+fn default_backlog_cap_covers_a_full_core_mempool() {
+    let (_dir, hub) = rbitcoin_net::chain::tiny_regtest_hub_labeled("mempool-sync-default-cap");
+    assert_eq!(hub.peer_mempool_backlog_cap(), 513_698);
 }

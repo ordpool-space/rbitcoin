@@ -10,10 +10,12 @@
 //! them into the tracker as its rows are answered. A peer that was not sent
 //! `mempool` is still disconnected when it overruns the cap.
 //!
-//! Memory: each backlog entry is a 32-byte hash and a wtxid bit, so one
-//! session holds at most `MEMPOOL_SYNC_BACKLOG_CAP * 33` bytes of entries
-//! (4,325,376 bytes). Work: one heartbeat looks at no more than
-//! [`MAX_PARENT_ANN_PER_PEER`] backlog entries per session.
+//! Memory: each backlog entry is a 32-byte hash and a wtxid bit, and the
+//! backlog holds at most [`backlog_cap`] entries, so one session holds at
+//! most `backlog_cap(mb) * 33` bytes of entries. For Core's default
+//! `-maxmempool` that is 513,698 entries, 16,952,034 bytes. Work: one
+//! heartbeat looks at no more than [`MAX_PARENT_ANN_PER_PEER`] backlog
+//! entries per session.
 
 use crate::chain::ChainHub;
 use crate::peers::{LivePeer, PeerConnType};
@@ -25,10 +27,38 @@ use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Mutex;
 
-/// Backlog entries one session keeps. A power of two, so the queue's
-/// allocation does not outgrow the cap. Entries past it are dropped, as Core
-/// drops announcements past its own per-peer cap.
-pub const MEMPOOL_SYNC_BACKLOG_CAP: usize = 1 << 17;
+/// Core's default `-maxmempool` in MB (`DEFAULT_MAX_MEMPOOL_SIZE_MB`,
+/// `src/kernel/mempool_options.h:19`, v30.2).
+pub const CORE_DEFAULT_MAX_MEMPOOL_MB: u64 = 300;
+
+/// The fewest bytes a 64-bit Core counts against `-maxmempool` for one
+/// transaction (`CTxMemPool::DynamicMemoryUsage`, `src/txmempool.cpp:1045-1049`,
+/// which `TrimToSize` keeps at or below the limit, line 1146).
+/// `MallocUsage` (`src/memusage.h:52-58`) rounds `alloc + 31` down to 16.
+/// Every term below is a lower bound from member sizes:
+///
+/// - 304: `MallocUsage(sizeof(CTxMemPoolEntry) + 15 * 8)`; the members of
+///   `CTxMemPoolEntry` (`src/kernel/mempool_entry.h:79-106`) add up to at
+///   least 157 bytes.
+/// - 40: one `txns_randomized` element, `pair<Wtxid, txiter>`
+///   (`src/txmempool.h:371`).
+/// - 64: one `mapNextTx` node per input (`src/txmempool.h:416`,
+///   `src/memusage.h:138-141`), 44 bytes before rounding.
+/// - 112 + 64: `nUsageSize = RecursiveDynamicUsage(tx)`
+///   (`src/kernel/mempool_entry.h:116`, `src/core_memusage.h:32-42`) counts the
+///   `vin` and `vout` arrays. A valid tx has at least one of each
+///   (`src/consensus/tx_check.cpp:15-17`); `CTxIn` is at least 88 bytes and
+///   `CTxOut` at least 48, with `CScript` a `prevector<36, uint8_t>`
+///   (`src/script/script.h:407`).
+pub const CORE_MIN_MEMPOOL_ENTRY_BYTES: u64 = 304 + 40 + 64 + 112 + 64;
+
+/// The most transactions a 64-bit Core mempool of `max_mempool_mb` holds, and
+/// so the most entries one `mempool` reply carries. Backlog entries past it
+/// are dropped, as Core drops announcements past its own per-peer cap.
+pub fn backlog_cap(max_mempool_mb: u64) -> usize {
+    let entries = max_mempool_mb.saturating_mul(1_000_000) / CORE_MIN_MEMPOOL_ENTRY_BYTES;
+    usize::try_from(entries).unwrap_or(usize::MAX)
+}
 
 /// One announcement waiting for room in the tx request tracker.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -62,11 +92,20 @@ impl Backlog {
         self.queue.len()
     }
 
-    /// Queue one announcement, or count it as dropped when the backlog is full.
-    pub fn push(&mut self, ann: WaitingAnn) {
-        if self.queue.len() >= MEMPOOL_SYNC_BACKLOG_CAP {
+    pub fn capacity(&self) -> usize {
+        self.queue.capacity()
+    }
+
+    /// Queue one announcement, or count it as dropped when the backlog holds
+    /// `cap` entries. The allocation grows by doubling but never past `cap`.
+    pub fn push(&mut self, ann: WaitingAnn, cap: usize) {
+        let len = self.queue.len();
+        if len >= cap {
             self.dropped = self.dropped.saturating_add(1);
             return;
+        }
+        if len == self.queue.capacity() {
+            self.queue.reserve_exact(len.max(1024).min(cap - len));
         }
         self.queue.push_back(ann);
     }
@@ -100,7 +139,8 @@ fn wants_peer_mempool(hub: &ChainHub, s: &LivePeer) -> bool {
         && s.relay
 }
 
-/// Send `mempool` to this session once, when [`wants_peer_mempool`] holds.
+/// Send `mempool` to this session once: an outbound full-relay or manual
+/// peer that relays transactions, while our tx relay is on.
 pub fn maybe_queue_mempool_request(hub: &ChainHub, out_tx: &PeerOutTx, s: &LivePeer) {
     if !wants_peer_mempool(hub, s) {
         return;
@@ -126,8 +166,9 @@ pub fn queue_backlog_getdata(hub: &ChainHub, s: &LivePeer, out_tx: &PeerOutTx) {
     let dropped = backlog.take_dropped();
     if dropped > 0 {
         rbitcoin_log::info!(
-            "p2p: mempool reply from peer={} dropped {dropped} announcements over the backlog cap {MEMPOOL_SYNC_BACKLOG_CAP}",
-            s.id
+            "p2p: mempool reply from peer={} dropped {dropped} announcements over the backlog cap {}",
+            s.id,
+            hub.peer_mempool_backlog_cap()
         );
     }
     if backlog.is_empty() {
