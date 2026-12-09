@@ -60,8 +60,13 @@ pub fn spent_ovf_path(dir: &Path) -> Result<std::path::PathBuf, StoreError> {
 }
 
 impl SpenderTable {
+    /// Create `spent.ovf` with its header and directory entry synced. Store
+    /// `meta` is synced next, and a cut must not leave a file whose header
+    /// never landed under it.
     pub fn create(dir: &Path) -> Result<Self, StoreError> {
         let body = TableFile::create(dir.join(SPENT_OVF_NAME), TableKind::Spender)?;
+        body.sync_data_only()?;
+        crate::file::fsync_parent_dir(dir).map_err(|e| StoreError::io(dir, e))?;
         Ok(Self {
             body,
             count: AtomicU64::new(0),
@@ -75,7 +80,12 @@ impl SpenderTable {
         if !path.exists() {
             return Self::create(dir);
         }
-        let body = TableFile::open(path, TableKind::Spender)?;
+        let body = match TableFile::open(&path, TableKind::Spender) {
+            Err(StoreError::BadMagic) if header_never_landed(&path)? => {
+                return Self::recreate_unwritten(dir, &path);
+            }
+            opened => opened?,
+        };
         let body_len = body.logical_len().saturating_sub(FILE_HEADER_LEN as u64);
         if body_len % SPENDER_RECORD_LEN as u64 != 0 {
             return Err(StoreError::Corrupt("spenders body size"));
@@ -87,6 +97,26 @@ impl SpenderTable {
             sync_failed: AtomicBool::new(false),
             flush_lock: Mutex::new(()),
         })
+    }
+
+    /// A `spent.ovf` whose header reads zero was cut before any flush.
+    /// `spent.body` names a spender only through a spend checkpoint commit,
+    /// which flushes this file first. With no `spend_durable` marker no
+    /// checkpoint committed, so no row is lost and the file is created
+    /// again. With one, rows may be lost and open refuses.
+    fn recreate_unwritten(dir: &Path, path: &Path) -> Result<Self, StoreError> {
+        if crate::spend_durable::SpendDurable::load(dir)?.is_some() {
+            return Err(StoreError::Corrupt(
+                "spent.ovf header reads zero after a spend checkpoint; spender rows may be \
+                 lost (restore the datadir or resync)",
+            ));
+        }
+        rbitcoin_log::warn!(
+            "store: {SPENT_OVF_NAME} header never reached disk and no spend checkpoint \
+             committed; creating it again"
+        );
+        std::fs::remove_file(path).map_err(|e| StoreError::io(path, e))?;
+        Self::create(dir)
     }
 
     pub fn count(&self) -> u64 {
@@ -171,6 +201,14 @@ impl SpenderTable {
     pub fn flush_async(&self) -> Result<(), StoreError> {
         self.body.flush_async()
     }
+}
+
+/// The first header bytes read zero: one extent that was never written.
+fn header_never_landed(path: &Path) -> Result<bool, StoreError> {
+    let mut header = [0u8; FILE_HEADER_LEN];
+    let mut f = std::fs::File::open(path).map_err(|e| StoreError::io(path, e))?;
+    std::io::Read::read_exact(&mut f, &mut header).map_err(|e| StoreError::io(path, e))?;
+    Ok(header == [0u8; FILE_HEADER_LEN])
 }
 
 #[cfg(debug_assertions)]

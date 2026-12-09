@@ -4620,7 +4620,7 @@ pub fn verbose_tx_from_tx(
         "hex": rbitcoin_primitives::hex_encode(&raw),
         "txid": txid_hex(txid),
         "size": raw.len(),
-        "version": tx.version.0,
+        "version": tx.version.0 as u32,
         "locktime": tx.lock_time.to_consensus_u32(),
         "hash": hash_hex_rev(bitcoin::hashes::sha256d::Hash::hash(&raw).as_byte_array()),
         "vin": tx.input.iter().map(verbose_vin).collect::<Vec<_>>(),

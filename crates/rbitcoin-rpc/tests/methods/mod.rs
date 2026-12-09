@@ -633,17 +633,12 @@ fn getorphantxs_is_hidden_and_lists_parked() {
     assert!(v2[0]["hex"].as_str().unwrap().len() > 20);
 }
 
+/// Filter header in display (reversed) order, as `getblockfilter` prints it.
 fn filter_header_hex(filter_hex: &str, parent_header_hex: &str) -> String {
     use bitcoin::bip158::{BlockFilter, FilterHeader};
-    use bitcoin::hashes::Hash;
-    let parent = FilterHeader::from_byte_array(
-        rbitcoin_primitives::hex_decode(parent_header_hex)
-            .unwrap()
-            .try_into()
-            .unwrap(),
-    );
+    let parent: FilterHeader = parent_header_hex.parse().unwrap();
     let filter = BlockFilter::new(&rbitcoin_primitives::hex_decode(filter_hex).unwrap());
-    rbitcoin_primitives::hex_encode(filter.filter_header(&parent).as_byte_array())
+    filter.filter_header(&parent).to_string()
 }
 
 #[test]
@@ -853,6 +848,10 @@ fn getblockfilter_rebuilds_unsealed_and_chains_from_a_sealed_parent() {
     let height1 = dispatch(&ctx, "getblockhash", vec![json!(1)]).unwrap();
     let height2 = dispatch(&ctx, "getblockhash", vec![json!(2)]).unwrap();
     let g = dispatch(&ctx, "getblockfilter", vec![genesis.clone()]).unwrap();
+    assert_eq!(
+        g["header"], "485e301e4509d7f0d954bf5b529f3ecef68c5191fd0e635f775c1d0266dc5a2b",
+        "regtest genesis filter header in Core display order (#2355)"
+    );
     let zero = "00".repeat(32);
     assert_eq!(
         g["header"],
@@ -954,10 +953,7 @@ fn getblockfilter_rebuilds_unsealed_and_chains_from_a_sealed_parent() {
         json!(rbitcoin_primitives::hex_encode(&filter)),
         stale_three["filter"]
     );
-    assert_eq!(
-        json!(rbitcoin_primitives::hex_encode(header.as_byte_array())),
-        stale_three["header"]
-    );
+    assert_eq!(json!(header.to_string()), stale_three["header"]);
     for bound in [0, 1] {
         match ctx.query.basic_filter_for_hash_within(&three_hash, bound) {
             Err(rbitcoin_store::StoreError::Rejected(m)) => {

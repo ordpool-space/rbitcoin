@@ -333,3 +333,28 @@ fn decodescript_wraps_only_where_core_does() {
     );
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn decoderawtransaction_prints_tx_version_unsigned() {
+    use bitcoin::absolute::LockTime;
+    use bitcoin::transaction::Version;
+    use bitcoin::{Amount, OutPoint, Sequence, TxIn, TxOut, Witness};
+    let (ctx, dir) = ctx_empty();
+    let tx = Transaction {
+        version: Version::non_standard(-1),
+        lock_time: LockTime::ZERO,
+        input: vec![TxIn {
+            previous_output: OutPoint::null(),
+            script_sig: ScriptBuf::new(),
+            sequence: Sequence::MAX,
+            witness: Witness::new(),
+        }],
+        output: vec![TxOut {
+            value: Amount::ZERO,
+            script_pubkey: ScriptBuf::new(),
+        }],
+    };
+    let got = decode_tx(&ctx, &serialize_hex(&tx));
+    assert_eq!(got["version"], json!(4294967295u32), "{got}");
+    let _ = std::fs::remove_dir_all(&dir);
+}

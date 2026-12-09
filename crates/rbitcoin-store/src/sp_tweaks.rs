@@ -28,7 +28,7 @@
 use crate::error::StoreError;
 use crate::file::{TableFile, FILE_HEADER_LEN};
 use crate::page_guard::{self, Append};
-use crate::seg_pair::{locate, SegDirs, SegPair as Seg};
+use crate::seg_pair::{locate, SegDirs, SegPair as Seg, MAX_RECORD_LEN};
 use rbitcoin_primitives::{le_u32, Height, TableKind};
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
@@ -39,7 +39,8 @@ pub enum TrimLast {
     Clean,
     /// Cut body bytes past the record.
     Cut,
-    /// Dropped the record's slot (short or bad length).
+    /// Dropped the record's slot: a short or bad length, or an offset
+    /// outside the body or below the previous record.
     Dropped,
 }
 
@@ -503,10 +504,23 @@ impl SpTweaksTable {
             }
             let run = left.min(seg.n_slots - local);
             let (starts, end) = Self::read_offs_run(seg, local, run)?;
-            let body_start = u64::from(*starts.first().unwrap_or(&0));
-            if end < body_start {
+            if end > seg.last_record_end() {
+                return Err(StoreError::Corrupt("sp_tweaks off past body"));
+            }
+            // Record bounds, in order, each record at most MAX_RECORD_LEN, so
+            // a damaged slot inside the body cannot size a large buffer.
+            let bounds: Vec<u64> = starts
+                .iter()
+                .map(|&o| u64::from(o))
+                .chain(std::iter::once(end))
+                .collect();
+            if !bounds.is_sorted() {
                 return Err(StoreError::Corrupt("sp_tweaks off order"));
             }
+            if bounds.windows(2).any(|w| w[1] - w[0] > MAX_RECORD_LEN) {
+                return Err(StoreError::Corrupt("sp_tweaks record too long"));
+            }
+            let body_start = bounds[0];
             if body_start < FILE_HEADER_LEN as u64 {
                 return Err(StoreError::Corrupt("sp_tweaks off in header"));
             }
@@ -514,16 +528,8 @@ impl SpTweaksTable {
             if !blob.is_empty() {
                 seg.body.read_at(body_start, &mut blob)?;
             }
-            for i in 0..starts.len() {
-                let s = u64::from(starts[i]);
-                let e = if i + 1 < starts.len() {
-                    u64::from(starts[i + 1])
-                } else {
-                    end
-                };
-                if e < s {
-                    return Err(StoreError::Corrupt("sp_tweaks off order"));
-                }
+            for w in bounds.windows(2) {
+                let (s, e) = (w[0], w[1]);
                 let rel = (s - body_start) as usize;
                 let len = (e - s) as usize;
                 let slice = blob
@@ -751,8 +757,25 @@ impl SpTweaksTable {
         };
         let last = seg.n_slots - 1;
         let off = u64::from(Self::read_off(seg, last)?);
+        let floor = match last.checked_sub(1) {
+            None => FILE_HEADER_LEN as u64,
+            Some(prev) => u64::from(Self::read_off(seg, prev)?),
+        };
         let body_len = seg.body.logical_len();
-        let mut bytes = vec![0u8; body_len.saturating_sub(off) as usize];
+        // A start outside the body past the previous record is a damaged
+        // slot: drop it unread and leave the body. The caller then fits the
+        // previous record, which now runs to the body end.
+        if seg.first_inside(floor, &[off]).is_none() {
+            rbitcoin_log::warn!(
+                "store: sp_tweaks last idx slot outside the body (off={off} floor={floor} \
+                 body_end={body_len}); dropping it"
+            );
+            seg.cut_to(last, SLOT, body_len)?;
+            return Ok(TrimLast::Dropped);
+        }
+        // A body an older truncate grew past the record runs to the body
+        // end: read no more than one record can hold.
+        let mut bytes = vec![0u8; (body_len - off).min(MAX_RECORD_LEN) as usize];
         seg.body.read_at(off, &mut bytes)?;
         let mut used = Some(0usize);
         for _ in 0..n_tx {
@@ -763,19 +786,14 @@ impl SpTweaksTable {
             });
         }
         match used {
-            Some(n) if n == bytes.len() => Ok(TrimLast::Clean),
+            Some(n) if off + n as u64 == body_len => Ok(TrimLast::Clean),
             Some(n) => {
                 seg.body.set_logical_len(off + n as u64)?;
                 seg.body.flush()?;
                 Ok(TrimLast::Cut)
             }
             None => {
-                seg.idx
-                    .set_logical_len(FILE_HEADER_LEN as u64 + last * SLOT)?;
-                seg.idx.flush()?;
-                seg.body.set_logical_len(off.max(FILE_HEADER_LEN as u64))?;
-                seg.body.flush()?;
-                seg.n_slots = last;
+                seg.cut_to(last, SLOT, off)?;
                 Ok(TrimLast::Dropped)
             }
         }
@@ -801,9 +819,7 @@ impl SpTweaksTable {
         }
         if keep == 0 {
             let first = &mut inner.segs[0];
-            first.idx.set_logical_len(FILE_HEADER_LEN as u64)?;
-            first.body.set_logical_len(FILE_HEADER_LEN as u64)?;
-            first.n_slots = 0;
+            first.cut_to(0, SLOT, FILE_HEADER_LEN as u64)?;
             first.first_slot = 0;
             self.dirs.drop_after(&mut inner.segs, 1);
             return Ok(());
@@ -821,15 +837,15 @@ impl SpTweaksTable {
             return Err(StoreError::Corrupt("sp_tweaks truncate locate"));
         };
         let local_keep = last_keep - inner.segs[si].first_slot + 1;
-        if local_keep < inner.segs[si].n_slots {
-            let new_body = u64::from(Self::read_off(&inner.segs[si], local_keep)?);
-            inner.segs[si]
-                .idx
-                .set_logical_len(FILE_HEADER_LEN as u64 + local_keep * SLOT)?;
-            inner.segs[si]
-                .body
-                .set_logical_len(new_body.max(FILE_HEADER_LEN as u64))?;
-            inner.segs[si].n_slots = local_keep;
+        let seg = &mut inner.segs[si];
+        if local_keep < seg.n_slots {
+            let kept_start = u64::from(Self::read_off(seg, local_keep - 1)?);
+            let floor = seg
+                .first_inside(FILE_HEADER_LEN as u64, &[kept_start])
+                .unwrap_or(FILE_HEADER_LEN as u64);
+            let cut = u64::from(Self::read_off(seg, local_keep)?);
+            let new_body = seg.cut_inside_body(floor, &[cut], "sp_tweaks");
+            seg.cut_to(local_keep, SLOT, new_body)?;
         }
         self.dirs.drop_after(&mut inner.segs, si + 1);
         Ok(())

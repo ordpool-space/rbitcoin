@@ -406,6 +406,7 @@ pub fn run_node(config: NodeConfig) -> Result<NodeHandle, NodeError> {
     let dir_locks = crate::lock::lock_node_dirs(&config)?;
     let params = config.chain_params()?;
     let marker = DatadirNetwork::check(config.datadir.path(), config.network, &params)?;
+    request_forced_sh_rebuild(&config)?;
     let query = Query::open_or_create_layout_checkblocks(
         config.store_layout(),
         config.check_blocks_window(),
@@ -419,6 +420,21 @@ pub fn run_node(config: NodeConfig) -> Result<NodeHandle, NodeError> {
         query,
         _dir_locks: dir_locks,
     })
+}
+
+/// `RBITCOIN_SH_FORCE_REBUILD`: request the rebuild before the store opens,
+/// so open discards an index that does not decode instead of failing on it.
+/// The store opens that index with or without `--sh-index`. The request is
+/// the persisted form of the flag; the finished rebuild clears it.
+fn request_forced_sh_rebuild(config: &NodeConfig) -> Result<(), NodeError> {
+    if !config.sh_force_rebuild {
+        return Ok(());
+    }
+    let store = config.store_layout().dir;
+    if !store.is_dir() {
+        return Ok(());
+    }
+    rbitcoin_store::scripthash::mark_sh_rebuild(&store).map_err(NodeError::Store)
 }
 
 /// The network a datadir was created for: its name and P2P message start,

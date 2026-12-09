@@ -5877,6 +5877,29 @@ fn mempool_verbose_tx_fields_match_the_encoded_tx() {
     assert!(verbose_vin(&bare).get("txinwitness").is_none());
 }
 
+#[test]
+fn verbose_tx_prints_tx_version_unsigned() {
+    use bitcoin::hashes::Hash;
+    let (_dir, query) = tmp_store();
+    let tx = bitcoin::Transaction {
+        version: bitcoin::transaction::Version::non_standard(-1),
+        lock_time: bitcoin::absolute::LockTime::ZERO,
+        input: vec![bitcoin::TxIn {
+            previous_output: bitcoin::OutPoint::null(),
+            script_sig: bitcoin::ScriptBuf::from_bytes(vec![0x01, 0x02]),
+            sequence: bitcoin::Sequence::MAX,
+            witness: bitcoin::Witness::new(),
+        }],
+        output: vec![bitcoin::TxOut {
+            value: bitcoin::Amount::from_sat(50),
+            script_pubkey: bitcoin::ScriptBuf::from_bytes(vec![0x51]),
+        }],
+    };
+    let txid = tx.compute_txid().to_byte_array();
+    let got = verbose_tx_from_tx(&query, &tx, &txid, None, bitcoin::Network::Regtest);
+    assert_eq!(got["version"], 4294967295u32, "{got}");
+}
+
 mod surface_tests;
 
 /// Any client can open connections, so connect and disconnect log at DEBUG.

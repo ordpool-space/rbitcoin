@@ -111,6 +111,8 @@ pub fn logged_params(method: &str, params: &str) -> String {
     let Some(end) = secret_cover_end(method, params, cap) else {
         return compact_params(params);
     };
+    // Each secret ends on an ASCII byte, so the floor still covers it.
+    let end = char_floor(params, end);
     let mut redacted = redact_ext_privkeys(&params[..end]);
     if method.contains("silentpayment") {
         redacted = redact_quoted_hex64(&redacted);

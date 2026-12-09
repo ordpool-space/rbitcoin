@@ -414,3 +414,84 @@ fn backlog_moves_off_the_reactor() {
     );
     assert!(p.mempool_sync.backlog().is_empty());
 }
+
+/// The request is per session. When the peer restarts and the same address
+/// connects again, the new session gets exactly one `mempool` request, so
+/// the transactions it took in while we were apart reach us.
+#[tokio::test]
+async fn reconnected_peer_gets_one_mempool_request_again() {
+    let (_dir, hub) = sync_hub("mempool-sync-reconnect", true);
+    let mp = hub.mempool().unwrap();
+    let peers = PeerHub::new();
+    peers.attach_mempool(mp);
+    peers.set_mock_now(T0);
+    let mut follow = PeerFollowState::new();
+
+    let old = peer(&peers, 1, PeerConnType::OutboundFullRelay, true);
+    let (out_tx, mut rx) = rbitcoin_net::send_queue::peer_out_channel();
+    let mut sent = 0;
+    for _ in 0..3 {
+        heartbeat(&hub, &out_tx, &mut follow, &old).await;
+        sent += mempool_requests(&drain(&mut rx));
+    }
+    assert_eq!(sent, 1, "first session");
+    peers.unregister(old.id);
+
+    let new = peer(&peers, 1, PeerConnType::OutboundFullRelay, true);
+    assert_ne!(new.id, old.id);
+    assert_eq!(new.addr, old.addr);
+    let (out_tx, mut rx) = rbitcoin_net::send_queue::peer_out_channel();
+    let mut follow = PeerFollowState::new();
+    let mut sent = 0;
+    for _ in 0..3 {
+        heartbeat(&hub, &out_tx, &mut follow, &new).await;
+        sent += mempool_requests(&drain(&mut rx));
+    }
+    assert_eq!(sent, 1, "the reconnected session asks once more");
+}
+
+/// A session that ends while its reply backlog still waits takes the
+/// backlog with it: the tracker forgets its rows, and the next session of
+/// the same peer starts with an empty backlog and asks for nothing of the
+/// old reply before its own `mempool` request.
+#[tokio::test]
+async fn reconnect_drops_the_old_backlog() {
+    let (_dir, hub) = sync_hub("mempool-sync-reconnect-backlog", true);
+    let mp = hub.mempool().unwrap();
+    let peers = PeerHub::new();
+    peers.attach_mempool(mp);
+    peers.set_mock_now(T0);
+    let mut follow = PeerFollowState::new();
+
+    let old = peer(&peers, 1, PeerConnType::OutboundFullRelay, true);
+    let (out_tx, mut rx) = rbitcoin_net::send_queue::peer_out_channel();
+    heartbeat(&hub, &out_tx, &mut follow, &old).await;
+    assert_eq!(mempool_requests(&drain(&mut rx)), 1);
+    let hashes = reply(2 * MAX_PARENT_ANN_PER_PEER as u32 + 77);
+    on_inv(&hub, &out_tx, &mut follow, Some(&old), &inv(&hashes))
+        .await
+        .unwrap();
+    assert!(!old.disconnect_requested());
+    assert!(
+        !old.mempool_sync.backlog().is_empty(),
+        "the excess waits in the backlog"
+    );
+    assert!(mp.peer_has_waiting_tx_requests(old.id));
+    peers.unregister(old.id);
+    assert!(
+        !mp.peer_has_waiting_tx_requests(old.id),
+        "the tracker forgets the old session's rows"
+    );
+
+    let new = peer(&peers, 1, PeerConnType::OutboundFullRelay, true);
+    assert!(!new.mempool_sync.sent());
+    assert!(new.mempool_sync.backlog().is_empty());
+    let (out_tx, mut rx) = rbitcoin_net::send_queue::peer_out_channel();
+    let mut follow = PeerFollowState::new();
+    heartbeat(&hub, &out_tx, &mut follow, &new).await;
+    let msgs = drain(&mut rx);
+    assert_eq!(mempool_requests(&msgs), 1);
+    assert_eq!(asked(&msgs), Vec::<[u8; 32]>::new());
+    assert!(!mp.peer_has_waiting_tx_requests(new.id));
+    assert!(new.mempool_sync.backlog().is_empty());
+}

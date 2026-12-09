@@ -4306,9 +4306,10 @@ mod accept_mutant_pins {
         assert_eq!(utxos.utxo_view_stamp(), Some(0));
     }
 
-    /// Sub-floor txs enter the extra pool only when they carry a dust anchor.
+    /// A tx under the rolling floor is reconsiderable, with or without a
+    /// dust anchor: its body stays for 1p1c. Any other reason keeps no body.
     #[test]
-    fn min_fee_extra_keeps_only_a_dust_anchor() {
+    fn min_fee_failure_keeps_the_body_for_1p1c() {
         let dust = padded(1, 0);
         let paid = padded(1, 1_000);
         let err = AcceptError::Policy("mempool min fee");
@@ -4316,7 +4317,14 @@ mod accept_mutant_pins {
             ActiveMempool::accept_failure_record(&dust, &err),
             Some(AcceptFailureRecord::Extra)
         );
-        assert_eq!(ActiveMempool::accept_failure_record(&paid, &err), None);
+        assert_eq!(
+            ActiveMempool::accept_failure_record(&paid, &err),
+            Some(AcceptFailureRecord::Extra)
+        );
+        assert_eq!(
+            ActiveMempool::accept_failure_record(&paid, &AcceptError::Policy("mempool full")),
+            None
+        );
     }
 
     fn scratch(name: &str) -> std::path::PathBuf {
@@ -4419,7 +4427,7 @@ mod accept_mutant_pins {
     /// This child spends the parent's dust and has not been tried, but it
     /// still names a second missing parent.
     #[test]
-    fn an_orphan_missing_two_parents_is_not_the_dust_spender() {
+    fn an_orphan_missing_two_parents_is_not_the_pair_child() {
         let dir = scratch("dust");
         let mut mp = ActiveMempool::open_or_create(&dir).unwrap();
         let mut parent = v3(8);
@@ -4447,7 +4455,7 @@ mod accept_mutant_pins {
             parent.compute_txid(),
             std::collections::HashSet::from([wtxid]),
         );
-        assert!(mp.dust_spender(&parent, 1, |_| false).is_none());
+        assert!(mp.pair_child(&parent, 1, |_| false).is_none());
     }
 }
 

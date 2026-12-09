@@ -1577,10 +1577,9 @@ pub fn getblockfilter(ctx: &RpcContext, params: &RpcParams) -> Result<Value, Val
             };
             rpc_error(ERR_INVALID_ADDRESS_OR_KEY, message)
         })?;
-    use bitcoin::hashes::Hash;
     Ok(json!({
         "filter": rbitcoin_primitives::hex_encode(&body),
-        "header": rbitcoin_primitives::hex_encode(header.as_byte_array() ),
+        "header": header.to_string(),
     }))
 }
 
