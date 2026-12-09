@@ -533,7 +533,8 @@ fn parent_tracker_schedule_rearm_select_neighborhood() {
     let other = [0xcd; 32];
     t.note_inv(InvSource::new(1, true), hash, 1_000, true);
     t.note_inv(InvSource::new(1, true), other, 1_000, true);
-    t.note_not_found(1, [hash]);
+    let (peer, exp, wtxid) = t.inflight_peers(&hash)[0];
+    t.fail_inflight(&hash, peer, exp, wtxid);
     assert!(t.slot_all_failed(&hash));
     assert!(!t.slot_all_failed(&other));
     assert!(!t.slot_all_failed(&[0xff; 32]));
@@ -666,4 +667,85 @@ fn try_schedule_orphan_parents_reuses_existing_txid_rows_at_cap() {
         Some(MAX_PARENT_ANN_PER_PEER)
     );
     assert_indexes_match_rows(&t);
+}
+
+/// Core `MakeCompleted` (`txrequest.cpp`): a notfound that ends the last
+/// open announcement of a hash removes every announcement of it, and its
+/// charge against the announcer's cap. A later announcement of the same
+/// hash is asked again.
+#[test]
+fn notfound_from_the_only_announcer_completes_the_hash() {
+    let mut t = ParentTracker::new();
+    let hash = [0x5a; 32];
+    assert_eq!(
+        t.note_inv(InvSource::new(1, true), hash, 1_000, true),
+        ParentNote::RequestNow
+    );
+    assert_eq!(t.ann_per_peer.get(&1).copied(), Some(1));
+    t.note_not_found(1, [hash]);
+    assert!(!t.by_hash.contains_key(&hash));
+    assert_eq!(t.ann_per_peer.get(&1), None);
+    assert_eq!(t.announcements, 0);
+    assert!(!t.hashes_by_peer.get(&1).is_some_and(|s| s.contains(&hash)));
+
+    assert_eq!(
+        t.note_inv(InvSource::new(1, true), hash, 1_001, true),
+        ParentNote::RequestNow,
+        "announced again, the hash is asked again"
+    );
+
+    // A peer that answers notfound for everything it announced never
+    // reaches its cap.
+    let mut t = ParentTracker::new();
+    for i in 0..(MAX_PARENT_ANN_PER_PEER as u32 + 10) {
+        let mut h = [0x6b; 32];
+        h[..4].copy_from_slice(&i.to_be_bytes());
+        assert_eq!(
+            t.note_inv(InvSource::new(1, true), h, 1_000, true),
+            ParentNote::RequestNow,
+            "announcement {i}"
+        );
+        t.note_not_found(1, [h]);
+    }
+    assert!(!t.peer_at_cap(1));
+    assert_eq!(t.ann_per_peer.get(&1), None);
+}
+
+/// While another announcer of the hash is still open, the failed row stays
+/// and keeps counting against its peer's cap, as a COMPLETED announcement
+/// does in Core. The same peer announcing again is not asked again. When
+/// the second announcer fails too, the hash and both charges go, and the
+/// next announcement is asked.
+#[test]
+fn notfound_keeps_the_row_while_another_announcer_is_open() {
+    let mut t = ParentTracker::new();
+    let hash = [0x7c; 32];
+    assert_eq!(
+        t.note_inv(InvSource::new(1, true), hash, 1_000, true),
+        ParentNote::RequestNow
+    );
+    assert_eq!(
+        t.note_inv(InvSource::new(2, true), hash, 1_000, true),
+        ParentNote::Deferred
+    );
+    t.note_not_found(1, [hash]);
+    assert!(t.by_hash.contains_key(&hash));
+    assert_eq!(t.ann_per_peer.get(&1).copied(), Some(1));
+    assert_eq!(t.ann_per_peer.get(&2).copied(), Some(1));
+    assert_ne!(
+        t.note_inv(InvSource::new(1, true), hash, 1_001, true),
+        ParentNote::RequestNow,
+        "the peer that answered notfound is not asked again"
+    );
+
+    let asked = t.take_due(2, 1_001, |_, _| false);
+    assert_eq!(asked.len(), 1);
+    t.note_not_found(2, [hash]);
+    assert!(!t.by_hash.contains_key(&hash));
+    assert_eq!(t.ann_per_peer.get(&1), None);
+    assert_eq!(t.ann_per_peer.get(&2), None);
+    assert_eq!(
+        t.note_inv(InvSource::new(1, true), hash, 1_002, true),
+        ParentNote::RequestNow
+    );
 }

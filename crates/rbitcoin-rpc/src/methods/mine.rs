@@ -2078,7 +2078,7 @@ pub fn tx_to_json(
     let mut obj = json!({
         "txid": txid_hex,
         "hash": hash_hex_display(bitcoin::hashes::sha256d::Hash::hash(&raw).as_byte_array()),
-        "version": tx.version.0,
+        "version": tx.version.0 as u32,
         "size": raw.len(),
         "vsize": tx.vsize(),
         "weight": tx.weight().to_wu(),

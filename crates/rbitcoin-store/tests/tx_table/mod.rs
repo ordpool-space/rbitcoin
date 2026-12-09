@@ -4425,9 +4425,29 @@ fn assert_finds(t: &TxTable, n: u64, what: &str) {
     }
 }
 
+/// A kill before the first roll or flush reopens the first segment as a tail
+/// to refill in RAM, not as a lost head to seal again from Class A.
+#[test]
+fn kill_in_the_first_segment_reopens_a_tail() {
+    let dir = tempfile_dir("head-first-kill");
+    let copy = tempfile_dir("head-first-kill-copy");
+    {
+        let t = create_tiny(&dir);
+        t.put_full_batch_indexed(&meta_only_items(&numbered_txs(1, 8)), true)
+            .unwrap();
+        copy_tree(&dir, &copy);
+    }
+    let t = TxTable::open_tiny(&copy).unwrap();
+    assert_eq!(t.head.sealed_segment_count(), 0, "open sealed a lost head");
+    assert_finds(&t, 8, "refilled tail");
+    drop(t);
+    let _ = std::fs::remove_dir_all(&dir);
+    let _ = std::fs::remove_dir_all(&copy);
+}
+
 /// A snapshot that runs out of space keeps the last good image, and the
-/// next open still starts: it rebuilds the tail and cannot write a snapshot
-/// either (issue 2370).
+/// next open still starts: it refills the tail past that image and cannot
+/// write a snapshot either (issue 2370).
 #[test]
 fn full_disk_snapshot_keeps_the_old_image_and_open_still_starts() {
     use rbitcoin_store::address_head::{clear_snapshot_full, set_snapshot_full};
@@ -4446,9 +4466,12 @@ fn full_disk_snapshot_keeps_the_old_image_and_open_still_starts() {
         assert!(std::fs::read(&oa).unwrap() == good, "the old image stays");
         assert!(!rbitcoin_store::file::tmp_sidecar_path(&oa).exists());
     }
+    // Drop's snapshot failed too, and wrote no `meta` past the kept image.
+    let (_, descs) = rbitcoin_store::segmented_head::read_meta(&dir).unwrap();
+    assert_eq!(descs[0].count, 4, "meta left the kept image behind");
     {
-        let t = TxTable::open_tiny(&dir).expect("open rebuilds the tail on a full disk");
-        assert_finds(&t, 8, "rebuilt tail");
+        let t = TxTable::open_tiny(&dir).expect("open refills the tail on a full disk");
+        assert_finds(&t, 8, "refilled tail");
         clear_snapshot_full(&oa);
         t.flush_head().unwrap();
     }
