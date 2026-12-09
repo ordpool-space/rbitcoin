@@ -736,7 +736,12 @@ fn dir_bytes(p: &std::path::Path) -> u64 {
         return 0;
     };
     if meta.is_file() {
+        // Allocated 512-byte blocks where the platform reports them, the
+        // length elsewhere.
+        #[cfg(unix)]
         return std::os::unix::fs::MetadataExt::blocks(&meta) * 512;
+        #[cfg(not(unix))]
+        return meta.len();
     }
     if !meta.is_dir() {
         return 0;

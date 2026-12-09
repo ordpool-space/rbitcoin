@@ -664,7 +664,7 @@ Spends at or below it are the script's history.
 | `threshold` | scripts with more creates are tracked |
 | `scan_done` | the scan for scripts already above the threshold ended |
 | `tracked_scripts` | scripts tracked |
-| `disk_bytes` | allocated bytes of `store/scripthash_spend.*` |
+| `disk_bytes` | allocated bytes of `store/scripthash_spend.*` (the file lengths on Windows) |
 | `blocks` | blocks the index saw since the start |
 | `scripts_counted` | untracked scripts whose create count was read after an append |
 | `crossings` | scripts tracked by a block since the start |
