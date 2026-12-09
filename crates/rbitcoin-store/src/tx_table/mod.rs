@@ -2097,7 +2097,7 @@ impl TxTable {
                     );
                 }
             })?;
-            t.head.flush()?;
+            t.head.flush_after_rebuild()?;
             rbitcoin_log::info!(
                 "store: tx.head rebuild complete inserted={inserted} bodies={} bits={} segs={}",
                 t.count(),
@@ -2118,13 +2118,13 @@ impl TxTable {
                      covered={covered} n={n} — rebuild tail"
                 );
                 t.backfill_head_from(first)?;
-                t.head.flush()?;
+                t.head.flush_after_rebuild()?;
             } else if covered < n {
                 rbitcoin_log::info!(
                     "store: tx.head lags Class A covered={covered} n={n} — backfill tail"
                 );
                 t.backfill_head_from(covered.saturating_add(1))?;
-                t.head.flush()?;
+                t.head.flush_after_rebuild()?;
             }
             t.tag_untagged_open_heads()?;
         }

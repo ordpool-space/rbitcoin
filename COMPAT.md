@@ -815,7 +815,7 @@ This is a mempool/electrs route (Blockstream has none).
 It takes a JSON array of hex (1 to 25; an empty array is `400` with bitcoind's error, as electrs relays it) → `MempoolHub::test_accept_rows_async`, the walk RPC `testmempoolaccept` uses (no admit).
 Two or more are tested as a package, as bitcoind does behind mempool/electrs, so a child may spend a parent from the same request.
 Rows have mempool's fields (`allowed`, `vsize`, `fees.base` / `effective-feerate` / `effective-includes`, `reject-reason`) plus Core's `package-error` for a package-wide failure.
-`?maxfeerate=` is BTC/kvB like electrs (`0` unlimited; omitted → 0.1 BTC/kvB).
+`?maxfeerate=` is BTC/kvB like electrs, read at satoshi precision as bitcoind `testmempoolaccept` reads it (`0` unlimited; omitted → 0.1 BTC/kvB). A value that is not a non-negative number is plain-text 400 `Invalid maxfeerate`; one bitcoind refuses (more than 8 decimals, 1 BTC/kvB or more) is 400 `testmempoolaccept RPC error: {…}`.
 
 ### electrs `/internal/*`
 

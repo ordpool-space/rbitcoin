@@ -158,8 +158,9 @@ async fn run_unix(
     (handle, sock)
 }
 
-/// `maxfeerate` rejects a fee over the cap, allows zero and 1 BTC/kvB, and
-/// rejects a negative rate.
+/// `maxfeerate` rejects a fee over the cap, allows zero and a cap just under
+/// 1 BTC/kvB, and refuses a negative rate. 1 BTC/kvB is bitcoind's refusal,
+/// relayed as mempool/electrs relays it.
 async fn maxfeerate_query_cases(sock: &std::path::Path, body: &[u8]) {
     let (st, resp) = http_post_unix(sock, "/txs/test?maxfeerate=0.00000001", body).await;
     assert_eq!(st, 200, "{resp}");
@@ -173,10 +174,16 @@ async fn maxfeerate_query_cases(sock: &std::path::Path, body: &[u8]) {
     let (st, resp) = http_post_unix(sock, "/txs/test?maxfeerate=-1", body).await;
     assert_eq!(st, 400, "{resp}");
     assert!(resp.contains("Invalid maxfeerate"), "{resp}");
-    let (st, resp) = http_post_unix(sock, "/txs/test?maxfeerate=1", body).await;
+    let (st, resp) = http_post_unix(sock, "/txs/test?maxfeerate=0.99999999", body).await;
     assert_eq!(st, 200, "{resp}");
     let arr: Vec<Value> = serde_json::from_str(&resp).unwrap();
     assert_eq!(arr[0]["allowed"], true, "{resp}");
+    let (st, resp) = http_post_unix(sock, "/txs/test?maxfeerate=1", body).await;
+    assert_eq!(st, 400, "{resp}");
+    assert_eq!(
+        resp,
+        r#"testmempoolaccept RPC error: {"code":-8,"message":"Fee rates larger than or equal to 1BTC/kvB are not accepted"}"#
+    );
 }
 
 /// Two or more `/txs/test` items are one package: a child sees its parent,

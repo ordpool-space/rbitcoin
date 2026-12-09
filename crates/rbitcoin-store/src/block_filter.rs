@@ -31,7 +31,7 @@
 use crate::error::StoreError;
 use crate::file::{TableFile, FILE_HEADER_LEN};
 use crate::page_guard::{self, Append};
-use crate::seg_pair::{locate, SegDirs, SegPair};
+use crate::seg_pair::{locate, SegDirs, SegPair, MAX_RECORD_LEN};
 use crate::sp_tweaks::{SpTweaksTable, StagedBlocks};
 use rbitcoin_primitives::{bytes, le_u32, le_u64, Fk, Height, TableKind};
 use std::path::{Path, PathBuf};
@@ -89,7 +89,8 @@ pub struct BlockFilterRecord<'a> {
 #[doc(hidden)]
 pub struct Inner {
     pub segs: Vec<SegPair>,
-    /// End of the last committed record in the last pair (`HDR` when empty).
+    /// Append point of the last pair: its body's logical length (`HDR` when
+    /// empty).
     pub tail_end: u64,
 }
 
@@ -168,13 +169,20 @@ pub fn read_rows(seg: &SegPair, local: u64, n: u64) -> Result<Vec<SlotRow>, Stor
         .collect())
 }
 
-/// End of the last record in `seg` (`HDR` when empty).
-#[doc(hidden)]
-pub fn seg_end(seg: &SegPair) -> Result<u64, StoreError> {
-    match seg.n_slots.checked_sub(1) {
-        None => Ok(HDR),
-        Some(last) => Ok(read_rows(seg, last, 1)?[0].end()),
+/// Rows a read may size its span from: each starts where the one before it
+/// ends, none is longer than [`MAX_RECORD_LEN`], and the run lies inside
+/// `HDR..=body_end`.
+fn rows_fit(rows: &[SlotRow], body_end: u64) -> bool {
+    if !rows.windows(2).all(|w| u64::from(w[1].off) == w[0].end()) {
+        return false;
     }
+    if !rows.iter().all(|r| u64::from(r.len) <= MAX_RECORD_LEN) {
+        return false;
+    }
+    let (Some(first), Some(last)) = (rows.first(), rows.last()) else {
+        return true;
+    };
+    [HDR, u64::from(first.off), last.end(), body_end].is_sorted()
 }
 
 impl BlockFilterTable {
@@ -426,15 +434,18 @@ impl BlockFilterTable {
         for (si, rows) in groups {
             let lo = u64::from(rows[0].off);
             let hi = rows[rows.len() - 1].end();
+            // Slots below the newest are not checked at open: a damaged one
+            // must fail this read before it sizes the span.
+            if !rows_fit(&rows, inner.segs[si].last_record_end()) {
+                return Err(StoreError::Corrupt("blockfilter slot outside the body"));
+            }
             let mut span = vec![0u8; (hi - lo) as usize];
             inner.segs[si].body.read_at(lo, &mut span)?;
             for r in rows {
-                let at = (u64::from(r.off) - lo) as usize;
-                let bytes = span
-                    .get(at..at + r.len as usize)
-                    .ok_or(StoreError::Corrupt(
-                        "invariant: blockfilter slot outside span",
-                    ))?;
+                let bytes = u64::from(r.off)
+                    .checked_sub(lo)
+                    .and_then(|at| span.get(at as usize..at as usize + r.len as usize))
+                    .ok_or(StoreError::Corrupt("blockfilter slot outside the body"))?;
                 out.push((bytes.to_vec(), r.slot));
             }
         }
@@ -657,15 +668,29 @@ impl BlockFilterTable {
         };
         let seg = &mut inner.segs[si];
         let local_keep = keep - seg.first_slot;
+        let kept_end = match local_keep.checked_sub(1) {
+            None => HDR,
+            Some(last) => read_rows(seg, last, 1)?[0].end(),
+        };
         if local_keep < seg.n_slots {
-            let body_end = u64::from(read_rows(seg, local_keep, 1)?[0].off);
-            seg.idx.set_logical_len(HDR + local_keep * SLOT)?;
-            seg.idx.flush()?;
-            seg.body.set_logical_len(body_end)?;
-            seg.body.flush()?;
-            seg.n_slots = local_keep;
+            // In a healthy index the kept slot's end is the cut slot's start.
+            // When they agree, cut there. When they differ one of those two
+            // slots is damaged: the cut stays above the record before the
+            // kept one, then takes the kept end, then the cut start.
+            let cut = u64::from(read_rows(seg, local_keep, 1)?[0].off);
+            let floor = match local_keep.checked_sub(2) {
+                Some(prev) if kept_end != cut => {
+                    let row = &read_rows(seg, prev, 1)?[0];
+                    seg.first_inside(HDR, &[row.end(), u64::from(row.off)])
+                        .unwrap_or(HDR)
+                }
+                _ => HDR,
+            };
+            let body_end = seg.cut_inside_body(floor, &[kept_end, cut], "blockfilter");
+            seg.cut_to(local_keep, SLOT, body_end)?;
         }
-        inner.tail_end = seg_end(&inner.segs[si])?;
+        // Appends start at the body end: an append below it is refused.
+        inner.tail_end = inner.segs[si].body.logical_len();
         self.dirs.drop_after(&mut inner.segs, si + 1);
         Ok(())
     }

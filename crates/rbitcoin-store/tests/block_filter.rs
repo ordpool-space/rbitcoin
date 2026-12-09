@@ -1001,3 +1001,153 @@ fn block_filter_short_meta_and_truncate_keep() {
         Err(StoreError::Corrupt(_))
     ));
 }
+
+/// Damage an idx slot field below the newest rows, as bit rot would.
+fn poke_slot(dir: &Path, slot_ix: u64, field_at: u64, v: u32) {
+    let idx = BlockFilterTable::seg_dirs(dir).idx_path(0);
+    let mut f = fs::OpenOptions::new().write(true).open(idx).unwrap();
+    f.seek(SeekFrom::Start(HDR + slot_ix * SLOT + field_at))
+        .unwrap();
+    f.write_all(&v.to_le_bytes()).unwrap();
+}
+
+const PAST_BODY: u32 = 16 << 20;
+
+/// A damaged `off` below the newest rows is a `Corrupt` read, not a panic
+/// or a span sized from it (issue 2364).
+#[test]
+fn a_damaged_slot_offset_fails_the_read() {
+    let dir = tmp_dir();
+    put_range(&BlockFilterTable::open_or_create(&dir).unwrap(), 0, 3);
+    poke_slot(&dir, 0, 0, PAST_BODY);
+    let t = BlockFilterTable::open_or_create(&dir).unwrap();
+    assert!(matches!(
+        t.filters(Height(0), Height(3)),
+        Err(StoreError::Corrupt(_))
+    ));
+    assert_eq!(t.filter(Height(2)).unwrap().unwrap().0, vec![2u8; 5]);
+}
+
+/// A truncate whose cut or kept slot is damaged neither grows the body,
+/// moves the next append past it, nor cuts the kept record, and keeps
+/// exactly the slots asked for.
+#[test]
+fn a_damaged_slot_does_not_move_the_truncate_cut() {
+    // (slot, field, value): the kept slot's len past the body, then the cut
+    // slot's off past the body, inside the kept record, and between the
+    // kept record's end and the body end.
+    for (ix, at, v) in [
+        (0u64, 4u64, PAST_BODY),
+        (1, 0, PAST_BODY),
+        (1, 0, HDR as u32),
+        (1, 0, HDR as u32 + 5),
+    ] {
+        let dir = tmp_dir();
+        put_range(&BlockFilterTable::open_or_create(&dir).unwrap(), 0, 3);
+        poke_slot(&dir, ix, at, v);
+        let t = BlockFilterTable::open_or_create(&dir).unwrap();
+        t.truncate_through(Some(Height(0))).unwrap();
+        assert_eq!(t.next_height(), Height(1), "slot {ix}");
+        put_range(&t, 1, 1);
+        let body = BlockFilterTable::seg_dirs(&dir).body_path(0);
+        let len = fs::metadata(&body).unwrap().len();
+        assert!(len < u64::from(PAST_BODY), "slot {ix}: body grew to {len}");
+        assert_eq!(t.filter(Height(1)).unwrap().unwrap().0, vec![1u8; 4]);
+        if ix == 1 {
+            assert_eq!(t.filter(Height(0)).unwrap().unwrap().0, vec![0u8; 3], "{v}");
+        }
+    }
+}
+
+/// A kept slot whose `off` is damaged low does not move the cut below the
+/// records kept before it: they still read after the truncate.
+#[test]
+fn a_damaged_kept_offset_does_not_cut_the_earlier_records() {
+    let dir = tmp_dir();
+    put_range(&BlockFilterTable::open_or_create(&dir).unwrap(), 0, 9);
+    poke_slot(&dir, 7, 0, HDR as u32 + 4);
+    let t = BlockFilterTable::open_or_create(&dir).unwrap();
+    t.truncate_through(Some(Height(7))).unwrap();
+    assert_eq!(t.next_height(), Height(8));
+    let kept = t.filters(Height(0), Height(6)).unwrap().unwrap();
+    assert_eq!(kept.len(), 7);
+    put_range(&t, 8, 8);
+    assert!(t.filter(Height(8)).unwrap().is_some());
+}
+
+/// A damaged slot below the kept one does not move a cut the kept and cut
+/// slots agree on: the records on both sides of the reorg still read, and
+/// a reopen keeps them.
+#[test]
+fn a_damaged_slot_below_the_kept_one_does_not_move_an_agreed_cut() {
+    let dir = tmp_dir();
+    put_range(&BlockFilterTable::open_or_create(&dir).unwrap(), 0, 9);
+    poke_slot(&dir, 6, 4, 30);
+    {
+        let t = BlockFilterTable::open_or_create(&dir).unwrap();
+        t.truncate_through(Some(Height(7))).unwrap();
+        put_range(&t, 8, 8);
+        assert_eq!(t.filters(Height(7), Height(8)).unwrap().unwrap().len(), 2);
+    }
+    let t = BlockFilterTable::open_or_create(&dir).unwrap();
+    assert_eq!(t.next_height(), Height(9));
+}
+
+/// A truncate whose body cut fails leaves the idx already cut: the pair is
+/// poisoned, so a put refuses until reopen fits the two lengths.
+#[test]
+#[cfg(debug_assertions)]
+fn a_failed_truncate_refuses_the_next_put() {
+    let dir = tmp_dir();
+    let t = BlockFilterTable::open_or_create(&dir).unwrap();
+    put_range(&t, 0, 3);
+    {
+        let inner = t.inner.read().unwrap();
+        let body = &inner.segs.last().unwrap().body;
+        rbitcoin_store::io_handle::arm_fail_flush(body.io_handle(), 1);
+    }
+    assert!(t.truncate_through(Some(Height(0))).is_err());
+    let next = t.next_height();
+    assert!(matches!(
+        t.put(&[BlockFilterRecord {
+            height: next,
+            slot: slot(next.0),
+            filter: &[1, 1, 1, 1],
+        }]),
+        Err(StoreError::Rejected(_))
+    ));
+    drop(t);
+    let t = BlockFilterTable::open(&dir).unwrap();
+    assert_eq!(t.next_height(), Height(1));
+    assert_eq!(t.filter(Height(0)).unwrap().unwrap().0, vec![0u8; 3]);
+}
+
+/// A damaged `len` that stays inside the body breaks the run of records,
+/// so the read is `Corrupt` instead of returning the wrong bytes.
+#[test]
+fn a_damaged_slot_length_inside_the_body_fails_the_read() {
+    let dir = tmp_dir();
+    put_range(&BlockFilterTable::open_or_create(&dir).unwrap(), 0, 3);
+    poke_slot(&dir, 1, 4, 5);
+    let t = BlockFilterTable::open_or_create(&dir).unwrap();
+    assert!(matches!(
+        t.filters(Height(0), Height(3)),
+        Err(StoreError::Corrupt(_))
+    ));
+}
+
+/// A record longer than Core's 32 MiB `MAX_SIZE` is `Corrupt` before a
+/// buffer is sized from it, even when the body holds it.
+#[test]
+fn a_filter_record_over_the_size_cap_fails_the_read() {
+    let dir = tmp_dir();
+    put_range(&BlockFilterTable::open_or_create(&dir).unwrap(), 0, 3);
+    let body = BlockFilterTable::seg_dirs(&dir).body_path(0);
+    set_file_hwm(&body, 64 << 20);
+    poke_slot(&dir, 3, 4, 40 << 20);
+    let t = BlockFilterTable::open_or_create(&dir).unwrap();
+    assert!(matches!(
+        t.filters(Height(3), Height(3)),
+        Err(StoreError::Corrupt(_))
+    ));
+}

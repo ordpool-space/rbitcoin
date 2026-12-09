@@ -2884,7 +2884,8 @@ impl Store {
     /// 3. MS_ASYNC writeback of the Class A bodies and `spent.ovf`.
     /// 4. One dense snapshot of the open `tx.head` tail. Not [`Self::flush`],
     ///    which fsyncs every Class A body. Without it open rebuilds that tail
-    ///    from `txid.body`, so its error is logged and not returned.
+    ///    from `txid.body`. Its error is still returned, so the stop is not
+    ///    reported clean.
     pub fn flush_for_shutdown(&self, seal_tip: bool) -> Result<(), StoreError> {
         let t0 = std::time::Instant::now();
         let mut first = None;
@@ -2912,14 +2913,7 @@ impl Store {
         }
         let spenders = self.spenders.flush_async();
         step("Class A writeback", self.txs.flush_async().and(spenders));
-        // Open rebuilds the tail from `txid.body`, so a failure is only logged.
-        match self.txs.flush_head() {
-            Ok(()) => rbitcoin_log::info!(
-                "store: shutdown flush — tx.head snapshot done elapsed={:?}",
-                t0.elapsed()
-            ),
-            Err(e) => rbitcoin_log::warn!("store: shutdown flush — tx.head snapshot failed: {e}"),
-        }
+        step("tx.head snapshot", self.txs.flush_head());
         first.map_or(Ok(()), Err)
     }
 }

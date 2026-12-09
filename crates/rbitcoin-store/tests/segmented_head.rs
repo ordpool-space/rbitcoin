@@ -449,14 +449,16 @@ fn seal_publish_keeps_oa_when_meta_persist_fails() {
             .flush()
             .expect_err("meta persist must fail during publish");
         let _ = err;
-        std::fs::remove_dir(&block).unwrap();
     }
+    // Unblocked only after drop, so drop cannot write the `meta` the publish could not.
+    std::fs::remove_dir(dir.join("tx.head").join("meta.tmp")).unwrap();
     let oa = dir.join("tx.head").join("000000");
     assert!(
         oa.is_file(),
         "OA must not be unlinked before sealed meta is durable"
     );
     let h2 = SegmentedTxHead::open(&dir).expect("reopen without rebuild");
+    assert_eq!(h2.sealed_segment_count(), 0, "meta never named the seal");
     let cands = h2.probe_candidates(&mixed(1)).unwrap();
     assert!(cands.iter().any(|f| f.0 == 1), "cands={cands:?}");
     let _ = std::fs::remove_dir_all(&dir);
@@ -818,5 +820,100 @@ fn segmented_head_slot_and_meta_cells() {
     let mut short = raw.clone();
     short.truncate(raw.len() - 1);
     assert!(matches!(read_meta_buf(&short), Err(StoreError::Corrupt(_))));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Only a segment's first insert writes `meta`. After it the tail's count is
+/// written at a roll, on flush, and on drop. A kill after a flush reopens
+/// that flush's snapshot, and the caller backfills only the creates after it.
+#[test]
+fn insert_defers_meta_and_a_kill_keeps_the_flushed_snapshot() {
+    let dir = tmp("seghead");
+    let layout = HeadLayout::new(10).unwrap();
+    let rows = |r: std::ops::Range<u64>| -> Vec<_> { r.map(|i| (mixed(i), Fk(i))).collect() };
+    let h = SegmentedTxHead::create(&dir, layout).unwrap();
+    h.insert_many(&mut rows(1..11)).unwrap();
+    assert_eq!(
+        read_meta(&dir).unwrap().1[0].count,
+        10,
+        "first rows unnamed"
+    );
+    h.insert_many(&mut rows(11..51)).unwrap();
+    assert_eq!(read_meta(&dir).unwrap().1[0].count, 10, "insert wrote meta");
+    h.flush().unwrap();
+    h.insert_many(&mut rows(51..101)).unwrap();
+    // A kill: neither the snapshot nor `meta` is written.
+    std::mem::forget(h);
+
+    let h = SegmentedTxHead::open(&dir).unwrap();
+    assert_eq!(
+        h.open_tail_rebuild_from().unwrap(),
+        None,
+        "the flushed snapshot still matches meta"
+    );
+    assert_eq!(h.last_inserted_fk(), 50);
+    assert!(h.probe_candidates(&mixed(51)).unwrap().is_empty());
+    h.insert_many(&mut rows(51..101)).unwrap();
+    drop(h);
+    assert_eq!(read_meta(&dir).unwrap().1[0].count, 100, "drop writes meta");
+    let h = SegmentedTxHead::open(&dir).unwrap();
+    assert_eq!(h.open_tail_rebuild_from().unwrap(), None);
+    for i in [1u64, 50, 51, 100] {
+        let cands = h.probe_candidates(&mixed(i)).unwrap();
+        assert!(cands.iter().any(|f| f.0 == i), "missing {i}");
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A requeued batch retries its segment's first `meta` write. It must not
+/// return with rows that `meta` still counts as 0.
+#[test]
+fn a_failed_first_meta_write_is_retried_by_the_next_insert() {
+    let dir = tmp("seghead");
+    let rows = |r: std::ops::Range<u64>| -> Vec<_> { r.map(|i| (mixed(i), Fk(i))).collect() };
+    let h = SegmentedTxHead::create(&dir, HeadLayout::new(10).unwrap()).unwrap();
+    // max_keys = 819: a full segment rolls and leaves an empty tail in `meta`.
+    h.insert_many(&mut rows(1..820)).unwrap();
+    h.flush().unwrap();
+    let block = dir.join("tx.head").join("meta.tmp");
+    std::fs::create_dir(&block).unwrap();
+    h.insert_many(&mut rows(820..830))
+        .expect_err("meta write must fail");
+    std::fs::remove_dir(&block).unwrap();
+    h.insert_many(&mut rows(820..830)).unwrap();
+    let (_, descs) = read_meta(&dir).unwrap();
+    assert_eq!(descs.last().unwrap().count, 10, "rows left unnamed");
+    drop(h);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A snapshot whose writer died before the footer commit is generation 0.
+/// `meta` can hold count 0 beside it when the segment's first `meta` write
+/// failed. Open must not load those slots as an empty segment's.
+#[test]
+fn generation_zero_snapshot_is_not_trusted_at_count_zero() {
+    let dir = tmp("seghead");
+    let layout = HeadLayout::new(10).unwrap();
+    {
+        let h = SegmentedTxHead::create(&dir, layout).unwrap();
+        let mut entries: Vec<_> = (0..100u64).map(|i| (mixed(i + 1), Fk(i + 1))).collect();
+        h.insert_many(&mut entries).unwrap();
+    }
+    let oa = dir.join("tx.head").join("000000");
+    let mut raw = std::fs::read(&oa).unwrap();
+    let gen_at = raw.len() - 8;
+    raw[gen_at..].fill(0);
+    std::fs::write(&oa, &raw).unwrap();
+    let (bits, descs) = read_meta(&dir).unwrap();
+    write_meta(&dir, bits, &[(1, 0, 0, descs[0].flags)]).unwrap();
+
+    let h = SegmentedTxHead::open(&dir).unwrap();
+    assert!(
+        h.probe_candidates(&mixed(1)).unwrap().is_empty(),
+        "rows of a torn snapshot must not probe"
+    );
+    // Left on disk, its generation could equal a count `meta` gets later.
+    assert_eq!(h.open_tail_rebuild_from().unwrap(), None);
+    assert!(!oa.is_file(), "the untrusted image is removed at count 0");
     let _ = std::fs::remove_dir_all(&dir);
 }

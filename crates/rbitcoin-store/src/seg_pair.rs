@@ -9,6 +9,11 @@ use rbitcoin_primitives::{le_u64, TableKind, STORE_MAGIC};
 use std::io::Read;
 use std::path::{Path, PathBuf};
 
+/// Longest record a reader sizes a buffer for: Core's `MAX_SIZE` (32 MiB).
+/// A damaged idx slot that stays inside the body would otherwise size a
+/// buffer up to the whole segment body.
+pub(crate) const MAX_RECORD_LEN: u64 = 32 << 20;
+
 pub struct SegPair {
     pub file_id: u32,
     pub first_slot: u64,
@@ -25,6 +30,53 @@ impl SegPair {
     /// Where the last record ends for a reader.
     pub fn last_record_end(&self) -> u64 {
         self.read_end.unwrap_or_else(|| self.body.logical_len())
+    }
+
+    /// The first of `picks` in `floor..=body end`, `floor` at least the
+    /// header end. Truncates read their cut and append point from idx slots
+    /// below the newest, which open does not check.
+    pub(crate) fn first_inside(&self, floor: u64, picks: &[u64]) -> Option<u64> {
+        let range = floor.max(FILE_HEADER_LEN as u64)..=self.body.logical_len();
+        picks.iter().copied().find(|p| range.contains(p))
+    }
+
+    /// [`Self::first_inside`], else the body end. `floor` is where the kept
+    /// records end, so a damaged slot can neither grow the body, move the
+    /// next append past it, nor cut a kept record.
+    pub(crate) fn cut_inside_body(&self, floor: u64, picks: &[u64], table: &str) -> u64 {
+        let end = self.body.logical_len();
+        let cut = self.first_inside(floor, picks).unwrap_or(end);
+        if picks.first() != Some(&cut) {
+            rbitcoin_log::warn!(
+                "store: {table} idx slot outside the kept body (picks={picks:?} \
+                 floor={floor} body_end={end}); cutting at {cut}"
+            );
+        }
+        cut
+    }
+
+    /// Keep `n_slots` idx slots of `slot_len` bytes and `body_end` body bytes,
+    /// and sync both. A failure can leave the two lengths out of step, so it
+    /// poisons both files: later writes refuse until reopen fits the pair.
+    pub(crate) fn cut_to(
+        &mut self,
+        n_slots: u64,
+        slot_len: u64,
+        body_end: u64,
+    ) -> Result<(), StoreError> {
+        let cut = self
+            .idx
+            .set_logical_len(FILE_HEADER_LEN as u64 + n_slots * slot_len)
+            .and_then(|()| self.idx.flush())
+            .and_then(|()| self.body.set_logical_len(body_end))
+            .and_then(|()| self.body.flush());
+        if cut.is_err() {
+            self.idx.poison();
+            self.body.poison();
+            return cut;
+        }
+        self.n_slots = n_slots;
+        Ok(())
     }
 }
 

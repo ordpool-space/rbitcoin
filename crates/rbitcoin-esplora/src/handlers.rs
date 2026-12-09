@@ -3141,12 +3141,24 @@ pub struct MaxFeeQuery {
     pub maxfeerate: Option<String>,
 }
 
-/// BTC/kvB → sat/kvB, rounded up to a whole sat/vB (at least 1).
-#[allow(clippy::result_large_err)] // public error enum
+/// `maxfeerate` (BTC/kvB) → sat/kvB for `POST /txs/test`. mempool/electrs
+/// parses it as a number and passes it to bitcoind `testmempoolaccept`, which
+/// reads it at satoshi precision: `0.000015` is 1500 sat/kvB. A value bitcoind
+/// refuses (more than 8 decimals, 1 BTC/kvB or more) is 400 with its RPC
+/// error, as electrs relays it. Omitted is Core's default, `0` is unlimited.
+#[allow(clippy::result_large_err)] // axum `Response`
 #[doc(hidden)]
 pub fn parse_maxfeerate_btc_kvb(q: MaxFeeQuery) -> Result<u64, Response> {
-    let Some(s) = q.maxfeerate.filter(|s| !s.is_empty()) else {
-        return Ok(10_000_000);
+    maxfeerate_sat_kvb(q.maxfeerate, "testmempoolaccept")
+}
+
+/// `maxfeerate` (BTC/kvB) as the bitcoind RPC `rpc` reads it. Text that is
+/// not a non-negative number is the route's own plain-text 400, as in
+/// mempool/electrs; what bitcoind refuses is 400 `{rpc} RPC error: {…}`.
+#[allow(clippy::result_large_err)] // axum `Response`
+fn maxfeerate_sat_kvb(s: Option<String>, rpc: &str) -> Result<u64, Response> {
+    let Some(s) = s.filter(|s| !s.is_empty()) else {
+        return Ok(rbitcoin_consensus::policy::DEFAULT_MAX_RAW_TX_FEE_SAT_KVB);
     };
     let v: f64 = s
         .parse()
@@ -3154,11 +3166,9 @@ pub fn parse_maxfeerate_btc_kvb(q: MaxFeeQuery) -> Result<u64, Response> {
     if !v.is_finite() || v < 0.0 {
         return Err((StatusCode::BAD_REQUEST, "Invalid maxfeerate").into_response());
     }
-    if v == 0.0 {
-        return Ok(0);
-    }
-    let sat_vb = (v * 100_000.0).ceil() as u64;
-    Ok(sat_vb.max(1).saturating_mul(1000))
+    let params = rbitcoin_rpc::methods::RpcParams::positional(vec![Value::Null, json!(v)]);
+    rbitcoin_rpc::methods::mempool::opt_maxfeerate_sat_kvb(&params, 1)
+        .map_err(|e| (StatusCode::BAD_REQUEST, format!("{rpc} RPC error: {e}")).into_response())
 }
 
 /// mempool/electrs `MempoolAcceptResult`, as bitcoind `testmempoolaccept`
@@ -3296,23 +3306,7 @@ pub struct PackageQuery {
 #[doc(hidden)]
 #[allow(clippy::result_large_err)] // axum `Response`
 pub fn parse_package_maxfeerate(s: Option<String>) -> Result<u64, Response> {
-    let Some(s) = s.filter(|s| !s.is_empty()) else {
-        return Ok(rbitcoin_consensus::policy::DEFAULT_MAX_RAW_TX_FEE_SAT_KVB);
-    };
-    let v: f64 = s
-        .parse()
-        .map_err(|_| (StatusCode::BAD_REQUEST, "Invalid maxfeerate").into_response())?;
-    if !(0.0..f64::INFINITY).contains(&v) {
-        return Err((StatusCode::BAD_REQUEST, "Invalid maxfeerate").into_response());
-    }
-    let params = rbitcoin_rpc::methods::RpcParams::positional(vec![Value::Null, json!(v)]);
-    rbitcoin_rpc::methods::mempool::opt_maxfeerate_sat_kvb(&params, 1).map_err(|e| {
-        (
-            StatusCode::BAD_REQUEST,
-            format!("submitpackage RPC error: {e}"),
-        )
-            .into_response()
-    })
+    maxfeerate_sat_kvb(s, "submitpackage")
 }
 
 /// `maxburnamount` (BTC) → sat for `POST /txs/package`. mempool/electrs

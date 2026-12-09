@@ -329,7 +329,7 @@ pub fn build_tx_json_pruned(
         .collect();
     let mut obj = json!({
         "txid": block_hash_hex(&txid),
-        "version": tx.version,
+        "version": tx.version as u32,
         "locktime": tx.locktime,
         "vout": vout,
         "status": status,
@@ -475,7 +475,7 @@ pub fn tx_json_from_wire(
 
     let mut obj = json!({
         "txid": block_hash_hex(&txid_bytes),
-        "version": wire.version.0,
+        "version": wire.version.0 as u32,
         "locktime": wire.lock_time.to_consensus_u32(),
         "size": wire.total_size(),
         "weight": wire.weight().to_wu(),

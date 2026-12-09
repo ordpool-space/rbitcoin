@@ -945,11 +945,14 @@ paths:
         transactions are tested as a package, as bitcoind
         `testmempoolaccept` does for mempool/electrs, so a child may spend a
         parent from the same request. Nothing is admitted. A package-wide
-        failure gives every row `package-error` and no `allowed`.
+        failure gives every row `package-error` and no `allowed`. A
+        `maxfeerate` that is not a non-negative number is plain-text 400
+        `Invalid maxfeerate`; one bitcoind refuses is 400 with body
+        `testmempoolaccept RPC error: {"code":…,"message":…}`.
       parameters:
         - name: maxfeerate
           in: query
-          description: BTC/kvB. `0` means unlimited; omitted means 0.1.
+          description: BTC/kvB at satoshi precision, as bitcoind reads it. `0` means unlimited; omitted means 0.1. 1 or more, or more than 8 decimals, is 400.
           schema: { type: number, minimum: 0 }
       requestBody:
         required: true

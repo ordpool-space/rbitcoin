@@ -4451,6 +4451,32 @@ fn package_maxfeerate_keeps_sat_per_kvb_precision() {
     assert_eq!(status("x"), Some(StatusCode::BAD_REQUEST));
 }
 
+/// `POST /txs/test` reads `maxfeerate` as bitcoind `testmempoolaccept` does,
+/// at sat/kvB precision: 0.000015 BTC/kvB is 1500 sat/kvB, not 2000. A value
+/// bitcoind refuses (more than 8 decimals, 1 BTC/kvB or more) is 400.
+#[test]
+fn txs_test_maxfeerate_keeps_sat_per_kvb_precision() {
+    let parse = |s: Option<&str>| {
+        handlers::parse_maxfeerate_btc_kvb(handlers::MaxFeeQuery {
+            maxfeerate: s.map(str::to_string),
+        })
+    };
+    let ok = |s: Option<&str>| parse(s).ok();
+    let status = |s: &str| parse(Some(s)).err().map(|r| r.status());
+    assert_eq!(ok(Some("0.000015")), Some(1500));
+    assert_eq!(ok(Some("0.00001501")), Some(1501));
+    assert_eq!(ok(Some("0.00000001")), Some(1));
+    assert_eq!(ok(Some("0.99999999")), Some(99_999_999));
+    assert_eq!(ok(Some("0.1")), Some(10_000_000));
+    assert_eq!(ok(None), Some(10_000_000));
+    assert_eq!(ok(Some("")), Some(10_000_000));
+    assert_eq!(ok(Some("0")), Some(0));
+    assert_eq!(status("1"), Some(StatusCode::BAD_REQUEST));
+    assert_eq!(status("0.000000015"), Some(StatusCode::BAD_REQUEST));
+    assert_eq!(status("-1"), Some(StatusCode::BAD_REQUEST));
+    assert_eq!(status("x"), Some(StatusCode::BAD_REQUEST));
+}
+
 /// `POST /txs/package` reads `maxburnamount` as bitcoind `submitpackage` does,
 /// at satoshi precision: a fraction of a satoshi is refused, not rounded.
 #[test]

@@ -765,3 +765,60 @@ fn kept_pruned_tx_json_serves_the_witness() {
     assert_eq!(v["vin"][0]["is_coinbase"], true);
     assert_eq!(v["vin"][0]["scriptsig"], "1122");
 }
+
+#[test]
+fn tx_version_prints_unsigned() {
+    use bitcoin::absolute::LockTime;
+    use bitcoin::transaction::Version;
+    use bitcoin::{Amount, OutPoint, ScriptBuf, Sequence, Transaction, TxIn, TxOut, Witness};
+    use rbitcoin_query::TxApply;
+    use rbitcoin_store::{HeaderRecord, InputRecord, OutputRecord, TxRecord};
+
+    let (dir, q) = rbitcoin_query::testutil::tiny_query_labeled("tx-version-unsigned");
+    let wire = Transaction {
+        version: Version::non_standard(-1),
+        lock_time: LockTime::ZERO,
+        input: vec![TxIn {
+            previous_output: OutPoint::null(),
+            script_sig: ScriptBuf::new(),
+            sequence: Sequence::MAX,
+            witness: Witness::new(),
+        }],
+        output: vec![TxOut {
+            value: Amount::ZERO,
+            script_pubkey: ScriptBuf::new(),
+        }],
+    };
+    let from_tx = build_tx_json_from_tx(&q, &wire, Network::Regtest, None, None).unwrap();
+    assert_eq!(from_tx["version"], 4294967295u32, "{from_tx}");
+
+    let mut txid = [0u8; 32];
+    txid[31] = 0xcb;
+    let header = HeaderRecord {
+        prev_fk: Fk::NULL,
+        version: 1,
+        timestamp: 1,
+        bits: 0x207fffff,
+        nonce: 0,
+        merkle_root: [1u8; 32],
+        hash: [1u8; 32],
+        size: 0,
+        weight: 0,
+    };
+    let stored = TxApply {
+        tx: TxRecord {
+            txid,
+            version: -1,
+            locktime: 0,
+            input_count: 1,
+            output_count: 1,
+        },
+        inputs: vec![InputRecord::coinbase(u32::MAX, vec![0], vec![])],
+        outputs: vec![OutputRecord::unspent(50_0000_0000, vec![0x51])],
+    };
+    q.connect_block(Height(0), &header, &[stored]).unwrap();
+    let fk = q.block_tx_fks(Height(0)).unwrap()[0];
+    let pruned = build_tx_json_pruned(&q, fk, Network::Regtest, None).unwrap();
+    assert_eq!(pruned["version"], 4294967295u32, "{pruned}");
+    let _ = std::fs::remove_dir_all(&dir);
+}

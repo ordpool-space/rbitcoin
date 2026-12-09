@@ -5624,6 +5624,9 @@ fn persist_all_allocs_writes_live_count() {
 fn flush_all_bodies_surfaces_fail_flush() {
     let dir = tmp();
     let t = ScriptHashTable::create_tiny(&dir).unwrap();
+    // Create syncs every body. Republish a length so the flush has a sync to fail.
+    let body = t.shard_body(0);
+    body.set_logical_len(body.logical_len()).unwrap();
     rbitcoin_store::io_handle::arm_fail_flush(t.shard_body(0).io_handle(), 1);
     let handle = t.shard_body(0).io_handle();
     struct Disarm(rbitcoin_store::io_handle::IoHandle);
