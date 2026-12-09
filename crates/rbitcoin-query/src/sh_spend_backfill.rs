@@ -169,17 +169,18 @@ pub struct ShSpendPass {
     pub cancelled: bool,
 }
 
-/// One `--sh-spend-backfill-probe RANK:N[@SKIP|/K][:random]`.
+/// One `--sh-spend-backfill-probe RANK:N[/K][@SKIP][:random]`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ShSpendProbe {
     /// 1 is the key with the fewest creates above `--max-sh-creates`.
     pub rank: u32,
     /// Creates to read, over all windows together.
     pub creates: u64,
-    /// Strong creates passed over before the one window (`@SKIP`).
+    /// Strong creates passed over at the start of each window's segment
+    /// (`@SKIP`).
     pub skip: u64,
-    /// Windows of `creates / windows` creates each, spread over the key
-    /// (`/K`). 1 is one window at `skip`.
+    /// Windows of `creates / windows` creates each, one per equal segment
+    /// of the key (`/K`). 1 is one window over the whole key.
     pub windows: u32,
     /// `POSIX_FADV_RANDOM` on the files the pass reads, for the probe
     /// (`:random`).
@@ -220,12 +221,13 @@ impl ShSpendProbe {
         }
     }
 
-    /// Parse `RANK:N`, `RANK:N@SKIP` or `RANK:N/K`, each optionally
-    /// followed by `:random`. RANK and N are above zero, K is from 1 to N.
+    /// Parse `RANK:N`, `RANK:N@SKIP`, `RANK:N/K` or `RANK:N/K@SKIP`, each
+    /// optionally followed by `:random`. RANK and N are above zero, K is
+    /// from 1 to N.
     pub fn parse(s: &str) -> Result<Self, String> {
         let bad = || {
             format!(
-                "`{s}` is not RANK:N[@SKIP|/K][:random] with RANK and N above zero and K from 1 to N"
+                "`{s}` is not RANK:N[/K][@SKIP][:random] with RANK and N above zero and K from 1 to N"
             )
         };
         let (body, random) = match s.strip_suffix(":random") {
@@ -234,14 +236,13 @@ impl ShSpendProbe {
         };
         let (r, rest) = body.split_once(':').ok_or_else(bad)?;
         let rank: u32 = r.trim().parse().map_err(|_| bad())?;
-        let (n, skip, windows) = if let Some((n, skip)) = rest.split_once('@') {
-            let skip: u64 = skip.trim().parse().map_err(|_| bad())?;
-            (n, skip, 1u32)
-        } else if let Some((n, k)) = rest.split_once('/') {
-            let k: u32 = k.trim().parse().map_err(|_| bad())?;
-            (n, 0, k)
-        } else {
-            (rest, 0, 1)
+        let (head, skip) = match rest.split_once('@') {
+            Some((head, skip)) => (head, skip.trim().parse::<u64>().map_err(|_| bad())?),
+            None => (rest, 0),
+        };
+        let (n, windows) = match head.split_once('/') {
+            Some((n, k)) => (n, k.trim().parse::<u32>().map_err(|_| bad())?),
+            None => (head, 1),
         };
         let creates: u64 = n.trim().parse().map_err(|_| bad())?;
         if rank == 0 || creates == 0 || windows == 0 || u64::from(windows) > creates {
@@ -257,21 +258,19 @@ impl ShSpendProbe {
     }
 
     /// `(first, len)` of each window over a key with `strong` strong
-    /// creates, as indices into its oldest-first list. One window starts at
-    /// `skip`. With K windows, window `i` starts at `i * strong / K` and
-    /// reads up to `creates / K` creates, never into window `i + 1`.
+    /// creates, as indices into its oldest-first list. The key is cut into
+    /// K equal segments, segment `i` from `i * strong / K`; window `i`
+    /// starts `skip` creates into it and reads up to `creates / K`, never
+    /// past the segment's end. K = 1 is one window at `skip`.
     pub fn windows(&self, strong: u64) -> Vec<(u64, u64)> {
-        if self.windows <= 1 {
-            let first = self.skip.min(strong);
-            return vec![(first, self.creates.min(strong - first))];
-        }
-        let k = u64::from(self.windows);
+        let k = u64::from(self.windows.max(1));
         let per = self.creates / k;
         let at = |i: u64| (u128::from(i) * u128::from(strong) / u128::from(k)) as u64;
         (0..k)
             .map(|i| {
-                let first = at(i);
-                (first, per.min(at(i + 1) - first))
+                let end = at(i + 1);
+                let first = at(i).saturating_add(self.skip).min(end);
+                (first, per.min(end - first))
             })
             .collect()
     }

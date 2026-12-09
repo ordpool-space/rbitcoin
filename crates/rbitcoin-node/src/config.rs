@@ -514,7 +514,7 @@ pub struct NodeConfig {
     /// (`--sh-spend-index`). Default **off**.
     pub sh_spend_index: bool,
     /// Dry runs of the scripthash spend backfill after catch-up, one per
-    /// `--sh-spend-backfill-probe RANK:N[@SKIP|/K][:random]`. Empty runs none.
+    /// `--sh-spend-backfill-probe RANK:N[/K][@SKIP][:random]`. Empty runs none.
     pub sh_spend_backfill_probes: Vec<rbitcoin_query::sh_spend_backfill::ShSpendProbe>,
     /// Read budget and pause of the spend backfill.
     pub sh_spend_backfill_throttle: rbitcoin_query::sh_spend_backfill::ShSpendBackfillThrottle,

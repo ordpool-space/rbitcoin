@@ -525,6 +525,8 @@ fn probe_window_forms_parse() {
         ("2:500:random", p(2, 500, 0, 1, true)),
         ("2:500@7:random", p(2, 500, 7, 1, true)),
         ("2:500/4:random", p(2, 500, 0, 4, true)),
+        ("2:500/2@3", p(2, 500, 3, 2, false)),
+        ("2:500/2@3:random", p(2, 500, 3, 2, true)),
     ] {
         assert_eq!(ShSpendProbe::parse(s), Ok(want), "{s}");
     }
@@ -535,7 +537,8 @@ fn probe_window_forms_parse() {
         "2:500/",
         "2:500@-1",
         "2:500@3/2",
-        "2:500/2@3",
+        "2:500@3/2@3",
+        "2:500/2@",
         "2:random",
         "2:500:rand",
         "2:500:random:random",
@@ -554,6 +557,10 @@ fn probe_windows_split_the_key() {
     assert_eq!(w("1:30@100", 300), vec![(100, 30)]);
     assert_eq!(w("1:30@400", 300), vec![(300, 0)]);
     assert_eq!(w("1:30/3", 300), vec![(0, 10), (100, 10), (200, 10)]);
+    assert_eq!(w("1:30/3@50", 300), vec![(50, 10), (150, 10), (250, 10)]);
+    // A shifted window stops at its segment's end, or reads nothing past it.
+    assert_eq!(w("1:30/3@95", 300), vec![(95, 5), (195, 5), (295, 5)]);
+    assert_eq!(w("1:30/3@200", 300), vec![(100, 0), (200, 0), (300, 0)]);
     // A window never reads into the next one.
     assert_eq!(w("1:8/4", 5), vec![(0, 1), (1, 1), (2, 1), (3, 2)]);
     assert_eq!(w("1:4/4", 2), vec![(0, 0), (0, 1), (1, 0), (1, 1)]);
@@ -570,6 +577,7 @@ fn probe_windows_read_their_slice_of_the_key() {
         &[
             ShSpendProbe::parse("1:10@10").unwrap(),
             ShSpendProbe::parse("1:30/3").unwrap(),
+            ShSpendProbe::parse("1:15/3@5").unwrap(),
         ],
         ShSpendBackfillThrottle {
             read_kib_s: 1024,
@@ -579,18 +587,21 @@ fn probe_windows_read_their_slice_of_the_key() {
         &mut || Box::new(FakePacer::new(Some(4096))),
         &mut |_| {},
     );
-    assert_eq!(lines.len(), 5, "{lines:?}");
+    assert_eq!(lines.len(), 8, "{lines:?}");
     let want = [
-        ("1/1", "10", "5"),
-        ("1/3", "0", "10"),
-        ("2/3", "10", "5"),
-        ("3/3", "20", "0"),
+        ("1/1", "10", "10", "5"),
+        ("1/3", "0", "10", "10"),
+        ("2/3", "10", "10", "5"),
+        ("3/3", "20", "10", "0"),
+        ("1/3", "5", "5", "5"),
+        ("2/3", "15", "5", "0"),
+        ("3/3", "25", "5", "0"),
     ];
-    for (line, (window, skip, spent)) in lines[1..].iter().zip(want) {
+    for (line, (window, skip, creates, spent)) in lines[1..].iter().zip(want) {
         assert_eq!(field(line, "window"), window, "{line}");
         assert_eq!(field(line, "skip"), skip, "{line}");
-        assert_eq!(field(line, "creates"), "10", "{line}");
-        assert_eq!(field(line, "outs"), "10", "{line}");
+        assert_eq!(field(line, "creates"), creates, "{line}");
+        assert_eq!(field(line, "outs"), creates, "{line}");
         assert_eq!(field(line, "spent_outs"), spent, "{line}");
         assert_eq!(field(line, "strong_creates"), "30", "{line}");
         assert_eq!(field(line, "fadvise"), "normal", "{line}");

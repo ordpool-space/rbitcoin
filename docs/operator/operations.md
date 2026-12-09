@@ -674,7 +674,7 @@ Spends at or below it are the script's history.
 
 ## Scripthash spend backfill probe (dry run)
 
-`rbitcoin-node --sh-index --sh-spend-backfill-probe RANK:N[@SKIP|/K][:random] [--sh-spend-backfill-probe ...] [--sh-spend-backfill-read-kib-s N] [--sh-spend-backfill-pause-ms N]`
+`rbitcoin-node --sh-index --sh-spend-backfill-probe RANK:N[/K][@SKIP][:random] [--sh-spend-backfill-probe ...] [--sh-spend-backfill-read-kib-s N] [--sh-spend-backfill-pause-ms N]`
 
 After `node: catch-up complete`, a thread of its own runs the read loop of the
 spend backfill for scripts above `--max-sh-creates`, writing nothing, and logs
@@ -699,7 +699,13 @@ Which creates a probe reads:
 |---|---|
 | `RANK:N` | the first `N` creates |
 | `RANK:N@SKIP` | `N` creates after the first `SKIP` |
-| `RANK:N/K` | `K` windows of `N/K` creates; window `i` (from 0) starts at `i/K` of the script's strong creates and stops before window `i+1`. `K` is 1 to `N` |
+| `RANK:N/K` | `K` windows of `N/K` creates: the script's strong creates are cut into `K` equal segments, and window `i` (from 0) reads from the start of segment `i`, never past its end. `K` is 1 to `N` |
+| `RANK:N/K@SKIP` | the same windows, each starting `SKIP` creates into its segment |
+
+`RANK:N/K@SKIP` beside `RANK:N/K` reads windows next to the first set
+rather than on it, so the second probe does not find the first one's pages
+in the page cache. Each probe loads the script's whole create list once
+(8 bytes per create in memory, read without the budget).
 
 Each window is its own pass with its own pacing and its own line. A
 `:random` suffix (`RANK:N/K:random`) sets `POSIX_FADV_RANDOM` on
