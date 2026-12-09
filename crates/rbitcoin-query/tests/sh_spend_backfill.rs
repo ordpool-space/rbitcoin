@@ -137,6 +137,7 @@ impl Chain {
             },
             MIN,
             &mut || Box::new(pacer.clone()),
+            &mut |_| {},
         )
     }
 }
@@ -236,6 +237,19 @@ fn probe_counts_match_the_full_join() {
         &pacer,
     );
     assert_eq!(lines.len(), 3, "{lines:?}");
+    let mut emitted = Vec::new();
+    let again = c.q.sh_spend_backfill_probes(
+        &[ShSpendProbe {
+            rank: 4,
+            creates: 1,
+        }],
+        ShSpendBackfillThrottle::default(),
+        MIN,
+        &mut || Box::new(FakePacer::new(None)),
+        &mut |l| emitted.push(l.to_owned()),
+    );
+    assert_eq!(emitted, again, "every line is emitted as it is done");
+    assert_eq!(emitted.len(), 2, "{emitted:?}");
     assert_eq!(field(&lines[0], "keys_above"), "3", "{}", lines[0]);
     let view = c.q.pin_sh_chain_view().unwrap().unwrap();
     let a_stats = {
@@ -408,6 +422,7 @@ fn probe_runs_beside_block_connects() {
                     },
                     MIN,
                     &mut || Box::new(FakePacer::new(None)),
+                    &mut |_| {},
                 );
                 assert_eq!(lines.len(), 2, "{lines:?}");
                 let b = &lines[1];

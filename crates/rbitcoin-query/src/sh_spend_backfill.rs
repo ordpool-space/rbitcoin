@@ -380,15 +380,16 @@ impl Query {
     }
 
     /// Every probe of `--sh-spend-backfill-probe`, after one census pass
-    /// that ranks the keys above `min_creates` by creates. Returns the log
-    /// lines: the census, then one per probe. `pacer` makes each probe's
-    /// pacer.
+    /// that ranks the keys above `min_creates` by creates. Each log line, the
+    /// census and then one per probe, goes to `emit` as it is done; all of
+    /// them are returned. `pacer` makes each probe's pacer.
     pub fn sh_spend_backfill_probes<'p>(
         &self,
         probes: &[ShSpendProbe],
         throttle: ShSpendBackfillThrottle,
         min_creates: u32,
         pacer: &mut dyn FnMut() -> Box<dyn ShSpendPacer + 'p>,
+        emit: &mut dyn FnMut(&str),
     ) -> Vec<String> {
         const TAG: &str = "sh-spend-backfill probe";
         let t0 = Instant::now();
@@ -407,24 +408,31 @@ impl Query {
             &mut |_| {},
         ) {
             Ok(c) => c,
-            Err(e) => return vec![format!("{TAG}: census failed: {e}")],
+            Err(e) => {
+                let line = format!("{TAG}: census failed: {e}");
+                emit(&line);
+                return vec![line];
+            }
         };
-        let mut lines = vec![format!(
+        let line = format!(
             "{TAG}: census keys_above={} min_creates={min_creates} elapsed_ms={}",
             census.large_keys.len(),
             t0.elapsed().as_millis()
-        )];
+        );
+        emit(&line);
+        let mut lines = vec![line];
         for probe in probes {
             let mut p = pacer();
             if p.cancelled() {
                 break;
             }
-            lines.push(
+            let line =
                 match self.sh_spend_backfill_probe(*probe, &census.large_keys, throttle, &mut *p) {
                     Ok(report) => format!("{TAG}: {report}"),
                     Err(e) => format!("{TAG} {}:{} failed: {e}", probe.rank, probe.creates),
-                },
-            );
+                };
+            emit(&line);
+            lines.push(line);
         }
         lines
     }

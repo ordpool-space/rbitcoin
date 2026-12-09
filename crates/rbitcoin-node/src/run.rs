@@ -3070,13 +3070,13 @@ pub fn spawn_sh_spend_probes(
     let spawned = std::thread::Builder::new()
         .name("sh-spend-probe".into())
         .spawn(move || {
-            let lines = query.sh_spend_backfill_probes(&probes, throttle, min_creates, &mut || {
-                Box::new(rbitcoin_query::sh_spend_backfill::ProcPacer::new(&stop))
-            });
-            for line in &lines {
-                info!("{line}");
-            }
-            lines
+            query.sh_spend_backfill_probes(
+                &probes,
+                throttle,
+                min_creates,
+                &mut || Box::new(rbitcoin_query::sh_spend_backfill::ProcPacer::new(&stop)),
+                &mut |line| info!("{line}"),
+            )
         });
     match spawned {
         Ok(handle) => Some(handle),
