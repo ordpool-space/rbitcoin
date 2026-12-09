@@ -23,6 +23,32 @@ pub const DEFAULT_ORPHAN_MAX_COUNT: usize = 3_000;
 pub const MAX_ORPHAN_TX_WEIGHT: u64 = 404_000;
 /// Drop an orphan this long after it was parked. Not a knob.
 pub const ORPHAN_EXPIRE_MS: u64 = 20 * 60 * 1000;
+/// Shortest gap between two INFO eviction summaries.
+pub const EVICTION_SUMMARY_MS: u64 = 60 * 1000;
+
+/// Orphans removed to make room or by age since the last INFO summary.
+#[derive(Debug, Default, Clone, Copy)]
+struct EvictionTally {
+    /// The announcing peer was over [`ORPHAN_RESERVED_WEIGHT_PER_PEER`].
+    per_peer: u64,
+    /// The orphanage was at its weight or count cap.
+    global: u64,
+    /// Parked for [`ORPHAN_EXPIRE_MS`].
+    expired: u64,
+}
+
+impl EvictionTally {
+    fn total(&self) -> u64 {
+        self.per_peer + self.global + self.expired
+    }
+}
+
+#[derive(Clone, Copy)]
+enum EvictReason {
+    PeerReserve(u64),
+    GlobalCap,
+    Expired,
+}
 
 #[derive(Debug, Clone)]
 #[doc(hidden)]
@@ -70,6 +96,11 @@ pub struct Orphanage {
     taken: HashMap<Wtxid, TakenOrphan>,
     /// Next generation for [`Self::taken`]. Zero is never assigned.
     next_taken_gen: u64,
+    evicted: EvictionTally,
+    /// When the first eviction in [`Self::evicted`] was summarized for.
+    evicted_since_ms: Option<u64>,
+    /// When the last INFO summary went out.
+    summary_at_ms: Option<u64>,
 }
 
 /// Announcers copied at take time. `drop` means a disconnect removed the last one.
@@ -105,6 +136,9 @@ impl Orphanage {
             max_count: max_count.max(1),
             taken: HashMap::new(),
             next_taken_gen: 0,
+            evicted: EvictionTally::default(),
+            evicted_since_ms: None,
+            summary_at_ms: None,
         }
     }
 
@@ -173,7 +207,23 @@ impl Orphanage {
     }
 
     /// [`Self::insert_from`] at an explicit unix millisecond clock.
+    ///
+    /// Each eviction it causes is a DEBUG line. An INFO summary of the
+    /// evictions since the last one follows at most every
+    /// [`EVICTION_SUMMARY_MS`], so an operator sees them at the default level.
     pub fn insert_from_at(
+        &mut self,
+        tx: Transaction,
+        missing: BTreeSet<Txid>,
+        from: Option<u64>,
+        now_ms: u64,
+    ) -> bool {
+        let parked = self.park(tx, missing, from, now_ms);
+        self.summarize_evictions(now_ms);
+        parked
+    }
+
+    fn park(
         &mut self,
         tx: Transaction,
         missing: BTreeSet<Txid>,
@@ -257,8 +307,59 @@ impl Orphanage {
             .map(|(wtxid, _)| *wtxid)
             .collect();
         for wtxid in stale {
-            self.remove_wtxid(&wtxid);
+            if let Some(e) = self.remove_entry(&wtxid) {
+                self.note_evicted(&e.txid, &wtxid, EvictReason::Expired);
+            }
         }
+    }
+
+    fn note_evicted(&mut self, txid: &Txid, wtxid: &Wtxid, reason: EvictReason) {
+        match reason {
+            EvictReason::PeerReserve(peer) => {
+                self.evicted.per_peer += 1;
+                rbitcoin_log::debug!(
+                    Txrelay,
+                    "orphanage: evicted {txid} (wtxid={wtxid}), peer={peer} over its reserve"
+                );
+            }
+            EvictReason::GlobalCap => {
+                self.evicted.global += 1;
+                rbitcoin_log::debug!(
+                    Txrelay,
+                    "orphanage: evicted {txid} (wtxid={wtxid}), orphanage full"
+                );
+            }
+            EvictReason::Expired => {
+                self.evicted.expired += 1;
+                rbitcoin_log::debug!(Txrelay, "orphanage: expired {txid} (wtxid={wtxid})");
+            }
+        }
+    }
+
+    fn summarize_evictions(&mut self, now_ms: u64) {
+        let total = self.evicted.total();
+        if total == 0 {
+            return;
+        }
+        let since = *self.evicted_since_ms.get_or_insert(now_ms);
+        if self
+            .summary_at_ms
+            .is_some_and(|at| now_ms.saturating_sub(at) < EVICTION_SUMMARY_MS)
+        {
+            return;
+        }
+        let EvictionTally {
+            per_peer,
+            global,
+            expired,
+        } = self.evicted;
+        let secs = now_ms.saturating_sub(since) / 1000;
+        rbitcoin_log::info!(
+            "orphanage: evicted {total} orphans in the last {secs} s (per-peer reserve {per_peer}, full {global}, expired {expired})"
+        );
+        self.evicted = EvictionTally::default();
+        self.evicted_since_ms = None;
+        self.summary_at_ms = Some(now_ms);
     }
 
     #[doc(hidden)]
@@ -324,7 +425,12 @@ impl Orphanage {
         let Some(wtxid) = victim else {
             return false;
         };
-        self.remove_announcer(&wtxid, peer)
+        let txid = self.by_wtxid.get(&wtxid).map(|e| e.txid);
+        let removed = self.remove_announcer(&wtxid, peer);
+        if let Some(txid) = txid.filter(|_| !self.by_wtxid.contains_key(&wtxid)) {
+            self.note_evicted(&txid, &wtxid, EvictReason::PeerReserve(peer));
+        }
+        removed
     }
 
     /// Drop `peer` from `wtxid`'s announcers and erase the orphan when
@@ -364,7 +470,9 @@ impl Orphanage {
                 skipped.push_back(wtxid);
                 continue;
             }
-            self.remove_wtxid(&wtxid);
+            if let Some(e) = self.remove_entry(&wtxid) {
+                self.note_evicted(&e.txid, &wtxid, EvictReason::GlobalCap);
+            }
             skipped.append(&mut self.fifo);
             self.fifo = skipped;
             return true;
@@ -375,11 +483,15 @@ impl Orphanage {
 
     /// Remove one parked tx and return it. `None` when it is not parked.
     pub fn remove_wtxid(&mut self, wtxid: &Wtxid) -> Option<Transaction> {
+        self.remove_entry(wtxid).map(|e| e.tx)
+    }
+
+    fn remove_entry(&mut self, wtxid: &Wtxid) -> Option<OrphanEntry> {
         let e = self.unlink(wtxid)?;
         for p in &e.missing {
             self.unlink_parent(p, wtxid);
         }
-        Some(e.tx)
+        Some(e)
     }
 
     /// Drop `wtxid` from every index but `by_parent`, the eviction order

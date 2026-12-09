@@ -78,6 +78,8 @@ pub struct ParentAnn {
     /// This announcement's getdata type. A wtxid inv does not retarget
     /// another peer's txid row.
     pub wtxid: bool,
+    /// Announcement order across the tracker, set by [`ParentTracker::add_ann`].
+    pub seq: u64,
 }
 
 #[doc(hidden)]
@@ -190,6 +192,10 @@ pub use slots::Slots;
 /// row and a wtxid row for the same hash at the same time.
 pub type TimeIndex = HashMap<u64, BTreeSet<(u64, [u8; 32], bool)>>;
 
+/// One peer's waiting rows: `(due time, seq, hash, wtxid)`. The sequence
+/// lets [`ParentTracker::take_due`] return due rows in announcement order.
+pub type DueIndex = HashMap<u64, BTreeSet<(u64, u64, [u8; 32], bool)>>;
+
 /// Per-peer in-flight expiries for one hash (`txid` and `wtxid` rows may
 /// coexist on the same 32-byte hash for a non-segwit transaction).
 #[derive(Clone, Copy, Default)]
@@ -222,7 +228,7 @@ impl InflightExps {
 /// of every peer on the heartbeat or a slot scan per duplicate `notfound`).
 pub struct ParentTracker {
     pub by_hash: Slots,
-    pub due_by_peer: TimeIndex,
+    pub due_by_peer: DueIndex,
     pub inflight_by_peer: TimeIndex,
     /// Per-peer in-flight expiries keyed by hash, bounded by the same cap as
     /// `inflight_by_peer`, so `note_not_found` skips peers with no in-flight
@@ -235,6 +241,8 @@ pub struct ParentTracker {
     /// `forget_peer` cannot outlive its session.
     pub sessions: HashSet<u64>,
     pub announcements: usize,
+    /// Next [`ParentAnn::seq`].
+    next_seq: u64,
 }
 
 impl Default for ParentTracker {
@@ -254,6 +262,7 @@ impl ParentTracker {
             ann_per_peer: HashMap::new(),
             sessions: HashSet::new(),
             announcements: 0,
+            next_seq: 0,
         }
     }
 
@@ -271,6 +280,12 @@ impl ParentTracker {
     /// asked, and a due preferred announcer goes before a due non-preferred
     /// one. Due announcers are not ranked by deadline, so a non-preferred
     /// announcer with a shorter wait can be asked before a preferred one.
+    ///
+    /// Core `TxRequestTracker::GetRequestable` returns a peer's requestable
+    /// announcements in announcement order, so a parent announced before its
+    /// child is asked first. A new announcement is therefore not asked at once
+    /// while an older row of the same peer is already due; it waits for the
+    /// next [`Self::take_due`], which keeps that order.
     pub fn note_inv(
         &mut self,
         from: InvSource,
@@ -293,6 +308,7 @@ impl ParentTracker {
         let (due_at, requested_until) = match self.kind_inflight_until(&hash, wtxid) {
             Some(until) => (Some(until.max(reqtime)), None),
             None if reqtime > now => (Some(reqtime), None),
+            None if self.has_due_row(peer, now, None) => (Some(reqtime), None),
             None => (None, Some(exp)),
         };
         let note = if requested_until.is_some() {
@@ -310,9 +326,20 @@ impl ParentTracker {
                 requested_until,
                 failed: false,
                 wtxid,
+                seq: 0,
             },
         );
         note
+    }
+
+    /// `peer` has a waiting row due at or before `now`, other than its own
+    /// row for `own` (a peer holds at most one row per hash and kind).
+    fn has_due_row(&self, peer: u64, now: u64, own: Option<([u8; 32], bool)>) -> bool {
+        self.due_by_peer.get(&peer).is_some_and(|rows| {
+            rows.range(..=due_through(now))
+                .take(2)
+                .any(|&(_, _, h, w)| own != Some((h, w)))
+        })
     }
 
     fn announce_delay(&self, from: InvSource, now: u64, wtxid: bool) -> u64 {
@@ -361,6 +388,7 @@ impl ParentTracker {
                 requested_until: None,
                 failed: false,
                 wtxid: false,
+                seq: 0,
             },
         );
     }
@@ -417,6 +445,7 @@ impl ParentTracker {
         now: u64,
         wtxid: bool,
     ) -> Option<ParentNote> {
+        let older_due = self.has_due_row(peer, now, Some((hash, wtxid)));
         let slot = self.by_hash.get_mut(&hash)?;
         let pos = slot
             .anns
@@ -428,30 +457,35 @@ impl ParentTracker {
             .any(|a| a.wtxid == wtxid && a.peer != peer && a.requested_until.is_some());
         let due_at = {
             // A row still inside its announcement delay stays deferred, so
-            // announcing again does not skip the delay.
+            // announcing again does not skip the delay. A row behind an
+            // older due row of this peer waits for `take_due`.
             if slot.anns[pos].requested_until.is_some()
                 || slot.anns[pos].failed
                 || other_inflight
                 || slot.anns[pos].reqtime > now
+                || older_due
             {
                 return Some(ParentNote::Deferred);
             }
             let exp = now.saturating_add(GETDATA_TX_INTERVAL_SECS);
-            let due_at = slot.anns[pos].due_at;
+            let due_at = slot.anns[pos].due_at.map(|t| (t, slot.anns[pos].seq));
             slot.anns[pos].requested_until = Some(exp);
             slot.anns[pos].due_at = None;
             slot.sync_inflight();
             (due_at, exp)
         };
-        if let Some(t) = due_at.0 {
-            unindex(&mut self.due_by_peer, peer, t, &hash, wtxid);
+        if let Some((t, seq)) = due_at.0 {
+            unindex_due(&mut self.due_by_peer, peer, t, seq, &hash, wtxid);
         }
         self.index_inflight(peer, due_at.1, hash, wtxid);
         Some(ParentNote::RequestNow)
     }
 
     #[doc(hidden)]
-    pub fn add_ann(&mut self, hash: [u8; 32], ann: ParentAnn) {
+    pub fn add_ann(&mut self, hash: [u8; 32], mut ann: ParentAnn) {
+        let seq = self.next_seq;
+        self.next_seq += 1;
+        ann.seq = seq;
         let peer = ann.peer;
         let wtxid = ann.wtxid;
         let due_at = ann.due_at;
@@ -464,7 +498,7 @@ impl ParentTracker {
         if let Some(exp) = exp {
             self.index_inflight(peer, exp, hash, wtxid);
         } else if let Some(t) = due_at {
-            index_at(&mut self.due_by_peer, peer, t, hash, wtxid);
+            index_due(&mut self.due_by_peer, peer, t, seq, hash, wtxid);
         }
     }
 
@@ -612,12 +646,18 @@ impl ParentTracker {
         out
     }
 
+    /// Hashes of `peer`'s rows due at or before `now`, in announcement order.
     #[doc(hidden)]
     pub fn due_hashes(&self, peer: u64, now: u64) -> Vec<[u8; 32]> {
         let Some(rows) = self.due_by_peer.get(&peer) else {
             return Vec::new();
         };
-        rows.range(..=through(now)).map(|(_, h, _)| *h).collect()
+        let mut due: Vec<(u64, [u8; 32])> = rows
+            .range(..=due_through(now))
+            .map(|&(_, seq, h, _)| (seq, h))
+            .collect();
+        due.sort_unstable_by_key(|&(seq, _)| seq);
+        due.into_iter().map(|(_, h)| h).collect()
     }
 
     /// When this kind is already in flight, the time that request ends.
@@ -652,13 +692,13 @@ impl ParentTracker {
                 return None;
             }
             let ann = &mut slot.anns[pos];
-            let due_at = ann.due_at.unwrap_or(ann.reqtime);
+            let due_at = (ann.due_at.unwrap_or(ann.reqtime), ann.seq);
             ann.requested_until = Some(exp);
             ann.due_at = None;
             slot.sync_inflight();
             (due_at, wtxid)
         };
-        unindex(&mut self.due_by_peer, peer, due_at, hash, wtxid);
+        unindex_due(&mut self.due_by_peer, peer, due_at.0, due_at.1, hash, wtxid);
         self.index_inflight(peer, exp, *hash, wtxid);
         Some(wtxid)
     }
@@ -812,7 +852,7 @@ impl ParentTracker {
             self.unindex_inflight(ann.peer, exp, hash, ann.wtxid);
         }
         if let Some(t) = ann.due_at {
-            unindex(&mut self.due_by_peer, ann.peer, t, hash, ann.wtxid);
+            unindex_due(&mut self.due_by_peer, ann.peer, t, ann.seq, hash, ann.wtxid);
         }
         if ann.requested_until.is_some() {
             self.release_waiters(hash, ann.wtxid);
@@ -838,11 +878,11 @@ impl ParentTracker {
                 continue;
             };
             ann.due_at = Some(ann.reqtime);
-            moved.push((ann.peer, due_at, ann.reqtime));
+            moved.push((ann.peer, due_at, ann.reqtime, ann.seq));
         }
-        for (peer, due_at, reqtime) in moved {
-            unindex(&mut self.due_by_peer, peer, due_at, hash, wtxid);
-            index_at(&mut self.due_by_peer, peer, reqtime, *hash, wtxid);
+        for (peer, due_at, reqtime, seq) in moved {
+            unindex_due(&mut self.due_by_peer, peer, due_at, seq, hash, wtxid);
+            index_due(&mut self.due_by_peer, peer, reqtime, seq, *hash, wtxid);
         }
     }
 }
@@ -855,6 +895,28 @@ fn through(now: u64) -> (u64, [u8; 32], bool) {
 #[doc(hidden)]
 pub fn index_at(index: &mut TimeIndex, peer: u64, time: u64, hash: [u8; 32], wtxid: bool) {
     index.entry(peer).or_default().insert((time, hash, wtxid));
+}
+
+/// Upper bound of every due entry at or before `now`.
+fn due_through(now: u64) -> (u64, u64, [u8; 32], bool) {
+    (now, u64::MAX, [u8::MAX; 32], true)
+}
+
+fn index_due(index: &mut DueIndex, peer: u64, time: u64, seq: u64, hash: [u8; 32], wtxid: bool) {
+    index
+        .entry(peer)
+        .or_default()
+        .insert((time, seq, hash, wtxid));
+}
+
+fn unindex_due(index: &mut DueIndex, peer: u64, time: u64, seq: u64, hash: &[u8; 32], wtxid: bool) {
+    let Some(rows) = index.get_mut(&peer) else {
+        return;
+    };
+    rows.remove(&(time, seq, *hash, wtxid));
+    if rows.is_empty() {
+        index.remove(&peer);
+    }
 }
 
 #[doc(hidden)]
