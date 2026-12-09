@@ -587,3 +587,109 @@ fn has_announcer_for_tracks_parked_peers() {
     assert!(!o.contains_wtxid(&wtxid));
     assert!(!o.remove_announcer(&wtxid, 2));
 }
+
+fn orphanage_lines(
+    logs: &[(rbitcoin_log::Level, String)],
+    level: rbitcoin_log::Level,
+) -> Vec<String> {
+    logs.iter()
+        .filter(|(l, m)| *l == level && m.contains("orphanage: "))
+        .map(|(_, m)| m.clone())
+        .collect()
+}
+
+/// Each eviction is a DEBUG line with its reason. The INFO summary appears
+/// when an insert evicted something, at most once per
+/// [`EVICTION_SUMMARY_MS`], and counts every eviction since the last one.
+#[test]
+fn evictions_are_logged_with_a_reason_and_summarized_once_a_minute() {
+    use rbitcoin_log::Level;
+    let parent = txid_n(30);
+    let heavy = |lock: u32| {
+        let mut tx = orphan_of_weight(parent, 150_000);
+        tx.lock_time = LockTime::from_height(lock).unwrap();
+        tx
+    };
+    let t0 = 1_000_000u64;
+    let mut o = Orphanage::new();
+    rbitcoin_log::capture_logs(true);
+    let _ = rbitcoin_log::take_logs();
+
+    assert!(o.insert_from_at(heavy(1), miss_one_parent(parent), Some(1), t0));
+    assert!(o.insert_from_at(heavy(2), miss_one_parent(parent), Some(1), t0));
+    let quiet = rbitcoin_log::take_logs();
+    assert_eq!(orphanage_lines(&quiet, Level::Info), Vec::<String>::new());
+
+    let first = heavy(1).compute_txid();
+    assert!(o.insert_from_at(heavy(3), miss_one_parent(parent), Some(1), t0));
+    let logs = rbitcoin_log::take_logs();
+    let debug = orphanage_lines(&logs, Level::Debug);
+    assert_eq!(debug.len(), 1);
+    assert!(debug[0].contains(&format!("orphanage: evicted {first} ")));
+    assert!(debug[0].ends_with("peer=1 over its reserve"));
+    assert_eq!(
+        orphanage_lines(&logs, Level::Info),
+        vec![
+            "orphanage: evicted 1 orphans in the last 0 s (per-peer reserve 1, full 0, expired 0)"
+        ]
+    );
+
+    assert!(o.insert_from_at(heavy(4), miss_one_parent(parent), Some(1), t0 + 1_000));
+    let logs = rbitcoin_log::take_logs();
+    assert_eq!(orphanage_lines(&logs, Level::Debug).len(), 1);
+    assert_eq!(orphanage_lines(&logs, Level::Info), Vec::<String>::new());
+
+    let minute = t0 + EVICTION_SUMMARY_MS;
+    assert!(o.insert_from_at(heavy(5), miss_one_parent(parent), Some(2), minute));
+    let logs = rbitcoin_log::take_logs();
+    assert_eq!(
+        orphanage_lines(&logs, Level::Info),
+        vec![
+            "orphanage: evicted 1 orphans in the last 59 s (per-peer reserve 1, full 0, expired 0)"
+        ]
+    );
+
+    assert!(o.insert_from_at(
+        heavy(8),
+        miss_one_parent(parent),
+        Some(4),
+        minute + EVICTION_SUMMARY_MS
+    ));
+    let logs = rbitcoin_log::take_logs();
+    assert_eq!(
+        orphanage_lines(&logs, Level::Debug),
+        Vec::<String>::new(),
+        "an insert that evicts nothing"
+    );
+    assert_eq!(orphanage_lines(&logs, Level::Info), Vec::<String>::new());
+
+    let stale = t0 + 1_000 + ORPHAN_EXPIRE_MS;
+    assert!(o.insert_from_at(heavy(6), miss_one_parent(parent), Some(3), stale));
+    let logs = rbitcoin_log::take_logs();
+    let expired: Vec<String> = orphanage_lines(&logs, Level::Debug)
+        .into_iter()
+        .filter(|m| m.contains("orphanage: expired "))
+        .collect();
+    assert_eq!(expired.len(), 2);
+    assert_eq!(
+        orphanage_lines(&logs, Level::Info),
+        vec![
+            "orphanage: evicted 2 orphans in the last 0 s (per-peer reserve 0, full 0, expired 2)"
+        ]
+    );
+
+    let mut full = Orphanage::with_limits(DEFAULT_ORPHAN_MAX_WEIGHT, 1);
+    assert!(full.insert_from_at(heavy(1), miss_one_parent(parent), None, t0));
+    assert!(full.insert_from_at(heavy(2), miss_one_parent(parent), None, t0));
+    let logs = rbitcoin_log::take_logs();
+    rbitcoin_log::capture_logs(false);
+    let debug = orphanage_lines(&logs, Level::Debug);
+    assert_eq!(debug.len(), 1);
+    assert!(debug[0].ends_with("orphanage full"));
+    assert_eq!(
+        orphanage_lines(&logs, Level::Info),
+        vec![
+            "orphanage: evicted 1 orphans in the last 0 s (per-peer reserve 0, full 1, expired 0)"
+        ]
+    );
+}
