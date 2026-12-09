@@ -9813,3 +9813,60 @@ fn chain_tip_ctx_misses_cache_on_a_same_height_reorg() {
     assert_eq!(again.height, second.height);
     assert_eq!(again.mtp, second.mtp);
 }
+
+fn txrelay_debug(logs: &[(rbitcoin_log::Level, String)], needle: &str) -> Vec<String> {
+    logs.iter()
+        .filter(|(l, m)| *l == rbitcoin_log::Level::Debug && m.contains(needle))
+        .map(|(_, m)| m.clone())
+        .collect()
+}
+
+/// A parked child that fails when its parent arrives, and a child of a
+/// recently rejected parent, each leave a DEBUG line with the reason.
+#[test]
+fn dropped_orphans_leave_a_debug_line() {
+    let (_store, q, cbs) = pad_cbs(12);
+    let dir = tmp();
+    let hub = MempoolHub::open(&dir, Arc::clone(&q)).unwrap();
+    hub.set_relay_enabled(true);
+    let peer = TxOrigin::Relay(Some(4));
+    let parent = spend_true(cbs[11], 10_000, ScriptBuf::from_bytes(vec![0x51]));
+    let free_child = spend_vout(
+        OutPoint::new(parent.compute_txid(), 0),
+        parent.output[0].value.to_sat(),
+    );
+    let err = hub.admit_from(&free_child, peer).unwrap_err();
+    assert!(matches!(err, AcceptError::Orphaned { .. }), "{err:?}");
+    rbitcoin_log::capture_logs(true);
+    let _ = rbitcoin_log::take_logs();
+    hub.admit_from(&parent, peer).expect("parent");
+    let logs = rbitcoin_log::take_logs();
+    assert!(!hub.try_contains(&free_child.compute_txid()));
+    let promoted = txrelay_debug(&logs, "not accepted after its parent");
+    assert_eq!(promoted.len(), 1, "{logs:?}");
+    assert!(promoted[0].starts_with(&format!(
+        "txrelay: orphan {} (wtxid={}) not accepted after its parent: ",
+        free_child.compute_txid(),
+        free_child.compute_wtxid()
+    )));
+
+    let rejected = Txid::from_byte_array([0x23; 32]);
+    hub.note_recent_reject_txid(rejected);
+    let orphan = spend_vout(OutPoint::new(rejected, 0), 1_000);
+    let err = hub.admit_from(&orphan, peer).unwrap_err();
+    assert!(matches!(err, AcceptError::Orphaned { .. }), "{err:?}");
+    let logs = rbitcoin_log::take_logs();
+    rbitcoin_log::capture_logs(false);
+    assert_eq!(
+        txrelay_debug(&logs, "recently rejected"),
+        vec![format!(
+            "txrelay: drop {} (wtxid={}): parent {rejected} was recently rejected",
+            orphan.compute_txid(),
+            orphan.compute_wtxid()
+        )]
+    );
+    assert!(!hub
+        .lock_read()
+        .orphanage
+        .contains_wtxid(&orphan.compute_wtxid()));
+}
