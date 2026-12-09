@@ -97,7 +97,7 @@ impl ShTotalsState {
             return None;
         }
         let mut records = HashMap::with_capacity(n);
-        for r in body.chunks_exact(SH_TOTALS_RECORD_LEN) {
+        for r in body.as_chunks::<SH_TOTALS_RECORD_LEN>().0 {
             let mut key = [0u8; 32];
             key.copy_from_slice(&r[..32]);
             records.insert(
