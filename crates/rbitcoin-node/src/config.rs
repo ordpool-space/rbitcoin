@@ -620,6 +620,10 @@ pub struct NodeConfig {
     pub block_min_tx_fee_btc: Option<String>,
     /// BIP152 extra compact-block prefill (default **on**; `--prefill-compact=0` disables).
     pub prefill_compact: bool,
+    /// Send BIP35 `mempool` once to each outbound tx-relay peer after tx
+    /// relay turns on (`--peer-mempool-sync`, default off). The peer needs
+    /// Core's `whitelist=mempool@<addr>` for this node.
+    pub peer_mempool_sync: bool,
     /// `--check-blocks` window. `None` = store default (6). `<= 0` means the whole chain.
     pub check_blocks: Option<i64>,
     /// How often a down `--connect` / `addnode` target is tried again.
@@ -745,6 +749,7 @@ impl Default for NodeConfig {
             block_version: None,
             block_min_tx_fee_btc: None,
             prefill_compact: true,
+            peer_mempool_sync: false,
             check_blocks: None,
             connect_redial: rbitcoin_net::REDIAL_INTERVAL,
             stale_tip: Duration::from_secs(600),
@@ -2043,6 +2048,7 @@ impl NodeConfig {
             }
             "blocks_only" => self.mempool.blocksonly = conf_bool("blocks_only", val)?,
             "prefill_compact" => self.prefill_compact = conf_bool("prefill_compact", val)?,
+            "peer_mempool_sync" => self.peer_mempool_sync = conf_bool("peer_mempool_sync", val)?,
             "min_relay_tx_fee" => {
                 if val.is_empty() {
                     return Err(NodeError::Config(
