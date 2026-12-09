@@ -9870,3 +9870,126 @@ fn dropped_orphans_leave_a_debug_line() {
         .orphanage
         .contains_wtxid(&orphan.compute_wtxid()));
 }
+
+/// A parent the pool holds as invalid (for example `InputsDuplicate`) turns
+/// the child's admit into `MissingPrevout`, not `Orphaned`. The drop still
+/// leaves the rejected-parent DEBUG line, and the error is unchanged.
+#[test]
+fn child_of_an_invalid_parent_leaves_the_rejected_parent_line() {
+    let (_store, q, _cbs) = pad_cbs(2);
+    let hub = MempoolHub::open(tmp(), Arc::clone(&q)).unwrap();
+    hub.set_relay_enabled(true);
+    let invalid = Txid::from_byte_array([0x24; 32]);
+    hub.lock_write().note_invalid(invalid);
+    let child = spend_vout(OutPoint::new(invalid, 0), 1_000);
+    rbitcoin_log::capture_logs(true);
+    let _ = rbitcoin_log::take_logs();
+    let err = hub
+        .admit_from(&child, TxOrigin::Relay(Some(4)))
+        .unwrap_err();
+    let logs = rbitcoin_log::take_logs();
+    rbitcoin_log::capture_logs(false);
+    assert!(
+        matches!(err, AcceptError::MissingPrevout(op) if op.txid == invalid),
+        "{err:?}"
+    );
+    assert_eq!(
+        txrelay_debug(&logs, "recently rejected"),
+        vec![format!(
+            "txrelay: drop {} (wtxid={}): parent {invalid} was recently rejected",
+            child.compute_txid(),
+            child.compute_wtxid()
+        )]
+    );
+}
+
+/// The async admit leaves the same line. Its failure tail runs on the one
+/// `rbtc-off-pool` thread, so the capture is switched on there.
+#[tokio::test]
+async fn async_child_of_an_invalid_parent_leaves_the_rejected_parent_line() {
+    let (_store, q, _cbs) = pad_cbs(2);
+    let hub = MempoolHub::open(tmp(), Arc::clone(&q)).unwrap();
+    hub.set_relay_enabled(true);
+    let invalid = Txid::from_byte_array([0x25; 32]);
+    hub.lock_write().note_invalid(invalid);
+    let child = spend_vout(OutPoint::new(invalid, 0), 1_000);
+    rbitcoin_net::reactor::off_pool(|| {
+        rbitcoin_log::capture_logs(true);
+        let _ = rbitcoin_log::take_logs();
+    })
+    .await;
+    let err = hub
+        .accept_tx_from_async(child.clone(), TxOrigin::Relay(Some(4)))
+        .await
+        .unwrap_err();
+    let logs = rbitcoin_net::reactor::off_pool(|| {
+        let logs = rbitcoin_log::take_logs();
+        rbitcoin_log::capture_logs(false);
+        logs
+    })
+    .await;
+    assert!(
+        matches!(err, AcceptError::MissingPrevout(op) if op.txid == invalid),
+        "{err:?}"
+    );
+    let drop_line = format!(
+        "txrelay: drop {} (wtxid={}): parent {invalid} was recently rejected",
+        child.compute_txid(),
+        child.compute_wtxid()
+    );
+    assert_eq!(
+        txrelay_debug(&logs, "recently rejected")
+            .into_iter()
+            .filter(|l| *l == drop_line)
+            .count(),
+        1,
+        "{logs:?}"
+    );
+}
+
+/// The periodic expiry tick emits a due orphanage eviction summary. The
+/// eviction lands inside the window after the previous summary and no orphan
+/// follows; the tick writes the line once, and the next tick writes nothing.
+#[test]
+fn expiry_tick_writes_a_due_orphan_eviction_summary_once() {
+    use rbitcoin_mempool::orphanage::{Orphanage, DEFAULT_ORPHAN_MAX_WEIGHT};
+    let (_store, q, _cbs) = pad_cbs(2);
+    let hub = MempoolHub::open(tmp(), Arc::clone(&q)).unwrap();
+    let parent = Txid::from_byte_array([0x31; 32]);
+    let missing: BTreeSet<Txid> = [parent].into_iter().collect();
+    let t0 = rbitcoin_mempool::accept::unix_ms() - 120_000;
+    {
+        let mut g = hub.lock_write();
+        g.orphanage = Orphanage::with_limits(DEFAULT_ORPHAN_MAX_WEIGHT, 1);
+        for (vout, at) in [(0, t0), (1, t0), (2, t0 + 1_000)] {
+            let tx = spend_vout(OutPoint::new(parent, vout), 1_000);
+            assert!(g.orphanage.insert_from_at(tx, missing.clone(), None, at));
+        }
+    }
+    let info = |logs: &[(rbitcoin_log::Level, String)]| -> Vec<String> {
+        logs.iter()
+            .filter(|(l, m)| *l == rbitcoin_log::Level::Info && m.contains("orphanage: evicted"))
+            .map(|(_, m)| m.clone())
+            .collect()
+    };
+    rbitcoin_log::capture_logs(true);
+    let _ = rbitcoin_log::take_logs();
+    let _ = hub.try_expire_stale();
+    let due = rbitcoin_log::take_logs();
+    let _ = hub.try_expire_stale();
+    let again = rbitcoin_log::take_logs();
+    rbitcoin_log::capture_logs(false);
+    let due = info(&due);
+    assert_eq!(due.len(), 1, "{due:?}");
+    assert!(
+        due[0].starts_with("orphanage: evicted 1 orphans in the last "),
+        "{}",
+        due[0]
+    );
+    assert!(
+        due[0].ends_with("(per-peer reserve 0, full 1, expired 0)"),
+        "{}",
+        due[0]
+    );
+    assert_eq!(info(&again), Vec::<String>::new());
+}

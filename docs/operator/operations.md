@@ -132,6 +132,8 @@ Clean smoke:
 | `--mempool-expiry HOURS` | `mempool_expiry=` | unset — hub default; min 1 |
 | `--blocks-only` | `blocks_only=` | off |
 | `--prefill-compact[=0\|1]` | `prefill_compact=` | **on** — extra BIP152 compact prefills (10 KiB cap); `=0` disables |
+| `--peer-mempool-sync[=0\|1]` | `peer_mempool_sync=` | off. On: once tx relay is on, send BIP35 `mempool` once to each outbound full-relay or manual peer that relays transactions, so the node learns the peer's mempool after a restart. The peer must grant `whitelist=mempool@<this node's address>` in its Core config, or Core disconnects this node. NixOS `services.rbitcoin.mempool.peerMempoolSync` |
+| `--peer-mempool-max-mb N` | `peer_mempool_max_mb=` | **300** (Core's `-maxmempool` default). Set it to the peer's `-maxmempool`. A session keeps at most N × 1,000,000 / 584 reply entries waiting for the tx request tracker (584 bytes is the least a 64-bit Core counts per mempool transaction), 33 bytes each: 513,698 entries and 16,952,034 bytes at 300. Must be at least 1. NixOS `services.rbitcoin.mempool.peerMempoolMaxMb` (null omits the flag) |
 | `--persist-mempool[=0\|1]` | `persist_mempool=` | on |
 | `--trusted` | `trusted=` | off — inbound is not evicted/banned |
 | `--always-relay` | `always_relay=` | off — always announce inbound txs |

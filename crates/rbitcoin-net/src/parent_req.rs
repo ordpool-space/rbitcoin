@@ -194,7 +194,7 @@ pub type TimeIndex = HashMap<u64, BTreeSet<(u64, [u8; 32], bool)>>;
 
 /// One peer's waiting rows: `(due time, seq, hash, wtxid)`. The sequence
 /// lets [`ParentTracker::take_due`] return due rows in announcement order.
-pub type DueIndex = HashMap<u64, BTreeSet<(u64, u64, [u8; 32], bool)>>;
+type DueIndex = HashMap<u64, BTreeSet<(u64, u64, [u8; 32], bool)>>;
 
 /// Per-peer in-flight expiries for one hash (`txid` and `wtxid` rows may
 /// coexist on the same 32-byte hash for a non-segwit transaction).
@@ -264,6 +264,14 @@ impl ParentTracker {
             announcements: 0,
             next_seq: 0,
         }
+    }
+
+    /// This peer has a row not yet requested: waiting for its request time,
+    /// or for another peer's request of the same hash to end.
+    pub fn peer_has_waiting(&self, peer: u64) -> bool {
+        self.due_by_peer
+            .get(&peer)
+            .is_some_and(|rows| !rows.is_empty())
     }
 
     #[doc(hidden)]

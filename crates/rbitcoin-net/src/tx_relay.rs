@@ -300,6 +300,17 @@ fn log_rejected_parent_drop(tx: &Transaction, parent: &Txid) {
     );
 }
 
+/// [`log_rejected_parent_drop`] for a missing input whose parent the pool
+/// holds as invalid: admit then fails with `MissingPrevout` instead of
+/// `Orphaned`.
+fn log_invalid_parent_drop(pool: &ActiveMempool, tx: &Transaction, e: &AcceptError) {
+    if let AcceptError::MissingPrevout(op) = e {
+        if pool.recent_invalid.contains(&op.txid) {
+            log_rejected_parent_drop(tx, &op.txid);
+        }
+    }
+}
+
 /// DEBUG line for a promoted orphan that did not enter the mempool. A
 /// duplicate is not a failure, and a repark or a rejected parent logs itself.
 fn log_promote_failure(txid: &Txid, wtxid: &Wtxid, result: &Result<AcceptResult, AcceptError>) {
@@ -2693,9 +2704,20 @@ impl MempoolHub {
     }
 
     /// Same scan as [`Self::expire_stale`]. A busy accept-time index skips
-    /// this tick instead of waiting.
+    /// this tick instead of waiting. The tick also emits a due orphanage
+    /// eviction summary.
     pub fn try_expire_stale(&self) -> usize {
+        self.try_summarize_orphan_evictions(rbitcoin_mempool::accept::unix_ms());
         self.expire_stale_inner(false)
+    }
+
+    /// Emit the orphanage's pending eviction summary if it is due at
+    /// `now_ms`. A busy mempool lock skips this tick instead of waiting.
+    #[doc(hidden)]
+    pub fn try_summarize_orphan_evictions(&self, now_ms: u64) {
+        if let Ok(mut g) = self.inner.try_write() {
+            g.orphanage.summarize_evictions(now_ms);
+        }
     }
 
     #[doc(hidden)]
@@ -3969,6 +3991,7 @@ impl MempoolHub {
                     self.meter_accept_stages(lock_us, stages);
                     return self.finish_accept_err(us, parked);
                 }
+                log_invalid_parent_drop(&self.lock_read(), tx, &e);
                 self.note_if_accept_failure(tx, &e);
                 self.erase_pooled_orphans_of_resent_parent(tx, &e, origin);
                 if let Some(r) = self.admit_with_waiting_spender(tx, &e, utxo, origin) {
@@ -5308,6 +5331,7 @@ impl MempoolHub {
         }
         let hub = Arc::clone(self);
         let (tx, e, child) = crate::reactor::off_pool(move || {
+            log_invalid_parent_drop(&hub.lock_read(), &tx, &e);
             hub.note_if_accept_failure(&tx, &e);
             hub.erase_pooled_orphans_of_resent_parent(&tx, &e, origin);
             let child = hub.waiting_spender(&tx, &e, origin);
@@ -6801,6 +6825,10 @@ impl MempoolHub {
             .lock()
             .unwrap()
             .note_inv(from, hash, now, wtxid)
+    }
+
+    pub fn peer_has_waiting_tx_requests(&self, peer: u64) -> bool {
+        self.parent_req.lock().unwrap().peer_has_waiting(peer)
     }
 
     pub fn forget_parent_anns_for_peer(&self, peer: u64) {

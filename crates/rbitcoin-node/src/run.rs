@@ -746,6 +746,8 @@ pub async fn run_p2p(config: NodeConfig) -> Result<(), NodeError> {
         node.hub.set_max_tip_age_secs(secs);
     }
     node.hub.set_prefill_compact(config.prefill_compact);
+    node.hub.set_peer_mempool_sync(config.peer_mempool_sync);
+    node.hub.set_peer_mempool_max_mb(config.peer_mempool_max_mb);
     if config.rpc.wait_received_blocks {
         node.hub.enable_rpc_wait_received_blocks();
     } else {
