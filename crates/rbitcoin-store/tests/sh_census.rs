@@ -279,11 +279,16 @@ fn census_beside_a_writer_never_fails_or_overcounts() {
     let dir = tmp("sh-census-live");
     let t = std::sync::Arc::new(ScriptHashTable::create_tiny(&dir).unwrap());
     let claimed = std::sync::Arc::new(AtomicU64::new(0));
+    // Censuses with a clean overflow pass that saw creates. The writer runs
+    // until there are enough of them: a filesystem with coarse timestamps
+    // leaves many passes unsettled.
+    let seen = std::sync::Arc::new(AtomicU64::new(0));
     let writer = {
-        let (t, claimed) = (t.clone(), claimed.clone());
+        let (t, claimed, seen) = (t.clone(), claimed.clone(), seen.clone());
         std::thread::spawn(move || {
             let mut fk = 1u64;
-            for round in 0..120u32 {
+            let mut round = 0u32;
+            while seen.load(Ordering::Acquire) < 5 && round < 5000 {
                 let recs: Vec<_> = (0..64u32)
                     .map(|i| {
                         let sh = script_hash(&[0xc7, (i % 8) as u8, (round & 0xff) as u8]);
@@ -301,11 +306,12 @@ fn census_beside_a_writer_never_fails_or_overcounts() {
                     t.compact_sealed_ovf().unwrap();
                 }
                 t.flush().unwrap();
+                round += 1;
             }
             fk - 1
         })
     };
-    let (mut runs, mut seen) = (0u32, 0u32);
+    let mut runs = 0u32;
     while !writer.is_finished() {
         let c = census(&dir, 256, false);
         let bound = claimed.load(Ordering::Acquire);
@@ -313,13 +319,14 @@ fn census_beside_a_writer_never_fails_or_overcounts() {
         if !c.ovf_unstable {
             assert!(c.creates <= bound, "{} > {bound}", c.creates);
             if c.creates > 0 {
-                seen += 1;
+                seen.fetch_add(1, Ordering::AcqRel);
             }
         }
     }
     let written = writer.join().unwrap();
+    let seen = seen.load(Ordering::Acquire);
     assert!(
-        seen >= 3,
+        seen >= 5,
         "only {seen} of {runs} censuses overlapped the writer"
     );
     let c = census(&dir, 256, false);

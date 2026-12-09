@@ -23,7 +23,7 @@
 //!   a pass that never sees a stable listing is reported as `ovf_unstable`,
 //!   since a key can then be missed or counted in two layers. A pass that
 //!   starts between the two steps of a seal or a promotion is rescanned the
-//!   same way ([`ovf_settled`]). A segment gone before it is opened counts
+//!   same way (`ovf_settled`). A segment gone before it is opened counts
 //!   in `vanished`.
 //! - Spend edges are counted for creates up to the stamp: the smaller of
 //!   `class_a.synced` and the logical `input.loc` rows when the census
