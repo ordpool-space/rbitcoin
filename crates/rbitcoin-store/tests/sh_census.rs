@@ -5,7 +5,7 @@ use crate::scripthash::{four_shard_dir_table, push_chain, seal_session, sh_prefi
 use crate::testutil::tmp;
 use rbitcoin_primitives::Fk;
 use rbitcoin_store::scripthash::{script_hash, ScriptHashRecord, ScriptHashTable};
-use rbitcoin_store::sh_census::{sh_census, ShCensus, ShCensusOpts};
+use rbitcoin_store::sh_census::{sh_census, ShCensus, ShCensusOpts, DEFAULT_GROUP_CREATES};
 use rbitcoin_store::store::Store;
 use rbitcoin_store::tx_table::{InputRecord, OutputRecord, TxRecord};
 use rbitcoin_store::InputParent;
@@ -16,6 +16,8 @@ fn census(dir: &Path, min_creates: u32, count_spends: bool) -> ShCensus {
         min_creates,
         count_spends,
         walk_unstamped: false,
+        large_key_spends: false,
+        group_creates: DEFAULT_GROUP_CREATES,
     };
     sh_census(dir, None, opts, &mut |_| {}).unwrap()
 }
@@ -379,6 +381,8 @@ fn census_reports_spends_unknown_when_the_last_window_changes() {
         min_creates: 256,
         count_spends: true,
         walk_unstamped: false,
+        large_key_spends: false,
+        group_creates: DEFAULT_GROUP_CREATES,
     };
     let c = sh_census(&dir, None, opts, &mut |line| {
         if line.contains("checking the last window") {
@@ -403,6 +407,8 @@ fn census_reads_inputs_from_the_cold_store() {
         min_creates: 256,
         count_spends: true,
         walk_unstamped: false,
+        large_key_spends: false,
+        group_creates: DEFAULT_GROUP_CREATES,
     };
     let s = sh_census(&dir, Some(&cold), opts, &mut |_| {})
         .unwrap()
@@ -436,6 +442,8 @@ fn census_rescans_overflow_sealed_during_the_pass() {
         min_creates: 256,
         count_spends: false,
         walk_unstamped: false,
+        large_key_spends: false,
+        group_creates: DEFAULT_GROUP_CREATES,
     };
     let (mut sealed, mut rescans) = (false, 0);
     let c = sh_census(&dir, None, opts, &mut |line| {
@@ -504,6 +512,8 @@ fn census_walks_unstamped_extents_when_asked() {
         min_creates: 5000,
         count_spends: false,
         walk_unstamped,
+        large_key_spends: false,
+        group_creates: DEFAULT_GROUP_CREATES,
     };
     let skip = sh_census(&dir, None, opts(false), &mut |_| {}).unwrap();
     assert_eq!(skip.keys_extent_unstamped, 3);
@@ -559,6 +569,8 @@ fn census_counts_a_broken_walk_as_unknown() {
             min_creates: 5000,
             count_spends: false,
             walk_unstamped: true,
+            large_key_spends: false,
+            group_creates: DEFAULT_GROUP_CREATES,
         },
         &mut |_| {},
     )
@@ -604,6 +616,8 @@ fn census_counts_a_walk_ending_on_another_list_as_unknown() {
             min_creates: 5000,
             count_spends: false,
             walk_unstamped: true,
+            large_key_spends: false,
+            group_creates: DEFAULT_GROUP_CREATES,
         },
         &mut |_| {},
     )
@@ -612,5 +626,208 @@ fn census_counts_a_walk_ending_on_another_list_as_unknown() {
     assert_eq!(c.keys_extent_walked, 0);
     assert_eq!(c.creates, 4000);
     drop(t);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Upper bound per large key against a count from the test's own chain:
+/// create `c` spends `c - 1`, and also `c - 2` when `c % 7 == 0`; every
+/// 100th create from 1 is a coinbase.
+#[test]
+fn census_bounds_the_spends_of_each_large_key() {
+    let dir = tmp("sh-census-large");
+    spend_store(&dir);
+    let s = Store::open_tiny(&dir).unwrap();
+    let a: Vec<u64> = (1..=500u64).map(|i| 2 * i).collect();
+    let b: Vec<u64> = (1..=300u64).collect();
+    let small: Vec<u64> = (1..=100u64).collect();
+    for (tag, fks) in [(1u8, &a), (2, &b), (3, &small)] {
+        let sh = script_hash(&[0xc8, tag]);
+        let recs: Vec<_> = fks
+            .iter()
+            .map(|fk| ScriptHashRecord::from_fk(sh, Fk(*fk)))
+            .collect();
+        s.scripthash.put_create_batch_append(&recs).unwrap();
+    }
+    s.scripthash.flush().unwrap();
+    drop(s);
+    // Every create strong but 9..=16 (byte 1 of the bitmap).
+    let mut strong = vec![0xffu8; 1500 / 8 + 1];
+    strong[1] = 0;
+    patch(&dir.join("strong_tx.body"), 16, &strong);
+    let expect = |set: &[u64]| {
+        let (mut edges, mut txs) = (0u64, 0u64);
+        for c in 2..=1500u64 {
+            if c % 100 == 1 || (9..=16).contains(&c) {
+                continue;
+            }
+            let mut parents = vec![c - 1];
+            if c % 7 == 0 {
+                parents.push(c - 2);
+            }
+            let hits = parents.iter().filter(|p| set.contains(p)).count() as u64;
+            edges += hits;
+            txs += u64::from(hits > 0);
+        }
+        (edges, txs)
+    };
+    let (ea, ta) = expect(&a);
+    let (eb, tb) = expect(&b);
+    for group_creates in [DEFAULT_GROUP_CREATES, 400] {
+        let c = sh_census(
+            &dir,
+            None,
+            ShCensusOpts {
+                min_creates: 256,
+                count_spends: false,
+                walk_unstamped: false,
+                large_key_spends: true,
+                group_creates,
+            },
+            &mut |_| {},
+        )
+        .unwrap();
+        let scan = c.large_spends.clone().unwrap();
+        assert!(scan.complete);
+        assert_eq!(scan.stamp_creates, 1500);
+        assert_eq!(scan.groups, if group_creates == 400 { 2 } else { 1 });
+        let got: Vec<_> = c
+            .large_keys
+            .iter()
+            .map(|k| (k.creates, k.edges_upper, k.spend_txs_upper))
+            .collect();
+        assert_eq!(
+            got,
+            [(300, Some(eb), Some(tb)), (500, Some(ea), Some(ta))],
+            "group_creates {group_creates}"
+        );
+        let text = c.to_string();
+        assert!(
+            text.contains(&format!("large_key 300 {eb} {tb}\n")),
+            "{text}"
+        );
+        assert!(
+            text.contains(&format!("large_spend_edges_upper {}\n", ea + eb)),
+            "{text}"
+        );
+    }
+    // A slab list: the 100-create key, once the threshold is below it.
+    let (es, ts) = expect(&small);
+    let c = sh_census(
+        &dir,
+        None,
+        ShCensusOpts {
+            min_creates: 50,
+            count_spends: false,
+            walk_unstamped: false,
+            large_key_spends: true,
+            group_creates: DEFAULT_GROUP_CREATES,
+        },
+        &mut |_| {},
+    )
+    .unwrap();
+    let k = &c.large_keys[0];
+    assert_eq!(
+        (k.creates, k.edges_upper, k.spend_txs_upper),
+        (100, Some(es), Some(ts))
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn census_reports_large_spends_unknown_when_a_checkpoint_disagrees() {
+    let dir = tmp("sh-census-large-cp");
+    spend_store(&dir);
+    let s = Store::open_tiny(&dir).unwrap();
+    let sh = script_hash(&[0xc8, 9]);
+    let recs: Vec<_> = (1..=300u64)
+        .map(|fk| ScriptHashRecord::from_fk(sh, Fk(fk)))
+        .collect();
+    s.scripthash.put_create_batch_append(&recs).unwrap();
+    let sh2 = script_hash(&[0xc8, 10]);
+    let recs: Vec<_> = (1..=400u64)
+        .map(|fk| ScriptHashRecord::from_fk(sh2, Fk(fk)))
+        .collect();
+    s.scripthash.put_create_batch_append(&recs).unwrap();
+    s.scripthash.flush().unwrap();
+    drop(s);
+    // One key per group; Class A changes after the first group's pass, so
+    // the first key's finished numbers must not stand either.
+    let off = dir.join("input.off");
+    let c = sh_census(
+        &dir,
+        None,
+        ShCensusOpts {
+            min_creates: 256,
+            count_spends: false,
+            walk_unstamped: false,
+            large_key_spends: true,
+            group_creates: 1,
+        },
+        &mut |line| {
+            if line.contains("large keys 2..2") {
+                patch(&off, 16, &8u64.to_le_bytes());
+            }
+        },
+    )
+    .unwrap();
+    let scan = c.large_spends.as_ref().unwrap();
+    assert!(!scan.complete);
+    assert_eq!(scan.groups, 2);
+    assert_eq!(c.large_keys.len(), 2);
+    assert!(c.large_keys.iter().all(|k| k.edges_upper.is_none()));
+    assert!(c.to_string().contains("large_spends unknown"));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn census_reports_a_large_key_whose_list_does_not_read() {
+    let dir = tmp("sh-census-large-unread");
+    spend_store(&dir);
+    let s = Store::open_tiny(&dir).unwrap();
+    let wide = spread_key(&s.scripthash, 1, 9000, 1, 700);
+    s.scripthash.flush().unwrap();
+    let rbitcoin_store::scripthash_layout::ShHeadValue::Extent { last_page } =
+        s.scripthash.head_value(&wide).unwrap().unwrap()
+    else {
+        panic!("extent");
+    };
+    let body = s
+        .scripthash
+        .body_for(&wide, s.scripthash.key_home(&wide).unwrap());
+    let mut page = [0u8; rbitcoin_store::scripthash_pages::SH_PAGE_SIZE];
+    body.read_at(last_page, &mut page).unwrap();
+    let first = rbitcoin_store::scripthash_pages::sh_page_first_off(
+        rbitcoin_store::scripthash_pages::sh_page_as_array(&page).unwrap(),
+    )
+    .unwrap();
+    body.read_at(first, &mut page).unwrap();
+    page[0] = 0x7f;
+    body.write_at(first, &page).unwrap();
+    s.scripthash.flush().unwrap();
+    drop(s);
+    let c = sh_census(
+        &dir,
+        None,
+        ShCensusOpts {
+            min_creates: 256,
+            count_spends: false,
+            walk_unstamped: false,
+            large_key_spends: true,
+            group_creates: DEFAULT_GROUP_CREATES,
+        },
+        &mut |_| {},
+    )
+    .unwrap();
+    assert_eq!(c.large_keys.len(), 1);
+    assert_eq!(c.large_keys[0].edges_upper, None);
+    let lines = c.lines();
+    assert!(
+        lines.contains(&"large_key 9000 unknown unknown".to_owned()),
+        "{lines:?}"
+    );
+    assert!(
+        lines.contains(&"large_keys_unreadable 1".to_owned()),
+        "{lines:?}"
+    );
     let _ = std::fs::remove_dir_all(&dir);
 }

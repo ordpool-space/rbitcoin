@@ -37,9 +37,19 @@
 //!   The strong bit is read from the `strong_tx.body` file, which can lag
 //!   the node's memory near the tip.
 //!
+//! With `large_key_spends` every key above `min_creates` gets the upper
+//! bound of its spend postings: its create list is loaded and each input of
+//! a strong transaction through the spend stamp whose parent is one of those
+//! creates is counted (`edges`), and its spending transaction once (`txs`).
+//! The bound is loose where a create transaction also pays other scripts;
+//! the exact count needs every create's outputs, which this census does not
+//! read. Lists load in groups of at most `group_creates` creates, one
+//! `input.body` pass per group.
+//!
 //! Memory is fixed: at most [`CENSUS_BUF`] bytes per open stream (two for
 //! a head scan, four for the spend scan), a 4 KiB page, the walk window of
-//! 256 KiB, 33 histogram
+//! 256 KiB, and, with `large_key_spends`, one group's table (8 bytes per
+//! create) and fk bitmap, 33 histogram
 //! counters, and the list of scripthash file names with their sizes.
 
 use crate::error::StoreError;
@@ -79,6 +89,47 @@ pub struct ShCensusOpts {
     /// Count an extent whose last page has no stamped count by walking its
     /// page chain, instead of reporting it apart as unstamped.
     pub walk_unstamped: bool,
+    /// For every key above `min_creates`, the upper bound of its spend
+    /// postings from `input.body` (see [`LargeKey`]).
+    pub large_key_spends: bool,
+    /// Creates of large keys loaded per `input.body` pass, 8 bytes each.
+    pub group_creates: u64,
+}
+
+/// Default of [`ShCensusOpts::group_creates`]: 64 Mi creates, 512 MiB.
+pub const DEFAULT_GROUP_CREATES: u64 = 64 << 20;
+
+/// Where a large key's create list lives.
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum ListAt {
+    Slab { body: PathBuf, class: u8, off: u64 },
+    Extent { body: PathBuf, last_page: u64 },
+}
+
+/// One key above `min_creates` and the upper bound of its spend postings.
+///
+/// `edges_upper` counts the inputs of strong transactions whose parent is
+/// one of the key's create transactions; `spend_txs_upper` counts those
+/// spending transactions once each. Both are upper bounds: the parent
+/// output of such an input can pay another script. `None` when the key's
+/// list could not be read.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LargeKey {
+    pub creates: u32,
+    pub edges_upper: Option<u64>,
+    pub spend_txs_upper: Option<u64>,
+    list: ListAt,
+}
+
+/// The large-key spend scan.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct LargeSpends {
+    /// Creates (spending transactions) covered, as in [`SpendCensus`].
+    pub stamp_creates: u64,
+    /// `input.body` passes, one per group of keys.
+    pub groups: u64,
+    /// `false` when Class A changed under a pass: no key has numbers then.
+    pub complete: bool,
 }
 
 /// Spend edges of Class A through the census stamp.
@@ -128,6 +179,9 @@ pub struct ShCensus {
     pub files: Vec<(String, u64)>,
     /// `Some(None)`: the spend scan saw Class A rewritten under it.
     pub spends: Option<Option<SpendCensus>>,
+    /// Keys above `min_creates`, by create count, with `large_key_spends`.
+    pub large_keys: Vec<LargeKey>,
+    pub large_spends: Option<LargeSpends>,
 }
 
 /// One `pread`, the count it read.
@@ -207,6 +261,9 @@ struct Census<'a> {
     out: ShCensus,
     min_creates: u32,
     walk_unstamped: bool,
+    large_key_spends: bool,
+    /// Body file of the head words being read.
+    cur_body: PathBuf,
     progress: &'a mut dyn FnMut(&str),
     started: Instant,
 }
@@ -222,6 +279,17 @@ impl Census<'_> {
             self.started.elapsed(),
         );
         (self.progress)(&line);
+    }
+
+    fn note_large(&mut self, creates: u32, list: impl FnOnce(PathBuf) -> ListAt) {
+        if self.large_key_spends && creates > self.min_creates {
+            self.out.large_keys.push(LargeKey {
+                creates,
+                edges_upper: None,
+                spend_txs_upper: None,
+                list: list(self.cur_body.clone()),
+            });
+        }
     }
 
     fn count_key(&mut self, creates: u32) {
@@ -246,9 +314,10 @@ impl Census<'_> {
                 self.out.keys_inline += 1;
                 self.count_key(u32::from(used));
             }
-            ShHeadValue::Slab { used, .. } => {
+            ShHeadValue::Slab { used, class, off } => {
                 self.out.keys_slab += 1;
                 self.count_key(u32::from(used));
+                self.note_large(u32::from(used), |body| ListAt::Slab { body, class, off });
             }
             ShHeadValue::Extent { last_page } => {
                 let mut page = [0u8; SH_PAGE_SIZE];
@@ -274,7 +343,9 @@ impl Census<'_> {
                             self.out.keys_extent += 1;
                             self.out.keys_extent_walked += 1;
                             self.out.walked_pages += pages;
-                            self.count_key(u32::try_from(creates).unwrap_or(u32::MAX));
+                            let creates = u32::try_from(creates).unwrap_or(u32::MAX);
+                            self.count_key(creates);
+                            self.note_large(creates, |body| ListAt::Extent { body, last_page });
                             if self.out.keys_extent_walked.is_multiple_of(WALK_NOTE_EVERY) {
                                 let what = format!(
                                     "walked {} unstamped extents, {} pages",
@@ -290,6 +361,7 @@ impl Census<'_> {
                 } else {
                     self.out.keys_extent += 1;
                     self.count_key(n);
+                    self.note_large(n, |body| ListAt::Extent { body, last_page });
                 }
             }
         }
@@ -515,6 +587,7 @@ fn main_heads(c: &mut Census<'_>, store: &Path) -> Result<(), StoreError> {
             continue;
         }
         let f = open_ro(&body_path)?;
+        c.cur_body = body_path.clone();
         c.val_file(&sidecar(".val"), f.as_ref())?;
         c.note(&format!("main shard {nn}"));
     }
@@ -529,6 +602,7 @@ fn overflow_heads(c: &mut Census<'_>, store: &Path) -> Result<(), StoreError> {
         ShFiles::CREATES.body_dir(store)
     };
     let body = open_ro(&body_path)?;
+    c.cur_body = body_path.clone();
     for attempt in 1..=OVF_TRIES {
         let saved = c.out.clone();
         let before = ovf_listing(&dir)?;
@@ -566,6 +640,16 @@ fn overflow_heads(c: &mut Census<'_>, store: &Path) -> Result<(), StoreError> {
 /// chain exceeds [`crate::scripthash::SH_PAGE_CHAIN_MAX`] pages, or it ends
 /// anywhere but at `last_page`: a writer moved the list under the walk.
 fn walk_extent(body: &File, last_page: u64, last: &[u8; SH_PAGE_SIZE]) -> Option<(u64, u64)> {
+    walk_pages(body, last_page, last, None)
+}
+
+/// [`walk_extent`], also decoding every page's fks into `fks` when given.
+fn walk_pages(
+    body: &File,
+    last_page: u64,
+    last: &[u8; SH_PAGE_SIZE],
+    mut fks: Option<&mut Vec<rbitcoin_primitives::Fk>>,
+) -> Option<(u64, u64)> {
     use crate::scripthash_pages::{
         sh_page_first_off, sh_page_n_fks, sh_page_next, SH_PAGE_DELTA_VER, SH_PAGE_EXTENT_VER,
         SH_PAGE_OFF_VER,
@@ -603,6 +687,9 @@ fn walk_extent(body: &File, last_page: u64, last: &[u8; SH_PAGE_SIZE]) -> Option
             return None;
         }
         creates += u64::from(sh_page_n_fks(page).ok()?);
+        if let Some(out) = fks.as_deref_mut() {
+            crate::scripthash_pages::sh_page_entries_into(page, out).ok()?;
+        }
         let next = sh_page_next(page).ok()?;
         if next == 0 && off != last_page {
             return None;
@@ -629,6 +716,8 @@ pub fn sh_census(
         },
         min_creates: opts.min_creates,
         walk_unstamped: opts.walk_unstamped,
+        large_key_spends: opts.large_key_spends,
+        cur_body: PathBuf::new(),
         progress,
         started: Instant::now(),
     };
@@ -644,6 +733,14 @@ pub fn sh_census(
     c.out.files = sh_files(store)?;
     if opts.count_spends {
         c.out.spends = Some(count_spends(store, cold.unwrap_or(store), &mut c)?);
+    }
+    if opts.large_key_spends {
+        large_key_spends(
+            store,
+            cold.unwrap_or(store),
+            &mut c,
+            opts.group_creates.max(1),
+        )?;
     }
     Ok(c.out)
 }
@@ -733,6 +830,19 @@ fn count_spends(
     c: &mut Census<'_>,
 ) -> Result<Option<SpendCensus>, StoreError> {
     let (stamp, loc_rows) = spend_stamp(store, inputs)?;
+    scan_edges(store, inputs, c, (stamp, loc_rows), &mut |_, _, _| {})
+}
+
+/// One pass over the inputs of creates `1..=stamp`, in create order:
+/// `edge(child_fk, strong, parent_fk)` for each input with a parent.
+/// `None` when Class A changed under the pass.
+fn scan_edges(
+    store: &Path,
+    inputs: &Path,
+    c: &mut Census<'_>,
+    (stamp, loc_rows): (u64, u64),
+    edge: &mut dyn FnMut(u64, bool, u64),
+) -> Result<Option<SpendCensus>, StoreError> {
     let mut out = SpendCensus {
         stamp_creates: stamp,
         loc_rows,
@@ -781,15 +891,19 @@ fn count_spends(
             continue;
         }
         for _ in 0..n_in {
-            let Some(edge) = body.next::<8>()? else {
+            let Some(e) = body.next::<8>()? else {
                 return Ok(None);
             };
             out.inputs += 1;
-            if edge[..5].iter().any(|b| *b != 0) {
+            let mut parent = [0u8; 8];
+            parent[..5].copy_from_slice(&e[..5]);
+            let parent = u64::from_le_bytes(parent);
+            if parent != 0 {
                 out.spend_edges += 1;
                 if is_strong {
                     out.strong_spend_edges += 1;
                 }
+                edge(i + 1, is_strong, parent);
             }
         }
         if body.pos() >> 30 > gib {
@@ -814,6 +928,129 @@ fn count_spends(
     }
     c.note("spends: done");
     Ok(Some(out))
+}
+
+/// The create fks of a large key's list, or `None` when it does not read.
+fn load_list(list: &ListAt) -> Option<Vec<rbitcoin_primitives::Fk>> {
+    match list {
+        ListAt::Slab { body, class, off } => {
+            let f = File::open(body).ok()?;
+            let mut buf = vec![0u8; crate::scripthash_layout::slab_bytes(*class) as usize];
+            if !pread_ro(&f, *off, &mut buf).ok()? {
+                return None;
+            }
+            let mut out = Vec::new();
+            crate::scripthash_slabs::decode_slab_payload_into(&buf, &mut out).ok()?;
+            Some(out)
+        }
+        ListAt::Extent { body, last_page } => {
+            let f = File::open(body).ok()?;
+            let mut last = [0u8; SH_PAGE_SIZE];
+            if !pread_ro(&f, *last_page, &mut last).ok()? {
+                return None;
+            }
+            let mut out = Vec::new();
+            walk_pages(&f, *last_page, &last, Some(&mut out))?;
+            Some(out)
+        }
+    }
+}
+
+/// Upper bounds of the spend postings of every key above `min_creates`.
+///
+/// Keys go in groups of at most `group_creates` creates (a larger key is a
+/// group of its own), smallest first. A group's lists become one sorted
+/// table of `fk << 16 | key`, 8 bytes per create, plus a bitmap over the
+/// fks so an input whose parent is in no list costs one bit test. Each
+/// group is one pass over `input.body` through the same stamp, taken once.
+/// Memory: `8 × group_creates` bytes, `max fk / 8` bytes of bitmap, and
+/// 24 bytes per key.
+fn large_key_spends(
+    store: &Path,
+    inputs: &Path,
+    c: &mut Census<'_>,
+    group_creates: u64,
+) -> Result<(), StoreError> {
+    c.out.large_keys.sort_by_key(|k| k.creates);
+    let stamp = spend_stamp(store, inputs)?;
+    let mut scan = LargeSpends {
+        stamp_creates: stamp.0,
+        complete: true,
+        ..LargeSpends::default()
+    };
+    let n = c.out.large_keys.len();
+    let mut start = 0usize;
+    while start < n {
+        let mut end = start;
+        let mut sum = 0u64;
+        while end < n
+            && end - start < usize::from(u16::MAX)
+            && (end == start || sum + u64::from(c.out.large_keys[end].creates) <= group_creates)
+        {
+            sum += u64::from(c.out.large_keys[end].creates);
+            end += 1;
+        }
+        let mut table: Vec<u64> = Vec::with_capacity(sum as usize);
+        let mut readable = vec![false; end - start];
+        for (j, k) in c.out.large_keys[start..end].iter().enumerate() {
+            if let Some(fks) = load_list(&k.list) {
+                readable[j] = true;
+                table.extend(fks.iter().map(|fk| fk.0 << 16 | j as u64));
+            }
+        }
+        table.sort_unstable();
+        let max_fk = table.last().map_or(0, |e| e >> 16);
+        let mut bits = vec![0u64; (max_fk / 64 + 1) as usize];
+        for e in &table {
+            let fk = e >> 16;
+            bits[(fk / 64) as usize] |= 1 << (fk % 64);
+        }
+        let mut edges = vec![0u64; end - start];
+        let mut txs = vec![0u64; end - start];
+        let mut last_child = vec![0u64; end - start];
+        c.note(&format!(
+            "large keys {}..{} of {n}: {sum} creates loaded, scanning input.body",
+            start + 1,
+            end
+        ));
+        let mut on_edge = |child: u64, strong: bool, parent: u64| {
+            if !strong || parent > max_fk || bits[(parent / 64) as usize] >> (parent % 64) & 1 == 0
+            {
+                return;
+            }
+            let from = table.partition_point(|e| e >> 16 < parent);
+            for e in &table[from..] {
+                if e >> 16 != parent {
+                    break;
+                }
+                let j = (e & 0xffff) as usize;
+                edges[j] += 1;
+                if last_child[j] != child {
+                    last_child[j] = child;
+                    txs[j] += 1;
+                }
+            }
+        };
+        let done = scan_edges(store, inputs, c, stamp, &mut on_edge)?;
+        scan.groups += 1;
+        if done.is_none() {
+            scan.complete = false;
+            for k in &mut c.out.large_keys {
+                k.edges_upper = None;
+                k.spend_txs_upper = None;
+            }
+            break;
+        }
+        for (j, k) in c.out.large_keys[start..end].iter_mut().enumerate() {
+            if readable[j] {
+                k.edges_upper = Some(edges[j]);
+                k.spend_txs_upper = Some(txs[j]);
+            }
+        }
+        start = end;
+    }
+    c.out.large_spends = Some(scan);
+    Ok(())
 }
 
 impl ShCensus {
@@ -859,7 +1096,38 @@ impl ShCensus {
                 out.push(format!("spends_unstamped_creates {}", s.unstamped));
             }
         }
+        self.large_lines(&mut out);
         out
+    }
+
+    /// The large-key lines, when the large-key scan ran.
+    fn large_lines(&self, out: &mut Vec<String>) {
+        if let Some(scan) = &self.large_spends {
+            out.push(format!("large_keys {}", self.large_keys.len()));
+            out.push(format!("large_spends_stamp_creates {}", scan.stamp_creates));
+            out.push(format!("large_spends_groups {}", scan.groups));
+            if !scan.complete {
+                out.push("large_spends unknown (Class A rewritten during a pass)".to_owned());
+                return;
+            }
+            let (mut edges, mut txs, mut unreadable) = (0u64, 0u64, 0u64);
+            for k in &self.large_keys {
+                match (k.edges_upper, k.spend_txs_upper) {
+                    (Some(e), Some(t)) => {
+                        edges += e;
+                        txs += t;
+                        out.push(format!("large_key {} {e} {t}", k.creates));
+                    }
+                    _ => {
+                        unreadable += 1;
+                        out.push(format!("large_key {} unknown unknown", k.creates));
+                    }
+                }
+            }
+            out.push(format!("large_spend_edges_upper {edges}"));
+            out.push(format!("large_spend_txs_upper {txs}"));
+            out.push(format!("large_keys_unreadable {unreadable}"));
+        }
     }
 }
 

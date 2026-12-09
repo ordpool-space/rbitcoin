@@ -548,7 +548,7 @@ mv /mnt/nvme/rbtc/store/blockfilter.idx /mnt/nvme/rbtc/store/blockfilter.body \
 
 ## Scripthash census (read-only)
 
-`rbitcoin-node sh-census --datadir PATH [--datadir-cold PATH] [--min-creates N] [--count-spends] [--walk-unstamped]`
+`rbitcoin-node sh-census --datadir PATH [--datadir-cold PATH] [--min-creates N] [--count-spends] [--walk-unstamped] [--large-key-spends [--group-creates N]]`
 reads the scripthash index under `PATH/store` and prints, one `name value` per
 line on stdout: keys by head mode (inline, slab, extent), the sum of their
 creates, keys with more than `--min-creates` creates (default the
@@ -568,6 +568,22 @@ counts: `keys_extent_walked` and `walked_pages` say how many lists and pages
 that took, and the walked keys join the other counts. The walk reads the
 list's pages in 256 KiB windows, so a contiguous extent costs one read per
 64 pages.
+
+`--large-key-spends` bounds the spend postings of every key above
+`--min-creates`. It loads each such key's create list and counts the inputs
+of strong transactions, through the same stamp as `--count-spends`, whose
+parent transaction is one of those creates: `large_key <creates>
+<edges_upper> <spend_txs_upper>`, one line per key from the smallest, then
+the sums `large_spend_edges_upper` and `large_spend_txs_upper`.
+`spend_txs_upper` counts each spending transaction once per key. Both are
+upper bounds, not exact counts: the parent output an input spends can pay
+another script than the key's. Lists are loaded in groups of at most
+`--group-creates` creates (default 67108864), 8 bytes per create plus a
+bitmap of one bit per create fk up to the largest one in the group, and
+each group is one more pass over `input.body`. A list that does not read
+prints `unknown`; a Class A rewrite under a pass prints `large_spends
+unknown` and no per-key numbers. The keys carry no scripthash: the main
+heads store only values.
 
 It never opens the store. It takes no lock, creates and writes no file, and
 maps nothing: every file is opened read-only and read with `pread`, in reads

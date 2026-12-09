@@ -2469,7 +2469,10 @@ fn sh_census_args_parse_and_refuse() {
             "--min-creates",
             "7",
             "--count-spends",
-            "--walk-unstamped"
+            "--walk-unstamped",
+            "--large-key-spends",
+            "--group-creates",
+            "1000"
         ])),
         Ok(ShCensusArgs {
             datadir: PathBuf::from("/d"),
@@ -2477,12 +2480,19 @@ fn sh_census_args_parse_and_refuse() {
             min_creates: 7,
             count_spends: true,
             walk_unstamped: true,
+            large_key_spends: true,
+            group_creates: 1000,
         })
     );
     let plain = parse_sh_census_args(&os(&["--datadir=/d"])).unwrap();
     assert_eq!(plain.min_creates, rbitcoin_query::DEFAULT_MAX_SH_CREATES);
     assert!(!plain.count_spends);
     assert!(!plain.walk_unstamped);
+    assert!(!plain.large_key_spends);
+    assert_eq!(
+        plain.group_creates,
+        rbitcoin_store::sh_census::DEFAULT_GROUP_CREATES
+    );
     for bad in [
         &[][..],
         &["--min-creates", "3"],
@@ -2490,6 +2500,8 @@ fn sh_census_args_parse_and_refuse() {
         &["--datadir", "/d", "--min-creates", "x"],
         &["--datadir", "/d", "--count-spends=1"],
         &["--datadir", "/d", "--walk-unstamped=1"],
+        &["--datadir", "/d", "--large-key-spends=1"],
+        &["--datadir", "/d", "--group-creates", "0"],
         &["--datadir", "/d", "--network", "regtest"],
     ] {
         assert!(parse_sh_census_args(&os(bad)).is_err(), "{bad:?}");
@@ -2538,6 +2550,7 @@ fn sh_census_subcommand_reads_without_writing() {
             "sh-census",
             "--count-spends",
             "--walk-unstamped",
+            "--large-key-spends",
             "--datadir",
         ])
         .arg(&datadir)
@@ -2551,6 +2564,7 @@ fn sh_census_subcommand_reads_without_writing() {
         stdout.lines().any(|l| l == "keys_extent_walked 0"),
         "{stdout}"
     );
+    assert!(stdout.lines().any(|l| l == "large_keys 0"), "{stdout}");
     assert!(stdout.lines().any(|l| l == "creates 1"), "{stdout}");
     assert!(stdout.contains("spends_stamp_creates "), "{stdout}");
     assert!(stderr.contains("sh-census: overflow ingest"), "{stderr}");
