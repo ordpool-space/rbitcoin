@@ -1125,6 +1125,17 @@ pub fn sorted_main_present(dir: &Path, files: ShFiles, n_shards: usize) -> bool 
     (0..n).any(|i| MphfHead::exists(&files.main_shard(dir, i, n)))
 }
 
+/// `guard/sh-*` marks are the create index's (older builds armed them per
+/// scripthash commit), so only that table drops them. Another table in the
+/// same store leaves them to the store open, which marks the create index
+/// dirty first.
+fn clear_own_sh_marks(dir: &Path, files: ShFiles) -> Result<(), StoreError> {
+    if files != ShFiles::CREATES {
+        return Ok(());
+    }
+    page_guard::clear_sh_marks(dir)
+}
+
 #[doc(hidden)]
 pub fn discard_incomplete_scripthash_head(
     dir: &Path,
@@ -1134,7 +1145,7 @@ pub fn discard_incomplete_scripthash_head(
     if sorted_main_present(dir, files, n_shards) {
         return Ok(());
     }
-    page_guard::clear_sh_marks(dir)?;
+    clear_own_sh_marks(dir, files)?;
     remove_store_path(&files.head(dir))
 }
 
@@ -1669,7 +1680,7 @@ impl ScriptHashTable {
             bump: payload0,
             free_head: [0; SH_MAX_CLASS as usize + 1],
         };
-        page_guard::clear_sh_marks(&self.store_dir)?;
+        clear_own_sh_marks(&self.store_dir, self.files)?;
         // The unlink undo record shares the prefix block with the header. An
         // armed one names pages of the old body, so it goes with them.
         for (i, body) in self.bodies.iter().enumerate() {

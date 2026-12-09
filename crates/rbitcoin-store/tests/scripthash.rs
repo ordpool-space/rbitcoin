@@ -5894,3 +5894,24 @@ fn two_tables_in_one_store_keep_their_files_apart() {
     assert!(!dir.join(SH_DIRTY_NAME).exists());
     drop(scope);
 }
+
+/// A `guard/sh-*` mark belongs to the create index: opening or creating
+/// another table in the same store leaves it for the store open, which
+/// marks the create index dirty before it drops the mark. The create
+/// index's own open without a sorted main drops it.
+#[test]
+fn another_table_leaves_the_create_index_guard_marks() {
+    let dir = tmp();
+    drop(ScriptHashTable::create_with_scale(&dir, ShFiles::CREATES, HeadScale::Tiny).unwrap());
+    let mark = dir.join("guard").join("sh-0000000000000001");
+    std::fs::create_dir_all(mark.parent().unwrap()).unwrap();
+    std::fs::write(&mark, b"mark").unwrap();
+    let other = ShFiles::new("shtest");
+    drop(ScriptHashTable::create_with_scale(&dir, other, HeadScale::Tiny).unwrap());
+    assert!(mark.is_file(), "create left the mark");
+    drop(ScriptHashTable::open_with_scale(&dir, other, HeadScale::Tiny).unwrap());
+    assert!(mark.is_file(), "open left the mark");
+    drop(ScriptHashTable::open_with_scale(&dir, ShFiles::CREATES, HeadScale::Tiny).unwrap());
+    assert!(!mark.exists(), "the create index drops its own marks");
+    let _ = std::fs::remove_dir_all(&dir);
+}
