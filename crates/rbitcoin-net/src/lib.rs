@@ -33,6 +33,8 @@ pub mod inv_bucket;
 #[doc(hidden)]
 pub mod listen;
 #[doc(hidden)]
+pub mod mempool_sync;
+#[doc(hidden)]
 pub mod most_work;
 #[doc(hidden)]
 pub mod msg_decode;

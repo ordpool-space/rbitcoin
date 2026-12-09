@@ -132,6 +132,7 @@ Clean smoke:
 | `--mempool-expiry HOURS` | `mempool_expiry=` | unset — hub default; min 1 |
 | `--blocks-only` | `blocks_only=` | off |
 | `--prefill-compact[=0\|1]` | `prefill_compact=` | **on** — extra BIP152 compact prefills (10 KiB cap); `=0` disables |
+| `--peer-mempool-sync[=0\|1]` | `peer_mempool_sync=` | off. On: once tx relay is on, send BIP35 `mempool` once to each outbound full-relay or manual peer that relays transactions, so the node learns the peer's mempool after a restart. The peer must grant `whitelist=mempool@<this node's address>` in its Core config, or Core disconnects this node. NixOS `services.rbitcoin.mempool.peerMempoolSync` |
 | `--persist-mempool[=0\|1]` | `persist_mempool=` | on |
 | `--trusted` | `trusted=` | off — inbound is not evicted/banned |
 | `--always-relay` | `always_relay=` | off — always announce inbound txs |

@@ -6803,6 +6803,10 @@ impl MempoolHub {
             .note_inv(from, hash, now, wtxid)
     }
 
+    pub fn peer_has_waiting_tx_requests(&self, peer: u64) -> bool {
+        self.parent_req.lock().unwrap().peer_has_waiting(peer)
+    }
+
     pub fn forget_parent_anns_for_peer(&self, peer: u64) {
         self.parent_req.lock().unwrap().forget_peer(peer);
     }

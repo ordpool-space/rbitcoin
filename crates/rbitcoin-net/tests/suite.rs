@@ -40,6 +40,7 @@ mod inv_bucket;
 mod listen;
 mod log_burst;
 mod mempool_removed;
+mod mempool_sync;
 mod most_work;
 mod msg_decode;
 mod net_permissions;

@@ -465,6 +465,7 @@ let
   ++ optional cfg.mempool.blocksOnly "--blocks-only"
   ++ optional (!cfg.mempool.persist) "--persist-mempool=0"
   ++ optional (!cfg.mempool.prefillCompact) "--prefill-compact=0"
+  ++ optional cfg.mempool.peerMempoolSync "--peer-mempool-sync"
   ++ optional (cfg.mempool.sizeMb != null) "--mempool-size-mb"
   ++ optional (cfg.mempool.sizeMb != null) (toString cfg.mempool.sizeMb)
   ++ optional (cfg.mempool.expiry != null) "--mempool-expiry"
@@ -816,6 +817,12 @@ in
         type = types.bool;
         default = true;
         description = "BIP152 compact prefills. False passes `--prefill-compact=0`. True omits the flag.";
+      };
+
+      peerMempoolSync = mkOption {
+        type = types.bool;
+        default = false;
+        description = "Pass `--peer-mempool-sync`: ask each outbound tx-relay peer once for its mempool after tx relay turns on. The peer must grant `whitelist=mempool@<this node>`.";
       };
 
       limitClusterCount = mkOption {
