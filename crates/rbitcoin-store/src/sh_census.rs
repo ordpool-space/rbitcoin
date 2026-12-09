@@ -40,6 +40,7 @@
 
 use crate::error::StoreError;
 use crate::file::FILE_HEADER_LEN;
+use crate::scripthash::ShFiles;
 use crate::scripthash_layout::{unpack8, ShHeadValue, SH_HEAD_SLOT_SIZE};
 use crate::scripthash_pages::{sh_page_extent_creates, SH_PAGE_SIZE};
 use std::fs::File;
@@ -443,8 +444,8 @@ fn sh_files(store: &Path) -> Result<Vec<(String, u64)>, StoreError> {
 }
 
 fn main_heads(c: &mut Census<'_>, store: &Path) -> Result<(), StoreError> {
-    let head = store.join("scripthash.head");
-    let body = store.join("scripthash.body");
+    let head = ShFiles::CREATES.head(store);
+    let body = ShFiles::CREATES.body_dir(store);
     let mut shards: Vec<(PathBuf, PathBuf, String)> = Vec::new();
     if head.is_dir() {
         for p in list_dir(&head)? {
@@ -482,11 +483,11 @@ fn main_heads(c: &mut Census<'_>, store: &Path) -> Result<(), StoreError> {
 }
 
 fn overflow_heads(c: &mut Census<'_>, store: &Path) -> Result<(), StoreError> {
-    let dir = store.join("scripthash.ovf");
+    let dir = ShFiles::CREATES.ovf_dir(store);
     let body_path = if dir.join("body").is_file() {
         dir.join("body")
     } else {
-        store.join("scripthash.body")
+        ShFiles::CREATES.body_dir(store)
     };
     let body = open_ro(&body_path)?;
     for attempt in 1..=OVF_TRIES {

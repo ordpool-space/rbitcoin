@@ -912,7 +912,7 @@ fn open_rebuilds_a_dirty_scripthash_index_it_cannot_decode() {
         s.flush().unwrap();
     }
     std::fs::write(dir.join(rbitcoin_store::scripthash::SH_DIRTY_NAME), [1u8]).unwrap();
-    let body = rbitcoin_store::scripthash::sh_ovf_body_path(&dir);
+    let body = rbitcoin_store::scripthash::ShFiles::CREATES.ovf_body(&dir);
     let mut f = std::fs::OpenOptions::new().write(true).open(&body).unwrap();
     f.seek(SeekFrom::Start(
         rbitcoin_store::file::FILE_HEADER_LEN as u64,
@@ -939,7 +939,7 @@ fn open_rebuilds_a_dirty_scripthash_index_with_torn_magic() {
         s.flush().unwrap();
     }
     std::fs::write(dir.join(rbitcoin_store::scripthash::SH_DIRTY_NAME), [1u8]).unwrap();
-    let body = rbitcoin_store::scripthash::sh_ovf_body_path(&dir);
+    let body = rbitcoin_store::scripthash::ShFiles::CREATES.ovf_body(&dir);
     let mut f = std::fs::OpenOptions::new().write(true).open(&body).unwrap();
     f.seek(SeekFrom::Start(0)).unwrap();
     f.write_all(&[0u8; 4]).unwrap();
@@ -963,7 +963,7 @@ fn open_rebuilds_scripthash_on_a_corrupt_sh_mark_and_a_torn_body() {
     }
     std::fs::create_dir_all(dir.join("guard")).unwrap();
     std::fs::write(dir.join("guard/sh-ovf"), b"not a guard file").unwrap();
-    let body = rbitcoin_store::scripthash::sh_ovf_body_path(&dir);
+    let body = rbitcoin_store::scripthash::ShFiles::CREATES.ovf_body(&dir);
     let mut f = std::fs::OpenOptions::new().write(true).open(&body).unwrap();
     f.seek(SeekFrom::Start(
         rbitcoin_store::file::FILE_HEADER_LEN as u64,

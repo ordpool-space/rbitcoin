@@ -218,7 +218,7 @@ fn sh_bodies_are_split() {
 fn sh_body_orientation() {
     let file_dir = tmp();
     TableFile::create(file_dir.join("scripthash.body"), TableKind::ScriptHash).unwrap();
-    match detect_sh_body_layout(&file_dir) {
+    match detect_sh_body_layout(&file_dir, ShFiles::CREATES) {
         Err(StoreError::Corrupt(m)) => assert_eq!(m, INDEX_REFUSE_SHARED_SH_BODY),
         other => panic!("Shared file body must refuse, got {other:?}"),
     }
@@ -237,7 +237,7 @@ fn sh_body_orientation() {
     )
     .unwrap();
     assert_eq!(
-        detect_sh_body_layout(&dir_dir).unwrap(),
+        detect_sh_body_layout(&dir_dir, ShFiles::CREATES).unwrap(),
         ShBodyLayout::Sharded
     );
 
@@ -249,14 +249,14 @@ fn sh_body_orientation() {
         TableKind::ScriptHash,
     )
     .unwrap();
-    match detect_sh_body_layout(&mixed) {
+    match detect_sh_body_layout(&mixed, ShFiles::CREATES) {
         Err(StoreError::Corrupt(m)) => assert_eq!(m, INDEX_REFUSE_SHARED_SH_BODY),
         other => panic!("mixed file body must refuse Shared, got {other:?}"),
     }
 
     let no_ovf = tmp();
     std::fs::create_dir_all(no_ovf.join("scripthash.body")).unwrap();
-    match detect_sh_body_layout(&no_ovf) {
+    match detect_sh_body_layout(&no_ovf, ShFiles::CREATES) {
         Err(StoreError::Layout(m)) => {
             assert!(m.contains("scripthash*"), "{m}");
         }
@@ -265,7 +265,7 @@ fn sh_body_orientation() {
     let created = tmp();
     let _t = ScriptHashTable::create_tiny(&created).unwrap();
     assert_eq!(
-        detect_sh_body_layout(&created).unwrap(),
+        detect_sh_body_layout(&created, ShFiles::CREATES).unwrap(),
         ShBodyLayout::Sharded
     );
     assert!(created.join("scripthash.body").is_dir());
@@ -1348,20 +1348,11 @@ fn open_wipes_legacy_fullsize_ovf_head() {
         put_create(&t, rec(script_hash(&[0x01]), 1, 0));
         t.flush().unwrap();
     }
-    std::fs::write(
-        dir.join(rbitcoin_store::scripthash_overflow::LEGACY_OVERFLOW_HEAD),
-        b"x",
-    )
-    .unwrap();
-    std::fs::write(
-        dir.join(rbitcoin_store::scripthash_overflow::LEGACY_OVERFLOW_FUSE),
-        b"SHFUSE01",
-    )
-    .unwrap();
+    std::fs::write(dir.join("scripthash.ovf.head"), b"x").unwrap();
+    std::fs::write(dir.join("scripthash.ovf.head.fuse8"), b"SHFUSE01").unwrap();
     let t = ScriptHashTable::open_tiny(&dir).unwrap();
-    assert!(!dir
-        .join(rbitcoin_store::scripthash_overflow::LEGACY_OVERFLOW_HEAD)
-        .exists());
+    assert!(!dir.join("scripthash.ovf.head").exists());
+    assert!(!dir.join("scripthash.ovf.head.fuse8").exists());
     assert_eq!(t.entries(&script_hash(&[0x01])).unwrap().len(), 1);
 }
 
@@ -1752,7 +1743,7 @@ fn create_leaves_no_empty_ingest() {
     let dir = tmp();
     let _t = ScriptHashTable::create_tiny(&dir).unwrap();
     assert!(
-        !ingest_path(dir.path()).exists(),
+        !ShFiles::CREATES.ingest(dir.path()).exists(),
         "store create planted an empty scripthash ingest"
     );
 }
@@ -1765,10 +1756,10 @@ fn seal_does_not_leave_an_empty_ingest() {
     let t = ScriptHashTable::create_tiny(&dir).unwrap();
     t.ingest_insert_many(&[([0x22u8; 32], ShHeadValue::inline_one(Fk(9)))])
         .unwrap();
-    assert!(ingest_path(dir.path()).exists());
+    assert!(ShFiles::CREATES.ingest(dir.path()).exists());
     t.seal_ingest().unwrap();
     assert!(
-        !ingest_path(dir.path()).exists(),
+        !ShFiles::CREATES.ingest(dir.path()).exists(),
         "seal recreated an empty scripthash ingest"
     );
     assert_eq!(
@@ -1783,7 +1774,7 @@ fn seal_does_not_leave_an_empty_ingest() {
         1,
         "the insert after seal missed the new key"
     );
-    assert!(ingest_path(dir.path()).exists());
+    assert!(ShFiles::CREATES.ingest(dir.path()).exists());
 }
 
 /// Mainnet ingest is 2^25 slots. Sealing a shard must not walk that table when
@@ -1795,7 +1786,7 @@ fn empty_ingest_shard_seal_does_not_walk_slots() {
     let t = ScriptHashTable::create(dir.path()).unwrap();
     assert!(t.head_is_empty());
     assert!(
-        !ingest_path(dir.path()).exists(),
+        !ShFiles::CREATES.ingest(dir.path()).exists(),
         "an absent ingest is the known-empty head"
     );
     let session = t.pack_shard_session(0).unwrap();
@@ -1818,7 +1809,7 @@ fn pack_mark_waits_for_the_shard_body_flush() {
         push_chain(&mut session, shard0_key(i), &[Fk(base), Fk(base + 1)]);
     }
     let pack = session.finish_pack().unwrap();
-    let base = sorted_main_shard_path(dir.path(), 0, t.head_shard_count());
+    let base = ShFiles::CREATES.main_shard(dir.path(), 0, t.head_shard_count());
     rbitcoin_store::io_handle::arm_fail_flush(t.shard_body(0).io_handle(), 1);
     assert!(
         t.publish_packed_shard(0, pack).is_err(),
@@ -3536,7 +3527,7 @@ fn unsorted_collect_unique_keys_per_shard() {
             !unsorted_keys_path(&udir, si).exists(),
             "RAM merge unlinks keys/{si:02x}"
         );
-        let base = sorted_main_shard_path(s.path(), si, n_shards);
+        let base = ShFiles::CREATES.main_shard(s.path(), si, n_shards);
         let h = MphfHead::open(&base).unwrap();
         let k_script = head_key_from_full(&sh_dupe);
         assert_eq!(h.get(&k_script).unwrap().unwrap(), ShHeadValue::Empty);
@@ -3584,7 +3575,7 @@ fn keys_merge_seals_head_and_multi_fuse_without_keys_file() {
             !unsorted_keys_path(&udir, si).exists(),
             "merge folds spills to head + fuse and unlinks keys/NN/"
         );
-        let base = sorted_main_shard_path(s.path(), si, n_shards);
+        let base = ShFiles::CREATES.main_shard(s.path(), si, n_shards);
         assert!(MphfHead::exists(&base), "map fold writes scripthash.head");
         assert!(
             unsorted_multi_fuse_path(&udir, si).is_file(),
@@ -3631,7 +3622,7 @@ fn leftover_shunsrt3_has_no_done_keys_and_recollects() {
             !unsorted_keys_path(&udir, 0).exists(),
             "recollect merge writes head, not keys"
         );
-        let base = sorted_main_shard_path(s.path(), 0, n_shards);
+        let base = ShFiles::CREATES.main_shard(s.path(), 0, n_shards);
         assert!(MphfHead::exists(&base));
     }
 }
@@ -3675,7 +3666,7 @@ fn mphf_from_keys_unlinks_key_file_and_hits() {
             !unsorted_keys_path(&udir, si).exists(),
             "keys dir unlinked after MPHF"
         );
-        let base = sorted_main_shard_path(s.path(), si, n_shards);
+        let base = ShFiles::CREATES.main_shard(s.path(), si, n_shards);
         assert!(MphfHead::exists(&base));
         assert!(!MphfHead::exists(&unsorted_mphf_base(&udir, si)));
         let h = MphfHead::open(&base).unwrap();
@@ -3709,7 +3700,7 @@ fn mphf_from_keys_multi_is_empty_and_existing_head_does_not_skip_pack() {
         seal_mphf_from_keys(&s.scripthash, &udir, n_shards, None).unwrap();
         let sh = script_hash(&[0x51]);
         let si = prefix_shard_of(&sh, n_shards);
-        let base = sorted_main_shard_path(s.path(), si, n_shards);
+        let base = ShFiles::CREATES.main_shard(s.path(), si, n_shards);
         let h = MphfHead::open(&base).unwrap();
         let key = head_key_from_full(&sh);
         assert!(h.get(&key).unwrap().unwrap().is_empty());
@@ -3799,7 +3790,7 @@ fn pack_slot_stream_leaves_recs_empty_and_roundtrips() {
     let sh_hi = script_hash(&high);
     let k_lo = head_key_from_full(&sh_lo);
     let k_hi = head_key_from_full(&sh_hi);
-    let base = sorted_main_shard_path(t.store_dir(), 0, n_shards);
+    let base = ShFiles::CREATES.main_shard(t.store_dir(), 0, n_shards);
     MphfHead::write_pack8(&base, &[(k_lo, 0), (k_hi, 0)]).unwrap();
     let head = MphfHead::open(&base).unwrap();
     let slot_lo = head.slot_for_key16(&k_lo).unwrap();
@@ -3848,7 +3839,7 @@ fn unsorted_pack_sorts_numeric_fk_and_keeps_all_creates() {
             write_keys_spill_entries(&udir, shard, 0, &[]).unwrap();
         }
         seal_mphf_from_keys(&table, &udir, n_shards, None).unwrap();
-        drop(MphfHead::open(sorted_main_shard_path(&sh_dir, 1, n_shards)).unwrap());
+        drop(MphfHead::open(ShFiles::CREATES.main_shard(&sh_dir, 1, n_shards)).unwrap());
         write_post_spill_entries(&udir, 1, 0, &[(k_hi, &[2u64][..]), (k_lo, &[3u64, 1][..])])
             .unwrap();
         write_post_spill_entries(&udir, 1, 1, &[(k_hi, &[256u64][..])]).unwrap();
@@ -3970,7 +3961,7 @@ fn unsorted_pack_skips_one_fk_fuse_fp_and_rewrites_multi() {
             .collect();
         multi.sort_unstable();
         assert_eq!(multi, vec![10, 11]);
-        let h = MphfHead::open(sorted_main_shard_path(&sh_dir, 2, n_shards)).unwrap();
+        let h = MphfHead::open(ShFiles::CREATES.main_shard(&sh_dir, 2, n_shards)).unwrap();
         let val = h.get(&k_multi).unwrap().unwrap();
         assert!(!val.is_empty(), "2+ fks rewrite Empty → body");
         assert!(mat.creates >= 2);
@@ -4069,7 +4060,7 @@ fn pass1_mphf_is_not_a_durable_head_on_reopen() {
     fks.sort_unstable();
     assert_eq!(fks, vec![1, 2]);
     assert!(s.scripthash.has_durable_index());
-    let base = sorted_main_shard_path(s.path(), 0, s.scripthash.head_shard_count());
+    let base = ShFiles::CREATES.main_shard(s.path(), 0, s.scripthash.head_shard_count());
     assert!(shard_pack_mark_path(&base).is_file());
     let again = rbitcoin_store::materialize_sh_unsorted_from_class_a(&s, 1, 1, None).unwrap();
     assert_eq!(again.keys, 0, "packed head must not collect again");
@@ -4142,7 +4133,7 @@ fn legacy_unmarked_head_soft_migrates_without_rescan() {
     rbitcoin_store::materialize_sh_unsorted_from_class_a(&s, 1, 1, None).unwrap();
     assert!(s.scripthash.has_durable_index());
     let n_shards = s.scripthash.head_shard_count();
-    let base = sorted_main_shard_path(s.path(), 0, n_shards);
+    let base = ShFiles::CREATES.main_shard(s.path(), 0, n_shards);
     std::fs::remove_file(shard_pack_mark_path(&base)).unwrap();
     let _ = std::fs::remove_file(dir.join(rbitcoin_store::INCLUDE_HWM_NAME));
     drop(s);
@@ -4232,8 +4223,8 @@ fn packed_subset_reopen_packs_the_rest_once() {
     .unwrap();
     pack_one_extract_shard(&table, &udir, 0).unwrap();
     pack_one_extract_shard(&table, &udir, 1).unwrap();
-    assert!(shard_pack_mark_path(&sorted_main_shard_path(&sh_dir, 0, n_shards)).is_file());
-    assert!(!shard_pack_mark_path(&sorted_main_shard_path(&sh_dir, 2, n_shards)).is_file());
+    assert!(shard_pack_mark_path(&ShFiles::CREATES.main_shard(&sh_dir, 0, n_shards)).is_file());
+    assert!(!shard_pack_mark_path(&ShFiles::CREATES.main_shard(&sh_dir, 2, n_shards)).is_file());
     drop(table);
     let table = ScriptHashTable::open_tiny(&sh_dir).unwrap();
     assert!(!table.has_durable_index());
@@ -4828,7 +4819,7 @@ fn a_flush_after_a_failed_publish_leaves_the_mark() {
     let dir = tmp();
     let t = ScriptHashTable::create_tiny(&dir).unwrap();
     let head = rbitcoin_store::scripthash_head::ScriptHashHead::create_with_slots(
-        ingest_path(&dir),
+        ShFiles::CREATES.ingest(&dir),
         ingest_oa_slots(HeadScale::Tiny),
     )
     .unwrap();
@@ -4856,7 +4847,7 @@ fn a_first_append_syncs_the_new_ingest_head_before_the_mark_drops() {
     let dir = tmp();
     let t = ScriptHashTable::create_tiny(&dir).unwrap();
     let head = rbitcoin_store::scripthash_head::ScriptHashHead::create_with_slots(
-        ingest_path(&dir),
+        ShFiles::CREATES.ingest(&dir),
         ingest_oa_slots(HeadScale::Tiny),
     )
     .unwrap();
@@ -5383,7 +5374,7 @@ fn append_retires_an_empty_ingest_with_unknown_occupancy() {
     use rbitcoin_store::scripthash_layout::SH_HEAD_SLOT_SIZE;
     let dir = rbitcoin_store::testutil::TempDir::labeled("sh-empty-ingest").unwrap();
     let slots = ((OCC_SCAN_BYTE_CAP / SH_HEAD_SLOT_SIZE as u64) + 1).next_power_of_two();
-    let ingest = ingest_path(&dir);
+    let ingest = ShFiles::CREATES.ingest(&dir);
     {
         let t = ScriptHashTable::create_tiny(&dir).unwrap();
         drop(t);
@@ -5441,8 +5432,8 @@ fn sorted_main_shard_path_file_vs_dir() {
     let dir = tmp();
     let head = dir.join("scripthash.head");
     std::fs::write(&head, b"x").unwrap();
-    assert_eq!(sorted_main_shard_path(&dir, 0, 1), head);
-    assert_eq!(sorted_main_shard_path(&dir, 1, 2), head.join("01"));
+    assert_eq!(ShFiles::CREATES.main_shard(&dir, 0, 1), head);
+    assert_eq!(ShFiles::CREATES.main_shard(&dir, 1, 2), head.join("01"));
 }
 
 #[test]
@@ -5462,10 +5453,10 @@ fn sh_unsorted_extract_in_progress_done_or_keys() {
 #[test]
 fn migrate_legacy_pack_marks_cells() {
     let dir = tmp();
-    let base = sorted_main_shard_path(&dir, 0, 1);
+    let base = ShFiles::CREATES.main_shard(&dir, 0, 1);
     std::fs::create_dir_all(base.parent().unwrap()).unwrap();
     MphfHead::write_pack8(&base, &[]).unwrap();
-    migrate_legacy_pack_marks(&dir, 1, 0).unwrap();
+    migrate_legacy_pack_marks(&dir, ShFiles::CREATES, 1, 0).unwrap();
     assert!(shard_pack_mark_path(&base).is_file());
     assert_eq!(
         load_include_hwm(&dir),
@@ -5473,10 +5464,10 @@ fn migrate_legacy_pack_marks_cells() {
         "create_count 0 must not stamp hwm"
     );
     std::fs::remove_file(shard_pack_mark_path(&base)).unwrap();
-    migrate_legacy_pack_marks(&dir, 1, 9).unwrap();
+    migrate_legacy_pack_marks(&dir, ShFiles::CREATES, 1, 9).unwrap();
     assert_eq!(load_include_hwm(&dir), 9);
     let _ = std::fs::remove_file(dir.join(INCLUDE_HWM_NAME));
-    migrate_legacy_pack_marks(&dir, 1, 11).unwrap();
+    migrate_legacy_pack_marks(&dir, ShFiles::CREATES, 1, 11).unwrap();
     assert_eq!(
         load_include_hwm(&dir),
         0,
@@ -5490,9 +5481,13 @@ fn open_sealed_sorted_ovf_skips_five_digit_junk() {
     let ovf = dir.join("scripthash.ovf");
     std::fs::create_dir_all(&ovf).unwrap();
     std::fs::write(ovf.join("12345"), b"not-a-head").unwrap();
-    assert!(open_sealed_sorted_ovf(&dir).unwrap().is_empty());
+    assert!(open_sealed_sorted_ovf(&dir, ShFiles::CREATES)
+        .unwrap()
+        .is_empty());
     std::fs::write(ovf.join("00zz00"), b"not-digits").unwrap();
-    assert!(open_sealed_sorted_ovf(&dir).unwrap().is_empty());
+    assert!(open_sealed_sorted_ovf(&dir, ShFiles::CREATES)
+        .unwrap()
+        .is_empty());
 }
 
 #[test]
@@ -5503,7 +5498,7 @@ fn sharded_body_n_shards_two_hex_chars() {
     std::fs::write(body.join("00"), b"x").unwrap();
     std::fs::write(body.join("000"), b"x").unwrap();
     std::fs::write(body.join("zz"), b"x").unwrap();
-    assert_eq!(sharded_body_n_shards(&dir).unwrap(), 1);
+    assert_eq!(sharded_body_n_shards(&dir, ShFiles::CREATES).unwrap(), 1);
 }
 
 #[test]
@@ -5815,4 +5810,78 @@ fn materialize_zero_workers_still_packs() {
         s.scripthash.entries(&script_hash(&[0x51])).unwrap().len(),
         1
     );
+}
+
+/// Every file a table opens, writes or removes derives from its base name,
+/// so two tables share one store dir without touching each other.
+#[test]
+fn two_tables_in_one_store_keep_their_files_apart() {
+    let dir = tmp();
+    let other = ShFiles::new("shtest");
+    let sh = script_hash(&[0x5a]);
+    let mine: Vec<Fk> = (1..=40u64).map(Fk).collect();
+    let theirs: Vec<Fk> = (100..=103u64).map(Fk).collect();
+    {
+        let a =
+            ScriptHashTable::create_with_scale(&dir, ShFiles::CREATES, HeadScale::Tiny).unwrap();
+        let b = ScriptHashTable::create_with_scale(&dir, other, HeadScale::Tiny).unwrap();
+        for fk in &mine[..20] {
+            put_create(&a, rec(sh, fk.0, 0));
+        }
+        for fk in &theirs[..2] {
+            put_create(&b, rec(sh, fk.0, 0));
+        }
+        a.seal_ingest().unwrap();
+        b.seal_ingest().unwrap();
+        b.compact_sealed_ovf().unwrap();
+        for fk in &mine[20..] {
+            put_create(&a, rec(sh, fk.0, 0));
+        }
+        for fk in &theirs[2..] {
+            put_create(&b, rec(sh, fk.0, 0));
+        }
+        a.flush().unwrap();
+        b.flush().unwrap();
+    }
+    let mut root: Vec<String> = std::fs::read_dir(&dir)
+        .unwrap()
+        .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+        .collect();
+    root.sort();
+    assert_eq!(
+        root,
+        [
+            "scripthash.body",
+            "scripthash.ovf",
+            "shtest.body",
+            "shtest.ovf"
+        ]
+    );
+    let names = |d: &str| {
+        let mut v: Vec<String> = std::fs::read_dir(dir.join(d))
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        v.sort();
+        v
+    };
+    assert_eq!(names("scripthash.ovf"), ["000000", "body", "ingest"]);
+    assert_eq!(
+        names("shtest.ovf"),
+        [
+            "000000.fuse8",
+            "000000.mphf",
+            "000000.val",
+            "body",
+            "ingest"
+        ]
+    );
+    let a = ScriptHashTable::open_with_scale(&dir, ShFiles::CREATES, HeadScale::Tiny).unwrap();
+    let b = ScriptHashTable::open_with_scale(&dir, other, HeadScale::Tiny).unwrap();
+    assert_eq!(a.create_fks(&sh).unwrap(), mine);
+    assert_eq!(b.create_fks(&sh).unwrap(), theirs);
+    assert_eq!(a.files(), ShFiles::CREATES);
+    assert_eq!(b.files(), other);
+    assert_eq!(ShFiles::CREATES.dirty(&dir), dir.join(SH_DIRTY_NAME));
+    assert_eq!(other.dirty(&dir), dir.join("shtest.dirty"));
 }

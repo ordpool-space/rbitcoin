@@ -40,6 +40,80 @@ use std::sync::{Mutex, RwLock};
 #[doc(hidden)]
 pub mod unlink;
 
+/// The on-disk names of one scripthash-keyed posting table in a store dir.
+/// Every file a [`ScriptHashTable`] opens, writes or removes derives from
+/// `base`: `<base>.body/`, `<base>.head/`, `<base>.ovf/` and `<base>.dirty`.
+/// The store-level files of the create index (rebuild, include HWM, cold
+/// progress, runs, unsorted extract) are not part of a table.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ShFiles {
+    base: &'static str,
+}
+
+impl ShFiles {
+    /// The create postings (`--sh-index`).
+    pub const CREATES: Self = Self::new("scripthash");
+
+    #[doc(hidden)]
+    pub const fn new(base: &'static str) -> Self {
+        Self { base }
+    }
+
+    fn join(self, dir: &Path, suffix: &str) -> PathBuf {
+        dir.join(format!("{}.{suffix}", self.base))
+    }
+
+    /// Main body directory: one file per prefix shard.
+    pub fn body_dir(self, dir: &Path) -> PathBuf {
+        self.join(dir, "body")
+    }
+
+    pub fn shard_body(self, dir: &Path, shard: usize) -> PathBuf {
+        self.body_dir(dir).join(format!("{shard:02x}"))
+    }
+
+    /// Sealed main heads: `NN.{mphf,val,packed}`, or the single-shard file set.
+    pub fn head(self, dir: &Path) -> PathBuf {
+        self.join(dir, "head")
+    }
+
+    /// Overflow directory: ingest, L0 segments, the L1 and the overflow body.
+    pub fn ovf_dir(self, dir: &Path) -> PathBuf {
+        self.join(dir, "ovf")
+    }
+
+    pub fn ovf_body(self, dir: &Path) -> PathBuf {
+        self.ovf_dir(dir).join("body")
+    }
+
+    pub fn ingest(self, dir: &Path) -> PathBuf {
+        self.ovf_dir(dir).join("ingest")
+    }
+
+    pub fn sealed_ovf(self, dir: &Path, id: u32) -> PathBuf {
+        self.ovf_dir(dir).join(format!("{id:06}"))
+    }
+
+    /// Present while a commit may have bytes that are not yet the durable
+    /// index (see [`SH_DIRTY_NAME`], the create table's mark).
+    pub fn dirty(self, dir: &Path) -> PathBuf {
+        self.join(dir, "dirty")
+    }
+
+    fn head_oa_stub(self, dir: &Path) -> PathBuf {
+        self.join(dir, "head.oa_stub")
+    }
+
+    pub fn main_shard(self, dir: &Path, shard: usize, n_shards: usize) -> PathBuf {
+        let p = self.head(dir);
+        if n_shards <= 1 && p.is_file() {
+            p
+        } else {
+            p.join(format!("{shard:02x}"))
+        }
+    }
+}
+
 /// Durable cold-materialize resume marker (next to `scripthash.head`).
 pub const COLD_PROGRESS_NAME: &str = "scripthash.cold_progress";
 #[doc(hidden)]
@@ -106,8 +180,13 @@ pub(crate) fn discard_index_for_rebuild(store_dir: &Path) -> Result<(), StoreErr
         return Ok(());
     }
     page_guard::clear_sh_marks(store_dir)?;
-    for name in ["scripthash.body", "scripthash.ovf", "scripthash.head"] {
-        remove_store_path(&store_dir.join(name))?;
+    let files = ShFiles::CREATES;
+    for path in [
+        files.body_dir(store_dir),
+        files.ovf_dir(store_dir),
+        files.head(store_dir),
+    ] {
+        remove_store_path(&path)?;
     }
     crate::file::fsync_parent_dir(store_dir).map_err(|e| StoreError::io(store_dir, e))
 }
@@ -136,7 +215,7 @@ pub fn clear_sh_rebuild(store_dir: &Path) -> Result<(), StoreError> {
 pub const SH_DIRTY_NAME: &str = "scripthash.dirty";
 
 pub fn sh_dirty_marked(store_dir: &Path) -> bool {
-    store_dir.join(SH_DIRTY_NAME).is_file()
+    ShFiles::CREATES.dirty(store_dir).is_file()
 }
 
 /// A `guard/sh-*` mark is left by an older build whose scripthash commit
@@ -152,18 +231,18 @@ pub(crate) fn retire_leftover_sh_marks(store_dir: &Path) -> Result<(), StoreErro
     rbitcoin_log::warn!(
         "store: leftover scripthash guard mark; marking the scripthash index dirty"
     );
-    crate::file::write_synced_tmp_rename(&store_dir.join(SH_DIRTY_NAME), &[1])?;
+    crate::file::write_synced_tmp_rename(&ShFiles::CREATES.dirty(store_dir), &[1])?;
     page_guard::clear_sh_marks(store_dir)
 }
 
 /// Sync the directories whose files index writes and wipes create or
 /// remove (ingest seal, sealed and packed heads, compaction), so those
 /// entries are durable before [`SH_DIRTY_NAME`] goes.
-fn fsync_sh_dirs(store_dir: &Path) -> Result<(), StoreError> {
+fn fsync_sh_dirs(store_dir: &Path, files: ShFiles) -> Result<(), StoreError> {
     for d in [
-        store_dir.join("scripthash.body"),
-        store_dir.join("scripthash.head"),
-        store_dir.join(crate::scripthash_overflow::OVERFLOW_DIR),
+        files.body_dir(store_dir),
+        files.head(store_dir),
+        files.ovf_dir(store_dir),
     ] {
         if d.is_dir() {
             crate::file::fsync_parent_dir(&d).map_err(|e| StoreError::io(&d, e))?;
@@ -182,6 +261,7 @@ fn fsync_sh_dirs(store_dir: &Path) -> Result<(), StoreError> {
 /// That full flush is what clears `flush_owed`. It never clears `held`:
 /// a mark found at open, or one a failed write left, stays until a wipe.
 struct ShDirty {
+    files: ShFiles,
     scope: crate::sync::RwLock<()>,
     state: crate::sync::Mutex<ShDirtyState>,
 }
@@ -197,9 +277,10 @@ struct ShDirtyState {
 }
 
 impl ShDirty {
-    fn open(store_dir: &Path) -> Self {
-        let marked = sh_dirty_marked(store_dir);
+    fn open(store_dir: &Path, files: ShFiles) -> Self {
+        let marked = files.dirty(store_dir).is_file();
         Self {
+            files,
             scope: crate::sync::RwLock::new(()),
             state: crate::sync::Mutex::new(ShDirtyState {
                 marked,
@@ -239,7 +320,7 @@ impl ShDirty {
         s.gen = s.gen.wrapping_add(1);
         let gen = s.gen;
         if !s.marked {
-            crate::file::write_synced_tmp_rename(&store_dir.join(SH_DIRTY_NAME), &[1])?;
+            crate::file::write_synced_tmp_rename(&self.files.dirty(store_dir), &[1])?;
             s.marked = true;
         }
         Ok(gen)
@@ -286,9 +367,9 @@ impl ShDirty {
     /// distrust.
     fn clear_after_wipe(&self, store_dir: &Path) -> Result<(), StoreError> {
         let _quiet = self.lock_write();
-        fsync_sh_dirs(store_dir)?;
+        fsync_sh_dirs(store_dir, self.files)?;
         let mut s = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        Self::remove_marker(&mut s, store_dir)?;
+        self.remove_marker(&mut s, store_dir)?;
         s.held = false;
         s.flush_owed = false;
         Ok(())
@@ -297,8 +378,8 @@ impl ShDirty {
     /// Remove the file and sync its directory. `marked` follows the file:
     /// once the unlink lands it is false even if the sync then fails, so the
     /// next write creates the mark again instead of trusting a missing one.
-    fn remove_marker(s: &mut ShDirtyState, store_dir: &Path) -> Result<(), StoreError> {
-        let path = store_dir.join(SH_DIRTY_NAME);
+    fn remove_marker(&self, s: &mut ShDirtyState, store_dir: &Path) -> Result<(), StoreError> {
+        let path = self.files.dirty(store_dir);
         match std::fs::remove_file(&path) {
             Ok(()) => {}
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
@@ -325,8 +406,8 @@ impl ShDirty {
             s.flush_owed = false;
         }
         if s.marked && !s.held && !s.flush_owed && s.gen == gen {
-            fsync_sh_dirs(store_dir)?;
-            Self::remove_marker(&mut s, store_dir)?;
+            fsync_sh_dirs(store_dir, self.files)?;
+            self.remove_marker(&mut s, store_dir)?;
         }
         Ok(())
     }
@@ -708,6 +789,8 @@ pub(crate) fn publish_bump(body: &TableFile, alloc: &AllocState) -> Result<(), S
 
 pub struct ScriptHashTable {
     pub store_dir: PathBuf,
+    /// The names of this table's files under `store_dir`.
+    files: ShFiles,
     pub layout: ShBodyLayout,
     pub bodies: Vec<TableFile>,
     pub ovf_body: Option<TableFile>,
@@ -756,21 +839,6 @@ pub enum ShBodyLayout {
 }
 
 #[doc(hidden)]
-pub fn sh_body_path(dir: &Path) -> PathBuf {
-    dir.join("scripthash.body")
-}
-
-#[doc(hidden)]
-pub fn sh_ovf_body_path(dir: &Path) -> PathBuf {
-    dir.join("scripthash.ovf").join("body")
-}
-
-#[doc(hidden)]
-pub fn sh_shard_body_path(dir: &Path, shard: usize) -> PathBuf {
-    sh_body_path(dir).join(format!("{shard:02x}"))
-}
-
-#[doc(hidden)]
 pub fn sh_set_body_grow(body: &TableFile) {
     body.set_grow_policy(GrowPolicy::Align64k);
 }
@@ -786,9 +854,9 @@ pub fn sh_body_layout_wipe_msg() -> String {
 pub const INDEX_REFUSE_SHARED_SH_BODY: &str = "index refuses Shared (file) scripthash.body; wipe store/scripthash* then restart (Class A kept; SH rematerializes with --sh-index)";
 
 /// Detect directory SH body. File (Shared) leftovers refuse.
-pub fn detect_sh_body_layout(dir: &Path) -> Result<ShBodyLayout, StoreError> {
-    let body = sh_body_path(dir);
-    let ovf = sh_ovf_body_path(dir);
+pub fn detect_sh_body_layout(dir: &Path, files: ShFiles) -> Result<ShBodyLayout, StoreError> {
+    let body = files.body_dir(dir);
+    let ovf = files.ovf_body(dir);
     match (body.is_file(), body.is_dir()) {
         (true, false) => Err(StoreError::Corrupt(INDEX_REFUSE_SHARED_SH_BODY)),
         (false, true) if ovf.is_file() => Ok(ShBodyLayout::Sharded),
@@ -816,18 +884,8 @@ pub fn init_empty_body(body: &TableFile) -> Result<AllocState, StoreError> {
 }
 
 #[doc(hidden)]
-pub fn ingest_path(dir: &Path) -> PathBuf {
-    dir.join("scripthash.ovf").join("ingest")
-}
-
-#[doc(hidden)]
 pub fn ingest_oa_slots(scale: HeadScale) -> u64 {
     scale.ingest_oa_slots()
-}
-
-#[doc(hidden)]
-pub fn sealed_ovf_path(dir: &Path, id: u32) -> PathBuf {
-    dir.join("scripthash.ovf").join(format!("{id:06}"))
 }
 
 /// `Ok(true)` is `SHSR`. A short file is not. Any other read error fails the caller.
@@ -851,8 +909,8 @@ fn six_digit_name(name: &str) -> Option<u32> {
 }
 
 /// Next L0 id is one past the highest six-digit name, including a hole.
-fn next_sealed_ovf_id(dir: &Path) -> Result<u32, StoreError> {
-    let ovf = dir.join("scripthash.ovf");
+fn next_sealed_ovf_id(dir: &Path, files: ShFiles) -> Result<u32, StoreError> {
+    let ovf = files.ovf_dir(dir);
     let rd = match std::fs::read_dir(&ovf) {
         Ok(rd) => rd,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(0),
@@ -868,15 +926,6 @@ fn next_sealed_ovf_id(dir: &Path) -> Result<u32, StoreError> {
         max_id = Some(max_id.map_or(id, |cur| cur.max(id)));
     }
     Ok(max_id.map_or(0, |id| id.saturating_add(1)))
-}
-
-pub fn sorted_main_shard_path(dir: &Path, shard: usize, n_shards: usize) -> PathBuf {
-    let p = dir.join("scripthash.head");
-    if n_shards <= 1 && p.is_file() {
-        p
-    } else {
-        p.join(format!("{shard:02x}"))
-    }
 }
 
 /// Pack commit sidecar. Pass-1 BDZ writes `.mphf`+`.val` and is not this file.
@@ -919,6 +968,7 @@ pub fn sh_unsorted_extract_in_progress(dir: &Path) -> bool {
 #[doc(hidden)]
 pub fn migrate_legacy_pack_marks(
     dir: &Path,
+    files: ShFiles,
     n_shards: usize,
     create_count: u64,
 ) -> Result<(), StoreError> {
@@ -926,7 +976,7 @@ pub fn migrate_legacy_pack_marks(
         return Ok(());
     }
     let n = n_shards.max(1);
-    let bases: Vec<PathBuf> = (0..n).map(|i| sorted_main_shard_path(dir, i, n)).collect();
+    let bases: Vec<PathBuf> = (0..n).map(|i| files.main_shard(dir, i, n)).collect();
     if !bases.iter().all(|b| MphfHead::exists(b)) {
         return Ok(());
     }
@@ -947,12 +997,13 @@ pub fn migrate_legacy_pack_marks(
 #[doc(hidden)]
 pub fn open_sorted_main_shards(
     dir: &Path,
+    files: ShFiles,
     n_shards: usize,
 ) -> Result<Vec<Option<MphfHead>>, StoreError> {
     let n = n_shards.max(1);
     let mut out = Vec::with_capacity(n);
     for i in 0..n {
-        let p = sorted_main_shard_path(dir, i, n);
+        let p = files.main_shard(dir, i, n);
         // Pass-1 BDZ exists without `.packed`. Leave the slot unsealed so pass 2
         // can `MphfHead::open` by path.
         if MphfHead::exists(&p) && shard_pack_mark_path(&p).is_file() {
@@ -970,8 +1021,8 @@ pub fn wrap_sorted_slots(v: Vec<Option<MphfHead>>) -> Box<[RwLock<Option<MphfHea
 }
 
 #[doc(hidden)]
-pub fn open_ovf_l1(dir: &Path) -> Result<Option<OvfL1>, StoreError> {
-    let ovf = dir.join("scripthash.ovf");
+pub fn open_ovf_l1(dir: &Path, files: ShFiles) -> Result<Option<OvfL1>, StoreError> {
+    let ovf = files.ovf_dir(dir);
     if !ovf.is_dir() {
         return Ok(None);
     }
@@ -990,7 +1041,7 @@ pub fn open_ovf_l1(dir: &Path) -> Result<Option<OvfL1>, StoreError> {
     let Some(&id) = ids.last() else {
         return Ok(None);
     };
-    let base = sealed_ovf_path(dir, id);
+    let base = files.sealed_ovf(dir, id);
     if !MphfHead::exists(&base) {
         return Ok(None);
     }
@@ -1004,8 +1055,8 @@ pub fn open_ovf_l1(dir: &Path) -> Result<Option<OvfL1>, StoreError> {
 }
 
 #[doc(hidden)]
-pub fn open_sealed_sorted_ovf(dir: &Path) -> Result<Vec<SortedHead>, StoreError> {
-    let ovf = dir.join("scripthash.ovf");
+pub fn open_sealed_sorted_ovf(dir: &Path, files: ShFiles) -> Result<Vec<SortedHead>, StoreError> {
+    let ovf = files.ovf_dir(dir);
     if !ovf.is_dir() {
         return Ok(Vec::new());
     }
@@ -1026,7 +1077,7 @@ pub fn open_sealed_sorted_ovf(dir: &Path) -> Result<Vec<SortedHead>, StoreError>
     ids.dedup();
     let mut out = Vec::new();
     for id in ids {
-        let p = sealed_ovf_path(dir, id);
+        let p = files.sealed_ovf(dir, id);
         if read_shsr_magic(&p)? {
             out.push(SortedHead::open(p)?);
         }
@@ -1037,8 +1088,8 @@ pub fn open_sealed_sorted_ovf(dir: &Path) -> Result<Vec<SortedHead>, StoreError>
 #[doc(hidden)]
 /// Open an ingest left by an earlier insert. A missing file, and a large file
 /// whose sidecar is 0 and whose slots are empty, are both `None`.
-pub fn open_ingest(dir: &Path) -> Result<Option<ScriptHashHead>, StoreError> {
-    let p = ingest_path(dir);
+pub fn open_ingest(dir: &Path, files: ShFiles) -> Result<Option<ScriptHashHead>, StoreError> {
+    let p = files.ingest(dir);
     if let Some(parent) = p.parent() {
         std::fs::create_dir_all(parent).map_err(|e| StoreError::io(parent, e))?;
     }
@@ -1046,23 +1097,27 @@ pub fn open_ingest(dir: &Path) -> Result<Option<ScriptHashHead>, StoreError> {
 }
 
 #[doc(hidden)]
-pub fn sorted_main_present(dir: &Path, n_shards: usize) -> bool {
+pub fn sorted_main_present(dir: &Path, files: ShFiles, n_shards: usize) -> bool {
     let n = n_shards.max(1);
-    (0..n).any(|i| MphfHead::exists(&sorted_main_shard_path(dir, i, n)))
+    (0..n).any(|i| MphfHead::exists(&files.main_shard(dir, i, n)))
 }
 
 #[doc(hidden)]
-pub fn discard_incomplete_scripthash_head(dir: &Path, n_shards: usize) -> Result<(), StoreError> {
-    if sorted_main_present(dir, n_shards) {
+pub fn discard_incomplete_scripthash_head(
+    dir: &Path,
+    files: ShFiles,
+    n_shards: usize,
+) -> Result<(), StoreError> {
+    if sorted_main_present(dir, files, n_shards) {
         return Ok(());
     }
     page_guard::clear_sh_marks(dir)?;
-    remove_store_path(&dir.join("scripthash.head"))
+    remove_store_path(&files.head(dir))
 }
 
 #[doc(hidden)]
-pub fn discard_leftover_oa_overflow(dir: &Path) -> Result<(), StoreError> {
-    let ovf = dir.join("scripthash.ovf");
+pub fn discard_leftover_oa_overflow(dir: &Path, files: ShFiles) -> Result<(), StoreError> {
+    let ovf = files.ovf_dir(dir);
     let Ok(rd) = std::fs::read_dir(&ovf) else {
         return Ok(());
     };
@@ -1088,8 +1143,8 @@ fn remove_store_path(path: &Path) -> Result<(), StoreError> {
 }
 
 #[doc(hidden)]
-pub fn unlink_leftover_oa_stub(dir: &Path) {
-    let stub = dir.join("scripthash.head.oa_stub");
+pub fn unlink_leftover_oa_stub(dir: &Path, files: ShFiles) {
+    let stub = files.head_oa_stub(dir);
     if stub.is_dir() {
         let _ = std::fs::remove_dir_all(&stub);
     } else if stub.is_file() {
@@ -1098,8 +1153,8 @@ pub fn unlink_leftover_oa_stub(dir: &Path) {
 }
 
 #[doc(hidden)]
-pub fn sharded_body_n_shards(dir: &Path) -> Result<usize, StoreError> {
-    let body = sh_body_path(dir);
+pub fn sharded_body_n_shards(dir: &Path, files: ShFiles) -> Result<usize, StoreError> {
+    let body = files.body_dir(dir);
     let mut names: Vec<String> = std::fs::read_dir(&body)
         .map_err(|e| StoreError::io(&body, e))?
         .filter_map(|e| e.ok())
@@ -1382,40 +1437,45 @@ fn retarget_ingest_after_seal(heads: &mut HashMap<[u8; 32], (ShHeadValue, KeyHom
 
 impl ScriptHashTable {
     pub fn create(dir: &std::path::Path) -> Result<Self, StoreError> {
-        Self::create_with_scale(dir, HeadScale::Mainnet)
+        Self::create_with_scale(dir, ShFiles::CREATES, HeadScale::Mainnet)
     }
 
     pub fn create_tiny(dir: &std::path::Path) -> Result<Self, StoreError> {
-        Self::create_with_scale(dir, HeadScale::Tiny)
+        Self::create_with_scale(dir, ShFiles::CREATES, HeadScale::Tiny)
     }
 
-    pub fn create_with_scale(dir: &std::path::Path, scale: HeadScale) -> Result<Self, StoreError> {
+    pub fn create_with_scale(
+        dir: &std::path::Path,
+        files: ShFiles,
+        scale: HeadScale,
+    ) -> Result<Self, StoreError> {
         let n_shards = sh_main_shard_count(scale).max(1);
-        let body_dir = sh_body_path(dir);
+        let body_dir = files.body_dir(dir);
         std::fs::create_dir_all(&body_dir).map_err(|e| StoreError::io(&body_dir, e))?;
         let mut bodies = Vec::with_capacity(n_shards);
         let mut allocs = Vec::with_capacity(n_shards);
         for i in 0..n_shards {
-            let f = TableFile::create(sh_shard_body_path(dir, i), TableKind::ScriptHash)?;
+            let f = TableFile::create(files.shard_body(dir, i), TableKind::ScriptHash)?;
             sh_set_body_grow(&f);
             let st = init_empty_body(&f)?;
             bodies.push(f);
             allocs.push(Mutex::new(st));
         }
-        let ovf_dir = dir.join("scripthash.ovf");
+        let ovf_dir = files.ovf_dir(dir);
         std::fs::create_dir_all(&ovf_dir).map_err(|e| StoreError::io(&ovf_dir, e))?;
-        let ovf = TableFile::create(sh_ovf_body_path(dir), TableKind::ScriptHash)?;
+        let ovf = TableFile::create(files.ovf_body(dir), TableKind::ScriptHash)?;
         sh_set_body_grow(&ovf);
         let ovf_st = init_empty_body(&ovf)?;
         Ok(Self {
             store_dir: dir.to_path_buf(),
+            files,
             layout: ShBodyLayout::Sharded,
             bodies,
             ovf_body: Some(ovf),
             n_shards,
             scale,
             sorted_main: wrap_sorted_slots((0..n_shards).map(|_| None).collect()),
-            ingest: Mutex::new(open_ingest(dir)?),
+            ingest: Mutex::new(open_ingest(dir, files)?),
             sealed_ovf: Mutex::new(Vec::new()),
             ovf_l1: Mutex::new(None),
             l1_frozen_warned: AtomicBool::new(false),
@@ -1427,31 +1487,36 @@ impl ScriptHashTable {
             allocs,
             ovf_alloc: Some(Mutex::new(ovf_st)),
             pending_empty: Mutex::new(Vec::new()),
-            dirty: ShDirty::open(dir),
+            dirty: ShDirty::open(dir, files),
         })
     }
 
     pub fn open(dir: &std::path::Path) -> Result<Self, StoreError> {
-        Self::open_with_scale(dir, HeadScale::Mainnet)
+        Self::open_with_scale(dir, ShFiles::CREATES, HeadScale::Mainnet)
     }
 
     pub fn open_tiny(dir: &std::path::Path) -> Result<Self, StoreError> {
-        Self::open_with_scale(dir, HeadScale::Tiny)
+        Self::open_with_scale(dir, ShFiles::CREATES, HeadScale::Tiny)
     }
 
-    pub fn open_with_scale(dir: &std::path::Path, scale: HeadScale) -> Result<Self, StoreError> {
+    pub fn open_with_scale(
+        dir: &std::path::Path,
+        files: ShFiles,
+        scale: HeadScale,
+    ) -> Result<Self, StoreError> {
         let expected = sh_main_shard_count(scale);
-        discard_incomplete_scripthash_head(dir, expected)?;
-        discard_leftover_oa_overflow(dir)?;
-        let layout = detect_sh_body_layout(dir)?;
-        unlink_leftover_oa_stub(dir);
-        let n_shards = sharded_body_n_shards(dir)?;
-        Self::from_layout_and_n_shards(dir, layout, n_shards, scale)
+        discard_incomplete_scripthash_head(dir, files, expected)?;
+        discard_leftover_oa_overflow(dir, files)?;
+        let layout = detect_sh_body_layout(dir, files)?;
+        unlink_leftover_oa_stub(dir, files);
+        let n_shards = sharded_body_n_shards(dir, files)?;
+        Self::from_layout_and_n_shards(dir, files, layout, n_shards, scale)
     }
 
     #[doc(hidden)]
     pub fn from_layout_and_n_shards(
         dir: &Path,
+        files: ShFiles,
         layout: ShBodyLayout,
         n_shards: usize,
         scale: HeadScale,
@@ -1461,7 +1526,7 @@ impl ScriptHashTable {
         let mut allocs = Vec::with_capacity(n_shards);
         let mut alloc_ver = SH_ALLOC_VERSION;
         for i in 0..n_shards {
-            let f = TableFile::open(sh_shard_body_path(dir, i), TableKind::ScriptHash)?;
+            let f = TableFile::open(files.shard_body(dir, i), TableKind::ScriptHash)?;
             sh_set_body_grow(&f);
             let (state, v) = read_alloc_header(&f)?;
             if i == 0 {
@@ -1470,22 +1535,22 @@ impl ScriptHashTable {
             bodies.push(f);
             allocs.push(Mutex::new(state));
         }
-        let ovf = TableFile::open(sh_ovf_body_path(dir), TableKind::ScriptHash)?;
+        let ovf = TableFile::open(files.ovf_body(dir), TableKind::ScriptHash)?;
         sh_set_body_grow(&ovf);
         let (ost, _) = read_alloc_header(&ovf)?;
         let ovf_body = Some(ovf);
         let ovf_alloc = Some(Mutex::new(ost));
-        wipe_legacy_fullsize_overflow(dir)?;
+        wipe_legacy_fullsize_overflow(dir, files)?;
         let mut create_count = 0u64;
         for a in &allocs {
             create_count = create_count.saturating_add(a.lock().unwrap().live_count);
         }
         create_count =
             create_count.saturating_add(ovf_alloc.as_ref().unwrap().lock().unwrap().live_count);
-        migrate_legacy_pack_marks(dir, n_shards, create_count)?;
-        let sorted_main = open_sorted_main_shards(dir, n_shards)?;
-        let sealed_ovf = open_sealed_sorted_ovf(dir)?;
-        let ovf_l1 = open_ovf_l1(dir)?;
+        migrate_legacy_pack_marks(dir, files, n_shards, create_count)?;
+        let sorted_main = open_sorted_main_shards(dir, files, n_shards)?;
+        let sealed_ovf = open_sealed_sorted_ovf(dir, files)?;
+        let ovf_l1 = open_ovf_l1(dir, files)?;
         let sorted_on = sorted_main.iter().any(|s| s.is_some());
         let pack_marked: Box<[AtomicBool]> = sorted_main
             .iter()
@@ -1494,13 +1559,14 @@ impl ScriptHashTable {
             .into_boxed_slice();
         let table = Self {
             store_dir: dir.to_path_buf(),
+            files,
             layout,
             bodies,
             ovf_body,
             n_shards,
             scale,
             sorted_main: wrap_sorted_slots(sorted_main),
-            ingest: Mutex::new(open_ingest(dir)?),
+            ingest: Mutex::new(open_ingest(dir, files)?),
             sealed_ovf: Mutex::new(sealed_ovf),
             ovf_l1: Mutex::new(ovf_l1),
             l1_frozen_warned: AtomicBool::new(false),
@@ -1509,7 +1575,7 @@ impl ScriptHashTable {
             allocs,
             ovf_alloc,
             pending_empty: Mutex::new(Vec::new()),
-            dirty: ShDirty::open(dir),
+            dirty: ShDirty::open(dir, files),
         };
         // v1 = schema-13 slabs; v2 = schema-14 pages; v3 = schema-15 slabs.
         // Field layout is the same; only an empty older header upgrades silently.
@@ -1750,7 +1816,7 @@ impl ScriptHashTable {
         }
         let n = self.n_shards;
         for i in 0..n {
-            unlink_shard_pack_mark(&sorted_main_shard_path(&self.store_dir, i, n));
+            unlink_shard_pack_mark(&self.files.main_shard(&self.store_dir, i, n));
         }
         Ok(())
     }
@@ -1764,7 +1830,7 @@ impl ScriptHashTable {
         *self.ovf_l1.lock().unwrap() = None;
         // Everything in `scripthash.ovf/` except the overflow body, which
         // `reset_all_bodies` already emptied: sealed heads, L1, ingest.
-        let ovf_dir = self.store_dir.join("scripthash.ovf");
+        let ovf_dir = self.files.ovf_dir(&self.store_dir);
         if let Ok(rd) = std::fs::read_dir(&ovf_dir) {
             for ent in rd.flatten() {
                 if ent.file_name() == "body" {
@@ -1816,6 +1882,10 @@ impl ScriptHashTable {
     /// Store directory containing `scripthash.body` / head (parent of body path).
     pub fn store_dir(&self) -> &Path {
         &self.store_dir
+    }
+
+    pub fn files(&self) -> ShFiles {
+        self.files
     }
 
     /// Max create_fk known present in durable SH (see [`load_include_hwm`]).
@@ -2659,7 +2729,7 @@ impl ScriptHashTable {
             return Ok(());
         }
         *g = Some(ScriptHashHead::create_with_slots(
-            ingest_path(&self.store_dir),
+            self.files.ingest(&self.store_dir),
             ingest_oa_slots(self.scale),
         )?);
         Ok(())
@@ -2733,14 +2803,14 @@ impl ScriptHashTable {
             // Nothing to move. An empty table can still report no room when
             // its occupancy is unknown, so retire it instead of returning
             // with that table in place. The next insert creates a new one.
-            let p = ingest_path(&self.store_dir);
+            let p = self.files.ingest(&self.store_dir);
             *self.ingest.lock().unwrap() = None;
             crate::scripthash_head::remove_ingest_files(&p)?;
             return Ok(());
         }
         recs.sort_unstable_by_key(|a| a.0);
-        let id = next_sealed_ovf_id(&self.store_dir)?;
-        let path = sealed_ovf_path(&self.store_dir, id);
+        let id = next_sealed_ovf_id(&self.store_dir, self.files)?;
+        let path = self.files.sealed_ovf(&self.store_dir, id);
         if path.exists() {
             return Err(StoreError::Corrupt(
                 "scripthash.ovf: seal path already exists",
@@ -2748,7 +2818,7 @@ impl ScriptHashTable {
         }
         let sealed = SortedHead::write(&path, &recs)?;
         self.sealed_ovf.lock().unwrap().push(sealed);
-        let p = ingest_path(&self.store_dir);
+        let p = self.files.ingest(&self.store_dir);
         // Drop the fd before unlink so the name can go away on Windows.
         *self.ingest.lock().unwrap() = None;
         crate::scripthash_head::remove_ingest_files(&p)?;
@@ -2828,7 +2898,7 @@ impl ScriptHashTable {
                 .unwrap_or(0)
                 .saturating_add(1)
         };
-        let path = sealed_ovf_path(&self.store_dir, id);
+        let path = self.files.sealed_ovf(&self.store_dir, id);
         let head = MphfHead::write_pack8(&path, &recs)?;
         let mut fuse_keys: Vec<u64> = recs.iter().map(|(k, _)| mix_key16(k)).collect();
         fuse_keys.sort_unstable();
@@ -3554,7 +3624,7 @@ impl ScriptHashTable {
         };
         let bump = pack.bump;
         let n_shards = self.n_shards;
-        let path = sorted_main_shard_path(&self.store_dir, shard, n_shards);
+        let path = self.files.main_shard(&self.store_dir, shard, n_shards);
         if let Some(parent) = path.parent() {
             let _ = std::fs::create_dir_all(parent);
         }
@@ -3645,7 +3715,7 @@ impl ScriptHashTable {
 
     #[doc(hidden)]
     pub fn note_shard_packed(&self, shard: usize) -> Result<(), StoreError> {
-        let path = sorted_main_shard_path(&self.store_dir, shard, self.n_shards);
+        let path = self.files.main_shard(&self.store_dir, shard, self.n_shards);
         write_shard_pack_mark(&path)?;
         if let Some(b) = self.pack_marked.get(shard) {
             b.store(true, Ordering::Release);

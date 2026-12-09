@@ -16,7 +16,7 @@
 
 use crate::error::StoreError;
 use crate::fuse8_filter::SealedFuse8;
-use crate::scripthash::{sorted_main_shard_path, ColdProgress, ScriptHashTable, ShShardPack};
+use crate::scripthash::{ColdProgress, ScriptHashTable, ShShardPack};
 use crate::scripthash_head::prefix_shard_of;
 use crate::scripthash_layout::{head_key_from_full, ShHeadKey, SH_HEAD_KEY_LEN};
 use crate::scripthash_mphf::{mix_key16, mphf_path, val_path, MphfHead};
@@ -1628,7 +1628,7 @@ pub fn seal_pack_map_to_head_and_fuse(
     let _n_fuse = write_multi_fuse_keys(dir, si, &dupes)?;
     let fold_ns = t_fold.elapsed().as_nanos() as u64;
     let t_bdz = Instant::now();
-    let head = sorted_main_shard_path(table.store_dir(), si, n_shards);
+    let head = table.files().main_shard(table.store_dir(), si, n_shards);
     let _ = fs::remove_file(mphf_path(&head));
     let _ = fs::remove_file(val_path(&head));
     MphfHead::write_pack8_mixed(&head, &recs, &mixed)?;
@@ -1967,7 +1967,7 @@ pub fn pack_post_shard(
         return session.finish_pack();
     }
     let n_shards = table.head_shard_count().max(1);
-    let mphf = MphfHead::open(sorted_main_shard_path(table.store_dir(), shard, n_shards))?;
+    let mphf = MphfHead::open(table.files().main_shard(table.store_dir(), shard, n_shards))?;
     session.reserve_pack_recs(map.n_fks);
     let mut fp_singles = 0u64;
     for (k, fks) in map.map {
