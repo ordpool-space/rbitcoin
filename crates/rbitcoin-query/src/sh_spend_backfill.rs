@@ -1,0 +1,431 @@
+//! The read loop of the scripthash spend backfill, and its dry run.
+//!
+//! A script above `--max-sh-creates` gets its spends from a backfill that
+//! reads every create of the script once: the create's outputs paying the
+//! script ([`Query::expand_create_fks_wave`]) and their spenders
+//! ([`Query::join_spends_wave`]), the same reads, in the same waves, as an
+//! unpaged [`Query::sh_join`]. [`Query::sh_spend_backfill_pass`] is that
+//! loop. A caller sees each wave's joined outputs; the dry run
+//! ([`Query::sh_spend_backfill_probe`], `--sh-spend-backfill-probe`) only
+//! counts them and writes nothing.
+//!
+//! The loop is paced by the process's disk reads: after each wave it sleeps
+//! until `read_bytes` since the start, divided by the time since the start,
+//! is at most the read budget, then for the fixed pause. `read_bytes` is the
+//! whole process's, so reads of the node beside the loop slow it further.
+//! Without `/proc/self/io` only the pause applies.
+
+use super::*;
+use crate::scripthash::{ShJoinNeed, ShJoinedOut, SH_JOIN_WAVE};
+use rbitcoin_store::sh_census::LargeKey;
+use rbitcoin_store::{script_hash, IdxBodyMode};
+use std::collections::BTreeSet;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::{Duration, Instant};
+
+/// Default read budget of the backfill, KiB per second: 256 pages of 4 KiB.
+/// Deliberately low until a throttled mainnet run sets it.
+pub const DEFAULT_SH_SPEND_BACKFILL_READ_KIB_S: u64 = 1024;
+
+/// Creates whose output scripts name the script of a listed key.
+const SH_OF_LIST_CREATES: usize = 16;
+
+/// How fast the backfill may read.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ShSpendBackfillThrottle {
+    /// Disk reads of the process, KiB per second, averaged from the start.
+    pub read_kib_s: u64,
+    /// Sleep after every wave.
+    pub pause: Duration,
+}
+
+impl Default for ShSpendBackfillThrottle {
+    fn default() -> Self {
+        Self {
+            read_kib_s: DEFAULT_SH_SPEND_BACKFILL_READ_KIB_S,
+            pause: Duration::ZERO,
+        }
+    }
+}
+
+/// Read counters of `/proc/self/io`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ProcIo {
+    /// Bytes returned by read syscalls, page cache hits included.
+    pub rchar: u64,
+    /// Read syscalls.
+    pub syscr: u64,
+    /// Bytes the process caused to be read from storage.
+    pub read_bytes: u64,
+}
+
+impl ProcIo {
+    /// Parse the text of `/proc/<pid>/io`. `None` unless all three counters
+    /// are there.
+    pub fn parse(text: &str) -> Option<Self> {
+        let (mut rchar, mut syscr, mut read_bytes) = (None, None, None);
+        for line in text.lines() {
+            let Some((k, v)) = line.split_once(':') else {
+                continue;
+            };
+            let v = v.trim().parse::<u64>().ok();
+            match k.trim() {
+                "rchar" => rchar = v,
+                "syscr" => syscr = v,
+                "read_bytes" => read_bytes = v,
+                _ => {}
+            }
+        }
+        Some(Self {
+            rchar: rchar?,
+            syscr: syscr?,
+            read_bytes: read_bytes?,
+        })
+    }
+
+    /// This process's counters, `None` where `/proc/self/io` does not read.
+    pub fn sample() -> Option<Self> {
+        Self::parse(&std::fs::read_to_string("/proc/self/io").ok()?)
+    }
+
+    /// Counters since `start`.
+    pub fn since(self, start: Self) -> Self {
+        Self {
+            rchar: self.rchar.saturating_sub(start.rchar),
+            syscr: self.syscr.saturating_sub(start.syscr),
+            read_bytes: self.read_bytes.saturating_sub(start.read_bytes),
+        }
+    }
+}
+
+/// Time still owed to the read budget after `bytes` read in `elapsed`.
+pub fn throttle_wait(bytes: u64, elapsed: Duration, read_kib_s: u64) -> Duration {
+    if read_kib_s == 0 {
+        return Duration::ZERO;
+    }
+    let due = Duration::from_secs_f64(bytes as f64 / (read_kib_s as f64 * 1024.0));
+    due.saturating_sub(elapsed)
+}
+
+/// Clock, sleep, read counters and cancel of a backfill pass.
+pub trait ShSpendPacer {
+    /// Read counters now, `None` when there are none.
+    fn io(&mut self) -> Option<ProcIo>;
+    /// Time since the pass started.
+    fn elapsed(&mut self) -> Duration;
+    fn sleep(&mut self, d: Duration);
+    fn cancelled(&self) -> bool;
+}
+
+/// [`ShSpendPacer`] on the wall clock and `/proc/self/io`.
+pub struct ProcPacer<'a> {
+    start: Instant,
+    cancel: &'a AtomicBool,
+}
+
+impl<'a> ProcPacer<'a> {
+    pub fn new(cancel: &'a AtomicBool) -> Self {
+        Self {
+            start: Instant::now(),
+            cancel,
+        }
+    }
+}
+
+impl ShSpendPacer for ProcPacer<'_> {
+    fn io(&mut self) -> Option<ProcIo> {
+        ProcIo::sample()
+    }
+    fn elapsed(&mut self) -> Duration {
+        self.start.elapsed()
+    }
+    fn sleep(&mut self, d: Duration) {
+        std::thread::sleep(d);
+    }
+    fn cancelled(&self) -> bool {
+        self.cancel.load(Ordering::Relaxed)
+    }
+}
+
+/// What one backfill pass read.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ShSpendPass {
+    /// Creates read.
+    pub creates: u64,
+    /// Their outputs paying the script.
+    pub outs: u64,
+    /// Those outputs with a strong spender.
+    pub spent_outs: u64,
+    /// Strong spenders of those outputs, one per input.
+    pub spenders: u64,
+    pub waves: u64,
+    /// Time slept for the budget and the pause.
+    pub slept: Duration,
+    pub elapsed: Duration,
+    /// Read counters over the pass, `None` without them.
+    pub io: Option<ProcIo>,
+    /// Stopped by the cancel before the last wave.
+    pub cancelled: bool,
+}
+
+/// One `--sh-spend-backfill-probe RANK:N`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ShSpendProbe {
+    /// 1 is the key with the fewest creates above `--max-sh-creates`.
+    pub rank: u32,
+    /// Creates to read, oldest first.
+    pub creates: u64,
+}
+
+impl ShSpendProbe {
+    /// Parse `RANK:N`, both positive.
+    pub fn parse(s: &str) -> Result<Self, String> {
+        let bad = || format!("`{s}` is not RANK:N with both above zero");
+        let (r, n) = s.split_once(':').ok_or_else(bad)?;
+        let rank: u32 = r.trim().parse().map_err(|_| bad())?;
+        let creates: u64 = n.trim().parse().map_err(|_| bad())?;
+        if rank == 0 || creates == 0 {
+            return Err(bad());
+        }
+        Ok(Self { rank, creates })
+    }
+}
+
+/// The result of one dry run.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ShSpendProbeReport {
+    pub probe: ShSpendProbe,
+    /// Keys above the threshold the rank was taken from.
+    pub keys: usize,
+    /// Creates of the key as the census counted them.
+    pub key_creates: u32,
+    /// Strong creates of the key at the pinned view.
+    pub strong_creates: u64,
+    pub pass: ShSpendPass,
+    pub throttle: ShSpendBackfillThrottle,
+    pub backend: rbitcoin_store::io_backend::ReadIoBackend,
+}
+
+impl std::fmt::Display for ShSpendProbeReport {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let p = &self.pass;
+        let backend = match self.backend {
+            rbitcoin_store::io_backend::ReadIoBackend::Uring => "uring",
+            rbitcoin_store::io_backend::ReadIoBackend::Pread => "pread",
+        };
+        let mut line = format!(
+            "rank={} of {} key_creates={} strong_creates={} creates={} outs={} spent_outs={} \
+             spenders={} waves={} cancelled={} backend={backend} read_kib_s={} pause_ms={} \
+             elapsed_ms={} slept_ms={}",
+            self.probe.rank,
+            self.keys,
+            self.key_creates,
+            self.strong_creates,
+            p.creates,
+            p.outs,
+            p.spent_outs,
+            p.spenders,
+            p.waves,
+            p.cancelled,
+            self.throttle.read_kib_s,
+            self.throttle.pause.as_millis(),
+            p.elapsed.as_millis(),
+            p.slept.as_millis(),
+        );
+        match p.io {
+            Some(io) => {
+                let pages = io.read_bytes as f64 / 4096.0;
+                let per_create = if p.creates == 0 {
+                    0.0
+                } else {
+                    pages / p.creates as f64
+                };
+                let secs = p.elapsed.as_secs_f64();
+                let per_s = if secs > 0.0 { pages / secs } else { 0.0 };
+                line.push_str(&format!(
+                    " read_bytes={} rchar={} syscr={} pages_per_create={per_create:.3} \
+                     pages_per_s={per_s:.1}",
+                    io.read_bytes, io.rchar, io.syscr
+                ));
+            }
+            None => line.push_str(" io=unavailable"),
+        }
+        f.write_str(&line)
+    }
+}
+
+impl Query {
+    /// The backfill's read pass over `fks`, strong creates of `scripthash`
+    /// at `view`, oldest first: per [`SH_JOIN_WAVE`] creates, the outputs
+    /// paying the script and their spenders, handed to `visit`. Reads only.
+    pub fn sh_spend_backfill_pass(
+        &self,
+        scripthash: &[u8; 32],
+        fks: &[Fk],
+        view: &ChainView,
+        throttle: ShSpendBackfillThrottle,
+        pacer: &mut dyn ShSpendPacer,
+        visit: &mut dyn FnMut(&[ShJoinedOut]),
+    ) -> Result<ShSpendPass, QueryError> {
+        let mut pass = ShSpendPass::default();
+        let start = pacer.io();
+        for wave in fks.chunks(SH_JOIN_WAVE) {
+            if pacer.cancelled() {
+                pass.cancelled = true;
+                break;
+            }
+            let created = self.expand_create_fks_wave(scripthash, wave, ShJoinNeed::BALANCE)?;
+            let joined = self.join_spends_wave(&created, ShJoinNeed::BALANCE, view)?;
+            pass.creates += wave.len() as u64;
+            pass.outs += joined.len() as u64;
+            pass.spent_outs += joined.iter().filter(|j| j.spent).count() as u64;
+            pass.spenders += joined
+                .iter()
+                .map(|j| j.spender_fks.len() as u64)
+                .sum::<u64>();
+            pass.waves += 1;
+            visit(&joined);
+            let read = match (start, pacer.io()) {
+                (Some(a), Some(b)) => b.since(a).read_bytes,
+                _ => 0,
+            };
+            let wait = throttle_wait(read, pacer.elapsed(), throttle.read_kib_s) + throttle.pause;
+            if !wait.is_zero() {
+                pacer.sleep(wait);
+                pass.slept += wait;
+            }
+        }
+        pass.elapsed = pacer.elapsed();
+        pass.io = match (start, pacer.io()) {
+            (Some(a), Some(b)) => Some(b.since(a)),
+            _ => None,
+        };
+        Ok(pass)
+    }
+
+    /// The script of a listed key: the one output script hash every one of
+    /// its first creates pays whose create list in the scripthash table
+    /// starts with `listed`. `None` when no single script does.
+    pub fn sh_of_listed_creates(&self, listed: &[Fk]) -> Result<Option<[u8; 32]>, QueryError> {
+        let head = &listed[..listed.len().min(SH_OF_LIST_CREATES)];
+        if head.is_empty() {
+            return Ok(None);
+        }
+        let loaded = load_creates_once(&self.store, head, IdxBodyMode::Outs)?;
+        let mut common: Option<BTreeSet<[u8; 32]>> = None;
+        for create in &loaded {
+            let Some((_tx, outs, _rels)) = &create.decoded_outs else {
+                continue;
+            };
+            let mine: BTreeSet<[u8; 32]> = outs.iter().map(|o| script_hash(&o.script)).collect();
+            common = Some(match common {
+                None => mine,
+                Some(c) => c.intersection(&mine).copied().collect(),
+            });
+        }
+        let mut found = None;
+        for sh in common.unwrap_or_default() {
+            let table = self.store.scripthash.create_fks(&sh)?;
+            if table.len() >= listed.len() && table[..listed.len()] == *listed {
+                if found.is_some() {
+                    return Ok(None);
+                }
+                found = Some(sh);
+            }
+        }
+        Ok(found)
+    }
+
+    /// The dry run of one probe: the backfill pass over the first
+    /// `probe.creates` strong creates of the key ranked `probe.rank` in
+    /// `keys` (ascending by creates), counting what it reads.
+    pub fn sh_spend_backfill_probe(
+        &self,
+        probe: ShSpendProbe,
+        keys: &[LargeKey],
+        throttle: ShSpendBackfillThrottle,
+        pacer: &mut dyn ShSpendPacer,
+    ) -> Result<ShSpendProbeReport, String> {
+        let key = keys
+            .get(probe.rank as usize - 1)
+            .ok_or_else(|| format!("rank {} of {} keys", probe.rank, keys.len()))?;
+        let listed = key
+            .create_fks()
+            .ok_or("the key's create list does not read")?;
+        let sh = self
+            .sh_of_listed_creates(&listed)
+            .map_err(|e| e.to_string())?
+            .ok_or("no single script matches the key's creates")?;
+        let view = self
+            .pin_sh_chain_view()
+            .map_err(|e| e.to_string())?
+            .ok_or("no scripthash view yet")?;
+        let mut fks = self
+            .strong_sh_creates(&sh, &view)
+            .map_err(|e| e.to_string())?;
+        let strong_creates = fks.len() as u64;
+        fks.truncate(usize::try_from(probe.creates).unwrap_or(usize::MAX));
+        let pass = self
+            .sh_spend_backfill_pass(&sh, &fks, &view, throttle, pacer, &mut |_| {})
+            .map_err(|e| e.to_string())?;
+        Ok(ShSpendProbeReport {
+            probe,
+            keys: keys.len(),
+            key_creates: key.creates,
+            strong_creates,
+            pass,
+            throttle,
+            backend: rbitcoin_store::io_backend::read_io_backend(),
+        })
+    }
+
+    /// Every probe of `--sh-spend-backfill-probe`, after one census pass
+    /// that ranks the keys above `min_creates` by creates. Returns the log
+    /// lines: the census, then one per probe. `pacer` makes each probe's
+    /// pacer.
+    pub fn sh_spend_backfill_probes<'p>(
+        &self,
+        probes: &[ShSpendProbe],
+        throttle: ShSpendBackfillThrottle,
+        min_creates: u32,
+        pacer: &mut dyn FnMut() -> Box<dyn ShSpendPacer + 'p>,
+    ) -> Vec<String> {
+        const TAG: &str = "sh-spend-backfill probe";
+        let t0 = Instant::now();
+        let opts = rbitcoin_store::sh_census::ShCensusOpts {
+            min_creates,
+            count_spends: false,
+            walk_unstamped: true,
+            large_key_spends: false,
+            list_large_keys: true,
+            group_creates: rbitcoin_store::sh_census::DEFAULT_GROUP_CREATES,
+        };
+        let census = match rbitcoin_store::sh_census::sh_census(
+            self.store.path(),
+            None,
+            opts,
+            &mut |_| {},
+        ) {
+            Ok(c) => c,
+            Err(e) => return vec![format!("{TAG}: census failed: {e}")],
+        };
+        let mut lines = vec![format!(
+            "{TAG}: census keys_above={} min_creates={min_creates} elapsed_ms={}",
+            census.large_keys.len(),
+            t0.elapsed().as_millis()
+        )];
+        for probe in probes {
+            let mut p = pacer();
+            if p.cancelled() {
+                break;
+            }
+            lines.push(
+                match self.sh_spend_backfill_probe(*probe, &census.large_keys, throttle, &mut *p) {
+                    Ok(report) => format!("{TAG}: {report}"),
+                    Err(e) => format!("{TAG} {}:{} failed: {e}", probe.rank, probe.creates),
+                },
+            );
+        }
+        lines
+    }
+}

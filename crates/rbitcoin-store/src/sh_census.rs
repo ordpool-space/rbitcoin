@@ -92,6 +92,9 @@ pub struct ShCensusOpts {
     /// For every key above `min_creates`, the upper bound of its spend
     /// postings from `input.body` (see [`LargeKey`]).
     pub large_key_spends: bool,
+    /// List every key above `min_creates` in [`ShCensus::large_keys`]
+    /// without the spend scan of `large_key_spends`.
+    pub list_large_keys: bool,
     /// Creates of large keys loaded per `input.body` pass, 8 bytes each.
     pub group_creates: u64,
 }
@@ -119,6 +122,14 @@ pub struct LargeKey {
     pub edges_upper: Option<u64>,
     pub spend_txs_upper: Option<u64>,
     list: ListAt,
+}
+
+impl LargeKey {
+    /// The key's create fks, oldest first, read from its list as the census
+    /// found it. `None` when the list does not read.
+    pub fn create_fks(&self) -> Option<Vec<rbitcoin_primitives::Fk>> {
+        load_list(&self.list)
+    }
 }
 
 /// The large-key spend scan.
@@ -261,7 +272,7 @@ struct Census<'a> {
     out: ShCensus,
     min_creates: u32,
     walk_unstamped: bool,
-    large_key_spends: bool,
+    collect_large: bool,
     /// Body file of the head words being read.
     cur_body: PathBuf,
     progress: &'a mut dyn FnMut(&str),
@@ -282,7 +293,7 @@ impl Census<'_> {
     }
 
     fn note_large(&mut self, creates: u32, list: impl FnOnce(PathBuf) -> ListAt) {
-        if self.large_key_spends && creates > self.min_creates {
+        if self.collect_large && creates > self.min_creates {
             self.out.large_keys.push(LargeKey {
                 creates,
                 edges_upper: None,
@@ -716,7 +727,7 @@ pub fn sh_census(
         },
         min_creates: opts.min_creates,
         walk_unstamped: opts.walk_unstamped,
-        large_key_spends: opts.large_key_spends,
+        collect_large: opts.large_key_spends || opts.list_large_keys,
         cur_body: PathBuf::new(),
         progress,
         started: Instant::now(),
@@ -730,6 +741,7 @@ pub fn sh_census(
         );
         c.note(&what);
     }
+    c.out.large_keys.sort_by_key(|k| k.creates);
     c.out.files = sh_files(store)?;
     if opts.count_spends {
         c.out.spends = Some(count_spends(store, cold.unwrap_or(store), &mut c)?);
@@ -971,7 +983,6 @@ fn large_key_spends(
     c: &mut Census<'_>,
     group_creates: u64,
 ) -> Result<(), StoreError> {
-    c.out.large_keys.sort_by_key(|k| k.creates);
     let stamp = spend_stamp(store, inputs)?;
     let mut scan = LargeSpends {
         stamp_creates: stamp.0,

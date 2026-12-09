@@ -1339,14 +1339,17 @@ pub async fn run_p2p(config: NodeConfig) -> Result<(), NodeError> {
                 Err(e) => Err(e),
             };
             match live {
-                Ok(mp_live) => info!(
-                    "node: catch-up complete tip={:?} — tip tracking + block/tx relay \
-                     (mempool live={}, shindex={}, sh_tip_ready={})",
-                    node.tip_height(),
-                    mp_live,
-                    config.shindex,
-                    sh_tip_ready
-                ),
+                Ok(mp_live) => {
+                    info!(
+                        "node: catch-up complete tip={:?} — tip tracking + block/tx relay \
+                         (mempool live={}, shindex={}, sh_tip_ready={})",
+                        node.tip_height(),
+                        mp_live,
+                        config.shindex,
+                        sh_tip_ready
+                    );
+                    let _probes = spawn_sh_spend_probes(&node.hub.query, &config, &shutdown.flag);
+                }
                 Err(e) => shutdown.fail(e),
             }
         } else if shutdown.requested() {
@@ -3047,6 +3050,41 @@ pub async fn run_ibd_or_skip(
         );
     }
     catch_up
+}
+
+/// `--sh-spend-backfill-probe`: the dry runs on a thread of their own,
+/// each result one INFO line, also returned by the thread. No thread
+/// without the flag.
+pub fn spawn_sh_spend_probes(
+    query: &Arc<Query>,
+    config: &NodeConfig,
+    stop: &Arc<AtomicBool>,
+) -> Option<std::thread::JoinHandle<Vec<String>>> {
+    if config.sh_spend_backfill_probes.is_empty() {
+        return None;
+    }
+    let (query, stop) = (Arc::clone(query), Arc::clone(stop));
+    let probes = config.sh_spend_backfill_probes.clone();
+    let throttle = config.sh_spend_backfill_throttle;
+    let min_creates = config.max_sh_creates;
+    let spawned = std::thread::Builder::new()
+        .name("sh-spend-probe".into())
+        .spawn(move || {
+            let lines = query.sh_spend_backfill_probes(&probes, throttle, min_creates, &mut || {
+                Box::new(rbitcoin_query::sh_spend_backfill::ProcPacer::new(&stop))
+            });
+            for line in &lines {
+                info!("{line}");
+            }
+            lines
+        });
+    match spawned {
+        Ok(handle) => Some(handle),
+        Err(e) => {
+            warn!("sh-spend-backfill probe: spawn: {e}");
+            None
+        }
+    }
 }
 
 #[doc(hidden)]

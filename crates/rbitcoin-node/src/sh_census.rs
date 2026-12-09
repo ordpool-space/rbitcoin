@@ -124,6 +124,7 @@ pub fn sh_census_main(args: &[OsString]) -> ExitCode {
         count_spends: a.count_spends,
         walk_unstamped: a.walk_unstamped,
         large_key_spends: a.large_key_spends,
+        list_large_keys: false,
         group_creates: a.group_creates,
     };
     let mut progress = |line: &str| eprintln!("{line}");

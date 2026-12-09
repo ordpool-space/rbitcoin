@@ -17,6 +17,7 @@ fn census(dir: &Path, min_creates: u32, count_spends: bool) -> ShCensus {
         count_spends,
         walk_unstamped: false,
         large_key_spends: false,
+        list_large_keys: false,
         group_creates: DEFAULT_GROUP_CREATES,
     };
     sh_census(dir, None, opts, &mut |_| {}).unwrap()
@@ -382,6 +383,7 @@ fn census_reports_spends_unknown_when_the_last_window_changes() {
         count_spends: true,
         walk_unstamped: false,
         large_key_spends: false,
+        list_large_keys: false,
         group_creates: DEFAULT_GROUP_CREATES,
     };
     let c = sh_census(&dir, None, opts, &mut |line| {
@@ -408,6 +410,7 @@ fn census_reads_inputs_from_the_cold_store() {
         count_spends: true,
         walk_unstamped: false,
         large_key_spends: false,
+        list_large_keys: false,
         group_creates: DEFAULT_GROUP_CREATES,
     };
     let s = sh_census(&dir, Some(&cold), opts, &mut |_| {})
@@ -443,6 +446,7 @@ fn census_rescans_overflow_sealed_during_the_pass() {
         count_spends: false,
         walk_unstamped: false,
         large_key_spends: false,
+        list_large_keys: false,
         group_creates: DEFAULT_GROUP_CREATES,
     };
     let (mut sealed, mut rescans) = (false, 0);
@@ -513,6 +517,7 @@ fn census_walks_unstamped_extents_when_asked() {
         count_spends: false,
         walk_unstamped,
         large_key_spends: false,
+        list_large_keys: false,
         group_creates: DEFAULT_GROUP_CREATES,
     };
     let skip = sh_census(&dir, None, opts(false), &mut |_| {}).unwrap();
@@ -570,6 +575,7 @@ fn census_counts_a_broken_walk_as_unknown() {
             count_spends: false,
             walk_unstamped: true,
             large_key_spends: false,
+            list_large_keys: false,
             group_creates: DEFAULT_GROUP_CREATES,
         },
         &mut |_| {},
@@ -617,6 +623,7 @@ fn census_counts_a_walk_ending_on_another_list_as_unknown() {
             count_spends: false,
             walk_unstamped: true,
             large_key_spends: false,
+            list_large_keys: false,
             group_creates: DEFAULT_GROUP_CREATES,
         },
         &mut |_| {},
@@ -681,6 +688,7 @@ fn census_bounds_the_spends_of_each_large_key() {
                 count_spends: false,
                 walk_unstamped: false,
                 large_key_spends: true,
+                list_large_keys: false,
                 group_creates,
             },
             &mut |_| {},
@@ -720,6 +728,7 @@ fn census_bounds_the_spends_of_each_large_key() {
             count_spends: false,
             walk_unstamped: false,
             large_key_spends: true,
+            list_large_keys: false,
             group_creates: DEFAULT_GROUP_CREATES,
         },
         &mut |_| {},
@@ -761,6 +770,7 @@ fn census_reports_large_spends_unknown_when_a_checkpoint_disagrees() {
             count_spends: false,
             walk_unstamped: false,
             large_key_spends: true,
+            list_large_keys: false,
             group_creates: 1,
         },
         &mut |line| {
@@ -813,6 +823,7 @@ fn census_reports_a_large_key_whose_list_does_not_read() {
             count_spends: false,
             walk_unstamped: false,
             large_key_spends: true,
+            list_large_keys: false,
             group_creates: DEFAULT_GROUP_CREATES,
         },
         &mut |_| {},

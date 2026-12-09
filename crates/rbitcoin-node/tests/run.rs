@@ -4748,3 +4748,36 @@ async fn sigterm_ends_deferred_wallet_i2p_forward() {
         "SIGTERM during deferred wallet I2P forward must exit cleanly: {status}"
     );
 }
+
+#[test]
+fn sh_spend_probes_run_only_with_the_flag() {
+    use rbitcoin_query::sh_spend_backfill::ShSpendProbe;
+    let (dir, q) = rbitcoin_query::testutil::tiny_query_labeled("node-sh-probe");
+    let q = Arc::new(q);
+    let stop = Arc::new(AtomicBool::new(false));
+    let mut config = NodeConfig::default();
+    assert!(
+        spawn_sh_spend_probes(&q, &config, &stop).is_none(),
+        "no probe flag, no thread"
+    );
+    config.sh_spend_backfill_probes.push(ShSpendProbe {
+        rank: 1,
+        creates: 5,
+    });
+    let lines = spawn_sh_spend_probes(&q, &config, &stop)
+        .expect("a probe flag starts the thread")
+        .join()
+        .unwrap();
+    assert_eq!(lines.len(), 2, "{lines:?}");
+    assert!(
+        lines[0].starts_with("sh-spend-backfill probe: census keys_above=0 min_creates=10000 "),
+        "{}",
+        lines[0]
+    );
+    assert_eq!(
+        lines[1],
+        "sh-spend-backfill probe 1:5 failed: rank 1 of 0 keys"
+    );
+    drop(q);
+    drop(dir);
+}

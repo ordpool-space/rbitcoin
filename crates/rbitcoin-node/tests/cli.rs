@@ -917,6 +917,35 @@ fn max_sh_creates_and_esplora_block_template_cli_hyphens() {
     assert!(!omitted.sh_totals);
     assert!(ready_config(["rbitcoin-node", "--sh-totals"]).sh_totals);
     assert!(!ready_config(["rbitcoin-node", "--sh-totals=0"]).sh_totals);
+    assert!(omitted.sh_spend_backfill_probes.is_empty());
+    let probes = ready_config([
+        "rbitcoin-node",
+        "--sh-index",
+        "--sh-spend-backfill-probe",
+        "2:100",
+        "--sh-spend-backfill-probe=3:7",
+        "--sh-spend-backfill-read-kib-s",
+        "512",
+        "--sh-spend-backfill-pause-ms=4",
+    ]);
+    assert_eq!(
+        probes.sh_spend_backfill_probes,
+        vec![
+            rbitcoin_query::sh_spend_backfill::ShSpendProbe {
+                rank: 2,
+                creates: 100
+            },
+            rbitcoin_query::sh_spend_backfill::ShSpendProbe {
+                rank: 3,
+                creates: 7
+            },
+        ]
+    );
+    assert_eq!(probes.sh_spend_backfill_throttle.read_kib_s, 512);
+    assert_eq!(
+        probes.sh_spend_backfill_throttle.pause,
+        std::time::Duration::from_millis(4)
+    );
     let gbt = ready_config(["rbitcoin-node", "--esplora-block-template"]);
     assert!(gbt.esplora_block_template);
     let gbt_eq = ready_config(["rbitcoin-node", "--esplora-block-template=1"]);

@@ -611,6 +611,52 @@ four for the spend scan (`input.loc`, `input.off`, `input.body`,
 per main shard, per overflow file and pass, per 1000 walked lists, and per
 GiB of `input.body`.
 
+## Scripthash spend backfill probe (dry run)
+
+`rbitcoin-node --sh-index --sh-spend-backfill-probe RANK:N [--sh-spend-backfill-probe RANK:N ...] [--sh-spend-backfill-read-kib-s N] [--sh-spend-backfill-pause-ms N]`
+
+After `node: catch-up complete`, a thread of its own runs the read loop of the
+spend backfill for scripts above `--max-sh-creates`, writing nothing, and logs
+one INFO line per probe. It measures what that backfill would read before it
+exists:
+
+1. One census pass, as `sh-census --walk-unstamped`, lists every key above
+   `--max-sh-creates` and sorts them by creates. Rank 1 has the fewest. This
+   pass reads every scripthash head file once and is not paced; its line
+   gives its own `elapsed_ms`.
+2. For each probe, the key at `RANK` is resolved to its script: the one output
+   script hash common to its first creates whose list in the scripthash table
+   starts with the listed creates.
+3. The first `N` strong creates of that script are read in waves of 4096, as
+   an unpaged join reads them: each create's outputs paying the script, then
+   their spend slots through the spend delta and `spent.body`, the
+   multi-spender list, and the strong check.
+
+The loop is paced by the process's disk reads (`read_bytes` of
+`/proc/self/io`): after each wave it sleeps until the bytes read since its
+start, over the time since its start, are at most `--sh-spend-backfill-read-kib-s`
+(default 1024), then for `--sh-spend-backfill-pause-ms` (default 0). Reads of
+the node beside it count as well, so it only errs slow. Without
+`/proc/self/io` only the pause applies.
+
+The probe line:
+
+| Field | Meaning |
+|---|---|
+| `rank`, `of` | the rank asked for and the keys ranked |
+| `key_creates` | the key's creates as the census counted them |
+| `strong_creates`, `creates` | the script's strong creates at the pinned view, and those read |
+| `outs`, `spent_outs`, `spenders` | outputs paying the script, those spent, and their strong spenders |
+| `backend` | the read backend of the node (`RBITCOIN_IO`, default io_uring where available) |
+| `read_kib_s`, `pause_ms`, `elapsed_ms`, `slept_ms` | the pacing and the time it took |
+| `read_bytes`, `rchar`, `syscr` | `/proc/self/io` differences over the probe, the whole process |
+| `pages_per_create`, `pages_per_s` | `read_bytes` in 4 KiB pages, per create read and per second |
+
+With io_uring, reads the kernel completes in its own workers do not show in
+`rchar` and `syscr`; `read_bytes` counts them. A probe the rank does not reach,
+or whose script does not resolve, logs `failed` with the reason. A node shutdown
+stops the loop before its next wave.
+
 ## Logging
 
 Operational logs go to **stderr** with UTC timestamps:

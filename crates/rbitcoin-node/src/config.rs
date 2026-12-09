@@ -510,6 +510,11 @@ pub struct NodeConfig {
     /// Keep the chain stats of scripts above `max_sh_creates` so Esplora
     /// answers their stats. Default **off**.
     pub sh_totals: bool,
+    /// Dry runs of the scripthash spend backfill after catch-up, one per
+    /// `--sh-spend-backfill-probe RANK:N`. Empty runs none.
+    pub sh_spend_backfill_probes: Vec<rbitcoin_query::sh_spend_backfill::ShSpendProbe>,
+    /// Read budget and pause of the spend backfill.
+    pub sh_spend_backfill_throttle: rbitcoin_query::sh_spend_backfill::ShSpendBackfillThrottle,
     /// Max `blockchain.scripthash.subscribe` entries per Electrum connection
     /// (>= 1). Default [`rbitcoin_electrum::DEFAULT_MAX_SCRIPTHASH_SUBS`].
     pub electrum_max_subs: usize,
@@ -698,6 +703,8 @@ impl Default for NodeConfig {
             max_sh_creates: rbitcoin_query::DEFAULT_MAX_SH_CREATES,
             heavy_sh_creates: rbitcoin_query::DEFAULT_HEAVY_SH_CREATES,
             sh_totals: false,
+            sh_spend_backfill_probes: Vec::new(),
+            sh_spend_backfill_throttle: Default::default(),
             electrum_max_subs: rbitcoin_electrum::DEFAULT_MAX_SCRIPTHASH_SUBS,
             electrum_max_sp_subs: rbitcoin_electrum::DEFAULT_MAX_SP_SUBS,
             electrum_idle_timeout: Duration::from_secs(
@@ -990,6 +997,16 @@ impl NodeConfig {
         // leftover flag from silently stopping a miner's signals.
         if self.block_version.is_some() && self.network != Network::Regtest {
             return Err(NodeError::Config("block-version is regtest only".into()));
+        }
+        if !self.sh_spend_backfill_probes.is_empty() && !self.shindex {
+            return Err(NodeError::Config(
+                "--sh-spend-backfill-probe needs --sh-index".into(),
+            ));
+        }
+        if !self.sh_spend_backfill_probes.is_empty() && self.max_sh_creates == 0 {
+            return Err(NodeError::Config(
+                "--sh-spend-backfill-probe needs --max-sh-creates above 0".into(),
+            ));
         }
         if self.metrics && self.listen.health.is_none() {
             return Err(NodeError::Config("--metrics needs --health-listen".into()));
@@ -1749,6 +1766,28 @@ impl NodeConfig {
             }
             "sp_tweaks" => self.sptweaks = conf_bool("sp_tweaks", val)?,
             "sh_totals" => self.sh_totals = conf_bool("sh_totals", val)?,
+            "sh_spend_backfill_probe" => {
+                let probe = rbitcoin_query::sh_spend_backfill::ShSpendProbe::parse(val)
+                    .map_err(|e| NodeError::Config(format!("conf sh_spend_backfill_probe: {e}")))?;
+                self.sh_spend_backfill_probes.push(probe);
+            }
+            "sh_spend_backfill_read_kib_s" => {
+                let n: u64 = val.parse().map_err(|e| {
+                    NodeError::Config(format!("conf sh_spend_backfill_read_kib_s: {e}"))
+                })?;
+                if n == 0 {
+                    return Err(NodeError::Config(
+                        "conf sh_spend_backfill_read_kib_s must be >= 1".into(),
+                    ));
+                }
+                self.sh_spend_backfill_throttle.read_kib_s = n;
+            }
+            "sh_spend_backfill_pause_ms" => {
+                let ms: u64 = val.parse().map_err(|e| {
+                    NodeError::Config(format!("conf sh_spend_backfill_pause_ms: {e}"))
+                })?;
+                self.sh_spend_backfill_throttle.pause = Duration::from_millis(ms);
+            }
             "sp_tweaks_dust" => {
                 self.sptweaks_dust = val
                     .parse()
