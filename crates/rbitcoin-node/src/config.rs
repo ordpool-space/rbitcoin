@@ -998,16 +998,6 @@ impl NodeConfig {
         if self.block_version.is_some() && self.network != Network::Regtest {
             return Err(NodeError::Config("block-version is regtest only".into()));
         }
-        if !self.sh_spend_backfill_probes.is_empty() && !self.shindex {
-            return Err(NodeError::Config(
-                "--sh-spend-backfill-probe needs --sh-index".into(),
-            ));
-        }
-        if !self.sh_spend_backfill_probes.is_empty() && self.max_sh_creates == 0 {
-            return Err(NodeError::Config(
-                "--sh-spend-backfill-probe needs --max-sh-creates above 0".into(),
-            ));
-        }
         if self.metrics && self.listen.health.is_none() {
             return Err(NodeError::Config("--metrics needs --health-listen".into()));
         }
@@ -1022,6 +1012,7 @@ impl NodeConfig {
                     .into(),
             ));
         }
+        self.validate_sh_spend_backfill()?;
         self.validate_only_net()?;
         self.validate_trust_peer()?;
         self.validate_hidden_inbound()?;
@@ -1029,6 +1020,25 @@ impl NodeConfig {
         self.validate_fixed_tor_bind()?;
         self.validate_wallet_overlays()?;
         self.validate_rpc_cookie()
+    }
+
+    /// A spend backfill probe ranks the keys above `--max-sh-creates` in
+    /// the scripthash index, so it needs both.
+    fn validate_sh_spend_backfill(&self) -> Result<(), NodeError> {
+        if self.sh_spend_backfill_probes.is_empty() {
+            return Ok(());
+        }
+        if !self.shindex {
+            return Err(NodeError::Config(
+                "--sh-spend-backfill-probe needs --sh-index".into(),
+            ));
+        }
+        if self.max_sh_creates == 0 {
+            return Err(NodeError::Config(
+                "--sh-spend-backfill-probe needs --max-sh-creates above 0".into(),
+            ));
+        }
+        Ok(())
     }
 
     /// Keep the wallet's v1 listener separate from node and API listeners
