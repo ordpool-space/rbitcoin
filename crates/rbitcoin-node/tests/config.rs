@@ -391,6 +391,9 @@ fn max_sh_creates_and_esplora_block_template_apply_kv() {
         ConfApply::Applied
     );
     assert_eq!(c.heavy_sh_creates, 250);
+    assert!(!c.sh_totals, "sh_totals defaults off");
+    assert_eq!(c.apply_kv("sh_totals", "1").unwrap(), ConfApply::Applied);
+    assert!(c.sh_totals);
     let bad = c.apply_kv("heavy_sh_creates", "nope").unwrap_err();
     assert!(format!("{bad}").contains("heavy_sh_creates"), "{bad}");
     let bad = c.apply_kv("max_sh_creates", "nope").unwrap_err();

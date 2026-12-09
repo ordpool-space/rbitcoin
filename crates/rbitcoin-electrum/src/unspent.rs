@@ -108,6 +108,47 @@ fn pays_coin_to(o: &bitcoin::TxOut, sh: &[u8; 32]) -> bool {
     script_hash(script) == *sh && !rbitcoin_consensus::policy::is_unspendable(script)
 }
 
+/// Confirmed coins of `sh` that mempool txs spend, for a script whose
+/// listunspent is refused above `--max-sh-creates`: the inputs of the
+/// mempool txs that touch `sh` whose prevout is a confirmed coin of `sh` at
+/// the scripthash view. The pool holds no conflicts, so each coin counts
+/// once. A tx the view already covers spent its coins in a block.
+fn mempool_spent_of_confirmed(
+    query: &Query,
+    mp: &MempoolHub,
+    sh: &[u8; 32],
+    items: &[rbitcoin_net::ElectrumMempoolItem],
+    visible: Option<u32>,
+    stats: &mut MempoolShStats,
+) -> Result<(), QueryError> {
+    let Some(view) = query.pin_sh_chain_view()? else {
+        return Ok(());
+    };
+    for item in items {
+        if query.sh_visible_confirm(&item.txid, visible)?
+            == rbitcoin_query::ShVisibleConfirm::Covered
+        {
+            continue;
+        }
+        let Some(tx) = mp.get_tx(&bitcoin::Txid::from_byte_array(item.txid)) else {
+            continue;
+        };
+        for input in &tx.input {
+            let prev = input.previous_output;
+            if mp.get_tx(&prev.txid).is_some() {
+                continue;
+            }
+            if let Some(value) =
+                query.sh_confirmed_coin(sh, &prev.txid.to_byte_array(), prev.vout, &view)?
+            {
+                stats.spent_txo_count = stats.spent_txo_count.saturating_add(1);
+                stats.spent_txo_sum = stats.spent_txo_sum.saturating_add(value);
+            }
+        }
+    }
+    Ok(())
+}
+
 /// Esplora `mempool_stats` for a scripthash (the funding/spend loops of
 /// [`overlay_mempool_utxos`]; the settle check is the caller's).
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -127,21 +168,25 @@ pub fn scripthash_mempool_stats_slot(
 ) -> Result<MempoolShStats, QueryError> {
     let items = mp.scripthash_mempool(sh);
     let mut stats = MempoolShStats::default();
-    for u in query.scripthash_listunspent_slot(sh, slot)? {
-        let op = OutPoint {
-            txid: bitcoin::Txid::from_byte_array(u.tx_hash),
-            vout: u.tx_pos,
-        };
-        if mp.spends_outpoint(&op) {
-            stats.spent_txo_count = stats.spent_txo_count.saturating_add(1);
-            stats.spent_txo_sum = stats.spent_txo_sum.saturating_add(u.value);
-        }
-    }
     let visible = if items.is_empty() {
         None
     } else {
         query.sh_visible_through_height()
     };
+    if query.sh_totals_over_cap(sh)? {
+        mempool_spent_of_confirmed(query, mp, sh, &items, visible, &mut stats)?;
+    } else {
+        for u in query.scripthash_listunspent_slot(sh, slot)? {
+            let op = OutPoint {
+                txid: bitcoin::Txid::from_byte_array(u.tx_hash),
+                vout: u.tx_pos,
+            };
+            if mp.spends_outpoint(&op) {
+                stats.spent_txo_count = stats.spent_txo_count.saturating_add(1);
+                stats.spent_txo_sum = stats.spent_txo_sum.saturating_add(u.value);
+            }
+        }
+    }
     for item in items {
         if query.sh_visible_confirm(&item.txid, visible)?
             == rbitcoin_query::ShVisibleConfirm::Covered

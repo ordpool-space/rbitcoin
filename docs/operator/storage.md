@@ -257,7 +257,7 @@ An unpaged Electrum history or full stats join with more than N creates is refus
 
 A create is a transaction that pays the script, not an output: the index keeps one transaction key per create, so two outputs to the script in one transaction count once.
 
-A height-ascending page is served when it closes before reading every create. A newest-first page (Esplora's 25) of a script with no more creates than the page limit is served.
+A newest-first page (Esplora's 25) of a script with no more creates than the page limit is served. No public route builds a limited height-ascending page.
 
 One with more creates, at any cursor, and an Electrum `from_height` window take the same cap and heavy-join turn as an unpaged join, checked from the create count before the list is read.
 

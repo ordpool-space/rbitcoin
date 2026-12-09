@@ -914,6 +914,9 @@ fn max_sh_creates_and_esplora_block_template_cli_hyphens() {
     );
     let heavy = ready_config(["rbitcoin-node", "--heavy-sh-creates", "500"]);
     assert_eq!(heavy.heavy_sh_creates, 500);
+    assert!(!omitted.sh_totals);
+    assert!(ready_config(["rbitcoin-node", "--sh-totals"]).sh_totals);
+    assert!(!ready_config(["rbitcoin-node", "--sh-totals=0"]).sh_totals);
     let gbt = ready_config(["rbitcoin-node", "--esplora-block-template"]);
     assert!(gbt.esplora_block_template);
     let gbt_eq = ready_config(["rbitcoin-node", "--esplora-block-template=1"]);

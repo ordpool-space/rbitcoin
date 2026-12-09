@@ -2816,6 +2816,7 @@ pub fn apply_startup_index_mode(
     query.set_genesis_coinbase_txid(config.chain_params()?.genesis_coinbase_txid);
     query.set_max_sh_creates(config.max_sh_creates);
     query.set_heavy_sh_creates(config.heavy_sh_creates);
+    query.set_sh_totals(config.sh_totals);
     query.set_seqsigwit_ram_threshold_bytes(config.prune_seqsigwit_ram_threshold_bytes)?;
     startup_seqsigwit_keep(query, config, taproot_height)?;
     if config.prune_seqsigwit {

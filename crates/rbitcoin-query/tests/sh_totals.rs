@@ -129,6 +129,65 @@ impl Chain {
     fn joined(&self, sh: &[u8; 32]) -> ScriptHashChainStats {
         self.q.scripthash_chain_stats(sh).unwrap()
     }
+
+    /// The full join with the cap lifted on this thread: the reference.
+    fn lifted(&self, sh: &[u8; 32]) -> ScriptHashChainStats {
+        let view = self.q.pin_sh_chain_view().unwrap().expect("sh view");
+        self.lifted_at(sh, &view)
+    }
+
+    fn lifted_at(&self, sh: &[u8; 32], view: &rbitcoin_query::ChainView) -> ScriptHashChainStats {
+        let _lift = rbitcoin_query::scripthash::lift_max_sh_creates();
+        let joined = self
+            .q
+            .sh_join(
+                sh,
+                rbitcoin_query::scripthash::ShJoinNeed::CHAIN_STATS,
+                None,
+                view,
+            )
+            .unwrap();
+        self.q.chain_stats_from_joined(&joined).unwrap()
+    }
+
+    fn view_at(&self, h: u32) -> rbitcoin_query::ChainView {
+        let (_, rec) = self.q.header_at_height(Height(h)).unwrap().unwrap();
+        self.q
+            .pin_sh_chain_view_at(&rec.hash)
+            .unwrap()
+            .expect("view")
+    }
+
+    /// Posting-list loads during `f`: zero means no join ran.
+    #[cfg(debug_assertions)]
+    fn posting_loads<T>(&self, f: impl FnOnce() -> T) -> (T, u64) {
+        use std::sync::atomic::Ordering::Relaxed;
+        let before = self.q.sh_posting_loads.load(Relaxed);
+        let out = f();
+        (out, self.q.sh_posting_loads.load(Relaxed) - before)
+    }
+
+    /// Close and open the store again, with the settings a node sets.
+    fn reopen(self, genesis: [u8; 32]) -> Self {
+        let Chain {
+            _dir: dir,
+            q,
+            seed,
+            tip,
+        } = self;
+        let cap = q.max_sh_creates();
+        drop(q);
+        let q = Query::open_or_create_tiny(dir.path()).unwrap();
+        q.set_genesis_coinbase_txid(genesis);
+        q.set_max_sh_creates(cap);
+        q.set_sh_totals(true);
+        Self {
+            _dir: dir,
+            q,
+            seed,
+            tip,
+        }
+    }
 }
 
 /// Summed block rows equal the full join for every script on a chain with
@@ -208,4 +267,213 @@ fn summed_block_rows_equal_the_join() {
     for sh in &keys {
         assert_eq!(c.summed(sh), c.joined(sh), "after reorg");
     }
+}
+
+/// A chain whose script A has more creates than the cap of 2. Returns the
+/// chain, the genesis txid, and the txid of an unspent coin of A.
+fn over_cap_chain(label: &str) -> (Chain, [u8; 32], [u8; 32]) {
+    let mut c = Chain::new(label);
+    let g = c.coinbase(&[(50, B)]);
+    let genesis = g.tx.txid;
+    c.q.set_genesis_coinbase_txid(genesis);
+    c.block(&[g], 0);
+    let mut last = [0u8; 32];
+    for v in 1..=3 {
+        let cb = c.coinbase(&[(10 * v, A)]);
+        last = cb.tx.txid;
+        c.block(&[cb], 0);
+    }
+    c.q.set_max_sh_creates(2);
+    (c, genesis, last)
+}
+
+fn cap_refusal(c: &Chain, sh: &[u8; 32]) -> String {
+    c.q.scripthash_chain_stats(sh).unwrap_err().to_string()
+}
+
+/// With `--sh-totals`, stats of a script above `--max-sh-creates` are the
+/// full join's, seeded once and then kept per block: later reads, the
+/// blocks the write-behind applies, a disconnect and its replacement, and
+/// an `asof` view below the kept height all match the lifted join without
+/// running it again. Off, the same read is refused.
+#[test]
+fn kept_totals_follow_the_chain_without_a_join() {
+    let sh = script_hash(A);
+    let (mut c, _genesis, coin) = over_cap_chain("sh-totals-follow");
+    assert_eq!(
+        cap_refusal(&c, &sh),
+        "scripthash join exceeds --max-sh-creates (3 creates, cap 2)",
+        "totals off: refused"
+    );
+    c.q.set_sh_totals(true);
+    let want = c.lifted(&sh);
+    assert_eq!(c.joined(&sh), want, "first read seeds from the join");
+    let kept = c.q.sh_totals.snapshot();
+    assert_eq!(kept.through.map(|t| t.0), Some(3));
+    assert_eq!(kept.records.get(&sh), Some(&want));
+    #[cfg(debug_assertions)]
+    assert_eq!(c.posting_loads(|| c.joined(&sh)).1, 0, "kept: no join");
+
+    // A spend of A paying A and B, then a block that only pays B.
+    let cb = c.coinbase(&[(1, C)]);
+    let t = c.spend(&[(coin, 0)], &[(12, A), (17, B)]);
+    c.block(&[cb, t], 0);
+    let cb = c.coinbase(&[(4, B)]);
+    c.block(&[cb], 0);
+    #[cfg(debug_assertions)]
+    {
+        let (stats, loads) = c.posting_loads(|| c.joined(&sh));
+        assert_eq!(loads, 0, "blocks moved the kept totals");
+        assert_eq!(stats, c.lifted(&sh));
+    }
+    assert_eq!(c.q.sh_totals.snapshot().through.map(|t| t.0), Some(5));
+
+    // `asof` two blocks down: the kept totals minus those blocks' rows.
+    let (_, rec3) = c.q.header_at_height(Height(3)).unwrap().unwrap();
+    let at3 = c.q.pin_sh_chain_view_at(&rec3.hash).unwrap().expect("view");
+    assert_eq!(c.q.scripthash_chain_stats_in(&sh, &at3).unwrap(), want);
+
+    // Disconnect the spend block's child and the spend, then a replacement
+    // that spends the same coin to C only.
+    c.disconnect();
+    c.disconnect();
+    assert_eq!(c.q.sh_totals.snapshot().through.map(|t| t.0), Some(3));
+    assert_eq!(c.joined(&sh), want, "undo of both blocks");
+    let cb = c.coinbase(&[(2, B)]);
+    let t = c.spend(&[(coin, 0)], &[(29, C)]);
+    c.block(&[cb, t], 7);
+    let replaced = c.lifted(&sh);
+    assert_eq!(
+        (replaced.spent_txo_count, replaced.funded_txo_count),
+        (1, 3)
+    );
+    #[cfg(debug_assertions)]
+    assert_eq!(c.posting_loads(|| c.joined(&sh)), (replaced, 0));
+
+    c.q.set_sh_totals(false);
+    assert!(cap_refusal(&c, &sh).contains("exceeds --max-sh-creates"));
+}
+
+/// A script at or under the cap keeps the join and gets no record.
+#[test]
+fn under_cap_script_keeps_the_join() {
+    let (c, _genesis, _coin) = over_cap_chain("sh-totals-under-cap");
+    c.q.set_sh_totals(true);
+    let sh = script_hash(C);
+    assert_eq!(c.joined(&sh), c.lifted(&sh));
+    assert!(c.q.sh_totals.snapshot().records.is_empty());
+}
+
+/// The kept totals survive a restart: the file written at the scripthash
+/// sync loads when its block is still on the best chain, a replay of a
+/// block they hold changes nothing, and a file naming another block is
+/// dropped.
+#[test]
+fn kept_totals_reload_and_replay() {
+    let sh = script_hash(A);
+    let (c, genesis, _coin) = over_cap_chain("sh-totals-reload");
+    c.q.set_sh_totals(true);
+    let want = c.joined(&sh);
+    // The next block's sync writes the seeded record.
+    let mut c = c;
+    let cb = c.coinbase(&[(5, A)]);
+    c.block(&[cb], 0);
+    let before = c.q.sh_totals.snapshot();
+    assert_eq!(before.through.map(|t| t.0), Some(4));
+    assert_eq!(
+        before.records[&sh].funded_txo_sum,
+        want.funded_txo_sum + 5,
+        "moved by the block"
+    );
+
+    let c = c.reopen(genesis);
+    assert_eq!(c.q.sh_totals.snapshot(), before, "loaded as written");
+    #[cfg(debug_assertions)]
+    assert_eq!(c.posting_loads(|| c.joined(&sh)), (c.lifted(&sh), 0));
+
+    let tip = c.q.tip_height().unwrap();
+    let (tip_fk, _) = c.q.header_at_height(tip).unwrap().unwrap();
+    c.q.advance_sh_totals(tip, tip_fk);
+    assert_eq!(c.q.sh_totals.snapshot(), before, "replayed block skipped");
+
+    let path = c
+        ._dir
+        .path()
+        .join(rbitcoin_query::sh_totals::SH_TOTALS_NAME);
+    let mut bytes = std::fs::read(&path).unwrap();
+    bytes[12] ^= 1;
+    std::fs::write(&path, &bytes).unwrap();
+    let c = c.reopen(genesis);
+    assert!(c.q.sh_totals.snapshot().records.is_empty(), "other block");
+    assert!(!path.exists(), "dropped file");
+    assert_eq!(c.joined(&sh), c.lifted(&sh), "seeded again");
+}
+
+/// A seed taken at a view below the kept height answers that view and is
+/// stored moved up to the kept height: the next read at the tip matches the
+/// lifted join there without a join.
+#[test]
+fn seed_below_the_kept_height_is_stored_at_it() {
+    let sh = script_hash(A);
+    let (mut c, _genesis, _coin) = over_cap_chain("sh-totals-seed-below");
+    for v in [6, 7] {
+        let cb = c.coinbase(&[(v, A)]);
+        c.block(&[cb], 0);
+    }
+    c.q.set_sh_totals(true);
+    let at3 = c.view_at(3);
+    assert_eq!(
+        c.q.scripthash_chain_stats_in(&sh, &at3).unwrap(),
+        c.lifted_at(&sh, &at3),
+        "the seed answers its own view"
+    );
+    let kept = c.q.sh_totals.snapshot();
+    assert_eq!(kept.through.map(|t| t.0), Some(5));
+    assert_eq!(kept.records.get(&sh), Some(&c.lifted(&sh)), "moved to 5");
+    #[cfg(debug_assertions)]
+    assert_eq!(c.posting_loads(|| c.joined(&sh)), (c.lifted(&sh), 0));
+}
+
+/// A view more than `SH_TOTALS_MAX_GAP` blocks from the kept height takes
+/// the join, which the cap refuses.
+#[test]
+fn far_view_takes_the_join() {
+    let sh = script_hash(A);
+    let (mut c, _genesis, _coin) = over_cap_chain("sh-totals-far-view");
+    c.q.set_sh_totals(true);
+    assert_eq!(c.joined(&sh), c.lifted(&sh));
+    for _ in 0..=rbitcoin_query::sh_totals::SH_TOTALS_MAX_GAP {
+        let cb = c.coinbase(&[(1, C)]);
+        c.block(&[cb], 0);
+    }
+    assert_eq!(c.joined(&sh), c.lifted(&sh), "kept at the tip");
+    let at3 = c.view_at(3);
+    let err = c.q.scripthash_chain_stats_in(&sh, &at3).unwrap_err();
+    assert!(
+        err.to_string().contains("exceeds --max-sh-creates"),
+        "{err}"
+    );
+}
+
+/// A view whose block a reorg replaced is not answered from the kept
+/// totals: they move only between blocks still on the best chain.
+#[test]
+fn replaced_view_takes_the_join() {
+    let sh = script_hash(A);
+    let (mut c, _genesis, _coin) = over_cap_chain("sh-totals-replaced-view");
+    c.q.set_sh_totals(true);
+    let stale = c.view_at(3);
+    assert_eq!(
+        c.q.scripthash_chain_stats_in(&sh, &stale).unwrap(),
+        c.lifted(&sh)
+    );
+    c.disconnect();
+    let cb = c.coinbase(&[(31, A)]);
+    c.block(&[cb], 5);
+    assert_eq!(c.joined(&sh), c.lifted(&sh), "the replacement is kept");
+    let err = c.q.scripthash_chain_stats_in(&sh, &stale).unwrap_err();
+    assert!(
+        err.to_string().contains("exceeds --max-sh-creates"),
+        "{err}"
+    );
 }

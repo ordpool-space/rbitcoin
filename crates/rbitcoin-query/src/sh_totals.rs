@@ -9,10 +9,144 @@
 //! best chain is an output of exactly one block there, and every spend of it
 //! is an input of exactly one block. A block's rows are subtracted on
 //! disconnect the same way they were added on connect.
+//!
+//! With `--sh-totals` ([`Query::set_sh_totals`]) the node keeps the chain
+//! stats of scripts above `--max-sh-creates` ([`ShTotals`]), so Esplora
+//! answers their `/address` and `/scripthash` stats instead of refusing the
+//! join. A script's totals are seeded once from the full join when it is
+//! first asked for, then moved by each block's rows: the write-behind adds a
+//! block when it applies it, a disconnect subtracts it. A read whose view is
+//! a few blocks from the kept height adds or subtracts those blocks' rows
+//! for its one script.
 
 use super::*;
-use crate::scripthash::ScriptHashChainStats;
+use crate::scripthash::{lift_max_sh_creates, ScriptHashChainStats, ShJoinNeed};
 use rbitcoin_store::script_hash;
+use std::sync::RwLock;
+
+/// Kept totals file next to the scripthash head.
+pub const SH_TOTALS_NAME: &str = "scripthash.totals";
+const SH_TOTALS_MAGIC: &[u8; 8] = b"SHTOTAL1";
+/// Header: magic, height, block hash, record count.
+const SH_TOTALS_HEAD_LEN: usize = 8 + 4 + 32 + 4;
+/// Record: scripthash, three `u32` counts, two `i64` sums.
+const SH_TOTALS_RECORD_LEN: usize = 32 + 4 * 3 + 8 * 2;
+/// Scripts the node keeps totals for. Each needs one full join to seed and
+/// the whole set is rewritten at each durable scripthash sync, so the set
+/// stays small. A script asked for while the set is full is refused as
+/// before.
+pub const SH_TOTALS_MAX_KEYS: usize = 4096;
+/// Blocks a read may add to or take from the kept totals to reach its view:
+/// the write-behind lag at the tip and a short `?asof=`. A farther view
+/// takes the join.
+pub const SH_TOTALS_MAX_GAP: u32 = 8;
+
+/// Height and hash of one best-chain block.
+pub type ShTotalsThrough = (u32, [u8; 32]);
+
+/// Kept chain stats of some scripts, all as of one best-chain block.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ShTotalsState {
+    /// The last block in every record. `None` until the totals are
+    /// anchored at the scripthash watermark.
+    pub through: Option<ShTotalsThrough>,
+    pub records: HashMap<[u8; 32], ScriptHashChainStats>,
+}
+
+impl ShTotalsState {
+    fn encode(&self) -> Option<Vec<u8>> {
+        let (height, hash) = self.through?;
+        let mut keys: Vec<&[u8; 32]> = self.records.keys().collect();
+        keys.sort_unstable();
+        let mut buf = Vec::with_capacity(SH_TOTALS_HEAD_LEN + keys.len() * SH_TOTALS_RECORD_LEN);
+        buf.extend_from_slice(SH_TOTALS_MAGIC);
+        buf.extend_from_slice(&height.to_le_bytes());
+        buf.extend_from_slice(&hash);
+        buf.extend_from_slice(&(keys.len() as u32).to_le_bytes());
+        for key in keys {
+            let r = &self.records[key];
+            buf.extend_from_slice(key);
+            buf.extend_from_slice(&r.tx_count.to_le_bytes());
+            buf.extend_from_slice(&r.funded_txo_count.to_le_bytes());
+            buf.extend_from_slice(&r.spent_txo_count.to_le_bytes());
+            buf.extend_from_slice(&r.funded_txo_sum.to_le_bytes());
+            buf.extend_from_slice(&r.spent_txo_sum.to_le_bytes());
+        }
+        Some(buf)
+    }
+
+    fn decode(buf: &[u8]) -> Option<Self> {
+        let head = buf.get(..SH_TOTALS_HEAD_LEN)?;
+        if &head[..8] != SH_TOTALS_MAGIC {
+            return None;
+        }
+        let u32_at = |b: &[u8], at: usize| -> u32 {
+            u32::from_le_bytes([b[at], b[at + 1], b[at + 2], b[at + 3]])
+        };
+        let i64_at = |b: &[u8], at: usize| -> i64 {
+            let mut w = [0u8; 8];
+            w.copy_from_slice(&b[at..at + 8]);
+            i64::from_le_bytes(w)
+        };
+        let height = u32_at(head, 8);
+        let mut hash = [0u8; 32];
+        hash.copy_from_slice(&head[12..44]);
+        let n = u32_at(head, 44) as usize;
+        let body = &buf[SH_TOTALS_HEAD_LEN..];
+        if body.len() != n.checked_mul(SH_TOTALS_RECORD_LEN)? {
+            return None;
+        }
+        let mut records = HashMap::with_capacity(n);
+        for r in body.chunks_exact(SH_TOTALS_RECORD_LEN) {
+            let mut key = [0u8; 32];
+            key.copy_from_slice(&r[..32]);
+            records.insert(
+                key,
+                ScriptHashChainStats {
+                    tx_count: u32_at(r, 32),
+                    funded_txo_count: u32_at(r, 36),
+                    spent_txo_count: u32_at(r, 40),
+                    funded_txo_sum: i64_at(r, 44),
+                    spent_txo_sum: i64_at(r, 52),
+                },
+            );
+        }
+        Some(Self {
+            through: Some((height, hash)),
+            records,
+        })
+    }
+}
+
+/// The kept totals ([`ShTotalsState`]) and whether they changed since they
+/// were last written.
+#[derive(Default)]
+pub struct ShTotals {
+    enabled: AtomicBool,
+    state: RwLock<ShTotalsState>,
+    dirty: AtomicBool,
+}
+
+impl ShTotals {
+    fn read(&self) -> std::sync::RwLockReadGuard<'_, ShTotalsState> {
+        self.state.read().unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn write(&self) -> std::sync::RwLockWriteGuard<'_, ShTotalsState> {
+        self.state.write().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// A copy of the kept totals.
+    pub fn snapshot(&self) -> ShTotalsState {
+        self.read().clone()
+    }
+
+    /// Height and hash of the kept totals, and the scripts they hold.
+    fn keys(&self) -> (Option<ShTotalsThrough>, HashSet<[u8; 32]>) {
+        let s = self.read();
+        (s.through, s.records.keys().copied().collect())
+    }
+}
 
 /// One output of the block paying a script.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -155,5 +289,386 @@ impl Query {
             }
         }
         Ok(rows)
+    }
+}
+
+impl Query {
+    /// Keep the chain stats of scripts above `--max-sh-creates`
+    /// (`--sh-totals`). Turning it on loads the kept totals from the store.
+    pub fn set_sh_totals(&self, on: bool) {
+        let was = self.sh_totals.enabled.swap(on, AtomicOrdering::SeqCst);
+        if on && !was {
+            self.load_sh_totals();
+        }
+    }
+
+    /// Totals are kept and served: `--sh-totals` with the scripthash and
+    /// spend indexes. The join's spent counts and spender txs need the spend
+    /// index.
+    pub fn sh_totals_enabled(&self) -> bool {
+        self.sh_totals.enabled.load(AtomicOrdering::SeqCst)
+            && self.sh_index_enabled()
+            && self.spend_index_enabled()
+    }
+
+    fn sh_totals_path(&self) -> std::path::PathBuf {
+        self.store.path().join(SH_TOTALS_NAME)
+    }
+
+    /// Read the kept totals. They load only when their block is still at
+    /// its height on the best chain. Any other file is dropped: the totals
+    /// are seeded again on demand.
+    fn load_sh_totals(&self) {
+        let path = self.sh_totals_path();
+        let Ok(buf) = std::fs::read(&path) else {
+            return;
+        };
+        let loaded = ShTotalsState::decode(&buf).filter(|state| {
+            state.through.is_some_and(|(h, hash)| {
+                matches!(self.header_at_height(Height(h)), Ok(Some((_, rec))) if rec.hash == hash)
+            })
+        });
+        match loaded {
+            Some(state) => *self.sh_totals.write() = state,
+            None => {
+                rbitcoin_log::warn!(
+                    "scripthash totals: {} does not match the chain, dropped",
+                    path.display()
+                );
+                let _ = std::fs::remove_file(&path);
+            }
+        }
+    }
+
+    /// Write the kept totals when they changed. Called before the
+    /// scripthash `include_hwm` moves, so the file is never behind the
+    /// height a restart replays from. A failed write keeps them dirty.
+    pub(crate) fn persist_sh_totals(&self) {
+        if !self.sh_totals.dirty.swap(false, AtomicOrdering::SeqCst) {
+            return;
+        }
+        let path = self.sh_totals_path();
+        let bytes = self.sh_totals.read().encode();
+        let res = match bytes {
+            Some(bytes) => rbitcoin_store::file::write_synced_tmp_rename(&path, &bytes),
+            None => match std::fs::remove_file(&path) {
+                Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(StoreError::io(&path, e)),
+                _ => Ok(()),
+            },
+        };
+        if let Err(e) = res {
+            rbitcoin_log::warn!("scripthash totals: write failed ({e})");
+            self.sh_totals.dirty.store(true, AtomicOrdering::SeqCst);
+        }
+    }
+
+    /// Add the block the write-behind applies at `height` to the kept
+    /// totals. A block that does not follow the kept one (a gap the
+    /// write-behind skipped, or a block of another branch) drops every
+    /// record. Totals never fail the scripthash apply: an error drops them.
+    #[doc(hidden)]
+    pub fn advance_sh_totals(&self, height: Height, header_fk: Fk) {
+        if !self.sh_totals_enabled() {
+            return;
+        }
+        if let Err(e) = self.advance_sh_totals_inner(height, header_fk) {
+            rbitcoin_log::warn!(
+                "scripthash totals: apply at height {} failed ({e}), dropped",
+                height.0
+            );
+            self.drop_sh_totals();
+        }
+    }
+
+    fn advance_sh_totals_inner(&self, height: Height, header_fk: Fk) -> Result<(), QueryError> {
+        let rec = self.get_header(header_fk)?;
+        let (through, keys) = self.sh_totals.keys();
+        let follows = match through {
+            None => false,
+            Some((t, t_hash)) if height.0 <= t => {
+                // A replay after a restart of a block the totals hold.
+                if matches!(self.header_at_height(Height(t))?, Some((_, r)) if r.hash == t_hash) {
+                    return Ok(());
+                }
+                false
+            }
+            Some((t, t_hash)) => {
+                height.0 == t.saturating_add(1)
+                    && !rec.prev_fk.is_null()
+                    && self.get_header(rec.prev_fk)?.hash == t_hash
+            }
+        };
+        let rows = if follows && !keys.is_empty() {
+            let fks = self
+                .header_tx_fks(header_fk, None)?
+                .ok_or(StoreError::Corrupt("confirmed header missing body list"))?;
+            self.sh_block_rows(&fks, |k| keys.contains(k))?
+        } else {
+            HashMap::new()
+        };
+        let mut s = self.sh_totals.write();
+        if s.through != through || !follows {
+            s.records.clear();
+        }
+        // A seed taken after the key list missed this block's rows.
+        s.records.retain(|k, _| keys.contains(k));
+        let mut lost = false;
+        for (key, block) in rows {
+            if let Some(r) = s.records.get_mut(&key) {
+                match r.checked_apply(&block.stats(), false) {
+                    Some(next) => *r = next,
+                    None => lost = true,
+                }
+            }
+        }
+        if lost {
+            s.records.clear();
+        }
+        s.through = Some((height.0, rec.hash));
+        self.sh_totals.dirty.store(true, AtomicOrdering::SeqCst);
+        Ok(())
+    }
+
+    /// Subtract the block a disconnect removes at `height` from the kept
+    /// totals, while its transactions are still readable. Holds the
+    /// scripthash appender lock, as the apply does.
+    pub(crate) fn undo_sh_totals(&self, height: Height, hash: [u8; 32], tx_fks: &[Fk]) {
+        if !self.sh_totals_enabled() {
+            return;
+        }
+        if let Err(e) = self.undo_sh_totals_inner(height, hash, tx_fks) {
+            rbitcoin_log::warn!(
+                "scripthash totals: disconnect at height {} failed ({e}), dropped",
+                height.0
+            );
+            self.drop_sh_totals();
+        }
+    }
+
+    fn undo_sh_totals_inner(
+        &self,
+        height: Height,
+        hash: [u8; 32],
+        tx_fks: &[Fk],
+    ) -> Result<(), QueryError> {
+        let (through, keys) = self.sh_totals.keys();
+        let Some((t, t_hash)) = through else {
+            return Ok(());
+        };
+        if t < height.0 {
+            return Ok(());
+        }
+        if t > height.0 || t_hash != hash {
+            self.drop_sh_totals();
+            return Ok(());
+        }
+        let below = match height.0.checked_sub(1) {
+            Some(h) => self.header_at_height(Height(h))?.map(|(_, r)| (h, r.hash)),
+            None => None,
+        };
+        let rows = if keys.is_empty() {
+            HashMap::new()
+        } else {
+            self.sh_block_rows(tx_fks, |k| keys.contains(k))?
+        };
+        let mut s = self.sh_totals.write();
+        if s.through != through {
+            s.records.clear();
+        }
+        s.records.retain(|k, _| keys.contains(k));
+        let mut lost = false;
+        for (key, block) in rows {
+            if let Some(r) = s.records.get_mut(&key) {
+                match r.checked_apply(&block.stats(), true) {
+                    Some(prev) => *r = prev,
+                    None => lost = true,
+                }
+            }
+        }
+        if lost || below.is_none() {
+            s.records.clear();
+        }
+        s.through = below;
+        self.sh_totals.dirty.store(true, AtomicOrdering::SeqCst);
+        Ok(())
+    }
+
+    /// Totals with no height yet start, empty, at the scripthash watermark:
+    /// the write-behind applies the next block on top of it. Holds the
+    /// appender lock so no apply moves the watermark meanwhile; a busy
+    /// appender leaves them unanchored for this read.
+    fn anchor_sh_totals(&self) -> Result<Option<ShTotalsThrough>, QueryError> {
+        let Ok(_appender) = self.sh.appender.try_lock() else {
+            return Ok(None);
+        };
+        let mut s = self.sh_totals.write();
+        if s.through.is_some() {
+            return Ok(s.through);
+        }
+        let Some(h) = self.sh_indexed_through_height() else {
+            return Ok(None);
+        };
+        let Some((_, rec)) = self.header_at_height(Height(h))? else {
+            return Ok(None);
+        };
+        s.records.clear();
+        s.through = Some((h, rec.hash));
+        Ok(s.through)
+    }
+
+    fn drop_sh_totals(&self) {
+        let mut s = self.sh_totals.write();
+        s.records.clear();
+        s.through = None;
+        self.sh_totals.dirty.store(true, AtomicOrdering::SeqCst);
+    }
+
+    /// `stats` of `sh` as of block `from` moved to block `to` by the rows of
+    /// the blocks between them. `None` when they are more than
+    /// [`SH_TOTALS_MAX_GAP`] apart or either is no longer on the best chain.
+    /// The ends are checked after the rows are read: a block between them
+    /// that changed would have changed the higher end too.
+    #[doc(hidden)]
+    pub fn shift_sh_stats(
+        &self,
+        sh: &[u8; 32],
+        stats: ScriptHashChainStats,
+        from: (u32, [u8; 32]),
+        to: (u32, [u8; 32]),
+    ) -> Result<Option<ScriptHashChainStats>, QueryError> {
+        let (lo, hi, undo) = if to.0 >= from.0 {
+            (from.0, to.0, false)
+        } else {
+            (to.0, from.0, true)
+        };
+        if hi - lo > SH_TOTALS_MAX_GAP {
+            return Ok(None);
+        }
+        let mut out = stats;
+        for h in lo.saturating_add(1)..=hi {
+            let fks = self.block_tx_fks(Height(h))?;
+            let block = self
+                .sh_block_rows(&fks, |k| k == sh)?
+                .remove(sh)
+                .map(|rows| rows.stats())
+                .unwrap_or_default();
+            match out.checked_apply(&block, undo) {
+                Some(next) => out = next,
+                None => return Ok(None),
+            }
+        }
+        for (h, hash) in [from, to] {
+            match self.header_at_height(Height(h))? {
+                Some((_, rec)) if rec.hash == hash => {}
+                _ => return Ok(None),
+            }
+        }
+        Ok(Some(out))
+    }
+
+    /// Chain stats of `sh` as of `view` from the kept totals, seeding them
+    /// for a script the join refuses above `--max-sh-creates`. `None` sends
+    /// the caller to the join: totals off, a script at or under the cap and
+    /// not kept, a view too far from the kept height, or a full set.
+    ///
+    /// The seed is the full join with the cap lifted, under the heavy turn
+    /// as any join that size. It is moved to the kept height and stored
+    /// only if that height did not move meanwhile and `view` is still live.
+    #[doc(hidden)]
+    pub fn sh_totals_stats(
+        &self,
+        sh: &[u8; 32],
+        view: &ChainView,
+    ) -> Result<Option<ScriptHashChainStats>, QueryError> {
+        if !self.sh_totals_enabled() {
+            return Ok(None);
+        }
+        let at = (view.height.0, view.hash);
+        let (through, kept) = {
+            let s = self.sh_totals.read();
+            (s.through, s.records.get(sh).cloned())
+        };
+        let through = match through {
+            Some(t) => t,
+            None => match self.anchor_sh_totals()? {
+                Some(t) => t,
+                None => return Ok(None),
+            },
+        };
+        if let Some(stats) = kept {
+            return self.shift_sh_stats(sh, stats, through, at);
+        }
+        let cap = self.max_sh_creates();
+        if cap == 0 || self.scripthash_create_count(sh)? <= cap {
+            return Ok(None);
+        }
+        if through.0.abs_diff(at.0) > SH_TOTALS_MAX_GAP
+            || self.sh_totals.read().records.len() >= SH_TOTALS_MAX_KEYS
+        {
+            return Ok(None);
+        }
+        let joined = {
+            let _lift = lift_max_sh_creates();
+            self.sh_join(sh, ShJoinNeed::CHAIN_STATS, None, view)?
+        };
+        let stats = self.chain_stats_from_joined(&joined)?;
+        let Some(through) = self.sh_totals.read().through else {
+            return Ok(Some(stats));
+        };
+        if let Some(seed) = self.shift_sh_stats(sh, stats.clone(), at, through)? {
+            let mut s = self.sh_totals.write();
+            if s.through == Some(through)
+                && s.records.len() < SH_TOTALS_MAX_KEYS
+                && view.still_live(self)?
+            {
+                s.records.insert(*sh, seed);
+                self.sh_totals.dirty.store(true, AtomicOrdering::SeqCst);
+            }
+        }
+        Ok(Some(stats))
+    }
+
+    /// The join for `sh` would refuse above `--max-sh-creates` and the kept
+    /// totals answer its stats instead. A listunspent of such a script is
+    /// still refused, so the mempool half of its stats reads each mempool
+    /// spender's prevouts ([`Self::sh_confirmed_coin`]). That needs the tx
+    /// index to find a prevout's create.
+    pub fn sh_totals_over_cap(&self, sh: &[u8; 32]) -> Result<bool, QueryError> {
+        if !self.sh_totals_enabled() || !self.tx_index_enabled() {
+            return Ok(false);
+        }
+        let cap = self.max_sh_creates();
+        Ok(cap > 0 && self.scripthash_create_count(sh)? > cap)
+    }
+
+    /// Value of output `vout` of `txid` when it is a coin of `sh` confirmed
+    /// on the best chain at or below `view`: the coin a listunspent of `sh`
+    /// at `view` lists, if a mempool tx spends it. `None` for any other
+    /// output.
+    pub fn sh_confirmed_coin(
+        &self,
+        sh: &[u8; 32],
+        txid: &[u8; 32],
+        vout: u32,
+        view: &ChainView,
+    ) -> Result<Option<i64>, QueryError> {
+        let Some((fk, height)) = self.store.get_fk_by_txid_tip_height(txid)? else {
+            return Ok(None);
+        };
+        if height > view.height.0
+            || Some(fk) == self.genesis_coinbase_fk()?
+            || !self.confirmed_strong_in(fk, view)?
+        {
+            return Ok(None);
+        }
+        Ok(self
+            .tx_outputs_at_fk(fk, &[vout])?
+            .into_iter()
+            .find(|(v, o)| {
+                *v == vout
+                    && script_hash(&o.script) == *sh
+                    && !rbitcoin_consensus::policy::is_unspendable(&o.script)
+            })
+            .map(|(_, o)| o.value as i64))
     }
 }

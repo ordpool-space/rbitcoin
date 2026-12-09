@@ -1297,6 +1297,45 @@ async fn pooled_unspendable_output_is_not_unspent() {
     handle.shutdown().await;
 }
 
+/// Above `--max-sh-creates` with `--sh-totals`, the mempool stats count the
+/// confirmed coins a pooled tx spends from that tx's prevouts, and match
+/// the listunspent walk the same script gets with no cap. Without totals the
+/// listunspent is refused.
+#[test]
+fn mempool_stats_over_the_cap_read_the_spenders_prevouts() {
+    let (dir, q) = tmp_store();
+    let params = ChainParams::regtest();
+    let genesis = bitcoin::blockdata::constants::genesis_block(bitcoin::Network::Regtest);
+    accept_and_connect_block(&q, &params, Height::GENESIS, &genesis, Milestone::NONE).unwrap();
+    let (_tip, _tip_time, cbs) = rbitcoin_query::pad_empty_from(
+        &q,
+        &params,
+        genesis.block_hash(),
+        genesis.header.time,
+        1,
+        params.coinbase_maturity() + 1,
+        1,
+    );
+    let q = Arc::new(q);
+    let hub = MempoolHub::open(dir.join("mempool"), Arc::clone(&q)).unwrap();
+    hub.set_relay_enabled(true);
+    hub.admit(&spend_coinbase(cbs[0], 1_000))
+        .expect("accept spend");
+    let sh = rbitcoin_store::script_hash(&[rbitcoin_primitives::OP_TRUE]);
+    let stats =
+        |q: &Query| rbitcoin_electrum::scripthash_mempool_stats_slot(q, &hub, &sh, &mut None);
+
+    q.set_max_sh_creates(0);
+    let walked = stats(&q).unwrap();
+    assert_eq!(walked.spent_txo_count, 1, "{walked:?}");
+    assert!(walked.spent_txo_sum > 0, "{walked:?}");
+    q.set_max_sh_creates(2);
+    let err = stats(&q).unwrap_err().to_string();
+    assert!(err.contains("exceeds --max-sh-creates"), "{err}");
+    q.set_sh_totals(true);
+    assert_eq!(stats(&q).unwrap(), walked);
+}
+
 /// A heavy join waiting for the node's one heavy turn holds neither a
 /// blocking-pool thread nor a store-read permit, so with one of each a light
 /// read from another client still answers. The heavy join answers once the

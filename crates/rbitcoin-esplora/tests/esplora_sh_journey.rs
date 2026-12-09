@@ -610,7 +610,8 @@ async fn template_missing_tip_or_knob() {
 }
 
 /// Cap below the create count: chain stats stay 503, and `/txs` matches
-/// `/txs/summary` including each row's net value.
+/// `/txs/summary` including each row's net value. With `--sh-totals` the
+/// stats answer 200 with the body the uncapped node gives.
 #[tokio::test]
 async fn address_page_under_cap_matches_summary() {
     let (addr, spk) = regtest_p2wpkh();
@@ -639,8 +640,9 @@ async fn address_page_under_cap_matches_summary() {
     q.connect_block(Height(2), &h2, &[cb2, pay2, spend]).unwrap();
     q.set_max_sh_creates(2);
 
+    let q = Arc::new(q);
     let cfg = EsploraConfig::with_network("127.0.0.1:0".parse().unwrap(), Network::Regtest);
-    let handle = run_esplora(cfg, Arc::new(q), None).await.expect("listen");
+    let handle = run_esplora(cfg, Arc::clone(&q), None).await.expect("listen");
     let (st, body) = http_get(handle.local_addr, &format!("/address/{addr}")).await;
     assert_eq!(st, 503, "{body}");
     assert!(
@@ -670,6 +672,18 @@ async fn address_page_under_cap_matches_summary() {
     assert_eq!(sums[1]["value"], 1_0000_0000);
     assert_eq!(sums[2]["value"], 1_0000_0000);
     assert_eq!(sums[3]["value"], 1_0000_0000);
+
+    q.set_sh_totals(true);
+    let (st, kept) = http_get(handle.local_addr, &format!("/address/{addr}")).await;
+    assert_eq!(st, 200, "{kept}");
+    q.set_sh_totals(false);
+    q.set_max_sh_creates(0);
+    let (st, joined) = http_get(handle.local_addr, &format!("/address/{addr}")).await;
+    assert_eq!(st, 200, "{joined}");
+    assert_eq!(kept, joined, "same body as the uncapped join");
+    let stats: Value = serde_json::from_str(&kept).unwrap();
+    assert_eq!(stats["chain_stats"]["funded_txo_count"], 3, "{kept}");
+    assert_eq!(stats["chain_stats"]["spent_txo_count"], 1, "{kept}");
     handle.shutdown().await;
     let _ = std::fs::remove_dir_all(&dir);
 }

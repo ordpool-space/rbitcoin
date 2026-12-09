@@ -266,6 +266,7 @@ itself changed.
     scripthash.runs              # leftover catalog (key_len=40); discarded at tip
     scripthash.include_hwm       # max create_fk fully in the durable SH index
     scripthash.cold_progress     # SHCOLDP1 cold-materialize resume marker
+    scripthash.totals            # optional (--sh-totals): SHTOTAL1, height u32 + block hash, then per script sha256 + tx/funded/spent counts (u32) + funded/spent sums (i64). Loaded only when that block is still at that height; otherwise removed and seeded again. No SCHEMA_VERSION bump
     scripthash.unsorted/keys/NN/  # pass 1 dir of SHKSP01 spills (000000…); merge identity-map fold + one walk to head+multi fuse, unlinks; DONE.keys=SHKEYS02 last_fk marker
     scripthash.unsorted/multi/NN.fuse8  # throwaway fuse8 of 0xFFFF keys for pass 2
     scripthash.unsorted/post/NN/  # pass 2 dir of SHPST01 spills (000000…); pack folds to one map then slot_for_key16 + 2+ body; DONE.post=SHPOST02 last_fk; unlinked after pack

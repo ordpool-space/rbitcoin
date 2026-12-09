@@ -726,6 +726,8 @@ pub struct Query {
     pub sh_force_rebuild: std::sync::atomic::AtomicBool,
     /// SH index fault state. See [`sh_degraded`].
     pub sh_degraded: sh_degraded::ShDegraded,
+    /// Kept chain stats of large scripts (`--sh-totals`). See [`sh_totals`].
+    pub sh_totals: sh_totals::ShTotals,
     pub block_filter_enabled: std::sync::atomic::AtomicBool,
     /// Confirm appends filter and tweak rows. Set by `prepare_live_indexes`
     /// when every enabled index is contiguous with the tip. Load reads it;
@@ -1192,6 +1194,7 @@ impl Query {
             sh_index_enabled: std::sync::atomic::AtomicBool::new(true),
             sh_force_rebuild: std::sync::atomic::AtomicBool::new(false),
             sh_degraded: sh_degraded::ShDegraded::default(),
+            sh_totals: sh_totals::ShTotals::default(),
             block_filter_enabled: std::sync::atomic::AtomicBool::new(false),
             index_live: std::sync::atomic::AtomicBool::new(false),
             tweak_follow: std::sync::atomic::AtomicBool::new(false),

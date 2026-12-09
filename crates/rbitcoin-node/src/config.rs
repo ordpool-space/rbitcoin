@@ -507,6 +507,9 @@ pub struct NodeConfig {
     /// 0 = off. Unpaged SH joins above this create count run one at a time
     /// across the node.
     pub heavy_sh_creates: u32,
+    /// Keep the chain stats of scripts above `max_sh_creates` so Esplora
+    /// answers their stats. Default **off**.
+    pub sh_totals: bool,
     /// Max `blockchain.scripthash.subscribe` entries per Electrum connection
     /// (>= 1). Default [`rbitcoin_electrum::DEFAULT_MAX_SCRIPTHASH_SUBS`].
     pub electrum_max_subs: usize,
@@ -694,6 +697,7 @@ impl Default for NodeConfig {
             sptweaks_dust: rbitcoin_electrum::DEFAULT_TWEAKS_MIN_DUST,
             max_sh_creates: rbitcoin_query::DEFAULT_MAX_SH_CREATES,
             heavy_sh_creates: rbitcoin_query::DEFAULT_HEAVY_SH_CREATES,
+            sh_totals: false,
             electrum_max_subs: rbitcoin_electrum::DEFAULT_MAX_SCRIPTHASH_SUBS,
             electrum_max_sp_subs: rbitcoin_electrum::DEFAULT_MAX_SP_SUBS,
             electrum_idle_timeout: Duration::from_secs(
@@ -1744,6 +1748,7 @@ impl NodeConfig {
                 })?;
             }
             "sp_tweaks" => self.sptweaks = conf_bool("sp_tweaks", val)?,
+            "sh_totals" => self.sh_totals = conf_bool("sh_totals", val)?,
             "sp_tweaks_dust" => {
                 self.sptweaks_dust = val
                     .parse()

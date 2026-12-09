@@ -2497,7 +2497,9 @@ impl Query {
 
     /// Confirmed chain_stats for Esplora address/scripthash routes.
     ///
-    /// One expand+spend join (same walk as history / balance / listunspent).
+    /// The kept totals when `--sh-totals` holds them for this script
+    /// (`sh_totals_stats`), else one expand+spend join (same walk as
+    /// history / balance / listunspent).
     pub fn scripthash_chain_stats(
         &self,
         scripthash: &[u8; 32],
@@ -2514,6 +2516,9 @@ impl Query {
         scripthash: &[u8; 32],
         view: &ChainView,
     ) -> Result<ScriptHashChainStats, QueryError> {
+        if let Some(stats) = self.sh_totals_stats(scripthash, view)? {
+            return Ok(stats);
+        }
         let joined = self.sh_join(scripthash, ShJoinNeed::CHAIN_STATS, None, view)?;
         self.chain_stats_from_joined(&joined)
     }
@@ -2524,20 +2529,24 @@ impl Query {
         scripthash: &[u8; 32],
         slot: &mut Option<Arc<ShJoinSlot>>,
     ) -> Result<ScriptHashChainStats, QueryError> {
-        self.ensure_sh_join_slot(scripthash, slot)?;
-        let Some(recs) = slot.as_ref() else {
+        let Some(view) = self.pin_sh_chain_view()? else {
+            *slot = None;
             return Ok(ScriptHashChainStats::default());
         };
-        self.chain_stats_from_joined(&recs.joined)
+        self.scripthash_chain_stats_slot_in(scripthash, slot, &view)
     }
 
     /// Slot-aware [`Self::scripthash_chain_stats`] at a caller-pinned view.
+    /// Kept totals answer without filling the slot.
     pub fn scripthash_chain_stats_slot_in(
         &self,
         scripthash: &[u8; 32],
         slot: &mut Option<Arc<ShJoinSlot>>,
         view: &ChainView,
     ) -> Result<ScriptHashChainStats, QueryError> {
+        if let Some(stats) = self.sh_totals_stats(scripthash, view)? {
+            return Ok(stats);
+        }
         self.ensure_sh_join_slot_in(scripthash, slot, view)?;
         let Some(recs) = slot.as_ref() else {
             return Ok(ScriptHashChainStats::default());

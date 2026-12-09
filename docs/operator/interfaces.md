@@ -76,7 +76,9 @@ Extra operator RAM is the kernel page cache of Class A `txout` / SH heads. Publi
 
 `--max-sh-creates N` (`N>0` and more than N creates → Esplora **503** on an unpaged join) is the fuse; default **10000**. **0** is unlimited.
 
-A height-ascending page that closes before reading every create, or a newest-first page of a script with no more creates than the page limit, is still served. Any other newest-first page, including the first page of a script above the cap, takes the cap and, above it, Esplora answers **503**. An Electrum `from_height` window takes the same cap and returns that refusal as a JSON-RPC error.
+A newest-first page of a script with no more creates than the page limit is still served. Any other newest-first page, including the first page of a script above the cap, takes the cap and, above it, Esplora answers **503**. An Electrum `from_height` window takes the same cap and returns that refusal as a JSON-RPC error.
+
+`--sh-totals` keeps the chain stats of scripts above the cap, so Esplora `/address/:address` and `/scripthash/:hash` answer them instead of **503** (see [`COMPAT.md`](../../COMPAT.md)).
 
 Re-measure fat keys on the operator host (`rbitcoin-bench --suite casa --passes 1 --warmup 1`).
 
