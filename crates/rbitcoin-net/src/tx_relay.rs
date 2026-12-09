@@ -2704,9 +2704,20 @@ impl MempoolHub {
     }
 
     /// Same scan as [`Self::expire_stale`]. A busy accept-time index skips
-    /// this tick instead of waiting.
+    /// this tick instead of waiting. The tick also emits a due orphanage
+    /// eviction summary.
     pub fn try_expire_stale(&self) -> usize {
+        self.try_summarize_orphan_evictions(rbitcoin_mempool::accept::unix_ms());
         self.expire_stale_inner(false)
+    }
+
+    /// Emit the orphanage's pending eviction summary if it is due at
+    /// `now_ms`. A busy mempool lock skips this tick instead of waiting.
+    #[doc(hidden)]
+    pub fn try_summarize_orphan_evictions(&self, now_ms: u64) {
+        if let Ok(mut g) = self.inner.try_write() {
+            g.orphanage.summarize_evictions(now_ms);
+        }
     }
 
     #[doc(hidden)]
