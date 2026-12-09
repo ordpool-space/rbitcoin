@@ -837,6 +837,12 @@ fn sh_writebehind_syncs_tables_before_include_hwm() {
     for h in 0..=2 {
         connect(h);
     }
+    // A queued job also syncs once a second has passed since the last
+    // advance, and a loaded machine can take that long from the open to the
+    // first apply. Date the last advance an hour ahead: `elapsed` is zero
+    // until then, so only the end of the burst syncs.
+    *q.sh.last_durable.lock().unwrap() =
+        std::time::Instant::now() + std::time::Duration::from_secs(3600);
     let _ = q.confirm_stats().take_window();
     q.apply_sh_pending().unwrap();
     let burst = q.confirm_stats().take_window();
