@@ -107,12 +107,13 @@ fn asked_txids(msgs: &[NetworkMessage]) -> Vec<[u8; 32]> {
         .collect()
 }
 
-/// Wtxids whose byte order is their announcement order.
+/// Hashes whose byte order is the reverse of their announcement order, so
+/// asking by hash cannot pass for asking in announcement order.
 fn reply(n: u32) -> Vec<[u8; 32]> {
     (0..n)
         .map(|i| {
             let mut h = [0x77; 32];
-            h[..4].copy_from_slice(&i.to_be_bytes());
+            h[..4].copy_from_slice(&(u32::MAX - i).to_be_bytes());
             h
         })
         .collect()
@@ -362,4 +363,54 @@ async fn txid_reply_over_the_cap_waits_and_is_asked() {
 fn default_backlog_cap_covers_a_full_core_mempool() {
     let (_dir, hub) = rbitcoin_net::chain::tiny_regtest_hub_labeled("mempool-sync-default-cap");
     assert_eq!(hub.peer_mempool_backlog_cap(), 513_698);
+}
+
+/// A txid entry can read the store, so a live node (a hub in an `Arc`) moves
+/// backlog entries on the blocking pool, never on a Tokio worker.
+#[test]
+fn backlog_moves_off_the_reactor() {
+    let (_dir, hub) = sync_hub("mempool-sync-off-reactor", true);
+    let hub = hub.into_arc();
+    let peers = PeerHub::new();
+    peers.set_mock_now(T0);
+    let p = txid_peer(&peers, 1, PeerConnType::OutboundFullRelay, true);
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .thread_name("tokio-rt-worker")
+        .enable_all()
+        .build()
+        .unwrap();
+    let task_hub = Arc::clone(&hub);
+    let task_peer = Arc::clone(&p);
+    let asked_last = rt.block_on(async move {
+        tokio::spawn(async move {
+            let (out_tx, mut rx) = rbitcoin_net::send_queue::peer_out_channel();
+            let mut follow = PeerFollowState::new();
+            heartbeat(&task_hub, &out_tx, &mut follow, &task_peer).await;
+            assert_eq!(mempool_requests(&drain(&mut rx)), 1);
+            let hashes = reply(MAX_PARENT_ANN_PER_PEER as u32 + 1);
+            let items: Vec<Inventory> = hashes
+                .iter()
+                .map(|h| Inventory::WitnessTransaction(bitcoin::Txid::from_byte_array(*h)))
+                .collect();
+            on_inv(&task_hub, &out_tx, &mut follow, Some(&task_peer), &items)
+                .await
+                .unwrap();
+            assert_eq!(task_peer.mempool_sync.backlog().len(), 1);
+            let _ = drain(&mut rx);
+            task_hub
+                .mempool()
+                .unwrap()
+                .forget_parent_anns_for_peer(task_peer.id);
+            heartbeat(&task_hub, &out_tx, &mut follow, &task_peer).await;
+            let last = hashes[hashes.len() - 1];
+            asked_txids(&drain(&mut rx)).contains(&last)
+        })
+        .await
+    });
+    assert!(
+        asked_last.expect("the heartbeat must not read the store on a Tokio worker"),
+        "the backlog entry is asked"
+    );
+    assert!(p.mempool_sync.backlog().is_empty());
 }

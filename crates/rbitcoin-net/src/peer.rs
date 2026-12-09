@@ -2254,7 +2254,7 @@ pub async fn on_heartbeat(
         maybe_expire_pending_cmpct(hub, follow, session, out_tx, std::time::Instant::now())?;
     }
     queue_due_tx_invs(hub, s, &follow.from_this_peer, out_tx);
-    crate::mempool_sync::queue_backlog_getdata(hub, s, out_tx);
+    crate::mempool_sync::queue_backlog_getdata(hub, s, out_tx).await?;
     queue_due_parent_getdata(hub, s, out_tx);
     let _ = maybe_queue_local_addr(hub, s, out_tx);
     let _ = maybe_queue_initial_getheaders(out_tx, hub, s);
