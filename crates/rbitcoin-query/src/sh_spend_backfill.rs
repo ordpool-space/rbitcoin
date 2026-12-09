@@ -17,6 +17,7 @@
 
 use super::*;
 use crate::scripthash::{ShJoinNeed, ShJoinedOut, SH_JOIN_WAVE};
+use rbitcoin_store::file::ReadAdvice;
 use rbitcoin_store::sh_census::LargeKey;
 use rbitcoin_store::{script_hash, IdxBodyMode};
 use std::collections::BTreeSet;
@@ -168,26 +169,111 @@ pub struct ShSpendPass {
     pub cancelled: bool,
 }
 
-/// One `--sh-spend-backfill-probe RANK:N`.
+/// One `--sh-spend-backfill-probe RANK:N[@SKIP|/K][:random]`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ShSpendProbe {
     /// 1 is the key with the fewest creates above `--max-sh-creates`.
     pub rank: u32,
-    /// Creates to read, oldest first.
+    /// Creates to read, over all windows together.
     pub creates: u64,
+    /// Strong creates passed over before the one window (`@SKIP`).
+    pub skip: u64,
+    /// Windows of `creates / windows` creates each, spread over the key
+    /// (`/K`). 1 is one window at `skip`.
+    pub windows: u32,
+    /// `POSIX_FADV_RANDOM` on the files the pass reads, for the probe
+    /// (`:random`).
+    pub random: bool,
+}
+
+/// Read-ahead mode of a probe, as its line names it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ShSpendReadAhead {
+    /// The kernel's default read-ahead.
+    Normal,
+    /// `POSIX_FADV_RANDOM` was set on every file the pass reads.
+    Random,
+    /// `:random` was asked for and the platform or a file refused it; the
+    /// files read with the default read-ahead.
+    Unsupported,
+}
+
+impl ShSpendReadAhead {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Normal => "normal",
+            Self::Random => "random",
+            Self::Unsupported => "unsupported",
+        }
+    }
 }
 
 impl ShSpendProbe {
-    /// Parse `RANK:N`, both positive.
+    /// The first `creates` creates of the key ranked `rank`, default read-ahead.
+    pub fn first(rank: u32, creates: u64) -> Self {
+        Self {
+            rank,
+            creates,
+            skip: 0,
+            windows: 1,
+            random: false,
+        }
+    }
+
+    /// Parse `RANK:N`, `RANK:N@SKIP` or `RANK:N/K`, each optionally
+    /// followed by `:random`. RANK and N are above zero, K is from 1 to N.
     pub fn parse(s: &str) -> Result<Self, String> {
-        let bad = || format!("`{s}` is not RANK:N with both above zero");
-        let (r, n) = s.split_once(':').ok_or_else(bad)?;
+        let bad = || {
+            format!(
+                "`{s}` is not RANK:N[@SKIP|/K][:random] with RANK and N above zero and K from 1 to N"
+            )
+        };
+        let (body, random) = match s.strip_suffix(":random") {
+            Some(body) => (body, true),
+            None => (s, false),
+        };
+        let (r, rest) = body.split_once(':').ok_or_else(bad)?;
         let rank: u32 = r.trim().parse().map_err(|_| bad())?;
+        let (n, skip, windows) = if let Some((n, skip)) = rest.split_once('@') {
+            let skip: u64 = skip.trim().parse().map_err(|_| bad())?;
+            (n, skip, 1u32)
+        } else if let Some((n, k)) = rest.split_once('/') {
+            let k: u32 = k.trim().parse().map_err(|_| bad())?;
+            (n, 0, k)
+        } else {
+            (rest, 0, 1)
+        };
         let creates: u64 = n.trim().parse().map_err(|_| bad())?;
-        if rank == 0 || creates == 0 {
+        if rank == 0 || creates == 0 || windows == 0 || u64::from(windows) > creates {
             return Err(bad());
         }
-        Ok(Self { rank, creates })
+        Ok(Self {
+            rank,
+            creates,
+            skip,
+            windows,
+            random,
+        })
+    }
+
+    /// `(first, len)` of each window over a key with `strong` strong
+    /// creates, as indices into its oldest-first list. One window starts at
+    /// `skip`. With K windows, window `i` starts at `i * strong / K` and
+    /// reads up to `creates / K` creates, never into window `i + 1`.
+    pub fn windows(&self, strong: u64) -> Vec<(u64, u64)> {
+        if self.windows <= 1 {
+            let first = self.skip.min(strong);
+            return vec![(first, self.creates.min(strong - first))];
+        }
+        let k = u64::from(self.windows);
+        let per = self.creates / k;
+        let at = |i: u64| (u128::from(i) * u128::from(strong) / u128::from(k)) as u64;
+        (0..k)
+            .map(|i| {
+                let first = at(i);
+                (first, per.min(at(i + 1) - first))
+            })
+            .collect()
     }
 }
 
@@ -195,6 +281,11 @@ impl ShSpendProbe {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ShSpendProbeReport {
     pub probe: ShSpendProbe,
+    /// 1-based window of the probe this report covers.
+    pub window: u32,
+    /// Strong creates of the key before this window.
+    pub skipped: u64,
+    pub read_ahead: ShSpendReadAhead,
     /// Keys above the threshold the rank was taken from.
     pub keys: usize,
     /// Creates of the key as the census counted them.
@@ -214,11 +305,15 @@ impl std::fmt::Display for ShSpendProbeReport {
             rbitcoin_store::io_backend::ReadIoBackend::Pread => "pread",
         };
         let mut line = format!(
-            "rank={} of {} key_creates={} strong_creates={} creates={} outs={} spent_outs={} \
-             spenders={} waves={} cancelled={} backend={backend} read_kib_s={} pause_ms={} \
-             elapsed_ms={} slept_ms={}",
+            "rank={} of {} window={}/{} skip={} fadvise={} key_creates={} strong_creates={} \
+             creates={} outs={} spent_outs={} spenders={} waves={} cancelled={} \
+             backend={backend} read_kib_s={} pause_ms={} elapsed_ms={} slept_ms={}",
             self.probe.rank,
             self.keys,
+            self.window,
+            self.probe.windows,
+            self.skipped,
+            self.read_ahead.as_str(),
             self.key_creates,
             self.strong_creates,
             p.creates,
@@ -251,6 +346,41 @@ impl std::fmt::Display for ShSpendProbeReport {
             None => line.push_str(" io=unavailable"),
         }
         f.write_str(&line)
+    }
+}
+
+/// Read-ahead advice of a probe, restored to the default on drop.
+struct ReadAheadGuard<'a> {
+    store: &'a rbitcoin_store::Store,
+    mode: ShSpendReadAhead,
+}
+
+impl<'a> ReadAheadGuard<'a> {
+    fn set(store: &'a rbitcoin_store::Store, random: bool) -> Self {
+        let mode = if !random {
+            ShSpendReadAhead::Normal
+        } else if store.advise_sh_join_reads(ReadAdvice::Random) {
+            ShSpendReadAhead::Random
+        } else {
+            rbitcoin_log::info!(
+                "sh-spend-backfill probe: POSIX_FADV_RANDOM unsupported here, files read with the default read-ahead"
+            );
+            ShSpendReadAhead::Unsupported
+        };
+        Self { store, mode }
+    }
+}
+
+impl Drop for ReadAheadGuard<'_> {
+    fn drop(&mut self) {
+        if self.mode == ShSpendReadAhead::Normal {
+            return;
+        }
+        if !self.store.advise_sh_join_reads(ReadAdvice::Normal)
+            && self.mode == ShSpendReadAhead::Random
+        {
+            rbitcoin_log::warn!("sh-spend-backfill probe: restoring the default read-ahead failed");
+        }
     }
 }
 
@@ -339,16 +469,19 @@ impl Query {
         Ok(found)
     }
 
-    /// The dry run of one probe: the backfill pass over the first
-    /// `probe.creates` strong creates of the key ranked `probe.rank` in
-    /// `keys` (ascending by creates), counting what it reads.
-    pub fn sh_spend_backfill_probe(
+    /// The dry run of one probe: one backfill pass per window of
+    /// [`ShSpendProbe::windows`] over the strong creates of the key ranked
+    /// `probe.rank` in `keys` (ascending by creates), counting what it
+    /// reads. Each window gets a pacer of its own from `pacer`; a cancelled
+    /// one ends the probe. With `probe.random` the files the pass reads get
+    /// `POSIX_FADV_RANDOM` until the probe returns.
+    pub fn sh_spend_backfill_probe<'p>(
         &self,
         probe: ShSpendProbe,
         keys: &[LargeKey],
         throttle: ShSpendBackfillThrottle,
-        pacer: &mut dyn ShSpendPacer,
-    ) -> Result<ShSpendProbeReport, String> {
+        pacer: &mut dyn FnMut() -> Box<dyn ShSpendPacer + 'p>,
+    ) -> Result<Vec<ShSpendProbeReport>, String> {
         let key = keys
             .get(probe.rank as usize - 1)
             .ok_or_else(|| format!("rank {} of {} keys", probe.rank, keys.len()))?;
@@ -363,23 +496,38 @@ impl Query {
             .pin_sh_chain_view()
             .map_err(|e| e.to_string())?
             .ok_or("no scripthash view yet")?;
-        let mut fks = self
+        let fks = self
             .strong_sh_creates(&sh, &view)
             .map_err(|e| e.to_string())?;
         let strong_creates = fks.len() as u64;
-        fks.truncate(usize::try_from(probe.creates).unwrap_or(usize::MAX));
-        let pass = self
-            .sh_spend_backfill_pass(&sh, &fks, &view, throttle, pacer, &mut |_| {})
-            .map_err(|e| e.to_string())?;
-        Ok(ShSpendProbeReport {
-            probe,
-            keys: keys.len(),
-            key_creates: key.creates,
-            strong_creates,
-            pass,
-            throttle,
-            backend: rbitcoin_store::io_backend::read_io_backend(),
-        })
+        let advice = ReadAheadGuard::set(&self.store, probe.random);
+        let mut reports = Vec::new();
+        for (i, (first, len)) in probe.windows(strong_creates).into_iter().enumerate() {
+            let mut p = pacer();
+            if p.cancelled() {
+                break;
+            }
+            let lo = usize::try_from(first).unwrap_or(usize::MAX).min(fks.len());
+            let hi = usize::try_from(first.saturating_add(len))
+                .unwrap_or(usize::MAX)
+                .min(fks.len());
+            let pass = self
+                .sh_spend_backfill_pass(&sh, &fks[lo..hi], &view, throttle, &mut *p, &mut |_| {})
+                .map_err(|e| e.to_string())?;
+            reports.push(ShSpendProbeReport {
+                probe,
+                window: i as u32 + 1,
+                skipped: first,
+                read_ahead: advice.mode,
+                keys: keys.len(),
+                key_creates: key.creates,
+                strong_creates,
+                pass,
+                throttle,
+                backend: rbitcoin_store::io_backend::read_io_backend(),
+            });
+        }
+        Ok(reports)
     }
 
     /// Every probe of `--sh-spend-backfill-probe`, after one census pass
@@ -425,17 +573,23 @@ impl Query {
         emit(&line);
         let mut lines = vec![line];
         for probe in probes {
-            let mut p = pacer();
-            if p.cancelled() {
+            if pacer().cancelled() {
                 break;
             }
-            let line =
-                match self.sh_spend_backfill_probe(*probe, &census.large_keys, throttle, &mut *p) {
-                    Ok(report) => format!("{TAG}: {report}"),
-                    Err(e) => format!("{TAG} {}:{} failed: {e}", probe.rank, probe.creates),
-                };
-            emit(&line);
-            lines.push(line);
+            match self.sh_spend_backfill_probe(*probe, &census.large_keys, throttle, pacer) {
+                Ok(reports) => {
+                    for report in reports {
+                        let line = format!("{TAG}: {report}");
+                        emit(&line);
+                        lines.push(line);
+                    }
+                }
+                Err(e) => {
+                    let line = format!("{TAG} {}:{} failed: {e}", probe.rank, probe.creates);
+                    emit(&line);
+                    lines.push(line);
+                }
+            }
         }
         lines
     }

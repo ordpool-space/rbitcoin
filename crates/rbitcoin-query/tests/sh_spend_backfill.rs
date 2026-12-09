@@ -224,25 +224,13 @@ fn probe_counts_match_the_full_join() {
     let c = Chain::standard("shsb-counts");
     let pacer = FakePacer::new(Some(4096));
     let lines = c.probes(
-        &[
-            ShSpendProbe {
-                rank: 1,
-                creates: 1000,
-            },
-            ShSpendProbe {
-                rank: 2,
-                creates: 100,
-            },
-        ],
+        &[ShSpendProbe::first(1, 1000), ShSpendProbe::first(2, 100)],
         &pacer,
     );
     assert_eq!(lines.len(), 3, "{lines:?}");
     let mut emitted = Vec::new();
     let again = c.q.sh_spend_backfill_probes(
-        &[ShSpendProbe {
-            rank: 4,
-            creates: 1,
-        }],
+        &[ShSpendProbe::first(4, 1)],
         ShSpendBackfillThrottle::default(),
         MIN,
         &mut || Box::new(FakePacer::new(None)),
@@ -294,16 +282,7 @@ fn probe_writes_nothing() {
     let before = snapshot(&store);
     let pacer = FakePacer::new(None);
     let lines = c.probes(
-        &[
-            ShSpendProbe {
-                rank: 1,
-                creates: 30,
-            },
-            ShSpendProbe {
-                rank: 2,
-                creates: 300,
-            },
-        ],
+        &[ShSpendProbe::first(1, 30), ShSpendProbe::first(2, 300)],
         &pacer,
     );
     assert!(lines.iter().all(|l| !l.contains("failed")), "{lines:?}");
@@ -392,13 +371,7 @@ fn a_cancelled_pass_reads_no_wave() {
             ..ShSpendPass::default()
         }
     );
-    let lines = c.probes(
-        &[ShSpendProbe {
-            rank: 1,
-            creates: 1,
-        }],
-        &pacer,
-    );
+    let lines = c.probes(&[ShSpendProbe::first(1, 1)], &pacer);
     assert_eq!(lines.len(), 1, "a cancelled run starts no probe: {lines:?}");
 }
 
@@ -412,10 +385,7 @@ fn probe_runs_beside_block_connects() {
         s.spawn(|| {
             while !stop.load(Ordering::SeqCst) || runs.load(Ordering::SeqCst) < 3 {
                 let lines = q.sh_spend_backfill_probes(
-                    &[ShSpendProbe {
-                        rank: 2,
-                        creates: 1000,
-                    }],
+                    &[ShSpendProbe::first(2, 1000)],
                     ShSpendBackfillThrottle {
                         read_kib_s: 1 << 20,
                         pause: Duration::ZERO,
@@ -497,13 +467,7 @@ fn c_block_paying_b(q: &Query, seed: &mut u32, tip: &mut Option<(u32, Fk, [u8; 3
 #[test]
 fn probe_reports_a_rank_past_the_keys() {
     let c = Chain::standard("shsb-rank");
-    let lines = c.probes(
-        &[ShSpendProbe {
-            rank: 4,
-            creates: 5,
-        }],
-        &FakePacer::new(None),
-    );
+    let lines = c.probes(&[ShSpendProbe::first(4, 5)], &FakePacer::new(None));
     assert_eq!(
         lines[1],
         "sh-spend-backfill probe 4:5 failed: rank 4 of 3 keys"
@@ -514,10 +478,7 @@ fn probe_reports_a_rank_past_the_keys() {
 fn probe_and_proc_io_parse() {
     assert_eq!(
         ShSpendProbe::parse("2:500"),
-        Ok(ShSpendProbe {
-            rank: 2,
-            creates: 500
-        })
+        Ok(ShSpendProbe::first(2, 500))
     );
     for bad in ["0:5", "2:0", "2", ":5", "a:5", "2:-1", ""] {
         assert!(ShSpendProbe::parse(bad).is_err(), "{bad}");
@@ -545,4 +506,119 @@ fn probe_and_proc_io_parse() {
             read_bytes: 0
         }
     );
+}
+
+#[test]
+fn probe_window_forms_parse() {
+    let p = |rank, creates, skip, windows, random| ShSpendProbe {
+        rank,
+        creates,
+        skip,
+        windows,
+        random,
+    };
+    for (s, want) in [
+        ("2:500@1000", p(2, 500, 1000, 1, false)),
+        ("2:500@0", p(2, 500, 0, 1, false)),
+        ("2:500/5", p(2, 500, 0, 5, false)),
+        ("2:5/5", p(2, 5, 0, 5, false)),
+        ("2:500:random", p(2, 500, 0, 1, true)),
+        ("2:500@7:random", p(2, 500, 7, 1, true)),
+        ("2:500/4:random", p(2, 500, 0, 4, true)),
+    ] {
+        assert_eq!(ShSpendProbe::parse(s), Ok(want), "{s}");
+    }
+    for bad in [
+        "2:500/0",
+        "2:4/5",
+        "2:500@",
+        "2:500/",
+        "2:500@-1",
+        "2:500@3/2",
+        "2:500/2@3",
+        "2:random",
+        "2:500:rand",
+        "2:500:random:random",
+        "0:5:random",
+    ] {
+        assert!(ShSpendProbe::parse(bad).is_err(), "{bad}");
+    }
+}
+
+#[test]
+fn probe_windows_split_the_key() {
+    let w = |s: &str, strong| ShSpendProbe::parse(s).unwrap().windows(strong);
+    assert_eq!(w("1:30", 300), vec![(0, 30)]);
+    assert_eq!(w("1:30", 20), vec![(0, 20)]);
+    assert_eq!(w("1:30@290", 300), vec![(290, 10)]);
+    assert_eq!(w("1:30@100", 300), vec![(100, 30)]);
+    assert_eq!(w("1:30@400", 300), vec![(300, 0)]);
+    assert_eq!(w("1:30/3", 300), vec![(0, 10), (100, 10), (200, 10)]);
+    // A window never reads into the next one.
+    assert_eq!(w("1:8/4", 5), vec![(0, 1), (1, 1), (2, 1), (3, 2)]);
+    assert_eq!(w("1:4/4", 2), vec![(0, 0), (0, 1), (1, 0), (1, 1)]);
+    // Spread over a list too long for u64 products.
+    assert_eq!(w("1:4/2", u64::MAX), vec![(0, 2), (u64::MAX / 2, 2)]);
+}
+
+/// A's 30 creates, oldest first, have their first 15 outputs spent: each
+/// window's spent count says which creates it read.
+#[test]
+fn probe_windows_read_their_slice_of_the_key() {
+    let c = Chain::standard("shsb-windows");
+    let lines = c.q.sh_spend_backfill_probes(
+        &[
+            ShSpendProbe::parse("1:10@10").unwrap(),
+            ShSpendProbe::parse("1:30/3").unwrap(),
+        ],
+        ShSpendBackfillThrottle {
+            read_kib_s: 1024,
+            pause: Duration::ZERO,
+        },
+        MIN,
+        &mut || Box::new(FakePacer::new(Some(4096))),
+        &mut |_| {},
+    );
+    assert_eq!(lines.len(), 5, "{lines:?}");
+    let want = [
+        ("1/1", "10", "5"),
+        ("1/3", "0", "10"),
+        ("2/3", "10", "5"),
+        ("3/3", "20", "0"),
+    ];
+    for (line, (window, skip, spent)) in lines[1..].iter().zip(want) {
+        assert_eq!(field(line, "window"), window, "{line}");
+        assert_eq!(field(line, "skip"), skip, "{line}");
+        assert_eq!(field(line, "creates"), "10", "{line}");
+        assert_eq!(field(line, "outs"), "10", "{line}");
+        assert_eq!(field(line, "spent_outs"), spent, "{line}");
+        assert_eq!(field(line, "strong_creates"), "30", "{line}");
+        assert_eq!(field(line, "fadvise"), "normal", "{line}");
+        // Each window paces from its own start: 4096 bytes after its one
+        // wave at 1024 KiB/s owe 3.9 ms, whatever the windows before slept.
+        assert_eq!(field(line, "slept_ms"), "3", "{line}");
+    }
+}
+
+/// `:random` names the mode the files read with: `random` where
+/// `posix_fadvise` exists, `unsupported` elsewhere, and reads the same.
+#[test]
+fn probe_random_names_its_read_ahead() {
+    let c = Chain::standard("shsb-random");
+    let lines = c.probes(
+        &[
+            ShSpendProbe::parse("1:30:random").unwrap(),
+            ShSpendProbe::parse("1:30").unwrap(),
+        ],
+        &FakePacer::new(None),
+    );
+    assert_eq!(lines.len(), 3, "{lines:?}");
+    let random = if cfg!(target_os = "linux") {
+        "random"
+    } else {
+        "unsupported"
+    };
+    assert_eq!(field(&lines[1], "fadvise"), random, "{}", lines[1]);
+    assert_eq!(field(&lines[1], "spent_outs"), "15", "{}", lines[1]);
+    assert_eq!(field(&lines[2], "fadvise"), "normal", "{}", lines[2]);
 }

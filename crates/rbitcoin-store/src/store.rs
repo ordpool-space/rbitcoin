@@ -1792,6 +1792,17 @@ impl Store {
             .collect())
     }
 
+    /// Read-ahead advice for the files a scripthash join reads per create:
+    /// `create.loc`, `txout.body` and `spent.body`
+    /// ([`crate::file::TableFile::advise_reads`]). The node's own reads of
+    /// those files follow it too. `true` only when all three took it.
+    pub fn advise_sh_join_reads(&self, advice: crate::file::ReadAdvice) -> bool {
+        let loc = self.txs.create_loc.loc.advise_reads(advice);
+        let txout = self.txs.body.body.advise_reads(advice);
+        let spent = self.txs.spent.body.advise_reads(advice);
+        loc && txout && spent
+    }
+
     pub fn tx_spent_range_batch(&self, fks: &[Fk]) -> Result<Vec<Option<(u64, u64)>>, StoreError> {
         Ok(self
             .tx_create_loc_range_batch(fks)?

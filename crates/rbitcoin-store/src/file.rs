@@ -1898,6 +1898,49 @@ impl TableFile {
             let _ = (offset, len);
         }
     }
+
+    /// `posix_fadvise` over the whole file: `Random` turns the kernel's
+    /// read-ahead off, `Normal` restores it. The advice belongs to the open
+    /// file description that `file` and `read_file` share, so every read of
+    /// this file in the process follows it until the next call. `false`
+    /// where the platform has no `posix_fadvise` or the call fails; the
+    /// file then reads as before.
+    pub fn advise_reads(&self, advice: ReadAdvice) -> bool {
+        #[cfg(target_os = "linux")]
+        {
+            use std::os::unix::io::AsRawFd;
+            let fd = self.read_file.as_raw_fd();
+            let flag = match advice {
+                ReadAdvice::Normal => libc::POSIX_FADV_NORMAL,
+                ReadAdvice::Random => libc::POSIX_FADV_RANDOM,
+            };
+            // SAFETY: `fd` is the live read fd; offset 0 and len 0 cover the whole file.
+            let rc = unsafe { libc::posix_fadvise(fd, 0, 0, flag) };
+            if rc != 0 {
+                rbitcoin_log::debug!(
+                    Store,
+                    "posix_fadvise({advice:?}) failed path={}: {}",
+                    self.path.display(),
+                    std::io::Error::from_raw_os_error(rc)
+                );
+            }
+            rc == 0
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            let _ = advice;
+            false
+        }
+    }
+}
+
+/// Read-ahead advice for [`TableFile::advise_reads`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ReadAdvice {
+    /// The kernel's default read-ahead.
+    Normal,
+    /// No read-ahead: a read brings in only the pages it asks for.
+    Random,
 }
 
 pub const NOFILE_SOFT_TARGET: u64 = 16_384;

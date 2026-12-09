@@ -4821,10 +4821,9 @@ fn sh_spend_probes_run_only_with_the_flag() {
         spawn_sh_spend_probes(&q, &config, &stop).is_none(),
         "no probe flag, no thread"
     );
-    config.sh_spend_backfill_probes.push(ShSpendProbe {
-        rank: 1,
-        creates: 5,
-    });
+    config
+        .sh_spend_backfill_probes
+        .push(ShSpendProbe::first(1, 5));
     let lines = spawn_sh_spend_probes(&q, &config, &stop)
         .expect("a probe flag starts the thread")
         .join()

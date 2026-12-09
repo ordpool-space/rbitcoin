@@ -674,11 +674,11 @@ Spends at or below it are the script's history.
 
 ## Scripthash spend backfill probe (dry run)
 
-`rbitcoin-node --sh-index --sh-spend-backfill-probe RANK:N [--sh-spend-backfill-probe RANK:N ...] [--sh-spend-backfill-read-kib-s N] [--sh-spend-backfill-pause-ms N]`
+`rbitcoin-node --sh-index --sh-spend-backfill-probe RANK:N[@SKIP|/K][:random] [--sh-spend-backfill-probe ...] [--sh-spend-backfill-read-kib-s N] [--sh-spend-backfill-pause-ms N]`
 
 After `node: catch-up complete`, a thread of its own runs the read loop of the
 spend backfill for scripts above `--max-sh-creates`, writing nothing, and logs
-one INFO line per probe. It measures what that backfill would read before it
+one INFO line per probe window. It measures what that backfill would read before it
 exists:
 
 1. One census pass, as `sh-census --walk-unstamped`, lists every key above
@@ -688,10 +688,27 @@ exists:
 2. For each probe, the key at `RANK` is resolved to its script: the one output
    script hash common to its first creates whose list in the scripthash table
    starts with the listed creates.
-3. The first `N` strong creates of that script are read in waves of 4096, as
-   an unpaged join reads them: each create's outputs paying the script, then
-   their spend slots through the spend delta and `spent.body`, the
-   multi-spender list, and the strong check.
+3. The first `N` strong creates of that script, oldest first, are read in
+   waves of 4096, as an unpaged join reads them: each create's outputs
+   paying the script, then their spend slots through the spend delta and
+   `spent.body`, the multi-spender list, and the strong check.
+
+Which creates a probe reads:
+
+| Form | Reads |
+|---|---|
+| `RANK:N` | the first `N` creates |
+| `RANK:N@SKIP` | `N` creates after the first `SKIP` |
+| `RANK:N/K` | `K` windows of `N/K` creates; window `i` (from 0) starts at `i/K` of the script's strong creates and stops before window `i+1`. `K` is 1 to `N` |
+
+Each window is its own pass with its own pacing and its own line. A
+`:random` suffix (`RANK:N/K:random`) sets `POSIX_FADV_RANDOM` on
+`create.loc`, `txout.body` and `spent.body` for the probe, so a read brings
+in only the pages it asks for, and sets the default back afterwards. The
+advice holds for the open file, so the node's own reads of these files run
+without read-ahead while the probe runs. Where `posix_fadvise` does not
+exist (anything but Linux), `:random` reads with the default read-ahead,
+logs that once, and the line says `fadvise=unsupported`.
 
 The loop is paced by the process's disk reads (`read_bytes` of
 `/proc/self/io`): after each wave it sleeps until the bytes read since its
@@ -705,6 +722,8 @@ The probe line:
 | Field | Meaning |
 |---|---|
 | `rank`, `of` | the rank asked for and the keys ranked |
+| `window`, `skip` | the window and the probe's window count (`2/10`), and the strong creates before it |
+| `fadvise` | `normal`, `random`, or `unsupported` (asked for `:random` where it does not exist) |
 | `key_creates` | the key's creates as the census counted them |
 | `strong_creates`, `creates` | the script's strong creates at the pinned view, and those read |
 | `outs`, `spent_outs`, `spenders` | outputs paying the script, those spent, and their strong spenders |

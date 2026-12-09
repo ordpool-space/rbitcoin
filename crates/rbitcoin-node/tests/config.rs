@@ -1402,18 +1402,22 @@ fn sh_spend_backfill_flags_apply_and_validate() {
     c.apply_kv("sh_spend_backfill_probe", "40:2000").unwrap();
     assert_eq!(
         c.sh_spend_backfill_probes,
-        vec![
-            ShSpendProbe {
-                rank: 1,
-                creates: 500
-            },
-            ShSpendProbe {
-                rank: 40,
-                creates: 2000
-            }
-        ]
+        vec![ShSpendProbe::first(1, 500), ShSpendProbe::first(40, 2000)]
     );
     assert!(c.apply_kv("sh_spend_backfill_probe", "0:5").is_err());
+    assert!(c.apply_kv("sh_spend_backfill_probe", "3:4/5").is_err());
+    c.apply_kv("sh_spend_backfill_probe", "8688:200000/10:random")
+        .unwrap();
+    assert_eq!(
+        c.sh_spend_backfill_probes.pop(),
+        Some(ShSpendProbe {
+            rank: 8688,
+            creates: 200_000,
+            skip: 0,
+            windows: 10,
+            random: true
+        })
+    );
     c.apply_kv("sh_spend_backfill_read_kib_s", "4096").unwrap();
     assert_eq!(c.sh_spend_backfill_throttle.read_kib_s, 4096);
     assert!(c.apply_kv("sh_spend_backfill_read_kib_s", "0").is_err());

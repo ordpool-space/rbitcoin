@@ -169,6 +169,85 @@ fn advise_dont_need_is_best_effort() {
     let _ = std::fs::remove_file(&path);
 }
 
+/// Pages of the first `n` of `f` in the page cache (`mincore` over a map).
+#[cfg(target_os = "linux")]
+fn resident_pages(f: &TableFile, n: usize) -> usize {
+    use std::os::unix::io::AsRawFd;
+    let len = n * 4096;
+    // SAFETY: a read-only shared map of the live fd, unmapped before return.
+    unsafe {
+        let at = libc::mmap(
+            std::ptr::null_mut(),
+            len,
+            libc::PROT_READ,
+            libc::MAP_SHARED,
+            f.read_file.as_raw_fd(),
+            0,
+        );
+        assert_ne!(at, libc::MAP_FAILED);
+        let mut vec = vec![0u8; n];
+        assert_eq!(libc::mincore(at, len, vec.as_mut_ptr()), 0);
+        libc::munmap(at, len);
+        vec.iter().filter(|b| **b & 1 == 1).count()
+    }
+}
+
+/// Read one page at offset 0 of a file just dropped from the page cache,
+/// and count the pages that came in with it.
+#[cfg(target_os = "linux")]
+fn cold_first_page_read(f: &TableFile, n: usize) -> usize {
+    use std::os::unix::fs::FileExt;
+    f.read_file.sync_all().unwrap();
+    f.advise_dont_need(0, (n * 4096) as u64);
+    assert_eq!(resident_pages(f, n), 0, "the file left the page cache");
+    let mut page = vec![0u8; 4096];
+    f.read_file.read_exact_at(&mut page, 0).unwrap();
+    resident_pages(f, n)
+}
+
+/// `Random` reads only the page asked for; `Normal` gives the kernel's
+/// read-ahead back. A file at offset 0 is where Linux starts read-ahead on
+/// a cold read. The file lives under the target dir, not a tmpfs, so
+/// dropping it from the page cache takes.
+#[cfg(target_os = "linux")]
+#[test]
+fn advise_reads_random_turns_read_ahead_off_and_normal_back_on() {
+    static N: AtomicU64 = AtomicU64::new(0);
+    let id = N.fetch_add(1, Ordering::Relaxed);
+    let path = std::path::Path::new(env!("CARGO_TARGET_TMPDIR"))
+        .join(format!("rbitcoin-advise-reads-{}-{id}", std::process::id()));
+    let _ = std::fs::remove_file(&path);
+    let f = TableFile::create(&path, TableKind::TxOut).unwrap();
+    let pages = 64usize;
+    f.write_at(FILE_HEADER_LEN as u64, &vec![0x5au8; pages * 4096])
+        .unwrap();
+    assert!(f.advise_reads(ReadAdvice::Random));
+    assert_eq!(cold_first_page_read(&f, pages), 1, "no read-ahead");
+    assert!(f.advise_reads(ReadAdvice::Normal));
+    let normal = cold_first_page_read(&f, pages);
+    assert!(normal > 1, "read-ahead is back: {normal} pages");
+    let _ = std::fs::remove_file(&path);
+}
+
+/// Without `posix_fadvise` the advice is refused and the file reads as before.
+#[cfg(not(target_os = "linux"))]
+#[test]
+fn advise_reads_is_refused_without_fadvise() {
+    static N: AtomicU64 = AtomicU64::new(0);
+    let id = N.fetch_add(1, Ordering::Relaxed);
+    let path = std::env::temp_dir().join(format!("rbitcoin-advise-reads-{id}"));
+    let _ = std::fs::remove_file(&path);
+    let f = TableFile::create(&path, TableKind::TxOut).unwrap();
+    let payload = vec![0x5au8; 8192];
+    f.write_at(FILE_HEADER_LEN as u64, &payload).unwrap();
+    assert!(!f.advise_reads(ReadAdvice::Random));
+    assert!(!f.advise_reads(ReadAdvice::Normal));
+    let mut buf = vec![0u8; payload.len()];
+    f.read_at(FILE_HEADER_LEN as u64, &mut buf).unwrap();
+    assert_eq!(buf, payload);
+    let _ = std::fs::remove_file(&path);
+}
+
 #[test]
 fn table_file_create_open_roundtrip() {
     static N: AtomicU64 = AtomicU64::new(0);

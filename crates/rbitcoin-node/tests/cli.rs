@@ -957,14 +957,8 @@ fn max_sh_creates_and_esplora_block_template_cli_hyphens() {
     assert_eq!(
         probes.sh_spend_backfill_probes,
         vec![
-            rbitcoin_query::sh_spend_backfill::ShSpendProbe {
-                rank: 2,
-                creates: 100
-            },
-            rbitcoin_query::sh_spend_backfill::ShSpendProbe {
-                rank: 3,
-                creates: 7
-            },
+            rbitcoin_query::sh_spend_backfill::ShSpendProbe::first(2, 100),
+            rbitcoin_query::sh_spend_backfill::ShSpendProbe::first(3, 7),
         ]
     );
     assert_eq!(probes.sh_spend_backfill_throttle.read_kib_s, 512);
