@@ -1803,6 +1803,15 @@ impl Store {
         loc && txout && spent
     }
 
+    /// The read-ahead advice of `create.loc`, `txout.body` and `spent.body`.
+    pub fn sh_join_read_advice(&self) -> [crate::file::ReadAdvice; 3] {
+        [
+            self.txs.create_loc.loc.read_advice(),
+            self.txs.body.body.read_advice(),
+            self.txs.spent.body.read_advice(),
+        ]
+    }
+
     pub fn tx_spent_range_batch(&self, fks: &[Fk]) -> Result<Vec<Option<(u64, u64)>>, StoreError> {
         Ok(self
             .tx_create_loc_range_batch(fks)?

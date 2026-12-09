@@ -455,6 +455,8 @@ pub struct TableFile {
     pub flush_lock: Mutex<()>,
     /// [`GrowPolicy`] as u8. Idx uses 1 MiB; SH body uses 64 KiB; Class A slabs.
     pub grow_policy: AtomicU8,
+    /// [`ReadAdvice`] as u8: the last advice [`Self::advise_reads`] set.
+    read_advice: AtomicU8,
 }
 
 /// File capacity growth. SH body must not inherit Class A 64–256 MiB slabs.
@@ -616,6 +618,7 @@ impl TableFile {
             poisoned: AtomicBool::new(false),
             flush_lock: Mutex::new(()),
             grow_policy: AtomicU8::new(GrowPolicy::Slab as u8),
+            read_advice: AtomicU8::new(ReadAdvice::Normal as u8),
         })
     }
 
@@ -650,6 +653,7 @@ impl TableFile {
             poisoned: AtomicBool::new(false),
             flush_lock: Mutex::new(()),
             grow_policy: AtomicU8::new(GrowPolicy::Slab as u8),
+            read_advice: AtomicU8::new(ReadAdvice::Normal as u8),
         };
         s.write_trailer(initial)?;
         Ok(s)
@@ -707,6 +711,7 @@ impl TableFile {
                 poisoned: AtomicBool::new(false),
                 flush_lock: Mutex::new(()),
                 grow_policy: AtomicU8::new(GrowPolicy::Slab as u8),
+                read_advice: AtomicU8::new(ReadAdvice::Normal as u8),
             },
             trailing_ext,
         ))
@@ -862,6 +867,7 @@ impl TableFile {
             poisoned: AtomicBool::new(false),
             flush_lock: Mutex::new(()),
             grow_policy: AtomicU8::new(GrowPolicy::Slab as u8),
+            read_advice: AtomicU8::new(ReadAdvice::Normal as u8),
         })
     }
 
@@ -1924,6 +1930,9 @@ impl TableFile {
                     std::io::Error::from_raw_os_error(rc)
                 );
             }
+            if rc == 0 {
+                self.read_advice.store(advice as u8, Ordering::SeqCst);
+            }
             rc == 0
         }
         #[cfg(not(target_os = "linux"))]
@@ -1932,15 +1941,26 @@ impl TableFile {
             false
         }
     }
+
+    /// The read-ahead advice the file is under: the last one
+    /// [`Self::advise_reads`] set, `Normal` when it never took.
+    pub fn read_advice(&self) -> ReadAdvice {
+        if self.read_advice.load(Ordering::SeqCst) == ReadAdvice::Random as u8 {
+            ReadAdvice::Random
+        } else {
+            ReadAdvice::Normal
+        }
+    }
 }
 
 /// Read-ahead advice for [`TableFile::advise_reads`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u8)]
 pub enum ReadAdvice {
     /// The kernel's default read-ahead.
-    Normal,
+    Normal = 0,
     /// No read-ahead: a read brings in only the pages it asks for.
-    Random,
+    Random = 1,
 }
 
 pub const NOFILE_SOFT_TARGET: u64 = 16_384;

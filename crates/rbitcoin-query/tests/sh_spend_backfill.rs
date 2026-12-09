@@ -613,23 +613,77 @@ fn probe_windows_read_their_slice_of_the_key() {
 
 /// `:random` names the mode the files read with: `random` where
 /// `posix_fadvise` exists, `unsupported` elsewhere, and reads the same.
+/// The files are under `Random` while the windows read and back under
+/// `Normal` once the probe returns, since the node's own reads of them
+/// share the advice.
 #[test]
-fn probe_random_names_its_read_ahead() {
+fn probe_random_names_its_read_ahead_and_restores_it() {
+    use rbitcoin_store::file::ReadAdvice;
     let c = Chain::standard("shsb-random");
-    let lines = c.probes(
-        &[
-            ShSpendProbe::parse("1:30:random").unwrap(),
-            ShSpendProbe::parse("1:30").unwrap(),
-        ],
-        &FakePacer::new(None),
-    );
-    assert_eq!(lines.len(), 3, "{lines:?}");
-    let random = if cfg!(target_os = "linux") {
-        "random"
-    } else {
-        "unsupported"
+    let store = std::sync::Arc::clone(&c.q.store);
+    let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    /// [`FakePacer`] that notes the files' advice whenever the pass samples.
+    struct Watch {
+        inner: FakePacer,
+        store: std::sync::Arc<rbitcoin_store::Store>,
+        seen: std::sync::Arc<std::sync::Mutex<Vec<[ReadAdvice; 3]>>>,
+    }
+    impl ShSpendPacer for Watch {
+        fn io(&mut self) -> Option<ProcIo> {
+            self.seen
+                .lock()
+                .unwrap()
+                .push(self.store.sh_join_read_advice());
+            self.inner.io()
+        }
+        fn elapsed(&mut self) -> Duration {
+            self.inner.elapsed()
+        }
+        fn sleep(&mut self, d: Duration) {
+            self.inner.sleep(d)
+        }
+        fn cancelled(&self) -> bool {
+            self.inner.cancelled()
+        }
+    }
+    let run = |probe: &str| {
+        seen.lock().unwrap().clear();
+        let lines = c.q.sh_spend_backfill_probes(
+            &[ShSpendProbe::parse(probe).unwrap()],
+            ShSpendBackfillThrottle::default(),
+            MIN,
+            &mut || {
+                Box::new(Watch {
+                    inner: FakePacer::new(None),
+                    store: std::sync::Arc::clone(&store),
+                    seen: std::sync::Arc::clone(&seen),
+                })
+            },
+            &mut |_| {},
+        );
+        let during = seen.lock().unwrap().clone();
+        (lines, during)
     };
-    assert_eq!(field(&lines[1], "fadvise"), random, "{}", lines[1]);
+    let normal = [ReadAdvice::Normal; 3];
+    let (lines, during) = run("1:30/2:random");
+    assert_eq!(lines.len(), 3, "{lines:?}");
+    let (mode, advised) = if cfg!(target_os = "linux") {
+        ("random", [ReadAdvice::Random; 3])
+    } else {
+        ("unsupported", normal)
+    };
+    for line in &lines[1..] {
+        assert_eq!(field(line, "fadvise"), mode, "{line}");
+    }
     assert_eq!(field(&lines[1], "spent_outs"), "15", "{}", lines[1]);
-    assert_eq!(field(&lines[2], "fadvise"), "normal", "{}", lines[2]);
+    assert!(!during.is_empty());
+    assert!(during.iter().all(|a| *a == advised), "{during:?}");
+    assert_eq!(
+        store.sh_join_read_advice(),
+        normal,
+        "restored after the probe"
+    );
+    let (lines, during) = run("1:30");
+    assert_eq!(field(&lines[1], "fadvise"), "normal", "{}", lines[1]);
+    assert!(during.iter().all(|a| *a == normal), "{during:?}");
 }

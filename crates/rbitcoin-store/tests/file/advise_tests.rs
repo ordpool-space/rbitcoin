@@ -221,9 +221,12 @@ fn advise_reads_random_turns_read_ahead_off_and_normal_back_on() {
     let pages = 64usize;
     f.write_at(FILE_HEADER_LEN as u64, &vec![0x5au8; pages * 4096])
         .unwrap();
+    assert_eq!(f.read_advice(), ReadAdvice::Normal);
     assert!(f.advise_reads(ReadAdvice::Random));
+    assert_eq!(f.read_advice(), ReadAdvice::Random);
     assert_eq!(cold_first_page_read(&f, pages), 1, "no read-ahead");
     assert!(f.advise_reads(ReadAdvice::Normal));
+    assert_eq!(f.read_advice(), ReadAdvice::Normal);
     let normal = cold_first_page_read(&f, pages);
     assert!(normal > 1, "read-ahead is back: {normal} pages");
     let _ = std::fs::remove_file(&path);
@@ -241,6 +244,11 @@ fn advise_reads_is_refused_without_fadvise() {
     let payload = vec![0x5au8; 8192];
     f.write_at(FILE_HEADER_LEN as u64, &payload).unwrap();
     assert!(!f.advise_reads(ReadAdvice::Random));
+    assert_eq!(
+        f.read_advice(),
+        ReadAdvice::Normal,
+        "a refused advice is not kept"
+    );
     assert!(!f.advise_reads(ReadAdvice::Normal));
     let mut buf = vec![0u8; payload.len()];
     f.read_at(FILE_HEADER_LEN as u64, &mut buf).unwrap();
