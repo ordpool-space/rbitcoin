@@ -35,7 +35,7 @@ fn tmp() -> rbitcoin_store::testutil::TempDir {
     rbitcoin_store::testutil::TempDir::labeled("sh").expect("temp dir")
 }
 
-fn push_chain(session: &mut ScriptHashBulkSession<'_>, key: [u8; 32], entries: &[Fk]) {
+pub(crate) fn push_chain(session: &mut ScriptHashBulkSession<'_>, key: [u8; 32], entries: &[Fk]) {
     let mut fks: Vec<u64> = entries
         .iter()
         .filter(|fk| !fk.is_null())
@@ -49,7 +49,7 @@ fn push_chain(session: &mut ScriptHashBulkSession<'_>, key: [u8; 32], entries: &
     session.finish_key().unwrap();
 }
 
-fn seal_session(
+pub(crate) fn seal_session(
     t: &ScriptHashTable,
     shard: usize,
     session: ScriptHashBulkSession<'_>,
@@ -79,7 +79,7 @@ fn assert_no_l0_ovf_leftover(dir: &std::path::Path) {
     }
 }
 
-fn four_shard_dir_table(dir: &std::path::Path) -> ScriptHashTable {
+pub(crate) fn four_shard_dir_table(dir: &std::path::Path) -> ScriptHashTable {
     let body_dir = dir.join("scripthash.body");
     std::fs::create_dir_all(&body_dir).unwrap();
     let payload0 = payload_start(FILE_HEADER_LEN);
@@ -119,7 +119,7 @@ fn four_shard_dir_table(dir: &std::path::Path) -> ScriptHashTable {
     ScriptHashTable::open_tiny(dir).unwrap()
 }
 
-fn sh_prefix_key(shard: u8, i: u8) -> [u8; 32] {
+pub(crate) fn sh_prefix_key(shard: u8, i: u8) -> [u8; 32] {
     let mut k = [0u8; 32];
     k[0] = shard << 6 | (i & 0x3f);
     k

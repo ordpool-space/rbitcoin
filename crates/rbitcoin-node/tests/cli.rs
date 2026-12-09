@@ -2456,3 +2456,90 @@ fn help_and_version_to_a_closed_stdout_exit_zero() {
         assert!(!stderr.contains("panicked"), "{args:?}: {stderr}");
     }
 }
+
+#[test]
+fn sh_census_args_parse_and_refuse() {
+    use rbitcoin_node::sh_census::{parse_sh_census_args, ShCensusArgs};
+    let os = |v: &[&str]| v.iter().map(OsString::from).collect::<Vec<_>>();
+    assert_eq!(
+        parse_sh_census_args(&os(&[
+            "--datadir",
+            "/d",
+            "--datadir-cold=/c",
+            "--min-creates",
+            "7",
+            "--count-spends"
+        ])),
+        Ok(ShCensusArgs {
+            datadir: PathBuf::from("/d"),
+            datadir_cold: Some(PathBuf::from("/c")),
+            min_creates: 7,
+            count_spends: true,
+        })
+    );
+    let plain = parse_sh_census_args(&os(&["--datadir=/d"])).unwrap();
+    assert_eq!(plain.min_creates, rbitcoin_query::DEFAULT_MAX_SH_CREATES);
+    assert!(!plain.count_spends);
+    for bad in [
+        &[][..],
+        &["--min-creates", "3"],
+        &["--datadir"],
+        &["--datadir", "/d", "--min-creates", "x"],
+        &["--datadir", "/d", "--count-spends=1"],
+        &["--datadir", "/d", "--network", "regtest"],
+    ] {
+        assert!(parse_sh_census_args(&os(bad)).is_err(), "{bad:?}");
+    }
+}
+
+/// The subcommand reads a store without creating, locking, or writing
+/// anything, and a missing datadir stays missing.
+#[test]
+fn sh_census_subcommand_reads_without_writing() {
+    let missing = tmp_datadir();
+    assert_exit(
+        cli_main(
+            [
+                OsString::from("rbitcoin-node"),
+                OsString::from("sh-census"),
+                OsString::from("--datadir"),
+                missing.clone().into_os_string(),
+            ],
+            env_of(&[]).unwrap(),
+        ),
+        ExitCode::FAILURE,
+    );
+    assert!(!missing.exists(), "sh-census created the datadir");
+    assert_exit(
+        cli_main(["rbitcoin-node", "sh-census"], env_of(&[]).unwrap()),
+        ExitCode::from(2),
+    );
+
+    let datadir = tmp_datadir();
+    let store = datadir.join("store");
+    std::fs::create_dir_all(&store).unwrap();
+    {
+        let s = rbitcoin_store::store::Store::create_tiny(&store).unwrap();
+        let sh = rbitcoin_store::scripthash::script_hash(&[0x51]);
+        s.scripthash
+            .put_create_batch_append(&[rbitcoin_store::scripthash::ScriptHashRecord::from_fk(
+                sh,
+                rbitcoin_primitives::Fk(1),
+            )])
+            .unwrap();
+        s.flush().unwrap();
+    }
+    let out = std::process::Command::new(env!("CARGO_BIN_EXE_rbitcoin-node"))
+        .args(["sh-census", "--count-spends", "--datadir"])
+        .arg(&datadir)
+        .output()
+        .unwrap();
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(out.status.success(), "{:?} {stderr}", out.status);
+    assert!(stdout.lines().any(|l| l == "keys 1"), "{stdout}");
+    assert!(stdout.lines().any(|l| l == "creates 1"), "{stdout}");
+    assert!(stdout.contains("spends_stamp_creates "), "{stdout}");
+    assert!(stderr.contains("sh-census: overflow ingest"), "{stderr}");
+    let _ = std::fs::remove_dir_all(&datadir);
+}

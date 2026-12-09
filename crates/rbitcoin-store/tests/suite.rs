@@ -49,6 +49,7 @@ mod scripthash_slabs;
 mod scripthash_sorted_head;
 mod seg_pair;
 mod segmented_head;
+mod sh_census;
 mod sorted_run;
 mod sp_tweaks;
 mod sp_tweaks_uring;

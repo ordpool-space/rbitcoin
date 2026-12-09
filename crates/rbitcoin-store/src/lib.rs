@@ -98,6 +98,7 @@ pub mod scripthash_sorted_head;
 pub mod seg_pair;
 #[doc(hidden)]
 pub mod segmented_head;
+pub mod sh_census;
 #[doc(hidden)]
 pub mod sorted_run;
 #[doc(hidden)]

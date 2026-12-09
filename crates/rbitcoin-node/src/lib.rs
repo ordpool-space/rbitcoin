@@ -15,6 +15,8 @@ pub mod lock;
 #[doc(hidden)]
 pub mod run;
 #[doc(hidden)]
+pub mod sh_census;
+#[doc(hidden)]
 pub mod tor_control;
 
 pub use cli::{cli_main, process_main};

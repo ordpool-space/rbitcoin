@@ -546,6 +546,44 @@ mv /mnt/nvme/rbtc/store/blockfilter.idx /mnt/nvme/rbtc/store/blockfilter.body \
 **Advanced** IO/perf tunables may still use `RBITCOIN_*` (see below); they are
 **not required** for normal signet/mainnet sync or tip follow.
 
+## Scripthash census (read-only)
+
+`rbitcoin-node sh-census --datadir PATH [--datadir-cold PATH] [--min-creates N] [--count-spends]`
+reads the scripthash index under `PATH/store` and prints, one `name value` per
+line on stdout: keys by head mode (inline, slab, extent), the sum of their
+creates, keys with more than `--min-creates` creates (default the
+`--max-sh-creates` default), a power-of-two histogram (`creates_from_2^i`
+counts keys with `2^i` up to `2^(i+1)-1` creates), and the size of every
+`scripthash*` file. `--count-spends` adds the spend edges of `input.body`
+(inputs with a parent), the upper bound of the rows a per-script spend list
+holds; `--datadir-cold` names where the `input.*` files live when they are
+on the cold volume.
+
+It never opens the store. It takes no lock, creates and writes no file, and
+maps nothing: every file is opened read-only and read with `pread`, in reads
+of at most 1 MiB. So it can run beside a node that keeps writing, under a
+read-only mount, as any user that can read the files.
+
+What a concurrent writer can do, and what the census does about it:
+
+| Writer | Census |
+|---|---|
+| rewrites a head word (a key appends) | each block of head words is read twice; a word that differs, or decodes to no mode, counts in `unknown` |
+| moves an extent's last page | the head word is read again after its page; a changed word or a page that is no extent page counts in `unknown`. An extent page with no stamped count counts in `keys_extent_unstamped`, outside `creates` |
+| seals the ingest into a segment, promotes segments into the L1, or removes a segment | the overflow pass is repeated when an overflow file appears or goes during it, or when it starts between the two steps of a seal or a promotion (the newer file's mtime is not past the older one's), up to 5 passes; `overflow_unstable true` when none was clean. A segment gone before it opens counts in `segments_vanished` |
+| appends Class A | the spend scan stops at the stamp it takes first, the smaller of `class_a.synced` and the logical `input.loc` rows (both printed) |
+| rewrites Class A below the stamp (a reorg) | each window of 1024 creates is checked against its `input.off` checkpoint and the last window's rows are read again at the end; a mismatch prints `spends unknown` instead of numbers |
+
+`spends_edges_strong` reads `strong_tx.body`, which can lag the node's memory
+near the tip. Main shards without a `.packed` commit (a build in progress)
+are not read and are counted in `unsealed_shards`.
+
+Memory is fixed whatever the store size: two 1 MiB buffers for a head file,
+four for the spend scan (`input.loc`, `input.off`, `input.body`,
+`strong_tx.body`), one 4 KiB page, 33 histogram counters, and the list of
+`scripthash*` file names with their sizes. Progress lines go to stderr: one
+per main shard, per overflow file and pass, and per GiB of `input.body`.
+
 ## Logging
 
 Operational logs go to **stderr** with UTC timestamps:

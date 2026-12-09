@@ -266,6 +266,13 @@ where
     I: IntoIterator<Item = T>,
     T: Into<OsString>,
 {
+    let args: Vec<OsString> = args.into_iter().map(Into::into).collect();
+    if args
+        .get(1)
+        .is_some_and(|a| a == crate::sh_census::SH_CENSUS_CMD)
+    {
+        return crate::sh_census::sh_census_main(&args[2..]);
+    }
     let (mut config, log_level_cli) = match operator_config_from_args(args, &env) {
         Ok(OperatorArgs::Help | OperatorArgs::Version) => return ExitCode::SUCCESS,
         Ok(OperatorArgs::Ready {
@@ -394,6 +401,7 @@ pub fn operator_usage() -> String {
     [--block-version N] [--block-min-tx-fee BTC] [--bytes-per-sigop N] [--block-reserved-sigops N] [--alert-notify CMD] [--startup-notify CMD] \\\n\
     [--max-run-secs N] [--log-level LEVEL] [--api-log PATH] [--asmap PATH] \\\n\
     [--no-seeds] [--no-listen] [--no-discover] [--discover-from-peers] [--listen-onion] [--cjdns-reachable] [--smoke] [--inhibit-suspend]\n\n\
+Census: rbitcoin-node sh-census --datadir PATH [--datadir-cold PATH] [--min-creates N] [--count-spends] (read-only; see sh-census --help).\n\
 Networks: mainnet|testnet|testnet4|testnet5|signet|regtest.\n\
 Custom Signet: --signet-challenge HEX [--signet-block-time SECS].\n\
 Log level: error|warn|info|debug|trace|off (CLI > conf log_level > RBITCOIN_LOG / RUST_LOG).\n\
