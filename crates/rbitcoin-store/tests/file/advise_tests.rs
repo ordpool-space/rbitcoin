@@ -193,7 +193,10 @@ fn resident_pages(f: &TableFile, n: usize) -> usize {
 }
 
 /// Read one page at offset 0 of a file just dropped from the page cache,
-/// and count the pages that came in with it.
+/// and count the pages that came in with it. `mincore` counts a page once
+/// its read completed, and the read returns when its own page has: the
+/// count is taken again until it is above 1 or a second has passed, so a
+/// read-ahead still in flight is not missed.
 #[cfg(target_os = "linux")]
 fn cold_first_page_read(f: &TableFile, n: usize) -> usize {
     use std::os::unix::fs::FileExt;
@@ -202,7 +205,34 @@ fn cold_first_page_read(f: &TableFile, n: usize) -> usize {
     assert_eq!(resident_pages(f, n), 0, "the file left the page cache");
     let mut page = vec![0u8; 4096];
     f.read_file.read_exact_at(&mut page, 0).unwrap();
-    resident_pages(f, n)
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(1);
+    loop {
+        let resident = resident_pages(f, n);
+        if resident > 1 || std::time::Instant::now() >= deadline {
+            return resident;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+}
+
+/// The block device's `read_ahead_kb` for the file at `path`, for a
+/// failure message.
+#[cfg(target_os = "linux")]
+fn device_read_ahead_kb(path: &std::path::Path) -> String {
+    use std::os::unix::fs::MetadataExt;
+    let dev = std::fs::metadata(path).unwrap().dev();
+    let (major, minor) = (libc::major(dev), libc::minor(dev));
+    let base = std::path::PathBuf::from(format!("/sys/dev/block/{major}:{minor}"));
+    [
+        base.join("queue/read_ahead_kb"),
+        base.join("../queue/read_ahead_kb"),
+    ]
+    .iter()
+    .find_map(|p| std::fs::read_to_string(p).ok())
+    .map_or_else(
+        || format!("unknown for {major}:{minor}"),
+        |s| s.trim().to_owned(),
+    )
 }
 
 /// `Random` reads only the page asked for; `Normal` gives the kernel's
@@ -228,7 +258,11 @@ fn advise_reads_random_turns_read_ahead_off_and_normal_back_on() {
     assert!(f.advise_reads(ReadAdvice::Normal));
     assert_eq!(f.read_advice(), ReadAdvice::Normal);
     let normal = cold_first_page_read(&f, pages);
-    assert!(normal > 1, "read-ahead is back: {normal} pages");
+    assert!(
+        normal > 1,
+        "read-ahead is back: {normal} pages, device read_ahead_kb {}",
+        device_read_ahead_kb(&path)
+    );
     let _ = std::fs::remove_file(&path);
 }
 
