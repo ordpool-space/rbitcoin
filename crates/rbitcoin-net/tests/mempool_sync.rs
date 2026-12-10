@@ -59,6 +59,27 @@ fn add_connect_addr(peers: &Arc<PeerHub>, port: u16) {
         ))));
 }
 
+/// A manual session dialled by name through a proxy, as `--proxy` does for
+/// a `--connect` or `addnode` hostname.
+fn named_peer(peers: &Arc<PeerHub>, id: u16, host: &str, port: u16) -> Arc<LivePeer> {
+    let addr = SocketAddr::from(([127, 0, 0, 1], id));
+    let ver = bitcoin::p2p::message_network::VersionMessage {
+        version: 70016,
+        services: bitcoin::p2p::ServiceFlags::NETWORK | bitcoin::p2p::ServiceFlags::WITNESS,
+        timestamp: 0,
+        receiver: bitcoin::p2p::address::Address::new(&addr, bitcoin::p2p::ServiceFlags::NONE),
+        sender: bitcoin::p2p::address::Address::new(&addr, bitcoin::p2p::ServiceFlags::NONE),
+        nonce: u64::from(id),
+        user_agent: "/rbitcoin:test/".into(),
+        start_height: 0,
+        relay: true,
+    };
+    let net = rbitcoin_net::NetAddr::name(host, port).unwrap();
+    let p = peers.register_net(addr, net, addr, &ver, false, PeerConnType::Manual);
+    p.set_wtxid_relay();
+    p
+}
+
 /// A `--connect` peer: a manual connection to an address `--connect` names.
 fn connect_peer(peers: &Arc<PeerHub>, port: u16) -> Arc<LivePeer> {
     add_connect_addr(peers, port);
@@ -252,6 +273,40 @@ async fn only_connect_and_trust_peers_get_one_mempool_request() {
         ),
         ("feeler at a connect address", feeler_at_connect_addr, 0),
         ("connect peer without tx relay", not_relaying, 0),
+    ];
+    for (what, p, want) in &cases {
+        let (out_tx, mut rx) = rbitcoin_net::send_queue::peer_out_channel();
+        let mut follow = PeerFollowState::new();
+        let mut sent = 0;
+        for _ in 0..3 {
+            heartbeat(&hub, &out_tx, &mut follow, p).await;
+            sent += mempool_requests(&drain(&mut rx));
+        }
+        assert_eq!(sent, *want, "{what}");
+    }
+}
+
+/// Under `--proxy` a `--connect` hostname is dialled by name, so the session
+/// carries the name rather than a socket. It still gets one request; a name
+/// given only to `addnode` gets none.
+#[tokio::test]
+async fn proxied_connect_name_gets_one_mempool_request() {
+    let (_dir, hub) = sync_hub("mempool-sync-proxied-name", true);
+    let peers = PeerHub::new();
+    peers.set_mock_now(T0);
+    peers.set_connect_hosts(vec!["Peer.Example".into()], 18444);
+    peers
+        .manual_hosts
+        .lock()
+        .unwrap()
+        .insert("other.example:18444".into());
+    let connect_name = named_peer(&peers, 1, "peer.example", 18444);
+    let addnode_name = named_peer(&peers, 2, "other.example", 18444);
+    let other_port = named_peer(&peers, 3, "peer.example", 8333);
+    let cases = [
+        ("proxied connect name", connect_name, 1),
+        ("proxied addnode name", addnode_name, 0),
+        ("connect name on another port", other_port, 0),
     ];
     for (what, p, want) in &cases {
         let (out_tx, mut rx) = rbitcoin_net::send_queue::peer_out_channel();
