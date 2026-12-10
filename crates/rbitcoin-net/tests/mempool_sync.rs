@@ -1,5 +1,6 @@
 use std::net::SocketAddr;
 use std::sync::Arc;
+use std::time::Duration;
 
 use bitcoin::hashes::Hash;
 use bitcoin::p2p::message::NetworkMessage;
@@ -318,6 +319,89 @@ async fn proxied_connect_name_gets_one_mempool_request() {
         }
         assert_eq!(sent, *want, "{what}");
     }
+}
+
+/// A `--connect` hostname whose port is spelled with a leading zero dials
+/// that port as a number, so the proxied session still gets one request.
+/// Another port on the same name gets none.
+#[tokio::test]
+async fn proxied_connect_name_matches_the_numeric_port() {
+    let (_dir, hub) = sync_hub("mempool-sync-padded-port", true);
+    let peers = PeerHub::new();
+    peers.set_mock_now(T0);
+    peers.set_connect_hosts(vec!["Padded.Example:018444".into()], 18444);
+    let cases = [
+        (
+            "port 18444",
+            named_peer(&peers, 1, "padded.example", 18444),
+            1,
+        ),
+        (
+            "port 8444",
+            named_peer(&peers, 2, "padded.example", 8444),
+            0,
+        ),
+    ];
+    for (what, p, want) in &cases {
+        let (out_tx, mut rx) = rbitcoin_net::send_queue::peer_out_channel();
+        let mut follow = PeerFollowState::new();
+        let mut sent = 0;
+        for _ in 0..3 {
+            heartbeat(&hub, &out_tx, &mut follow, p).await;
+            sent += mempool_requests(&drain(&mut rx));
+        }
+        assert_eq!(sent, *want, "{what}");
+    }
+}
+
+/// The eligibility check of a proxied `--connect` name does not wait for the
+/// process-wide name table: while another thread holds it, the heartbeat
+/// sends nothing and returns, and the next heartbeat sends the request.
+#[test]
+fn busy_name_table_defers_the_mempool_request() {
+    let (_dir, hub) = sync_hub("mempool-sync-busy-names", true);
+    let hub = Arc::new(hub);
+    let peers = PeerHub::new();
+    peers.set_mock_now(T0);
+    peers.set_connect_hosts(vec!["busy.example:18444".into()], 18444);
+    let p = named_peer(&peers, 1, "busy.example", 18444);
+    let (out_tx, mut rx) = rbitcoin_net::send_queue::peer_out_channel();
+
+    let held = rbitcoin_net::netaddr::hold_name_table();
+    let (done_tx, done_rx) = std::sync::mpsc::channel();
+    let worker = {
+        let hub = Arc::clone(&hub);
+        let p = Arc::clone(&p);
+        let out_tx = out_tx.clone();
+        std::thread::spawn(move || {
+            let rt = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap();
+            let mut follow = PeerFollowState::new();
+            rt.block_on(heartbeat(&hub, &out_tx, &mut follow, &p));
+            done_tx.send(follow).unwrap();
+        })
+    };
+    // A deadline for a heartbeat that waits on the name table, not a pause:
+    // a heartbeat that does not wait returns at once.
+    let returned = done_rx.recv_timeout(Duration::from_secs(30));
+    drop(held);
+    worker.join().unwrap();
+    let mut follow = returned.expect("the heartbeat returns while the name table is held");
+    assert_eq!(mempool_requests(&drain(&mut rx)), 0);
+    assert!(!p.mempool_sync.sent());
+
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let mut sent = 0;
+    for _ in 0..3 {
+        rt.block_on(heartbeat(&hub, &out_tx, &mut follow, &p));
+        sent += mempool_requests(&drain(&mut rx));
+    }
+    assert_eq!(sent, 1);
 }
 
 /// The eligibility check never waits on the peer table's locks: while the

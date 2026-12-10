@@ -416,6 +416,28 @@ impl NameId {
             .unwrap_or_else(|e| e.into_inner())[self.0 as usize]
             .clone()
     }
+
+    /// [`Self::host`] without waiting: `None` while another thread holds the
+    /// name table, so a session task can ask again on its next heartbeat.
+    pub fn try_host(self) -> Option<String> {
+        let names = match NAMES.get_or_init(Default::default).try_lock() {
+            Ok(names) => names,
+            Err(std::sync::TryLockError::Poisoned(e)) => e.into_inner(),
+            Err(std::sync::TryLockError::WouldBlock) => return None,
+        };
+        names.get(self.0 as usize).cloned()
+    }
+}
+
+/// Hold the process-wide name table, so a test can check that a caller of
+/// [`NameId::try_host`] does not wait for it.
+#[cfg(debug_assertions)]
+#[doc(hidden)]
+pub fn hold_name_table() -> std::sync::MutexGuard<'static, Vec<String>> {
+    NAMES
+        .get_or_init(Default::default)
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
 }
 
 /// BIP155 / Core: CJDNS overlay is `fc00::/8`, not RFC4193 `fc00::/7`.

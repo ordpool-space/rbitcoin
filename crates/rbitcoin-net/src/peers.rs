@@ -4797,11 +4797,16 @@ impl PeerHub {
             .iter()
             .filter_map(|host| self.host_key(host))
             .collect();
-        if let crate::NetAddr::Name { .. } = session.net {
+        if let crate::NetAddr::Name { id, port } = session.net {
             // Under `--proxy` the proxy resolves a `--connect` name, so the
-            // session carries the name itself rather than a socket.
-            let name = session.net.to_string().to_ascii_lowercase();
-            return Some(keys.contains(&name));
+            // session carries the name itself rather than a socket. The
+            // port compares as a number: `peer.example:018444` dials 18444.
+            let host = id.try_host()?;
+            return Some(keys.iter().any(|key| {
+                key.rsplit_once(':').is_some_and(|(key_host, key_port)| {
+                    key_host == host && key_port.parse::<u16>() == Ok(port)
+                })
+            }));
         }
         let Some(socket) = session.net.socket_addr() else {
             return Some(false);
