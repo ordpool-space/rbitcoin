@@ -6,7 +6,7 @@ use bitcoin::p2p::message::NetworkMessage;
 use bitcoin::p2p::message_blockdata::Inventory;
 use rbitcoin_net::chain::ChainHub;
 use rbitcoin_net::peer::{on_heartbeat, on_inv, PeerFollowState};
-use rbitcoin_net::peers::{LivePeer, PeerConnType, PeerHub};
+use rbitcoin_net::peers::{DialTarget, LivePeer, PeerConnType, PeerHub};
 use rbitcoin_net::send_queue::{PeerOutRx, PeerOutTx};
 use rbitcoin_net::tx_relay::parent_req::MAX_PARENT_ANN_PER_PEER;
 use rbitcoin_net::tx_relay::MempoolHub;
@@ -46,6 +46,29 @@ fn txid_peer(peers: &Arc<PeerHub>, port: u16, conn: PeerConnType, relay: bool) -
         relay,
     };
     peers.register(addr, addr, &ver, conn == PeerConnType::Inbound, conn)
+}
+
+fn add_connect_addr(peers: &Arc<PeerHub>, port: u16) {
+    peers
+        .connect_addrs
+        .lock()
+        .unwrap()
+        .push(rbitcoin_net::NetAddr::Ip(SocketAddr::from((
+            [127, 0, 0, 1],
+            port,
+        ))));
+}
+
+/// A `--connect` peer: a manual connection to an address `--connect` names.
+fn connect_peer(peers: &Arc<PeerHub>, port: u16) -> Arc<LivePeer> {
+    add_connect_addr(peers, port);
+    peer(peers, port, PeerConnType::Manual, true)
+}
+
+/// A `--connect` peer that did not negotiate BIP339.
+fn connect_txid_peer(peers: &Arc<PeerHub>, port: u16) -> Arc<LivePeer> {
+    add_connect_addr(peers, port);
+    txid_peer(peers, port, PeerConnType::Manual, true)
 }
 
 async fn heartbeat(hub: &ChainHub, out_tx: &PeerOutTx, follow: &mut PeerFollowState, p: &LivePeer) {
@@ -133,7 +156,7 @@ async fn one_peer_gets_one_mempool_request_after_relay_turns_on() {
     mp.set_relay_enabled(false);
     let peers = PeerHub::new();
     peers.set_mock_now(T0);
-    let p = peer(&peers, 1, PeerConnType::OutboundFullRelay, true);
+    let p = connect_peer(&peers, 1);
     let (out_tx, mut rx) = rbitcoin_net::send_queue::peer_out_channel();
     let mut follow = PeerFollowState::new();
     heartbeat(&hub, &out_tx, &mut follow, &p).await;
@@ -156,7 +179,7 @@ async fn flag_off_sends_no_mempool_request() {
     let (_dir, hub) = sync_hub("mempool-sync-off", false);
     let peers = PeerHub::new();
     peers.set_mock_now(T0);
-    let p = peer(&peers, 1, PeerConnType::OutboundFullRelay, true);
+    let p = connect_peer(&peers, 1);
     let (out_tx, mut rx) = rbitcoin_net::send_queue::peer_out_channel();
     let mut follow = PeerFollowState::new();
     let mut sent = 0;
@@ -167,21 +190,70 @@ async fn flag_off_sends_no_mempool_request() {
     assert_eq!(sent, 0);
 }
 
+/// Only a peer the operator named with `--connect` or `--trust-peer` is sent
+/// `mempool`: Core disconnects a requester it has not granted `mempool` (or
+/// `noban`) unless it advertises `NODE_BLOOM` (`src/net_processing.cpp:4704-4715`,
+/// v30.2). Addrman outbound, `addnode`-only, block-relay-only, feeler and
+/// inbound peers are never asked, nor is a named peer that does not relay
+/// transactions.
 #[tokio::test]
-async fn each_outbound_tx_relay_peer_gets_one_mempool_request() {
-    let (_dir, hub) = sync_hub("mempool-sync-many", true);
+async fn only_connect_and_trust_peers_get_one_mempool_request() {
+    let (_dir, hub) = sync_hub("mempool-sync-kinds", true);
     let peers = PeerHub::new();
     peers.set_mock_now(T0);
+    let (dial_tx, _dial_rx) = tokio::sync::mpsc::unbounded_channel();
+    peers.set_dialer(dial_tx);
+    let connect_addr = connect_peer(&peers, 1);
+    peers.set_connect_hosts(vec!["peer.example:2".into()], 18444);
+    peers.redial_remembered_with(|_| Ok(DialTarget::Socket(SocketAddr::from(([127, 0, 0, 1], 2)))));
+    let connect_host = peer(&peers, 2, PeerConnType::Manual, true);
+    let addnode_only = peer(&peers, 3, PeerConnType::Manual, true);
+    peers
+        .addnode(SocketAddr::from(([127, 0, 0, 1], 3)), "add")
+        .unwrap();
+    let not_relaying = {
+        let p = txid_peer(&peers, 4, PeerConnType::Manual, false);
+        add_connect_addr(&peers, 4);
+        p
+    };
+    // Same endpoint as a `--connect` address, but not a manual connection.
+    add_connect_addr(&peers, 5);
+    let feeler_at_connect_addr = peer(&peers, 5, PeerConnType::Feeler, true);
+
+    // `--trust-peer` by address and by name, sealed into `--connect` as the
+    // node config does (`NodeConfig::seal_trust_peer`).
+    let trust_addr_peers = PeerHub::new();
+    let trusted = SocketAddr::from(([127, 0, 0, 1], 6));
+    trust_addr_peers.set_trust_peer(Some(rbitcoin_net::NetAddr::Ip(trusted)), None);
+    trust_addr_peers.set_connect_addrs(vec![rbitcoin_net::NetAddr::Ip(trusted)]);
+    let trust_by_addr = peer(&trust_addr_peers, 6, PeerConnType::Manual, true);
+    let trust_host_peers = PeerHub::new();
+    trust_host_peers.set_trust_peer(None, Some("trusted.example:7".into()));
+    trust_host_peers.set_connect_hosts(vec!["trusted.example:7".into()], 18444);
+    trust_host_peers.note_trust_resolved(SocketAddr::from(([127, 0, 0, 1], 7)));
+    let trust_by_name = peer(&trust_host_peers, 7, PeerConnType::Manual, true);
+
     let cases = [
-        (peer(&peers, 1, PeerConnType::OutboundFullRelay, true), 1),
-        (peer(&peers, 2, PeerConnType::OutboundFullRelay, true), 1),
-        (peer(&peers, 3, PeerConnType::Manual, true), 1),
-        (peer(&peers, 4, PeerConnType::Inbound, true), 0),
-        (peer(&peers, 5, PeerConnType::BlockRelay, false), 0),
-        (peer(&peers, 6, PeerConnType::OutboundFullRelay, false), 0),
-        (peer(&peers, 7, PeerConnType::Feeler, true), 0),
+        ("connect address", connect_addr, 1),
+        ("connect hostname", connect_host, 1),
+        ("trust-peer address", trust_by_addr, 1),
+        ("trust-peer hostname", trust_by_name, 1),
+        (
+            "addrman outbound",
+            peer(&peers, 8, PeerConnType::OutboundFullRelay, true),
+            0,
+        ),
+        ("addnode only", addnode_only, 0),
+        ("inbound", peer(&peers, 9, PeerConnType::Inbound, true), 0),
+        (
+            "block-relay-only",
+            peer(&peers, 10, PeerConnType::BlockRelay, false),
+            0,
+        ),
+        ("feeler at a connect address", feeler_at_connect_addr, 0),
+        ("connect peer without tx relay", not_relaying, 0),
     ];
-    for (p, want) in &cases {
+    for (what, p, want) in &cases {
         let (out_tx, mut rx) = rbitcoin_net::send_queue::peer_out_channel();
         let mut follow = PeerFollowState::new();
         let mut sent = 0;
@@ -189,8 +261,44 @@ async fn each_outbound_tx_relay_peer_gets_one_mempool_request() {
             heartbeat(&hub, &out_tx, &mut follow, p).await;
             sent += mempool_requests(&drain(&mut rx));
         }
-        assert_eq!(sent, *want, "{:?}", p.conn_type);
+        assert_eq!(sent, *want, "{what}");
     }
+}
+
+/// The eligibility check never waits on the peer table's locks: while the
+/// `--connect` list is held, the heartbeat sends nothing and asks again on
+/// the next one.
+#[tokio::test]
+async fn busy_connect_list_defers_the_mempool_request() {
+    let (_dir, hub) = sync_hub("mempool-sync-busy-connect", true);
+    let peers = PeerHub::new();
+    peers.set_mock_now(T0);
+    let p = connect_peer(&peers, 1);
+    let (out_tx, mut rx) = rbitcoin_net::send_queue::peer_out_channel();
+    let mut follow = PeerFollowState::new();
+    // Another thread holds the `--connect` list until the heartbeat is done.
+    let (held_tx, held_rx) = std::sync::mpsc::channel();
+    let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+    let holder = {
+        let peers = Arc::clone(&peers);
+        std::thread::spawn(move || {
+            let _held = peers.connect_addrs.lock().unwrap();
+            held_tx.send(()).unwrap();
+            release_rx.recv().unwrap();
+        })
+    };
+    held_rx.recv().unwrap();
+    heartbeat(&hub, &out_tx, &mut follow, &p).await;
+    assert_eq!(mempool_requests(&drain(&mut rx)), 0);
+    assert!(!p.mempool_sync.sent());
+    release_tx.send(()).unwrap();
+    holder.join().unwrap();
+    let mut sent = 0;
+    for _ in 0..3 {
+        heartbeat(&hub, &out_tx, &mut follow, &p).await;
+        sent += mempool_requests(&drain(&mut rx));
+    }
+    assert_eq!(sent, 1);
 }
 
 /// Core answers `mempool` with its whole pool, up to 50,000 entries per inv.
@@ -203,7 +311,7 @@ async fn mempool_reply_over_the_cap_is_asked_in_announcement_order() {
     let peers = PeerHub::new();
     let mut now = T0;
     peers.set_mock_now(now);
-    let p = peer(&peers, 1, PeerConnType::OutboundFullRelay, true);
+    let p = connect_peer(&peers, 1);
     let (out_tx, mut rx) = rbitcoin_net::send_queue::peer_out_channel();
     let mut follow = PeerFollowState::new();
     heartbeat(&hub, &out_tx, &mut follow, &p).await;
@@ -280,7 +388,7 @@ async fn reply_asked_in_order_when_unanswered(label: &str, answer: Unanswered) {
     let peers = PeerHub::new();
     let mut now = T0;
     peers.set_mock_now(now);
-    let p = peer(&peers, 1, PeerConnType::OutboundFullRelay, true);
+    let p = connect_peer(&peers, 1);
     let (out_tx, mut rx) = rbitcoin_net::send_queue::peer_out_channel();
     let mut follow = PeerFollowState::new();
     heartbeat(&hub, &out_tx, &mut follow, &p).await;
@@ -340,7 +448,7 @@ async fn inv_over_the_cap_from_a_peer_not_asked_disconnects() {
     let (_dir, hub) = sync_hub("mempool-sync-unsolicited", true);
     let peers = PeerHub::new();
     peers.set_mock_now(T0);
-    let asked_peer = peer(&peers, 1, PeerConnType::OutboundFullRelay, true);
+    let asked_peer = connect_peer(&peers, 1);
     let other = peer(&peers, 2, PeerConnType::Inbound, true);
     let (out_tx, _rx) = rbitcoin_net::send_queue::peer_out_channel();
     let mut follow = PeerFollowState::new();
@@ -363,7 +471,7 @@ async fn reply_backlog_is_capped() {
     let (_dir, hub) = sync_hub("mempool-sync-cap", true);
     let peers = PeerHub::new();
     peers.set_mock_now(T0);
-    let p = peer(&peers, 1, PeerConnType::OutboundFullRelay, true);
+    let p = connect_peer(&peers, 1);
     let (out_tx, _rx) = rbitcoin_net::send_queue::peer_out_channel();
     let mut follow = PeerFollowState::new();
     heartbeat(&hub, &out_tx, &mut follow, &p).await;
@@ -399,7 +507,7 @@ async fn txid_reply_over_the_cap_waits_and_is_asked() {
     let peers = PeerHub::new();
     let mut now = T0;
     peers.set_mock_now(now);
-    let p = txid_peer(&peers, 1, PeerConnType::OutboundFullRelay, true);
+    let p = connect_txid_peer(&peers, 1);
     let (out_tx, mut rx) = rbitcoin_net::send_queue::peer_out_channel();
     let mut follow = PeerFollowState::new();
     heartbeat(&hub, &out_tx, &mut follow, &p).await;
@@ -449,7 +557,7 @@ async fn txid_inv_behind_a_waiting_backlog_is_asked_in_announcement_order() {
     let peers = PeerHub::new();
     let mut now = T0;
     peers.set_mock_now(now);
-    let p = txid_peer(&peers, 1, PeerConnType::OutboundFullRelay, true);
+    let p = connect_txid_peer(&peers, 1);
     let (out_tx, mut rx) = rbitcoin_net::send_queue::peer_out_channel();
     let mut follow = PeerFollowState::new();
     heartbeat(&hub, &out_tx, &mut follow, &p).await;
@@ -508,7 +616,7 @@ async fn txid_inv_waits_only_for_a_peer_sent_mempool_while_relay_is_on() {
     let (_dir, hub) = sync_hub("mempool-sync-txid-scope", true);
     let peers = PeerHub::new();
     peers.set_mock_now(T0);
-    let asked_peer = txid_peer(&peers, 1, PeerConnType::OutboundFullRelay, true);
+    let asked_peer = connect_txid_peer(&peers, 1);
     let other = txid_peer(&peers, 2, PeerConnType::Inbound, true);
     let (out_tx, mut rx) = rbitcoin_net::send_queue::peer_out_channel();
     let mut follow = PeerFollowState::new();
@@ -550,7 +658,7 @@ fn backlog_moves_off_the_reactor() {
     let hub = hub.into_arc();
     let peers = PeerHub::new();
     peers.set_mock_now(T0);
-    let p = txid_peer(&peers, 1, PeerConnType::OutboundFullRelay, true);
+    let p = connect_txid_peer(&peers, 1);
     let rt = tokio::runtime::Builder::new_multi_thread()
         .worker_threads(2)
         .thread_name("tokio-rt-worker")
@@ -601,7 +709,7 @@ fn txid_reply_is_classified_off_the_reactor() {
     let hub = hub.into_arc();
     let peers = PeerHub::new();
     peers.set_mock_now(T0);
-    let p = txid_peer(&peers, 1, PeerConnType::OutboundFullRelay, true);
+    let p = connect_txid_peer(&peers, 1);
     let rt = tokio::runtime::Builder::new_multi_thread()
         .worker_threads(2)
         .thread_name("tokio-rt-worker")
@@ -650,7 +758,7 @@ async fn reconnected_peer_gets_one_mempool_request_again() {
     peers.set_mock_now(T0);
     let mut follow = PeerFollowState::new();
 
-    let old = peer(&peers, 1, PeerConnType::OutboundFullRelay, true);
+    let old = connect_peer(&peers, 1);
     let (out_tx, mut rx) = rbitcoin_net::send_queue::peer_out_channel();
     let mut sent = 0;
     for _ in 0..3 {
@@ -660,7 +768,7 @@ async fn reconnected_peer_gets_one_mempool_request_again() {
     assert_eq!(sent, 1, "first session");
     peers.unregister(old.id);
 
-    let new = peer(&peers, 1, PeerConnType::OutboundFullRelay, true);
+    let new = connect_peer(&peers, 1);
     assert_ne!(new.id, old.id);
     assert_eq!(new.addr, old.addr);
     let (out_tx, mut rx) = rbitcoin_net::send_queue::peer_out_channel();
@@ -686,7 +794,7 @@ async fn reconnect_drops_the_old_backlog() {
     peers.set_mock_now(T0);
     let mut follow = PeerFollowState::new();
 
-    let old = peer(&peers, 1, PeerConnType::OutboundFullRelay, true);
+    let old = connect_peer(&peers, 1);
     let (out_tx, mut rx) = rbitcoin_net::send_queue::peer_out_channel();
     heartbeat(&hub, &out_tx, &mut follow, &old).await;
     assert_eq!(mempool_requests(&drain(&mut rx)), 1);
@@ -706,7 +814,7 @@ async fn reconnect_drops_the_old_backlog() {
         "the tracker forgets the old session's rows"
     );
 
-    let new = peer(&peers, 1, PeerConnType::OutboundFullRelay, true);
+    let new = connect_peer(&peers, 1);
     assert!(!new.mempool_sync.sent());
     assert!(new.mempool_sync.backlog().is_empty());
     let (out_tx, mut rx) = rbitcoin_net::send_queue::peer_out_channel();

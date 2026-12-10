@@ -1,7 +1,7 @@
-//! BIP35 `mempool` request to outbound tx-relay peers (`--peer-mempool-sync`).
+//! BIP35 `mempool` request to `--connect` peers (`--peer-mempool-sync`).
 //!
-//! Once tx relay is on, the node sends `mempool` once to each outbound
-//! full-relay or manual peer that relays transactions. Core answers with its
+//! Once tx relay is on, the node sends `mempool` once to each `--connect` or
+//! `--trust-peer` peer that relays transactions. Core answers with its
 //! whole mempool as `inv` messages of up to 50,000 entries each, parents
 //! before children. The tx request tracker holds at most
 //! [`MAX_PARENT_ANN_PER_PEER`] announcements per peer. For a peer that was
@@ -19,7 +19,7 @@
 
 use crate::chain::ChainHub;
 use crate::error::NetError;
-use crate::peers::{LivePeer, PeerConnType};
+use crate::peers::LivePeer;
 use crate::send_queue::PeerOutTx;
 use crate::tx_relay::parent_req::MAX_PARENT_ANN_PER_PEER;
 use bitcoin::hashes::Hash;
@@ -129,20 +129,30 @@ impl PeerMempoolSync {
     }
 }
 
-/// An outbound full-relay or manual peer that relays transactions to us,
-/// while our own tx relay is on.
+/// A `--connect` or `--trust-peer` peer that relays transactions to us, while
+/// our own tx relay is on. Core answers `mempool` only when it advertises
+/// `NODE_BLOOM` or the requester has the `mempool` permission, and otherwise
+/// disconnects a requester without `noban` (`src/net_processing.cpp:4704-4715`,
+/// v30.2). Only a peer the operator named can be expected to grant that, so
+/// addrman, `addnode`-only, block-relay-only, feeler and inbound peers are not
+/// asked.
 fn wants_peer_mempool(hub: &ChainHub, s: &LivePeer) -> bool {
-    hub.peer_mempool_sync()
-        && hub.mempool().is_some_and(|m| m.relay_enabled())
-        && matches!(
-            s.conn_type,
-            PeerConnType::OutboundFullRelay | PeerConnType::Manual
-        )
-        && s.relay
+    if !hub.peer_mempool_sync() {
+        return false;
+    }
+    if !hub.mempool().is_some_and(|m| m.relay_enabled()) {
+        return false;
+    }
+    if !s.relay {
+        return false;
+    }
+    s.peer_hub()
+        .and_then(|peers| peers.try_session_is_connect_peer(s))
+        .unwrap_or(false)
 }
 
-/// Send `mempool` to this session once: an outbound full-relay or manual
-/// peer that relays transactions, while our tx relay is on.
+/// Send `mempool` to this session once: a `--connect` or `--trust-peer` peer
+/// that relays transactions, while our tx relay is on.
 pub fn maybe_queue_mempool_request(hub: &ChainHub, out_tx: &PeerOutTx, s: &LivePeer) {
     if !wants_peer_mempool(hub, s) {
         return;

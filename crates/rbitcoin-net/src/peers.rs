@@ -4777,6 +4777,33 @@ impl PeerHub {
             .copied()
     }
 
+    /// Whether this live session is a `--connect` target: a manual connection
+    /// to an address `--connect` names, or to the socket a `--connect`
+    /// hostname resolved to last. `--trust-peer` is one too, because the node
+    /// config adds the trusted address or name to `--connect`
+    /// (`NodeConfig::seal_trust_peer`). An `addnode` target is not, unless
+    /// `--connect` names it as well.
+    ///
+    /// Never waits on a lock, so a session task may call it: `None` while one
+    /// of the tables is busy, and the caller asks again later.
+    pub fn try_session_is_connect_peer(&self, session: &LivePeer) -> Option<bool> {
+        if session.conn_type != PeerConnType::Manual {
+            return Some(false);
+        }
+        if try_guard(&self.connect_addrs)?.contains(&session.net) {
+            return Some(true);
+        }
+        let Some(socket) = session.net.socket_addr() else {
+            return Some(false);
+        };
+        let keys: Vec<String> = try_guard(&self.connect_hosts)?
+            .iter()
+            .filter_map(|host| self.host_key(host))
+            .collect();
+        let sockets = try_guard(&self.host_sockets)?;
+        Some(keys.iter().any(|key| sockets.get(key) == Some(&socket)))
+    }
+
     /// True when `--trust-peer` is set and this live session is that peer.
     pub fn session_is_trusted_peer(&self, session: &LivePeer) -> bool {
         self.trust_label().is_some() && self.trust_allows_net(session.net).is_ok()
@@ -5655,4 +5682,13 @@ pub fn parse_peer_addr_with_port(
         .find(|a| a.is_ipv4())
         .or_else(|| addrs.first().copied())
         .ok_or_else(bad)
+}
+
+/// The guard when the mutex is free (poisoned or not), `None` when it is held.
+fn try_guard<T>(m: &Mutex<T>) -> Option<std::sync::MutexGuard<'_, T>> {
+    match m.try_lock() {
+        Ok(g) => Some(g),
+        Err(std::sync::TryLockError::Poisoned(e)) => Some(e.into_inner()),
+        Err(std::sync::TryLockError::WouldBlock) => None,
+    }
 }

@@ -620,9 +620,10 @@ pub struct NodeConfig {
     pub block_min_tx_fee_btc: Option<String>,
     /// BIP152 extra compact-block prefill (default **on**; `--prefill-compact=0` disables).
     pub prefill_compact: bool,
-    /// Send BIP35 `mempool` once to each outbound tx-relay peer after tx
-    /// relay turns on (`--peer-mempool-sync`, default off). The peer needs
-    /// Core's `whitelist=mempool@<addr>` for this node.
+    /// Send BIP35 `mempool` once to each `--connect` or `--trust-peer` peer
+    /// that relays transactions, after tx relay turns on
+    /// (`--peer-mempool-sync`, default off). The peer needs Core's
+    /// `whitelist=mempool@<addr>` for this node.
     pub peer_mempool_sync: bool,
     /// The peers' Core `-maxmempool` in MB (`--peer-mempool-max-mb`, default
     /// 300). Bounds the entries of a `mempool` reply one session keeps.
