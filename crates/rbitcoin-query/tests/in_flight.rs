@@ -176,6 +176,22 @@ fn map_bytes_meter_the_capacity_a_prune_leaves() {
     assert!(m.map_bytes() >= txid_map, "{}", m.map_bytes());
 }
 
+/// Noting the id that is already the window base replaces that pin.
+#[test]
+fn renoting_the_base_id_keeps_one_entry() {
+    let mut m = InFlight::new();
+    let first = pin(10);
+    let again = pin(10);
+    m.note_pins([(Fk(10), &first)], Some(1));
+    m.note_pins([(Fk(10), &again)], Some(1));
+    assert_eq!(m.entry_count(), 1);
+    assert_eq!(m.get_out(10).expect("base pin").tx().txid, again.tx().txid);
+    let beside = pin(11);
+    m.note_pins([(Fk(11), &beside)], Some(1));
+    assert_eq!(m.entry_count(), 2);
+    assert!(m.get_out(11).is_some());
+}
+
 #[test]
 fn get_misses_until_note() {
     let mut m = InFlight::new();

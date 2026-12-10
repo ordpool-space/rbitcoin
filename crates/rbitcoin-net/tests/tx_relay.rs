@@ -9932,6 +9932,180 @@ fn dropped_orphans_leave_a_debug_line() {
         .contains_wtxid(&orphan.compute_wtxid()));
 }
 
+/// A node past IBD with a relaying mempool and one registered outbound peer,
+/// for the `on_tx` and `on_inv_wtxid` paths.
+struct RelayNode {
+    store: std::path::PathBuf,
+    mp_dir: std::path::PathBuf,
+    hub: rbitcoin_net::chain::ChainHub,
+    mp: Arc<MempoolHub>,
+    peer: Arc<rbitcoin_net::peers::LivePeer>,
+    /// Keeps the sessions registered.
+    _peers: Arc<rbitcoin_net::peers::PeerHub>,
+    cbs: Vec<Txid>,
+}
+
+fn relay_node_with_peer() -> RelayNode {
+    use bitcoin::p2p::address::Address;
+    use bitcoin::p2p::message_network::VersionMessage;
+    use bitcoin::p2p::ServiceFlags;
+    use rbitcoin_consensus::{ChainParams, Milestone};
+    use rbitcoin_net::chain::ChainHub;
+    use rbitcoin_net::peers::{PeerConnType, PeerHub};
+    use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+
+    let (store, q, cbs) = copy_maturity_pad(3);
+    let q = match Arc::try_unwrap(q) {
+        Ok(q) => q,
+        Err(_) => panic!("pad query is not shared"),
+    };
+    let hub = ChainHub::new(q, ChainParams::regtest(), Milestone::NONE);
+    hub.finished_ibd.store(true, Ordering::Release);
+    let mp_dir = tmp();
+    let mp = MempoolHub::open(&mp_dir, Arc::clone(&hub.query)).unwrap();
+    mp.set_relay_enabled(true);
+    if hub.attach_mempool(Arc::clone(&mp)).is_err() {
+        panic!("mempool already attached");
+    }
+    let addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(10, 0, 0, 3)), 18444);
+    let ver = VersionMessage {
+        version: 70016,
+        services: ServiceFlags::NETWORK,
+        timestamp: 0,
+        receiver: Address::new(&addr, ServiceFlags::NONE),
+        sender: Address::new(&addr, ServiceFlags::NONE),
+        nonce: 1,
+        user_agent: "/rbitcoin:test/".into(),
+        start_height: 0,
+        relay: true,
+    };
+    let peers = PeerHub::new();
+    // A first session takes id 0, so the logged id is the sender's own.
+    let first = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(10, 0, 0, 4)), 18444);
+    let _ = peers.register(first, first, &ver, false, PeerConnType::OutboundFullRelay);
+    let peer = peers.register(addr, addr, &ver, false, PeerConnType::OutboundFullRelay);
+    assert_ne!(peer.id, 0);
+    RelayNode {
+        store,
+        mp_dir,
+        hub,
+        mp,
+        peer,
+        _peers: peers,
+        cbs,
+    }
+}
+
+/// A received tx dropped unvalidated leaves a DEBUG line with the reason:
+/// a recent reject, and a tx already parked as an orphan. Neither is
+/// admitted or rejected again.
+#[test]
+fn a_tx_dropped_unvalidated_leaves_a_debug_line() {
+    use rbitcoin_net::peer::{on_tx, PeerFollowState};
+    let RelayNode {
+        store,
+        mp_dir,
+        hub,
+        mp,
+        peer,
+        _peers,
+        cbs,
+    } = relay_node_with_peer();
+    let (out_tx, _out_rx) = peer_out_channel();
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let deliver = |tx: &Transaction| {
+        rt.block_on(async {
+            let mut follow = PeerFollowState::new();
+            on_tx(&hub, &out_tx, &mut follow, Some(&peer), tx)
+                .await
+                .unwrap();
+        })
+    };
+
+    let rejected = spend_true(cbs[0], 1_000, ScriptBuf::from_bytes(vec![0x51]));
+    mp.note_recent_reject(rejected.compute_wtxid());
+    let orphan = spend_vout(OutPoint::new(Txid::from_byte_array([0x25; 32]), 0), 1_000);
+    let err = mp
+        .admit_from(&orphan, TxOrigin::Relay(Some(peer.id)))
+        .unwrap_err();
+    assert!(matches!(err, AcceptError::Orphaned { .. }), "{err:?}");
+
+    rbitcoin_log::capture_logs(true);
+    let _ = rbitcoin_log::take_logs();
+    deliver(&rejected);
+    deliver(&orphan);
+    let logs = rbitcoin_log::take_logs();
+    rbitcoin_log::capture_logs(false);
+    assert_eq!(
+        txrelay_debug(&logs, "txrelay: skip "),
+        vec![
+            format!(
+                "txrelay: skip {} (wtxid={}) from peer={}: recently rejected",
+                rejected.compute_txid(),
+                rejected.compute_wtxid(),
+                peer.id
+            ),
+            format!(
+                "txrelay: skip {} (wtxid={}) from peer={}: already parked as an orphan",
+                orphan.compute_txid(),
+                orphan.compute_wtxid(),
+                peer.id
+            ),
+        ]
+    );
+    assert!(!mp.try_contains(&rejected.compute_txid()));
+    assert!(mp
+        .lock_read()
+        .orphanage
+        .contains_wtxid(&orphan.compute_wtxid()));
+    let _ = std::fs::remove_dir_all(&mp_dir);
+    let _ = std::fs::remove_dir_all(&store);
+}
+
+/// An announcement of a recent reject is not fetched and leaves a DEBUG line.
+/// An announcement of an unknown tx is fetched and leaves none.
+#[test]
+fn an_announced_recent_reject_leaves_a_debug_line() {
+    use rbitcoin_net::peer::on_inv_wtxid;
+    let RelayNode {
+        store,
+        mp_dir,
+        hub,
+        mp,
+        peer,
+        _peers,
+        ..
+    } = relay_node_with_peer();
+    let rejected = Wtxid::from_byte_array([0x26; 32]);
+    let unknown = Wtxid::from_byte_array([0x27; 32]);
+    mp.note_recent_reject(rejected);
+
+    rbitcoin_log::capture_logs(true);
+    let _ = rbitcoin_log::take_logs();
+    let mut capped = false;
+    let skipped = on_inv_wtxid(&hub, Some(&peer), true, &rejected, &mut capped);
+    let fetched = on_inv_wtxid(&hub, Some(&peer), true, &unknown, &mut capped);
+    let logs = rbitcoin_log::take_logs();
+    rbitcoin_log::capture_logs(false);
+    assert_eq!(skipped, None);
+    assert_eq!(
+        fetched,
+        Some(bitcoin::p2p::message_blockdata::Inventory::WTx(unknown))
+    );
+    assert_eq!(
+        txrelay_debug(&logs, "txrelay: skip "),
+        vec![format!(
+            "txrelay: skip inv wtxid={rejected} from peer={}: recently rejected",
+            peer.id
+        )]
+    );
+    let _ = std::fs::remove_dir_all(&mp_dir);
+    let _ = std::fs::remove_dir_all(&store);
+}
+
 /// A parent the pool holds as invalid (for example `InputsDuplicate`) turns
 /// the child's admit into `MissingPrevout`, not `Orphaned`. The drop still
 /// leaves the rejected-parent DEBUG line, and the error is unchanged.

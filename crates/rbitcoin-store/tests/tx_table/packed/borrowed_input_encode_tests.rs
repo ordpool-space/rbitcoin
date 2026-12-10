@@ -1,4 +1,5 @@
 use rbitcoin_primitives::Fk;
+use rbitcoin_store::compact::input_flags;
 use rbitcoin_store::tx_table::packed::*;
 
 fn witness_refs(items: &[Vec<u8>]) -> Vec<&[u8]> {
@@ -65,5 +66,42 @@ fn borrowed_input_encode_matches_record() {
     for rec in &cases {
         assert_matches(rec, None);
         assert_matches(rec, Some(&secret));
+    }
+}
+
+/// Legacy seqsigwit still stores an inline prevout only when neither location
+/// bit is set. `encode_seqsigwit_with_secret` reaches this XOR for new records.
+#[test]
+fn xor_script_skips_inline_prev_only_without_either_location_bit() {
+    let secret = rbitcoin_store::store_secret::StoreSecret::from_bytes([0x5au8; 32]);
+    let script = [0x11u8, 0x22];
+    let cases = [
+        (input_flags::EMPTY_WITNESS, true),
+        (input_flags::NULL_PREV | input_flags::EMPTY_WITNESS, false),
+        (
+            input_flags::PREV_ON_INPUTS | input_flags::EMPTY_WITNESS,
+            false,
+        ),
+        (
+            input_flags::NULL_PREV | input_flags::PREV_ON_INPUTS | input_flags::EMPTY_WITNESS,
+            false,
+        ),
+    ];
+    for (flags, inline_prev) in cases {
+        let mut buf = vec![flags];
+        if inline_prev {
+            buf.extend_from_slice(&0x0102_0304_0506_0708u64.to_le_bytes());
+            buf.push(1);
+        }
+        buf.extend_from_slice(&1u32.to_le_bytes());
+        buf.push(script.len() as u8);
+        let script_at = buf.len();
+        buf.extend_from_slice(&script);
+        let prefix = buf[..script_at].to_vec();
+        xor_script_regions_in_input(&mut buf, 0, &secret);
+        let mut expect = script;
+        secret.xor_bytes(0, &mut expect);
+        assert_eq!(&buf[..script_at], prefix.as_slice(), "flags {flags:#x}");
+        assert_eq!(&buf[script_at..], expect.as_slice(), "flags {flags:#x}");
     }
 }

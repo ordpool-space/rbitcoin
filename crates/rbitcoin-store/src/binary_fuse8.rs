@@ -300,10 +300,9 @@ impl BinaryFuse8 {
                 t2count[index3] ^= 2;
                 t2hash[index3] ^= hash;
 
-                if t2hash[index1] & t2hash[index2] & t2hash[index3] == 0
-                    && (((t2hash[index1] == 0) && (t2count[index1] == 8))
-                        || ((t2hash[index2] == 0) && (t2count[index2] == 8))
-                        || ((t2hash[index3] == 0) && (t2count[index3] == 8)))
+                if ((t2hash[index1] == 0) && (t2count[index1] == 8))
+                    || ((t2hash[index2] == 0) && (t2count[index2] == 8))
+                    || ((t2hash[index3] == 0) && (t2count[index3] == 8))
                 {
                     duplicates += 1;
                     t2count[index1] = t2count[index1].wrapping_sub(4);

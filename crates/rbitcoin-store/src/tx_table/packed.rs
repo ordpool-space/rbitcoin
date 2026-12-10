@@ -421,6 +421,14 @@ pub fn encode_input_run_secret(
     }
 }
 
+/// Inline `create_fk` and vout are present only when neither location bit is set.
+fn has_inline_prevout(flags: u8) -> bool {
+    if flags & input_flags::NULL_PREV != 0 {
+        return false;
+    }
+    flags & input_flags::PREV_ON_INPUTS == 0
+}
+
 /// XOR script_sig + witness item bytes inside an already-encoded input record.
 pub fn xor_script_regions_in_input(
     buf: &mut [u8],
@@ -432,8 +440,7 @@ pub fn xor_script_regions_in_input(
     }
     let flags = buf[start];
     let mut off = start + 1;
-    let inline_prev = flags & (input_flags::NULL_PREV | input_flags::PREV_ON_INPUTS) == 0;
-    if inline_prev {
+    if has_inline_prevout(flags) {
         if off + 8 > buf.len() {
             return;
         }

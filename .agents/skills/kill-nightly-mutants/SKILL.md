@@ -114,13 +114,28 @@ Each piece is its own branch, its own `changelog.d/` fragment, and its
 own pull. Base is `master`. Do not edit `CHANGELOG.md`. Do not label
 `core-functional`.
 
+A piece is one review, and large enough to move the batch. Fill it
+toward about 20 missed operators. Stop around 200 changed lines,
+production and tests together, when that limit comes first. Keep every
+operator one test kills in that same pull even past 20, until the line
+limit. A neighborhood with fewer than 20 open operators ships at that
+size. Do not pull in a second area to finish the count.
+
 1. **Deletions.** Expressions whose removal does not change a session
-   result. No new tests. One pull.
+   result. No new tests. One area per pull: one module, or one function
+   and the helpers it calls.
 2. **Neighborhood tests.** The asserts and units from the kill order.
-   Production stays as it is on master. No skip attributes. One pull.
-3. **One pull per type or shape change** from step 4 of that order.
-   A private helper that only moves the same operator is not this
-   piece. Do not open those extracts.
+   Production stays as it is on master. No skip attributes. One
+   neighborhood per pull: operators a journey already reaches in one
+   function, or in the helpers that function calls. Do not open a pull
+   for a single operator while that neighborhood still has open lines
+   those tests can pin.
+3. **One type or shape change** from step 4 of that order, applied at
+   every site of that same shape in the module. Those sites count
+   toward the 20. A private helper that only moves the same operator
+   is not this piece. Do not open those extracts.
+
+Do not mix deletions, new tests, and a type change in one pull.
 
 Do not add `#[mutants::skip]`. A miss that no merged pull has recorded
 as deleted, already gone, or pinned stays in the next kill, including
@@ -143,11 +158,11 @@ that puts the text back, or drops the test, opens the line again. The
 next kill rechecks every line that the through pull recorded, not
 only its still-open list.
 
-The test pull names the lines it pins and the count of lines still
-open. The deletion pull names the lines it deletes. Each type pull
-names the operator it makes unwritable. Still-open lines are not a
-diff. Two pieces that edit the same test file stay independent; the
-second merge rebases.
+The test pull names the lines it pins. The deletion pull names the
+lines it deletes. Each type pull names the operator it makes
+unwritable. Each of those pulls also states how many batch lines
+remain open. Still-open lines are not a diff. Two pieces that edit
+the same test file stay independent; the second merge rebases.
 
 Follow ship-pr for the worktree, the push, and
 `./scripts/pr-checks-watch.sh`.
