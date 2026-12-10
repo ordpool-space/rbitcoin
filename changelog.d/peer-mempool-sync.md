@@ -4,8 +4,8 @@ Added
   `--connect` or `--trust-peer` peer that relays transactions, after tx
   relay turns on, so transactions the peer announced while this node was down are
   fetched too. A Core peer must grant `whitelist=mempool@<address>` to this
-  node, or it disconnects, so addrman, `addnode`-only and inbound peers
-  are never asked; with neither set the node warns at startup that no peer
+  node, or it disconnects, so addrman, `addnode`-only, block-relay-only, feeler and inbound
+  peers are never asked; with neither set the node warns at startup that no peer
   is asked. Announcements from such a peer over the per-peer
   tracker cap wait in a backlog and are requested in the order they
   arrived; any other peer that overruns the cap is still disconnected. The

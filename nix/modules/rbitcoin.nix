@@ -824,7 +824,7 @@ in
       peerMempoolSync = mkOption {
         type = types.bool;
         default = false;
-        description = "Pass `--peer-mempool-sync`: ask each `--connect` or `--trust-peer` peer that relays transactions once for its mempool after tx relay turns on. Addrman, addnode-only and inbound peers are never asked. The peer must grant `whitelist=mempool@<this node>`.";
+        description = "Pass `--peer-mempool-sync`: ask each `--connect` or `--trust-peer` peer that relays transactions once for its mempool after tx relay turns on. Addrman, addnode-only, block-relay-only, feeler and inbound peers are never asked. The peer must grant `whitelist=mempool@<this node>`.";
       };
 
       peerMempoolMaxMb = mkOption {
