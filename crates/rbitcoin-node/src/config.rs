@@ -1063,7 +1063,6 @@ impl NodeConfig {
         Ok(())
     }
 
-    /// True when `--trust-peer` named the sole dial target.
     /// `--peer-mempool-sync` asks only `--connect` peers (`--trust-peer` is
     /// sealed into `--connect`), so without one it asks nobody.
     pub fn peer_mempool_sync_asks_nobody(&self) -> bool {
@@ -1072,6 +1071,7 @@ impl NodeConfig {
             && self.listen.connect_dns.is_empty()
     }
 
+    /// True when `--trust-peer` named the sole dial target.
     pub fn trust_peer_set(&self) -> bool {
         self.trust_peer.is_some() || self.trust_peer_host.is_some()
     }
