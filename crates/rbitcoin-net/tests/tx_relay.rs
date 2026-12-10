@@ -6356,11 +6356,6 @@ fn package_inside_promote_admits_parent_orphans() {
             },
         ],
     };
-    assert!(
-        hub.try_note_extra_compact(&low_parent),
-        "low parent is remembered for 1p1c and is not in the mempool"
-    );
-    assert!(!hub.try_contains(&low_parent.compute_txid()));
     let sibling = spend_vout(
         OutPoint {
             txid: low_parent.compute_txid(),
@@ -6375,6 +6370,13 @@ fn package_inside_promote_admits_parent_orphans() {
         matches!(err, AcceptError::Orphaned { .. }),
         "sibling waits on the low parent, got {err:?}"
     );
+    // Remembered after the sibling parked, so the sibling did not pair with
+    // it as 1p1c.
+    assert!(
+        hub.try_note_extra_compact(&low_parent),
+        "low parent is remembered for 1p1c and is not in the mempool"
+    );
+    assert!(!hub.try_contains(&low_parent.compute_txid()));
     let conf = spend_true(cbs[1], 10_000, spk.clone());
     let child = Transaction {
         version: Version::TWO,
@@ -6527,14 +6529,16 @@ fn mempool_under_pressure() {
             witness: Witness::new(),
         }],
         output: vec![TxOut {
-            value: Amount::from_sat(50_0000_0000 - 1 - 50_000),
+            // 1 sat: the pair stays below the min relay feerate, so the
+            // child does not lift its parent as 1p1c.
+            value: Amount::from_sat(50_0000_0000 - 1 - 1),
             script_pubkey: ScriptBuf::from_bytes(vec![0x51]),
         }],
     };
     let err = hub.admit_from(&child, TxOrigin::Relay(Some(7)));
     assert!(
         matches!(err, Err(AcceptError::Orphaned { .. })),
-        "P2P child of min-relay parent must orphan, got {err:?}"
+        "P2P child that does not lift its min-relay parent must orphan, got {err:?}"
     );
     assert!(!hub.contains(&child.compute_txid()));
     assert_eq!(hub.orphan_count(), 1);
@@ -8780,13 +8784,9 @@ fn admit_1p1c_meters_the_chunk_before_orphan_promotion() {
     let hub = MempoolHub::open(&dir, Arc::clone(&q)).unwrap();
     hub.set_relay_enabled(true);
     hub.set_min_relay_sat_kvb(50_000);
-    assert!(
-        matches!(
-            hub.admit(&parent),
-            Err(AcceptError::Policy("min relay fee"))
-        ),
-        "the parent stays out of the pool so the sibling can park"
-    );
+    // The sibling arrives before the parent is known, so it parks instead
+    // of pairing with it as 1p1c. The local parent does not take a waiting
+    // peer spender.
     let parked = hub
         .admit_from(&sibling, TxOrigin::Relay(Some(1)))
         .unwrap_err();
@@ -8794,6 +8794,14 @@ fn admit_1p1c_meters_the_chunk_before_orphan_promotion() {
         matches!(parked, AcceptError::Orphaned { .. }),
         "the paying sibling waits on the parent, got {parked:?}"
     );
+    assert!(
+        matches!(
+            hub.admit(&parent),
+            Err(AcceptError::Policy("min relay fee"))
+        ),
+        "the parent stays out of the pool while the sibling is parked"
+    );
+    assert!(!hub.contains(&sibling_id));
     hub.admit_from(&child, TxOrigin::Local)
         .expect("local 1p1c admits the parent with the child");
     assert!(hub.contains(&parent_id));
