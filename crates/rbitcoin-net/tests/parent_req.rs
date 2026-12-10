@@ -749,3 +749,72 @@ fn notfound_keeps_the_row_while_another_announcer_is_open() {
         ParentNote::RequestNow
     );
 }
+
+/// Core `DisconnectedPeer` (`txrequest.cpp`): a peer's announcements go when
+/// it disconnects, and a hash whose remaining announcements have all failed
+/// is completed with them (`MakeCompleted`). Peer 1 is asked for a full cap
+/// of hashes that peer 2 announces too, peer 1 answers notfound for each,
+/// peer 2 disconnects: every hash and peer 1's charges go, so
+/// peer 1 is below its cap and a new announcement from it is asked.
+#[test]
+fn disconnect_of_the_last_open_announcer_completes_the_failed_hashes() {
+    let mut t = ParentTracker::new();
+    let hash_of = |i: u32| {
+        let mut h = [0x8d; 32];
+        h[..4].copy_from_slice(&i.to_be_bytes());
+        h
+    };
+    for i in 0..MAX_PARENT_ANN_PER_PEER as u32 {
+        assert_eq!(
+            t.note_inv(InvSource::new(1, true), hash_of(i), 1_000, true),
+            ParentNote::RequestNow,
+            "announcement {i}"
+        );
+        assert_eq!(
+            t.note_inv(InvSource::new(2, true), hash_of(i), 1_000, true),
+            ParentNote::Deferred,
+            "announcement {i}"
+        );
+        t.note_not_found(1, [hash_of(i)]);
+    }
+    assert!(t.peer_at_cap(1), "peer 2 is still open on every hash");
+
+    t.forget_peer(2);
+    assert!(t.by_hash.is_empty());
+    assert_eq!(t.announcements, 0);
+    assert_eq!(t.ann_per_peer.get(&1), None);
+    assert!(!t.peer_at_cap(1));
+    assert!(!t.hashes_by_peer.contains_key(&1));
+    assert_indexes_match_rows(&t);
+    let next = hash_of(MAX_PARENT_ANN_PER_PEER as u32);
+    assert_eq!(
+        t.note_inv(InvSource::new(1, true), next, 1_001, true),
+        ParentNote::RequestNow
+    );
+}
+
+/// A disconnect leaves a hash whose remaining rows include an open
+/// announcer: peer 1 failed, peer 3 is still open, peer 2 disconnects. The
+/// row and peer 1's charge stay, and peer 3 is asked next.
+#[test]
+fn disconnect_keeps_a_hash_with_an_open_announcer() {
+    let mut t = ParentTracker::new();
+    let hash = [0x9e; 32];
+    assert_eq!(
+        t.note_inv(InvSource::new(1, true), hash, 1_000, true),
+        ParentNote::RequestNow
+    );
+    for peer in [2, 3] {
+        assert_eq!(
+            t.note_inv(InvSource::new(peer, true), hash, 1_000, true),
+            ParentNote::Deferred
+        );
+    }
+    t.note_not_found(1, [hash]);
+    t.forget_peer(2);
+    assert!(t.by_hash.contains_key(&hash));
+    assert_eq!(t.ann_per_peer.get(&1).copied(), Some(1));
+    assert_eq!(t.ann_per_peer.get(&3).copied(), Some(1));
+    assert_indexes_match_rows(&t);
+    assert_eq!(t.take_due(3, 1_001, |_, _| false).len(), 1);
+}

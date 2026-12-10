@@ -836,6 +836,13 @@ impl ParentTracker {
                 self.by_hash.remove(hash);
             }
             self.note_removed_ann(&ann, hash);
+            // Core `MakeCompleted` after `DisconnectedPeer`: when the
+            // remaining announcements of a hash have all failed, the hash
+            // and their charges against each announcer's cap go.
+            if self.slot_all_failed(hash) {
+                self.remove_hash(hash);
+                return;
+            }
             if kind.is_some() {
                 return;
             }
