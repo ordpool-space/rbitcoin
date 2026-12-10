@@ -154,6 +154,9 @@ fn wants_peer_mempool(hub: &ChainHub, s: &LivePeer) -> bool {
 /// Send `mempool` to this session once: a `--connect` or `--trust-peer` peer
 /// that relays transactions, while our tx relay is on.
 pub fn maybe_queue_mempool_request(hub: &ChainHub, out_tx: &PeerOutTx, s: &LivePeer) {
+    if s.mempool_sync.sent() {
+        return;
+    }
     if !wants_peer_mempool(hub, s) {
         return;
     }

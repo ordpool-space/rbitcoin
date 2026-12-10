@@ -763,6 +763,9 @@ pub async fn run_p2p(config: NodeConfig) -> Result<(), NodeError> {
     }
     node.hub.set_prefill_compact(config.prefill_compact);
     node.hub.set_peer_mempool_sync(config.peer_mempool_sync);
+    if config.peer_mempool_sync_asks_nobody() {
+        warn!("peer-mempool-sync: no --connect or --trust-peer peer, so no peer is asked for its mempool");
+    }
     node.hub.set_peer_mempool_max_mb(config.peer_mempool_max_mb);
     if config.rpc.wait_received_blocks {
         node.hub.enable_rpc_wait_received_blocks();

@@ -1318,6 +1318,26 @@ fn apply_kv_neighborhood_of_operator_knobs() {
     assert!(clash.contains("trust-peer"), "{clash}");
 }
 
+/// `--peer-mempool-sync` asks only `--connect` and `--trust-peer` peers, so
+/// the node warns at startup when the flag is on and neither is set.
+#[test]
+fn peer_mempool_sync_without_a_connect_peer_asks_nobody() {
+    let mut cfg = NodeConfig::default().with_datadir(tmp());
+    assert!(!cfg.peer_mempool_sync_asks_nobody(), "flag off");
+    cfg.peer_mempool_sync = true;
+    assert!(cfg.peer_mempool_sync_asks_nobody(), "no connect peer");
+    cfg.listen.connect.push("192.0.2.1:8333".parse().unwrap());
+    assert!(!cfg.peer_mempool_sync_asks_nobody(), "connect address");
+    cfg.listen.connect.clear();
+    cfg.listen.connect_dns.push("peer.example:8333".into());
+    assert!(!cfg.peer_mempool_sync_asks_nobody(), "connect hostname");
+    let mut trust = NodeConfig::default().with_datadir(tmp());
+    trust.peer_mempool_sync = true;
+    trust.trust_peer_host = Some("peer.example:8333".into());
+    trust.seal_trust_peer().unwrap();
+    assert!(!trust.peer_mempool_sync_asks_nobody(), "trust-peer");
+}
+
 /// `--trust-peer` becomes the one `--connect` target, by address or by name.
 /// The peer table knows a `--connect` session from that list, which is how a
 /// trusted peer gets the `--peer-mempool-sync` request.
