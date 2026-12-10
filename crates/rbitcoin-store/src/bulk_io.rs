@@ -730,6 +730,11 @@ pub fn pread_batch_fallback(ops: &mut [ReadOp<'_>]) {
     }
     let threads = workers.min(n);
     let chunk = n.div_ceil(threads);
+    // The workers' own counts stay on their threads; the batch is counted
+    // here, on the thread that asked for it.
+    for op in ops.iter() {
+        crate::read_count::note(op.offset, op.buf.len() as u64);
+    }
     std::thread::scope(|scope| {
         for piece in ops.chunks_mut(chunk) {
             scope.spawn(|| {

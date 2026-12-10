@@ -424,8 +424,9 @@ impl UringSession {
             #[cfg(windows)]
             SessionBackend::Iocp(eng) => eng.push_pread(handle, offset, buf, user_data),
         };
-        if r.is_err() {
-            self.rollback_pending(user_data);
+        match r {
+            Ok(()) => crate::read_count::note(offset, buf.len() as u64),
+            Err(_) => self.rollback_pending(user_data),
         }
         r
     }

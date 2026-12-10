@@ -1438,6 +1438,9 @@ pub fn sh_at_view<T>(
     missing: T,
     client: Option<&str>,
 ) -> Result<(T, Option<rbitcoin_query::ChainView>), Response> {
+    // Above `--max-sh-creates`, a script with a complete spend history
+    // answers from the spend index. Electrum keeps the cap.
+    let _reader = rbitcoin_query::sh_spend_reader::allow_sh_spend_reader();
     if asof.is_some() {
         let view = sh_pin(st, asof)?;
         let Some(v) = view.as_ref() else {

@@ -336,6 +336,9 @@ impl Query {
     /// carries on without SH until the rebuild flips the flag back.
     pub fn mark_sh_degraded(&self, reason: &str) {
         let first = !self.sh_degraded.flag.swap(true, Ordering::AcqRel);
+        // Blocks connected while degraded apply no spends to the spend
+        // index, so its lists stop being complete here.
+        self.sh_spend_note_degraded();
         if first {
             // After the flag: a reader that reads this generation also reads
             // the flag set, so it is refused rather than admitted unchecked.

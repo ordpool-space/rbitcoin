@@ -74,6 +74,7 @@ pub mod open_address;
 pub mod page_guard;
 #[doc(hidden)]
 pub mod point_table;
+pub mod read_count;
 #[doc(hidden)]
 pub mod readonly_map;
 #[doc(hidden)]

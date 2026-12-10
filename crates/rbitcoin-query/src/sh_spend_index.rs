@@ -47,6 +47,13 @@ use std::time::{Duration, Instant};
 
 /// Tracked scripts and the threshold, next to the scripthash head.
 pub const SH_SPEND_KEYS_NAME: &str = "scripthash_spend.keys";
+
+/// The applied height (`u32` little-endian) the spend table was flushed
+/// through, written after each flush. A start takes the lower of it and the
+/// recovered scripthash watermark: the lists on disk hold every spend
+/// through that height. A run with the index off does not write it, so the
+/// blocks of that run show up as a gap the next run does not cover.
+pub const SH_SPEND_APPLIED_NAME: &str = "scripthash_spend.applied";
 /// Records without a history mark.
 const SH_SPEND_KEYS_MAGIC_V1: &[u8; 8] = b"SHSPKEY1";
 const SH_SPEND_KEYS_MAGIC: &[u8; 8] = b"SHSPKEY2";
@@ -246,6 +253,21 @@ pub struct ShSpendIndex {
     pub(crate) pass_spill: AtomicU64,
     pub work: ShSpendWork,
     progress: Mutex<Option<ShSpendProgressMark>>,
+    /// The height through which the lists hold every best-chain spend of
+    /// the tracked scripts; `None` until a start, a scan or a block sets
+    /// it, and after an applied height that skips a block.
+    applied: Mutex<Option<u32>>,
+    /// From the start: the scripthash watermark the recovery set, and the
+    /// value of [`SH_SPEND_APPLIED_NAME`] when the index opened its files.
+    start: Mutex<ShSpendStart>,
+    /// The value last written to [`SH_SPEND_APPLIED_NAME`].
+    written: Mutex<Option<Option<u32>>>,
+}
+
+#[derive(Default)]
+struct ShSpendStart {
+    recovered: Option<Option<u32>>,
+    on_disk: Option<Option<u32>>,
 }
 
 /// Time between two progress lines of the spend index's background thread.
@@ -308,13 +330,37 @@ impl ShSpendIndex {
         self.keys.write().unwrap_or_else(|e| e.into_inner())
     }
 
-    fn table_read(&self) -> std::sync::RwLockReadGuard<'_, Option<ScriptHashTable>> {
+    pub(crate) fn table_read(&self) -> std::sync::RwLockReadGuard<'_, Option<ScriptHashTable>> {
         self.table.read().unwrap_or_else(|e| e.into_inner())
     }
 
     /// A copy of the tracked set, `None` while the index is off.
     pub fn snapshot(&self) -> Option<ShSpendKeys> {
         self.keys_read().clone()
+    }
+
+    /// See the `applied` field: the height through which the lists are
+    /// complete.
+    pub fn applied_height(&self) -> Option<u32> {
+        *self.applied.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn set_applied(&self, f: impl FnOnce(Option<u32>) -> Option<u32>) {
+        let mut a = self.applied.lock().unwrap_or_else(|e| e.into_inner());
+        *a = f(*a);
+    }
+
+    /// Once the recovery and the opened files are both known: the lower
+    /// of the two heights.
+    fn note_start(&self, f: impl FnOnce(&mut ShSpendStart)) {
+        let mut st = self.start.lock().unwrap_or_else(|e| e.into_inner());
+        f(&mut st);
+        if let (Some(recovered), Some(on_disk)) = (st.recovered, st.on_disk) {
+            self.set_applied(|_| match (recovered, on_disk) {
+                (Some(r), Some(d)) => Some(r.min(d)),
+                _ => None,
+            });
+        }
     }
 
     pub fn work_snapshot(&self) -> ShSpendWorkSnapshot {
@@ -386,8 +432,14 @@ impl Query {
             }
             _ => None,
         };
-        let (table, keys) = match (opened, loaded) {
-            (Some(t), Some(k)) => (t, k),
+        let (table, keys, on_disk) = match (opened, loaded) {
+            (Some(t), Some(k)) => {
+                let on_disk = std::fs::read(self.sh_spend_applied_path())
+                    .ok()
+                    .and_then(|b| <[u8; 4]>::try_from(b.as_slice()).ok())
+                    .map(u32::from_le_bytes);
+                (t, k, on_disk)
+            }
             _ => {
                 remove_sh_spend_files(&dir, &self.sh_spend_keys_path())?;
                 let t = ScriptHashTable::create_with_scale(&dir, ShFiles::SPENDS, scale)?;
@@ -399,7 +451,7 @@ impl Query {
                     &self.sh_spend_keys_path(),
                     &k.encode(),
                 )?;
-                (t, k)
+                (t, k, None)
             }
         };
         if keys.threshold != self.max_sh_creates() {
@@ -421,6 +473,12 @@ impl Query {
             .disabled
             .lock()
             .unwrap_or_else(|e| e.into_inner()) = None;
+        *self
+            .sh_spend
+            .written
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = Some(on_disk);
+        self.sh_spend.note_start(|st| st.on_disk = Some(on_disk));
         Ok(())
     }
 
@@ -443,6 +501,7 @@ impl Query {
             .write()
             .unwrap_or_else(|e| e.into_inner()) = None;
         let _ = std::fs::remove_file(self.sh_spend_keys_path());
+        let _ = std::fs::remove_file(self.sh_spend_applied_path());
         *self
             .sh_spend
             .disabled
@@ -484,8 +543,15 @@ impl Query {
         if !self.sh_spend_index_enabled() {
             return;
         }
-        if let Err(e) = self.sh_spend_apply_inner(height, header_fk, creates) {
-            self.disable_sh_spend(&format!("apply at height {}", height.0), &e);
+        match self.sh_spend_apply_inner(height, header_fk, creates) {
+            // A replayed block keeps the height; a skipped block makes it
+            // unknown, since the lists then miss that block's spends.
+            Ok(()) => self.sh_spend.set_applied(|a| match a {
+                Some(x) if height.0 <= x => Some(x),
+                Some(x) if height.0 == x + 1 => Some(height.0),
+                _ => None,
+            }),
+            Err(e) => self.disable_sh_spend(&format!("apply at height {}", height.0), &e),
         }
     }
 
@@ -590,9 +656,30 @@ impl Query {
         if !self.sh_spend_index_enabled() {
             return;
         }
-        if let Err(e) = self.sh_spend_undo_inner(height, tx_fks) {
-            self.disable_sh_spend(&format!("disconnect at height {}", height.0), &e);
+        match self.sh_spend_undo_inner(height, tx_fks) {
+            Ok(()) => self
+                .sh_spend
+                .set_applied(|a| a.map(|x| x.min(height.0.saturating_sub(1)))),
+            Err(e) => self.disable_sh_spend(&format!("disconnect at height {}", height.0), &e),
         }
+    }
+
+    /// The scripthash watermark a start recovered, before the write-behind
+    /// replays the blocks above it. With [`SH_SPEND_APPLIED_NAME`] it sets
+    /// the applied height.
+    #[doc(hidden)]
+    pub fn sh_spend_note_recovered(&self, height: Option<u32>) {
+        self.sh_spend.note_start(|st| st.recovered = Some(height));
+    }
+
+    /// The scripthash index went degraded: the blocks it connects apply no
+    /// spends, so the lists are complete only through the height they hold.
+    pub(crate) fn sh_spend_note_degraded(&self) {
+        self.sh_spend.set_applied(|_| None);
+    }
+
+    fn sh_spend_applied_path(&self) -> std::path::PathBuf {
+        self.store.path().join(SH_SPEND_APPLIED_NAME)
     }
 
     fn sh_spend_undo_inner(&self, height: Height, tx_fks: &[Fk]) -> Result<(), QueryError> {
@@ -648,9 +735,11 @@ impl Query {
     }
 
     pub(crate) fn persist_sh_spend_inner(&self) -> Result<(), QueryError> {
+        let applied = self.sh_spend.applied_height();
         if let Some(table) = self.sh_spend.table_read().as_ref() {
             table.flush()?;
         }
+        self.write_sh_spend_applied(applied)?;
         if !self.sh_spend.dirty.swap(false, AtomicOrdering::SeqCst) {
             return Ok(());
         }
@@ -664,6 +753,31 @@ impl Query {
             self.sh_spend.dirty.store(true, AtomicOrdering::SeqCst);
             return Err(e);
         }
+        Ok(())
+    }
+
+    /// Write [`SH_SPEND_APPLIED_NAME`] when `applied` is not the value on
+    /// disk; `None` removes it.
+    fn write_sh_spend_applied(&self, applied: Option<u32>) -> Result<(), QueryError> {
+        let mut written = self
+            .sh_spend
+            .written
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if *written == Some(applied) {
+            return Ok(());
+        }
+        let path = self.sh_spend_applied_path();
+        match applied {
+            Some(h) => rbitcoin_store::file::write_synced_tmp_rename(&path, &h.to_le_bytes())?,
+            None => match std::fs::remove_file(&path) {
+                Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
+                    return Err(StoreError::io(&path, e))
+                }
+                _ => {}
+            },
+        }
+        *written = Some(applied);
         Ok(())
     }
 
@@ -790,6 +904,7 @@ impl Query {
         }
         k.scan_done = true;
         drop(g);
+        self.sh_spend.set_applied(|_| Some(live_from));
         self.sh_spend.dirty.store(true, AtomicOrdering::SeqCst);
         let scan = ShSpendScan {
             listed: census.large_keys.len() as u64,
@@ -1372,7 +1487,8 @@ fn remove_sh_spend_files(dir: &std::path::Path, keys: &std::path::Path) -> Resul
             _ => {}
         }
     }
-    for p in [f.dirty(dir), keys.to_path_buf()] {
+    let applied = keys.with_file_name(SH_SPEND_APPLIED_NAME);
+    for p in [f.dirty(dir), keys.to_path_buf(), applied] {
         match std::fs::remove_file(&p) {
             Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
                 return Err(StoreError::io(&p, e))

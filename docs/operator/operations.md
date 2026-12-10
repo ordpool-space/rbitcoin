@@ -681,8 +681,27 @@ Spends at or below it are the script's history.
   is the process's read rate from `/proc/self/io` since the last line of
   the same phase, the counter the read budget holds; `unknown` on a phase's
   first line and where the counter is missing.
+- **Newest pages above the cap:** a script whose history is complete
+  answers the Esplora `/address` and `/scripthash` pages (`/txs`,
+  `/txs/chain`, `/txs/summary`) above `--max-sh-creates` from its lists:
+  the newest creates and the newest spenders, not every output's spend
+  slot. The lists must hold every block up to at most 8 blocks below the
+  page's view (the write-behind lag, a short `?asof=`); those blocks are
+  read from the block. A farther view, a script whose history is not
+  complete, and every Electrum call keep the cap. Each such page logs
+  `sh-spend-index: reader page creates=… spenders=… rows=… reads=… read_bytes=… pages=… elapsed_ms=…`:
+  the reads the request handed the kernel on its thread (`pages` are the
+  4 KiB pages they touch, from the page cache or the disk). The same page
+  through the join, under the cap or with it raised, logs the same numbers
+  at DEBUG in the `query` category (`rbitcoin-cli logging '["query"]'`):
+  `sh-page: join page creates=… rows=… reads=… read_bytes=… pages=… elapsed_ms=…`.
 - **Restart:** the keys file is written before the scripthash `include_hwm`
-  moves, and a replayed block adds nothing twice.
+  moves, and a replayed block adds nothing twice. After each flush of the
+  spend table, `store/scripthash_spend.applied` holds the height through
+  which the lists hold every block; a start takes the lower of it and the
+  recovered scripthash watermark. A run without the flag does not move it,
+  so after such a run the pages above the cap stay refused until the index
+  is built again.
 - **Errors:** an error in this index never stops the chain or the create
   index. The index turns off for the rest of the run with a WARN line naming
   the error, `getindexinfo` shows `disabled_reason`, and the keys file is

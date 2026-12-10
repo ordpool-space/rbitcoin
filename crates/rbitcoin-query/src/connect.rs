@@ -1439,7 +1439,11 @@ impl Query {
         if self.sh_degraded() {
             return Ok(());
         }
-        self.requeue_sh_writebehind()
+        self.requeue_sh_writebehind()?;
+        // A rebuild after a degraded index does not note it: the blocks
+        // connected while degraded applied no spends.
+        self.sh_spend_note_recovered(self.sh_indexed_through_height());
+        Ok(())
     }
 
     /// [`Self::recover_sh_writebehind`] while the index may still be

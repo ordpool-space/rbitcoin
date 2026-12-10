@@ -21,6 +21,8 @@ use rbitcoin_store::scripthash::ShFiles;
 use rbitcoin_store::{script_hash, InputParent, InputRecord, OutputRecord, TxRecord};
 use std::sync::atomic::AtomicBool;
 
+mod reader;
+
 /// Paid 30 times: above the threshold.
 const A: &[u8] = &[0x52];
 /// Paid 8 times, then more: crosses the threshold later.
@@ -43,6 +45,8 @@ struct Gen {
     seed: u32,
     tip: Option<(u32, Fk, [u8; 32])>,
     nonce: u32,
+    /// Leave each block's scripthash job queued.
+    no_apply: bool,
 }
 
 impl Gen {
@@ -95,7 +99,9 @@ impl Gen {
         q.commit_class_a_only(&header, txs).unwrap();
         let hfk = q.confirm_block(Height(h), &header.hash).unwrap();
         self.tip = Some((h, hfk, header.hash));
-        q.apply_sh_pending().unwrap();
+        if !self.no_apply {
+            q.apply_sh_pending().unwrap();
+        }
         h
     }
 

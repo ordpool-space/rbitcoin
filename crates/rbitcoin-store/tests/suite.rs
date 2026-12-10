@@ -36,6 +36,7 @@ mod open_torn_tail;
 mod page_guard;
 mod point_table;
 mod power_cut_create;
+mod read_count;
 mod readonly_map;
 mod scripthash;
 mod scripthash_head;

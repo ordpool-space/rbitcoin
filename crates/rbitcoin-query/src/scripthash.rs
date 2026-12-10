@@ -914,6 +914,14 @@ impl Query {
         self.creates_admit(self.scripthash_create_count(scripthash)?)
     }
 
+    /// `creates` is above `--max-sh-creates` and this thread does not hold
+    /// [`MaxShCreatesLifted`]: the count the unpaged-join admit refuses.
+    pub fn sh_creates_over_cap(&self, creates: u32) -> bool {
+        let lifted = MAX_SH_CREATES_LIFTED.with(std::cell::Cell::get);
+        let cap = self.max_sh_creates();
+        !lifted && cap > 0 && creates > cap
+    }
+
     /// [`Self::unpaged_join_admit`] for a create count the caller read.
     fn creates_admit(&self, creates: u32) -> Result<JoinAdmit, QueryError> {
         let cap = if MAX_SH_CREATES_LIFTED.with(std::cell::Cell::get) {
@@ -1867,6 +1875,13 @@ impl Query {
         // posting list is loaded.
         let over = |n: usize| n > k;
         let creates = self.scripthash_create_count(scripthash)?;
+        if self.sh_creates_over_cap(creates) {
+            if let Some(reader) = self.sh_spend_reader(scripthash, view)? {
+                return self.newest_reader_page(scripthash, filter, view, &scan, k, &reader);
+            }
+        }
+        let t0 = std::time::Instant::now();
+        let r0 = rbitcoin_store::read_count::now();
         let mut admit = if usize::try_from(creates).map_or(true, over) {
             Some(self.creates_admit(creates)?)
         } else {
@@ -1893,7 +1908,104 @@ impl Query {
         };
         let hits =
             self.spends_for_newest_page_inner(scripthash, &members, &window, scan.high, view)?;
-        let mut decode = window.creates.iter().map(|(_, fk)| *fk).collect::<Vec<_>>();
+        let page = self.newest_page_rows(scripthash, filter, &scan, window.creates, hits)?;
+        // The join's reads for a list longer than the page, comparable with
+        // the reader's INFO line.
+        if usize::try_from(creates).map_or(true, over) {
+            let reads = rbitcoin_store::read_count::now().since(r0);
+            rbitcoin_log::debug!(
+                Query,
+                "sh-page: join page creates={} rows={} reads={} read_bytes={} pages={} elapsed_ms={}",
+                creates,
+                page.rows.len(),
+                reads.reads,
+                reads.bytes,
+                reads.pages,
+                t0.elapsed().as_millis()
+            );
+        }
+        Ok(page)
+    }
+
+    /// A newest-first page of a script with a complete spend history, from
+    /// the spend index ([`crate::sh_spend_reader`]): the newest `k` creates
+    /// and the newest `k` spenders by the same window walk, both kept from
+    /// the higher of their two bounds down, so every row newer than the
+    /// page's last is there. A spender's rows come from its inputs. Logs
+    /// the reads at INFO.
+    fn newest_reader_page(
+        &self,
+        scripthash: &[u8; 32],
+        filter: &HistoryFilter,
+        view: &ChainView,
+        scan: &NewestPageScan,
+        k: usize,
+        reader: &crate::sh_spend_reader::ShSpendReader,
+    ) -> Result<FilteredHistory<ScriptHashTxSummary>, QueryError> {
+        let t0 = std::time::Instant::now();
+        let r0 = rbitcoin_store::read_count::now();
+        let postings = self.stable_sh_create_fks(scripthash)?;
+        let creates = self.newest_create_window(&postings, k, scan.high, scan.strict, view)?;
+        let spenders =
+            self.newest_create_window(&reader.spenders, k, scan.high, scan.strict, view)?;
+        let low = match (creates.bound, spenders.bound) {
+            (Some(a), Some(b)) => Some(a.max(b)),
+            (a, b) => a.or(b),
+        };
+        let keep = |h: u32| low.is_none_or(|l| h >= l);
+        let page_creates: Vec<(u32, Fk)> = creates
+            .creates
+            .into_iter()
+            .filter(|(h, _)| keep(*h))
+            .collect();
+        let mut hits = Vec::new();
+        for (h, spender) in spenders.creates {
+            if !keep(h) {
+                continue;
+            }
+            for (parent, vout) in self.tx_prevouts_for_fk(spender)? {
+                if parent.is_null() {
+                    continue;
+                }
+                hits.push(SpendHit {
+                    spender,
+                    height: h,
+                    parent,
+                    vout,
+                });
+            }
+        }
+        let page = self.newest_page_rows(scripthash, filter, scan, page_creates, hits)?;
+        let reads = rbitcoin_store::read_count::now().since(r0);
+        rbitcoin_log::info!(
+            "sh-spend-index: reader page creates={} spenders={} rows={} reads={} read_bytes={} \
+             pages={} elapsed_ms={}",
+            postings.len(),
+            reader.spenders.len(),
+            page.rows.len(),
+            reads.reads,
+            reads.bytes,
+            reads.pages,
+            t0.elapsed().as_millis()
+        );
+        Ok(page)
+    }
+
+    /// The rows of a newest-first page from its creates (height, fk) and
+    /// the spend hits that can land on it: per row the net value for the
+    /// script, funded minus spent, then [`apply_history_filter`] with the
+    /// scan's cursor rule. A hit whose output does not pay the script is
+    /// left out.
+    #[doc(hidden)]
+    pub fn newest_page_rows(
+        &self,
+        scripthash: &[u8; 32],
+        filter: &HistoryFilter,
+        scan: &NewestPageScan,
+        creates: Vec<(u32, Fk)>,
+        hits: Vec<SpendHit>,
+    ) -> Result<FilteredHistory<ScriptHashTxSummary>, QueryError> {
+        let mut decode = creates.iter().map(|(_, fk)| *fk).collect::<Vec<_>>();
         for hit in &hits {
             decode.push(hit.parent);
         }
@@ -1902,7 +2014,7 @@ impl Query {
         let matched = self.sh_matched_outs(scripthash, &decode)?;
         let mut net: HashMap<Fk, i64> = HashMap::new();
         let mut height_of: HashMap<Fk, u32> = HashMap::new();
-        for (h, fk) in window.creates {
+        for (h, fk) in creates {
             let Some(outs) = matched.get(&fk) else {
                 continue;
             };

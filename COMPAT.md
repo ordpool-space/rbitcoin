@@ -101,6 +101,12 @@ electrs-shaped explorers can verify and sync.
 joins with more than N creates. Esplora answers HTTP **503**. Electrum answers the JSON-RPC error
 `scripthash join exceeds --max-sh-creates`. Stats stay full when under the cap.
 
+`--sh-spend-index` (default **off**) keeps the spending transactions of every script above the cap.
+Once a script's history in it is complete, the Esplora `/address/:address` and `/scripthash/:hash`
+pages (`/txs`, `/txs/chain`, `/txs/summary`, every cursor) answer above the cap with the body the
+uncapped join gives. The index must hold every block up to at most 8 blocks below the page's view;
+those are read from the blocks. Otherwise, and on Electrum, the cap stays.
+
 `--sh-totals` (default **off**) keeps the chain stats of scripts above the cap, so Esplora
 `/address/:address` and `/scripthash/:hash` answer them (same body as an uncapped join) instead of
 **503**. A script is seeded once from the full join (under `--heavy-sh-creates`) when first asked
@@ -761,6 +767,7 @@ The path cursor is `/:last_seen_txid`, and mempool.space `?after_txid=` works (u
 Mempool rows stay on `/txs` and `/txs/mempool`.
 A newest page of a script with no more creates than the page limit is served above `--max-sh-creates`.
 A longer list, at any cursor, takes the cap from its create count before the list is read.
+With `--sh-spend-index`, a script whose spend history is complete is served above the cap from that index, with the body the uncapped join gives (see the flag).
 Unpaged stats (unless `--sh-totals`) and `/utxo` still **503**.
 
 ### `/block/:hash/txs/summary`
