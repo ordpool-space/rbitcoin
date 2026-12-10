@@ -315,10 +315,9 @@ fn disconnects_after_done_keep_pages_on_the_join() {
 }
 
 /// A start takes the lower of the applied height on disk and the recovered
-/// watermark. A run with the index off leaves the file behind the blocks
-/// it connected, so the next run does not use the reader.
+/// watermark, and pages after it follow the join.
 #[test]
-fn a_start_takes_the_applied_height_from_disk_and_an_off_run_is_a_gap() {
+fn a_start_takes_the_applied_height_from_disk() {
     let (dir, q) = new_query("shsr-start");
     let mut g = Gen::default();
     let (a, _) = done_chain(&q, &mut g);
@@ -339,18 +338,5 @@ fn a_start_takes_the_applied_height_from_disk_and_an_off_run_is_a_gap() {
     std::fs::write(&path, (tip + 5).to_le_bytes()).unwrap();
     let q = reopen(dir.path());
     assert_eq!(q.sh_spend.applied_height(), Some(tip));
-    drop(q);
-    std::fs::write(&path, tip.to_le_bytes()).unwrap();
-
-    let q = Query::open_or_create_tiny(dir.path()).unwrap();
-    rbitcoin_query::replay_spend_annotations(&q).unwrap();
-    q.set_max_sh_creates(T);
-    g.spend(&q, &[a[9]], 1);
-    drop(q);
-
-    let q = reopen(dir.path());
-    assert_eq!(q.sh_spend.applied_height(), Some(tip), "the file is behind");
-    g.spend(&q, &[a[10]], 1);
-    assert_eq!(q.sh_spend.applied_height(), None, "a block skipped");
-    assert!(capped(reader_page(&q, A, None, 3)));
+    assert_walk_is_join(&q, A, 3);
 }

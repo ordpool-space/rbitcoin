@@ -479,6 +479,7 @@ impl Query {
             .lock()
             .unwrap_or_else(|e| e.into_inner()) = Some(on_disk);
         self.sh_spend.note_start(|st| st.on_disk = Some(on_disk));
+        self.sh_spend_catch_up();
         Ok(())
     }
 
@@ -542,6 +543,15 @@ impl Query {
     pub fn sh_spend_apply(&self, height: Height, header_fk: Fk, creates: &[ScriptHashRecord]) {
         if !self.sh_spend_index_enabled() {
             return;
+        }
+        // A block above a gap: the lists first catch up to the block below.
+        if let Some(prev) = height.0.checked_sub(1) {
+            if self.sh_spend.applied_height().is_none_or(|a| a < prev) {
+                self.sh_spend_catch_up_locked(Some(prev));
+                if !self.sh_spend_index_enabled() {
+                    return;
+                }
+            }
         }
         match self.sh_spend_apply_inner(height, header_fk, creates) {
             // A replayed block keeps the height; a skipped block makes it
@@ -670,6 +680,85 @@ impl Query {
     #[doc(hidden)]
     pub fn sh_spend_note_recovered(&self, height: Option<u32>) {
         self.sh_spend.note_start(|st| st.recovered = Some(height));
+    }
+
+    /// Bring the live lists up to the scripthash watermark when the applied
+    /// height is behind it or unknown: a path moved the watermark without
+    /// the write-behind (Class A tail backfill, materialize, the rebuild of a
+    /// degraded index), a run went without the flag, or the start found no
+    /// [`SH_SPEND_APPLIED_NAME`]. Takes the appender lock.
+    pub fn sh_spend_catch_up(&self) {
+        let _appender = self.sh.appender.lock().unwrap();
+        self.sh_spend_catch_up_locked(None);
+    }
+
+    /// [`Self::sh_spend_catch_up`] through `through`, or the watermark,
+    /// with the appender lock held.
+    fn sh_spend_catch_up_locked(&self, through: Option<u32>) {
+        if !self.sh_spend_index_enabled() {
+            return;
+        }
+        let Some(w) = through.or_else(|| self.sh_indexed_through_height()) else {
+            return;
+        };
+        if let Err(e) = self.sh_spend_rebuild_live(w) {
+            self.disable_sh_spend(&format!("live lists through height {w}"), &e);
+        }
+    }
+
+    /// Empty every live list and apply the spends of each block from the
+    /// lowest `live_from` up through `w` again. A live list holds nothing at
+    /// or below its script's `live_from` and the histories come from the
+    /// spend slots, so this needs nothing the lists held. Crossings are not
+    /// looked for in these blocks; a script that crossed in one is tracked
+    /// when a later block pays it.
+    fn sh_spend_rebuild_live(&self, w: u32) -> Result<(), QueryError> {
+        let was = self.sh_spend.applied_height();
+        if was.is_some_and(|a| a >= w) {
+            return Ok(());
+        }
+        let Some(keys) = self.sh_spend.snapshot() else {
+            return Ok(());
+        };
+        let Some(from) = keys.keys.values().min().map(|l| l.saturating_add(1)) else {
+            self.sh_spend.set_applied(|_| Some(w));
+            return Ok(());
+        };
+        let t0 = Instant::now();
+        let before = self.sh_spend.work.postings.load(AtomicOrdering::Relaxed);
+        {
+            let table_guard = self.sh_spend.table_read();
+            let Some(table) = table_guard.as_ref() else {
+                return Ok(());
+            };
+            let scripts: Vec<[u8; 32]> = keys.keys.keys().copied().collect();
+            self.clear_sh_spend_live(table, &scripts)?;
+        }
+        for h in from..=w {
+            let (header_fk, _) = self
+                .header_at_height(Height(h))?
+                .ok_or(StoreError::Corrupt(
+                    "sh-spend-index: confirmed height without header",
+                ))?;
+            self.sh_spend_apply_inner(Height(h), header_fk, &[])?;
+        }
+        self.sh_spend.set_applied(|_| Some(w));
+        self.sh_spend.dirty.store(true, AtomicOrdering::SeqCst);
+        let postings = self
+            .sh_spend
+            .work
+            .postings
+            .load(AtomicOrdering::Relaxed)
+            .saturating_sub(before);
+        rbitcoin_log::info!(
+            "sh-spend-index: live lists rebuilt applied_was={} through={w} from={from} blocks={} \
+             scripts={} postings={postings} elapsed_ms={}",
+            was.map_or_else(|| "unknown".to_string(), |a| a.to_string()),
+            (w + 1).saturating_sub(from),
+            keys.keys.len(),
+            t0.elapsed().as_millis()
+        );
+        Ok(())
     }
 
     /// The scripthash index went degraded: the blocks it connects apply no

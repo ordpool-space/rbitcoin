@@ -529,6 +529,8 @@ impl Query {
     pub fn mark_sh_indexed_through_tip(&self) {
         if let Some(tip) = self.tip_height() {
             self.set_sh_indexed_through_height(Some(tip.0));
+            // The blocks this moves over did not go through the write-behind.
+            self.sh_spend_catch_up();
         }
     }
 

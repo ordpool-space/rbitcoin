@@ -699,9 +699,20 @@ Spends at or below it are the script's history.
   moves, and a replayed block adds nothing twice. After each flush of the
   spend table, `store/scripthash_spend.applied` holds the height through
   which the lists hold every block; a start takes the lower of it and the
-  recovered scripthash watermark. A run without the flag does not move it,
-  so after such a run the pages above the cap stay refused until the index
-  is built again.
+  recovered scripthash watermark.
+- **Catch-up of the live lists:** when the applied height is behind the
+  scripthash watermark or unknown (a run without the flag, a store without
+  `scripthash_spend.applied`, the Class A tail backfill of a Direct start,
+  the rebuild of a degraded scripthash index), the node empties every live
+  list and applies the spends of each block from the lowest `live_from` up
+  through the watermark again, holding the scripthash appender, and logs
+  `sh-spend-index: live lists rebuilt applied_was=… through=… from=… blocks=… scripts=… postings=… elapsed_ms=…`.
+  It runs when the index opens, after a path that moves the watermark to the
+  tip, and before a block the write-behind applies above a gap. The
+  histories come from the spend slots and stay as they are. A script that
+  crossed the threshold in one of those blocks is tracked when a later
+  block pays it. The `getindexinfo` per-block counters include the blocks
+  applied again.
 - **Errors:** an error in this index never stops the chain or the create
   index. The index turns off for the rest of the run with a WARN line naming
   the error, `getindexinfo` shows `disabled_reason`, and the keys file is

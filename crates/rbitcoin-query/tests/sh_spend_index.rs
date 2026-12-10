@@ -21,6 +21,7 @@ use rbitcoin_store::scripthash::ShFiles;
 use rbitcoin_store::{script_hash, InputParent, InputRecord, OutputRecord, TxRecord};
 use std::sync::atomic::AtomicBool;
 
+mod catch_up;
 mod reader;
 
 /// Paid 30 times: above the threshold.
