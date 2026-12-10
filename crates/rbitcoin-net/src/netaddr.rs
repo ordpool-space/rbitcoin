@@ -419,7 +419,7 @@ impl NameId {
 
     /// [`Self::host`] without waiting: `None` while another thread holds the
     /// name table, so a session task can ask again on its next heartbeat.
-    pub fn try_host(self) -> Option<String> {
+    pub(crate) fn try_host(self) -> Option<String> {
         let names = match NAMES.get_or_init(Default::default).try_lock() {
             Ok(names) => names,
             Err(std::sync::TryLockError::Poisoned(e)) => e.into_inner(),

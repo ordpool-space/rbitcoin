@@ -6828,6 +6828,7 @@ impl MempoolHub {
             .note_inv(from, hash, now, wtxid)
     }
 
+    #[doc(hidden)]
     pub fn peer_has_waiting_tx_requests(&self, peer: u64) -> bool {
         self.parent_req.lock().unwrap().peer_has_waiting(peer)
     }
