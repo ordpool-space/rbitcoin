@@ -245,6 +245,58 @@ pub struct ShSpendIndex {
     pub(crate) pass_chunk: AtomicU64,
     pub(crate) pass_spill: AtomicU64,
     pub work: ShSpendWork,
+    progress: Mutex<Option<ShSpendProgressMark>>,
+}
+
+/// Time between two progress lines of the spend index's background thread.
+pub const SH_SPEND_PROGRESS_EVERY: Duration = Duration::from_secs(600);
+
+/// What the spend index's background thread is doing.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ShSpendPhase {
+    /// Between backfill rounds, or before the scripthash index has a
+    /// watermark.
+    Wait,
+    /// The activation scan of the create index.
+    Scan,
+    /// The per-script backfill.
+    Script,
+    /// The read of the sequential pass.
+    Pass,
+    /// The merge of the sequential pass.
+    Merge,
+}
+
+impl ShSpendPhase {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Wait => "wait",
+            Self::Scan => "scan",
+            Self::Script => "script",
+            Self::Pass => "pass",
+            Self::Merge => "merge",
+        }
+    }
+}
+
+/// Where the background thread is, for [`Query::sh_spend_progress`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ShSpendPosition {
+    pub phase: ShSpendPhase,
+    /// The pass read's position and end, as bytes of `txout.body` plus
+    /// `spent.body` before them; `None` outside the pass read.
+    pub at_bytes: Option<(u64, u64)>,
+    /// The process's read counter (`/proc/self/io` `read_bytes`), which
+    /// the read budget also holds; `None` where there is none.
+    pub read_bytes: Option<u64>,
+}
+
+/// The last progress line: its phase, time and read counter.
+#[derive(Clone, Copy, Debug)]
+struct ShSpendProgressMark {
+    phase: ShSpendPhase,
+    at: Instant,
+    read_bytes: Option<u64>,
 }
 
 impl ShSpendIndex {
@@ -671,6 +723,7 @@ impl Query {
         let mut read = 0u64;
         let pace = |bytes: u64, read: &mut u64| -> bool {
             *read = bytes;
+            self.sh_spend_progress_now(ShSpendPhase::Scan, None);
             let wait = throttle_wait(bytes, t0.elapsed(), throttle.read_kib_s);
             if !wait.is_zero() {
                 std::thread::sleep(wait);
@@ -796,6 +849,92 @@ impl Query {
             work: self.sh_spend.work_snapshot(),
             disabled_reason,
         })
+    }
+}
+
+impl Query {
+    /// [`Self::sh_spend_progress`] now, with the process's read counter.
+    pub fn sh_spend_progress_now(&self, phase: ShSpendPhase, at_bytes: Option<(u64, u64)>) {
+        let read_bytes = crate::sh_spend_backfill::ProcIo::sample().map(|io| io.read_bytes);
+        self.sh_spend_progress(
+            ShSpendPosition {
+                phase,
+                at_bytes,
+                read_bytes,
+            },
+            Instant::now(),
+        );
+    }
+
+    /// Log the backfill progress at INFO when the phase changed or
+    /// [`SH_SPEND_PROGRESS_EVERY`] passed since the last line, so an
+    /// operator without the RPC listener can follow it. The line carries
+    /// the `getindexinfo` history fields, the pass position and the read
+    /// rate since the last line of the same phase. Returns the line it
+    /// logged. Without `--sh-spend-index` it logs nothing.
+    pub fn sh_spend_progress(&self, pos: ShSpendPosition, now: Instant) -> Option<String> {
+        let mut mark = self
+            .sh_spend
+            .progress
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let prev = *mark;
+        if let Some(m) = prev {
+            if m.phase == pos.phase && now.saturating_duration_since(m.at) < SH_SPEND_PROGRESS_EVERY
+            {
+                return None;
+            }
+        }
+        let info = self.sh_spend_info()?;
+        *mark = Some(ShSpendProgressMark {
+            phase: pos.phase,
+            at: now,
+            read_bytes: pos.read_bytes,
+        });
+        drop(mark);
+        let pass = match &info.history_pass {
+            Some(p) => format!(
+                "pass_next_fk={} pass_last_fk={} pass_runs={} pass_merging={}",
+                p.next_fk, p.last_fk, p.runs, p.merging
+            ),
+            None => "pass=none".to_string(),
+        };
+        let at = match pos.at_bytes {
+            Some((at, total)) if total > 0 => format!(
+                "at_bytes={at} of {total} ({:.1}%)",
+                at as f64 * 100.0 / total as f64
+            ),
+            Some((at, total)) => format!("at_bytes={at} of {total}"),
+            None => "at_bytes=none".to_string(),
+        };
+        let rate = match (prev, pos.read_bytes) {
+            (Some(m), Some(now_read)) if m.phase == pos.phase => match m.read_bytes {
+                Some(then) => {
+                    let secs = now.saturating_duration_since(m.at).as_secs_f64();
+                    if secs > 0.0 {
+                        format!(
+                            "{:.1}",
+                            now_read.saturating_sub(then) as f64 / 1024.0 / secs
+                        )
+                    } else {
+                        "unknown".to_string()
+                    }
+                }
+                None => "unknown".to_string(),
+            },
+            _ => "unknown".to_string(),
+        };
+        let line = format!(
+            "sh-spend-index: progress phase={} scan_done={} tracked={} history_done={} \
+             history_pending={} {pass} {at} read_kib_s={rate}",
+            pos.phase.as_str(),
+            info.scan_done,
+            info.tracked,
+            info.history_done,
+            info.history_pending,
+        );
+        rbitcoin_log::info!("{line}");
+        Some(line)
     }
 }
 
@@ -988,6 +1127,7 @@ impl Query {
         }
         todo.sort_unstable();
         for (_, sh) in todo {
+            self.sh_spend_progress_now(ShSpendPhase::Script, None);
             let mut p = pacer();
             if p.cancelled() || !self.sh_spend_index_enabled() {
                 round.stopped = true;

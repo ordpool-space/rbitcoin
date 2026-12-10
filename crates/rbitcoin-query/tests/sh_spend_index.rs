@@ -12,8 +12,8 @@ use rbitcoin_query::sh_spend_history::{
     ShSpendPassState, SH_SPEND_PASS_DIR, SH_SPEND_PASS_EDGE_LEN,
 };
 use rbitcoin_query::sh_spend_index::{
-    sh_spend_live_key, ShSpendHistoryPath, ShSpendHistoryRound, ShSpendKeys, SH_SPEND_KEYS_NAME,
-    SH_SPEND_RANDOM_PAGES_PER_CREATE,
+    sh_spend_live_key, ShSpendHistoryPath, ShSpendHistoryRound, ShSpendKeys, ShSpendPhase,
+    ShSpendPosition, SH_SPEND_KEYS_NAME, SH_SPEND_PROGRESS_EVERY, SH_SPEND_RANDOM_PAGES_PER_CREATE,
 };
 use rbitcoin_query::testutil::{fixture_header, tiny_query_labeled, FixtureChain, TempDir};
 use rbitcoin_query::{Query, TxApply};
@@ -807,10 +807,28 @@ fn per_script_path_goes_fewest_creates_first() {
         .expect("scan ran");
     let c_creates = q.store().scripthash.create_count(&script_hash(C)).unwrap();
     assert!(c_creates > 30, "{c_creates}");
+    rbitcoin_log::capture_logs(true);
     let r = round(&q);
+    let logs = rbitcoin_log::take_logs();
+    rbitcoin_log::capture_logs(false);
     assert_eq!(r.path, Some(ShSpendHistoryPath::PerScript));
     let order: Vec<[u8; 32]> = r.runs.iter().map(|run| run.scripthash).collect();
     assert_eq!(order, vec![script_hash(B), script_hash(A), script_hash(C)]);
+    // One progress line as the per-script phase begins, before any script
+    // is done; the next scripts fall inside its ten minutes.
+    let progress: Vec<&String> = logs
+        .iter()
+        .map(|(_, l)| l)
+        .filter(|l| l.starts_with("sh-spend-index: progress "))
+        .collect();
+    assert_eq!(
+        progress,
+        vec![
+            "sh-spend-index: progress phase=script scan_done=true tracked=3 history_done=0 \
+             history_pending=3 pass=none at_bytes=none read_kib_s=unknown"
+        ],
+        "{logs:?}"
+    );
     let info = q.sh_spend_info().unwrap();
     assert_eq!(info.tracked, 3);
     assert_eq!(info.history_done, 3);
@@ -1048,6 +1066,165 @@ fn pass_resumes_after_a_stop_in_the_read() {
         hist.len(),
         2 + 1 + 3 + 1,
         "the disconnected block's spends stay out"
+    );
+}
+
+#[test]
+fn progress_line_names_the_pass_position_every_ten_minutes_and_at_phase_changes() {
+    let (dir, q) = new_query("shsi-progress");
+    let mut g = Gen::default();
+    let progress = |logs: &[(rbitcoin_log::Level, String)]| -> Vec<String> {
+        logs.iter()
+            .map(|(_, l)| l.clone())
+            .filter(|l| l.starts_with("sh-spend-index: progress "))
+            .collect()
+    };
+    // The first scan logs one line as it begins: nothing is tracked yet.
+    rbitcoin_log::capture_logs(true);
+    let (a, _) = pass_chain(&q, &mut g);
+    let logs = rbitcoin_log::take_logs();
+    rbitcoin_log::capture_logs(false);
+    assert_eq!(
+        progress(&logs),
+        vec![
+            "sh-spend-index: progress phase=scan scan_done=false tracked=0 history_done=0 \
+             history_pending=0 pass=none at_bytes=none read_kib_s=unknown"
+                .to_string()
+        ],
+        "{logs:?}"
+    );
+    g.spend(&q, &a[10..12], 1);
+    q.set_sh_spend_index(false).unwrap();
+    std::fs::remove_file(dir.path().join(SH_SPEND_KEYS_NAME)).unwrap();
+    q.set_sh_spend_index(true).unwrap();
+    // A second scan inside the ten minutes of the first logs no line.
+    let stop = AtomicBool::new(false);
+    rbitcoin_log::capture_logs(true);
+    q.sh_spend_activate(ShSpendBackfillThrottle::default(), &stop)
+        .unwrap()
+        .expect("scan ran");
+    let logs = rbitcoin_log::take_logs();
+    rbitcoin_log::capture_logs(false);
+    assert_eq!(progress(&logs), Vec::<String>::new(), "{logs:?}");
+    q.set_sh_spend_pass_sizes(7, 3);
+
+    // The pass read logs its first line on the phase change, after its
+    // first chunk (creates 1..=7), with that chunk's end as the position.
+    rbitcoin_log::capture_logs(true);
+    let r = pass_round(&q, &mut || Box::new(stop_after(4)));
+    let logs = rbitcoin_log::take_logs();
+    rbitcoin_log::capture_logs(false);
+    assert!(r.stopped);
+    let last_fk = q.sh_spend_info().unwrap().history_pass.unwrap().last_fk;
+    let (at, total) = q.sh_spend_pass_at_bytes(7, last_fk).unwrap().unwrap();
+    let loc = q.store().txs.create_loc.range_batch(&[Fk(7)]).unwrap()[0].unwrap();
+    assert_eq!(at, loc.txout.0 + loc.txout.1 + loc.spent.0 + loc.spent.1);
+    assert_eq!(loc.spent.1, 8 * u64::from(loc.n_out));
+    let (end, total_again) = q.sh_spend_pass_at_bytes(last_fk, last_fk).unwrap().unwrap();
+    assert_eq!((end, total_again), (total, total));
+    assert!(0 < at && at < total, "{at} of {total}");
+    let pass_lines: Vec<&String> = logs
+        .iter()
+        .map(|(_, l)| l)
+        .filter(|l| l.starts_with("sh-spend-index: progress phase=pass "))
+        .collect();
+    assert_eq!(pass_lines.len(), 1, "{logs:?}");
+    let pct = format!("{:.1}", at as f64 * 100.0 / total as f64);
+    assert!(
+        pass_lines[0].contains(" scan_done=true tracked=3 history_done=0 history_pending=3 ")
+            && pass_lines[0].contains(&format!(" pass_last_fk={last_fk} "))
+            && pass_lines[0].contains(&format!(" at_bytes={at} of {total} ({pct}%) ")),
+        "{}",
+        pass_lines[0]
+    );
+
+    // Same phase inside ten minutes: no line. A new phase: a line at once.
+    // Ten minutes later: a line with the read rate since the last one.
+    let info = q.sh_spend_info().unwrap().history_pass.unwrap();
+    let t = std::time::Instant::now();
+    let pos = |phase, read| ShSpendPosition {
+        phase,
+        at_bytes: None,
+        read_bytes: read,
+    };
+    assert_eq!(
+        q.sh_spend_progress(
+            ShSpendPosition {
+                phase: ShSpendPhase::Pass,
+                at_bytes: Some((at, total)),
+                read_bytes: Some(1),
+            },
+            t
+        ),
+        None
+    );
+    let wait = |rate: &str| {
+        format!(
+            "sh-spend-index: progress phase=wait scan_done=true tracked=3 history_done=0 \
+             history_pending=3 pass_next_fk={} pass_last_fk={} pass_runs={} pass_merging=false \
+             at_bytes=none read_kib_s={rate}",
+            info.next_fk, info.last_fk, info.runs
+        )
+    };
+    let read = 5_000_000u64;
+    assert_eq!(
+        q.sh_spend_progress(pos(ShSpendPhase::Wait, Some(read)), t),
+        Some(wait("unknown"))
+    );
+    let every = SH_SPEND_PROGRESS_EVERY;
+    assert_eq!(every, std::time::Duration::from_secs(600));
+    let almost = t + every - std::time::Duration::from_secs(1);
+    assert_eq!(
+        q.sh_spend_progress(pos(ShSpendPhase::Wait, Some(read)), almost),
+        None
+    );
+    assert_eq!(
+        q.sh_spend_progress(
+            pos(ShSpendPhase::Wait, Some(read + 600 * 3 * 1024)),
+            t + every
+        ),
+        Some(wait("3.0"))
+    );
+    // Without a read counter the rate is unknown, never a number.
+    assert_eq!(
+        q.sh_spend_progress(pos(ShSpendPhase::Wait, None), t + every * 2),
+        Some(wait("unknown"))
+    );
+    // A new phase starts its own rate: unknown on its first line, even
+    // with a read counter on both lines.
+    let t3 = t + every * 3;
+    assert_eq!(
+        q.sh_spend_progress(pos(ShSpendPhase::Wait, Some(read)), t3),
+        Some(wait("unknown"))
+    );
+    let merge_line = q
+        .sh_spend_progress(pos(ShSpendPhase::Merge, Some(read + 1024)), t3 + every)
+        .unwrap();
+    assert!(merge_line.ends_with(" read_kib_s=unknown"), "{merge_line}");
+
+    // The rest of the pass: a line as the read goes on and one as the
+    // merge begins, with no script done yet.
+    rbitcoin_log::capture_logs(true);
+    let r = pass_round(&q, &mut || Box::new(free()));
+    let logs = rbitcoin_log::take_logs();
+    rbitcoin_log::capture_logs(false);
+    assert!(r.pass.unwrap().done);
+    let phases: Vec<&str> = logs
+        .iter()
+        .filter_map(|(_, l)| l.strip_prefix("sh-spend-index: progress phase="))
+        .map(|l| l.split(' ').next().unwrap())
+        .collect();
+    assert_eq!(phases, vec!["pass", "merge"], "{logs:?}");
+    let merge = logs
+        .iter()
+        .map(|(_, l)| l)
+        .find(|l| l.starts_with("sh-spend-index: progress phase=merge "))
+        .unwrap();
+    assert!(
+        merge.contains(" history_done=0 history_pending=3 ")
+            && merge.contains(" pass_merging=true ")
+            && merge.contains(" at_bytes=none "),
+        "{merge}"
     );
 }
 

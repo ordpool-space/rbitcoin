@@ -4807,6 +4807,16 @@ fn sh_spend_thread_scans_once_then_backfills_until_stopped() {
     // After the scan the thread runs backfill rounds until the stop.
     std::thread::sleep(Duration::from_millis(600));
     assert!(!scan.is_finished(), "the backfill keeps the thread");
+    // Between rounds the thread keeps the progress beat in the wait phase:
+    // a wait line now falls inside the ten minutes of its own.
+    use rbitcoin_query::sh_spend_index::{ShSpendPhase, ShSpendPosition};
+    let wait = |phase| ShSpendPosition {
+        phase,
+        at_bytes: None,
+        read_bytes: None,
+    };
+    let now = std::time::Instant::now();
+    assert_eq!(q.sh_spend_progress(wait(ShSpendPhase::Wait), now), None);
     stop.store(true, std::sync::atomic::Ordering::SeqCst);
     scan.join().unwrap();
     let keys = q.sh_spend.snapshot().expect("on");

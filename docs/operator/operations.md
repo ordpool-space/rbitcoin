@@ -670,6 +670,17 @@ Spends at or below it are the script's history.
   `sh-spend-index: history of script … done live_from=… creates=… spenders=… read_bytes=… slept_ms=… elapsed_ms=…`,
   the pass one line per run and
   `sh-spend-index: history pass done creates=… outs=… edges=… runs=… run_bytes=… scripts_done=… spenders=… read_bytes=… slept_ms=… elapsed_ms=…`.
+- **Progress without RPC:** the background thread logs
+  `sh-spend-index: progress phase=… scan_done=… tracked=… history_done=… history_pending=… pass_next_fk=… pass_last_fk=… pass_runs=… pass_merging=… at_bytes=… of … (…%) read_kib_s=…`
+  when its phase changes (`scan`, `script`, `pass`, `merge`, `wait` between
+  rounds) and every 10 minutes within a phase. The history fields are the
+  `getindexinfo` ones; `pass=none` stands for the four pass fields when no
+  pass is under way. `at_bytes` is the pass read's position: the bytes of
+  `txout.body` plus `spent.body` up to the end of the last create read, of
+  those up to its last create (`none` outside the pass read). `read_kib_s`
+  is the process's read rate from `/proc/self/io` since the last line of
+  the same phase, the counter the read budget holds; `unknown` on a phase's
+  first line and where the counter is missing.
 - **Restart:** the keys file is written before the scripthash `include_hwm`
   moves, and a replayed block adds nothing twice.
 - **Errors:** an error in this index never stops the chain or the create

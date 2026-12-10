@@ -37,6 +37,7 @@
 
 use super::*;
 use crate::sh_spend_backfill::{throttle_wait, ShSpendBackfillThrottle, ShSpendPacer};
+use crate::sh_spend_index::ShSpendPhase;
 use rbitcoin_store::durability::Durable as _;
 use rbitcoin_store::{output_flags, spent_abs};
 use std::collections::BinaryHeap;
@@ -288,6 +289,31 @@ impl Query {
         Ok(())
     }
 
+    /// The pass read's position after create `fk` and its end after
+    /// `last_fk`: the bytes of `txout.body` plus `spent.body` up to the end
+    /// of each create, from `create.loc`.
+    #[doc(hidden)]
+    pub fn sh_spend_pass_at_bytes(
+        &self,
+        fk: u64,
+        last_fk: u64,
+    ) -> Result<Option<(u64, u64)>, QueryError> {
+        let pairs = self
+            .store
+            .txs
+            .create_loc
+            .range_batch(&[Fk(fk), Fk(last_fk)])?;
+        let end = |p: &Option<rbitcoin_store::CreateLocPair>| {
+            p.map(|p| p.txout.0 + p.txout.1 + p.spent.0 + p.spent.1)
+        };
+        Ok(
+            match (pairs.first().and_then(end), pairs.get(1).and_then(end)) {
+                (Some(at), Some(total)) => Some((at, total)),
+                _ => None,
+            },
+        )
+    }
+
     /// Edges of creates `first..=last`: for each output paying a pass
     /// script, its spenders confirmed-strong at or below that script's
     /// `live_from` now. Returns (outputs paying a pass script, edges).
@@ -431,6 +457,10 @@ impl Query {
                     state.last_fk
                 );
             }
+            self.sh_spend_progress_now(
+                ShSpendPhase::Pass,
+                self.sh_spend_pass_at_bytes(last, state.last_fk)?,
+            );
             pace(pacer, &mut run);
         }
         if !cancelled && state.merging() {
@@ -512,6 +542,7 @@ impl Query {
             if pacer.cancelled() || !self.sh_spend_index_enabled() {
                 return Ok(true);
             }
+            self.sh_spend_progress_now(ShSpendPhase::Merge, None);
             let pending = self.sh_spend_live_from_pending(sh).is_some();
             if pending {
                 let _appender = self.sh.appender.lock().unwrap();

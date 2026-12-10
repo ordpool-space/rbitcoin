@@ -18,6 +18,7 @@ use rbitcoin_net::{
 };
 use rbitcoin_primitives::Network;
 use rbitcoin_query::connect::ShWritebehind;
+use rbitcoin_query::sh_spend_index::ShSpendPhase;
 use rbitcoin_query::{spawn_sh_writebehind, Query, SpendSync};
 use rbitcoin_rpc::{
     gbt_template, run_rpc, HubRegtest, RpcActive, RpcConfig, RpcContext, RpcHandle, RpcRegtest,
@@ -3158,7 +3159,9 @@ pub fn spawn_sh_spend_scan(
 /// Time between two history backfill rounds.
 pub const SH_SPEND_BACKFILL_EVERY: Duration = Duration::from_secs(60);
 
-/// History backfill rounds until `stop` or the index goes off.
+/// History backfill rounds until `stop` or the index goes off. Between
+/// rounds the progress line keeps its
+/// [`rbitcoin_query::sh_spend_index::SH_SPEND_PROGRESS_EVERY`] beat.
 fn sh_spend_backfill_loop(
     query: &Query,
     throttle: rbitcoin_query::sh_spend_backfill::ShSpendBackfillThrottle,
@@ -3180,6 +3183,7 @@ fn sh_spend_backfill_loop(
         }
         let until = Instant::now() + SH_SPEND_BACKFILL_EVERY;
         while Instant::now() < until && !stop.load(Ordering::Relaxed) {
+            query.sh_spend_progress_now(ShSpendPhase::Wait, None);
             std::thread::sleep(Duration::from_millis(500));
         }
     }
