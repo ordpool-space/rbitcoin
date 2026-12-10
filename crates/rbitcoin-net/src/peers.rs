@@ -4786,7 +4786,7 @@ impl PeerHub {
     ///
     /// Never waits on a lock, so a session task may call it: `None` while one
     /// of the tables is busy, and the caller asks again later.
-    pub fn try_session_is_connect_peer(&self, session: &LivePeer) -> Option<bool> {
+    pub(crate) fn try_session_is_connect_peer(&self, session: &LivePeer) -> Option<bool> {
         if session.conn_type != PeerConnType::Manual {
             return Some(false);
         }

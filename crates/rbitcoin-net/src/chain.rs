@@ -1001,9 +1001,9 @@ pub struct ChainHub {
     pub max_tip_age_secs: AtomicU64,
     pub prefill_compact: AtomicBool,
     /// See [`Self::set_peer_mempool_sync`].
-    pub peer_mempool_sync: AtomicBool,
+    peer_mempool_sync: AtomicBool,
     /// See [`Self::set_peer_mempool_max_mb`].
-    pub peer_mempool_max_mb: AtomicU64,
+    peer_mempool_max_mb: AtomicU64,
     /// See [`Self::set_rpc_wait_tip_idle`].
     pub rpc_wait_tip_idle: AtomicBool,
     ibd_tip_readers: std::sync::OnceLock<ArcSwap<IbdTipGate>>,
@@ -1351,17 +1351,18 @@ impl ChainHub {
         self.peer_mempool_sync.store(on, Ordering::Relaxed);
     }
 
-    pub fn peer_mempool_sync(&self) -> bool {
+    pub(crate) fn peer_mempool_sync(&self) -> bool {
         self.peer_mempool_sync.load(Ordering::Relaxed)
     }
 
     /// The peers' `-maxmempool` in MB (`--peer-mempool-max-mb`). It sets how
     /// many entries of a `mempool` reply one session keeps waiting
-    /// ([`crate::mempool_sync::backlog_cap`]).
+    /// (`mempool_sync::backlog_cap`).
     pub fn set_peer_mempool_max_mb(&self, mb: u64) {
         self.peer_mempool_max_mb.store(mb, Ordering::Relaxed);
     }
 
+    #[doc(hidden)]
     pub fn peer_mempool_backlog_cap(&self) -> usize {
         crate::mempool_sync::backlog_cap(self.peer_mempool_max_mb.load(Ordering::Relaxed))
     }

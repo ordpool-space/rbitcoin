@@ -11,7 +11,7 @@
 //! `mempool` is still disconnected when it overruns the cap.
 //!
 //! Memory: each backlog entry is a 32-byte hash and a wtxid bit, and the
-//! backlog holds at most [`backlog_cap`] entries, so one session holds at
+//! backlog holds at most `backlog_cap` entries, so one session holds at
 //! most `backlog_cap(mb) * 33` bytes of entries. For Core's default
 //! `-maxmempool` that is 513,698 entries, 16,952,034 bytes. Work: one
 //! heartbeat looks at no more than [`MAX_PARENT_ANN_PER_PEER`] backlog
@@ -57,16 +57,16 @@ pub const CORE_MIN_MEMPOOL_ENTRY_BYTES: u64 = 304 + 40 + 64 + 112 + 64;
 /// The most transactions a 64-bit Core mempool of `max_mempool_mb` holds, and
 /// so the most entries one `mempool` reply carries. Backlog entries past it
 /// are dropped, as Core drops announcements past its own per-peer cap.
-pub fn backlog_cap(max_mempool_mb: u64) -> usize {
+pub(crate) fn backlog_cap(max_mempool_mb: u64) -> usize {
     let entries = max_mempool_mb.saturating_mul(1_000_000) / CORE_MIN_MEMPOOL_ENTRY_BYTES;
     usize::try_from(entries).unwrap_or(usize::MAX)
 }
 
 /// One announcement waiting for room in the tx request tracker.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct WaitingAnn {
-    pub hash: [u8; 32],
-    pub wtxid: bool,
+pub(crate) struct WaitingAnn {
+    pub(crate) hash: [u8; 32],
+    pub(crate) wtxid: bool,
 }
 
 const _: () = assert!(std::mem::size_of::<WaitingAnn>() == 33);
@@ -100,7 +100,7 @@ impl Backlog {
 
     /// Queue one announcement, or count it as dropped when the backlog holds
     /// `cap` entries. The allocation grows by doubling but never past `cap`.
-    pub fn push(&mut self, ann: WaitingAnn, cap: usize) {
+    pub(crate) fn push(&mut self, ann: WaitingAnn, cap: usize) {
         let len = self.queue.len();
         if len >= cap {
             self.dropped = self.dropped.saturating_add(1);
@@ -153,7 +153,7 @@ fn wants_peer_mempool(hub: &ChainHub, s: &LivePeer) -> bool {
 
 /// Send `mempool` to this session once: a `--connect` or `--trust-peer` peer
 /// that relays transactions, while our tx relay is on.
-pub fn maybe_queue_mempool_request(hub: &ChainHub, out_tx: &PeerOutTx, s: &LivePeer) {
+pub(crate) fn maybe_queue_mempool_request(hub: &ChainHub, out_tx: &PeerOutTx, s: &LivePeer) {
     if s.mempool_sync.sent() {
         return;
     }
@@ -177,7 +177,7 @@ pub fn maybe_queue_mempool_request(hub: &ChainHub, out_tx: &PeerOutTx, s: &LiveP
 /// That check locks the tx request tracker, and a txid entry can read the
 /// store (`MempoolHub::try_contains`), so a live node runs both on the
 /// blocking pool. A stack hub (unit tests) runs them on the caller.
-pub async fn queue_backlog_getdata(
+pub(crate) async fn queue_backlog_getdata(
     hub: &ChainHub,
     s: &LivePeer,
     out_tx: &PeerOutTx,
