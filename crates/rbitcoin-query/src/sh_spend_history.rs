@@ -8,9 +8,9 @@
 //! For each chunk of [`SH_SPEND_PASS_CHUNK`] creates the pass
 //!
 //! 1. reads the chunk's `txout.body` range in one span and hashes every
-//!    output script ([`TxTable::for_each_script_hashes_in_fk_span`]);
+//!    output script (`TxTable::for_each_script_hashes_in_fk_span`);
 //! 2. reads the spend slot of each output paying a pass script through the
-//!    reader the join uses ([`TxTable::get_spender_meta_at_abs_batch`]: the
+//!    reader the join uses (`TxTable::get_spender_meta_at_abs_batch`: the
 //!    spend delta first, `spent.body` only on a page a fold wrote), and the
 //!    multi-spender list (`spent.ovf`) for a slot flagged `MULTI_SPENDER`;
 //! 3. keeps each spender that is confirmed-strong at or below the script's
@@ -21,7 +21,7 @@
 //! [`SH_SPEND_PASS_SPILL_EDGES`], then go sorted and deduplicated into a run
 //! file under [`SH_SPEND_PASS_DIR`]. After the last create a merge of the
 //! runs hands each script its spenders in fk order to
-//! [`Query::sh_spend_history_append`], which checks each one again against
+//! `Query::sh_spend_history_append`, which checks each one again against
 //! the `live_from` of that moment, and marks the script done.
 //!
 //! The pass is resumable. Its state file names the scripts, the last fk the
