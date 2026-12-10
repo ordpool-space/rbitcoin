@@ -102,10 +102,7 @@ impl ShSpendPassState {
         if body.len() != n.checked_mul(32)? {
             return None;
         }
-        let scripts: Vec<[u8; 32]> = body
-            .chunks_exact(32)
-            .map(|c| c.try_into().unwrap())
-            .collect();
+        let scripts: Vec<[u8; 32]> = body.as_chunks::<32>().0.to_vec();
         if scripts.windows(2).any(|w| w[0] >= w[1]) {
             return None;
         }
