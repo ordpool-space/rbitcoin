@@ -4778,8 +4778,8 @@ impl PeerHub {
     }
 
     /// Whether this live session is a `--connect` target: a manual connection
-    /// to an address `--connect` names, or to the socket a `--connect`
-    /// hostname resolved to last. `--trust-peer` is one too, because the node
+    /// to an address `--connect` names, to the socket a `--connect` hostname
+    /// resolved to last, or (under `--proxy`) to a `--connect` hostname itself. `--trust-peer` is one too, because the node
     /// config adds the trusted address or name to `--connect`
     /// (`NodeConfig::seal_trust_peer`). An `addnode` target is not, unless
     /// `--connect` names it as well.
@@ -4793,13 +4793,19 @@ impl PeerHub {
         if try_guard(&self.connect_addrs)?.contains(&session.net) {
             return Some(true);
         }
-        let Some(socket) = session.net.socket_addr() else {
-            return Some(false);
-        };
         let keys: Vec<String> = try_guard(&self.connect_hosts)?
             .iter()
             .filter_map(|host| self.host_key(host))
             .collect();
+        if let crate::NetAddr::Name { .. } = session.net {
+            // Under `--proxy` the proxy resolves a `--connect` name, so the
+            // session carries the name itself rather than a socket.
+            let name = session.net.to_string().to_ascii_lowercase();
+            return Some(keys.contains(&name));
+        }
+        let Some(socket) = session.net.socket_addr() else {
+            return Some(false);
+        };
         let sockets = try_guard(&self.host_sockets)?;
         Some(keys.iter().any(|key| sockets.get(key) == Some(&socket)))
     }
