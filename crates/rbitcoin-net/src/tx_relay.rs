@@ -4163,9 +4163,10 @@ impl MempoolHub {
         missing: &std::collections::BTreeSet<Txid>,
         origin: TxOrigin,
     ) -> Option<AcceptResult> {
+        let deltas = self.pair_fee_deltas(child, missing);
         let lookup = {
             let g = self.lock_read();
-            self.untried_pair_parent(&g, child, missing, utxo, origin)
+            self.untried_pair_parent(&g, child, missing, utxo, origin, deltas)
         };
         let (parent, key) = match lookup {
             PairLookup::Try(parent, key) => (parent, key),
@@ -4182,21 +4183,28 @@ impl MempoolHub {
         admitted
     }
 
+    /// The `prioritisetransaction` deltas of a 1p1c pair, the missing
+    /// parent's first and the child's second. Read before the mempool guard
+    /// is taken.
+    fn pair_fee_deltas(&self, child: &Transaction, missing: &BTreeSet<Txid>) -> (i64, i64) {
+        let parent = missing.first().map_or(0, |p| self.fee_delta(p));
+        (parent, self.fee_delta(&child.compute_txid()))
+    }
+
     /// The extra-pool parent that `child` completes as 1p1c, and the key a
     /// failed peer pair is remembered under. Runs under the mempool read
     /// guard, so it only reads the recent rejects; the caller records a key
     /// after the guard drops.
     ///
-    /// A peer's child pairs with a parent that failed only on fee. The parent
-    /// must clear the static min relay feerate on its own unless it is TRUC
-    /// or the child spends its dust output
-    /// ([`rbitcoin_mempool::ActiveMempool::parent_clears_min_relay`]); a
-    /// peer's child of any other parent below it waits in the orphanage
-    /// (Core functional `p2p_orphan_handling.py`). A peer pair that already
-    /// failed, or a parent that failed inside an earlier pair, is not tried
-    /// again until the next block clears the recent rejects, as Core's
-    /// reconsiderable-rejects filter keyed by package hash. A local submit is
-    /// tried every time.
+    /// A child pairs with a parent that failed only on fee, below the rolling
+    /// floor or the static min relay feerate, when the pair's modified fee
+    /// clears the floor
+    /// ([`rbitcoin_mempool::ActiveMempool::package_clears_floor`]). A peer's
+    /// child of a parent the package does not lift waits in the orphanage.
+    /// A peer pair that already failed, or a parent that failed inside an
+    /// earlier pair, is not tried again until the next block clears the
+    /// recent rejects, as Core's reconsiderable-rejects filter keyed by
+    /// package hash. A local submit is tried every time.
     fn untried_pair_parent(
         &self,
         g: &ActiveMempool,
@@ -4204,9 +4212,10 @@ impl MempoolHub {
         missing: &std::collections::BTreeSet<Txid>,
         utxo: &impl rbitcoin_mempool::UtxoProvider,
         origin: TxOrigin,
+        fee_deltas: (i64, i64),
     ) -> PairLookup {
         if origin.peer().is_none() {
-            return match g.try_one_parent_package(child, missing, utxo) {
+            return match g.try_one_parent_package(child, missing, utxo, fee_deltas) {
                 Some(parent) => PairLookup::Try(parent, None),
                 None => PairLookup::Skip,
             };
@@ -4220,12 +4229,9 @@ impl MempoolHub {
         if self.try_recent_reject(&parent.compute_wtxid()) || self.try_recent_reject(&key) {
             return PairLookup::Skip;
         }
-        let dust = rbitcoin_consensus::policy::spends_dust_of(parent, child);
-        match g.try_one_parent_package(child, missing, utxo) {
-            Some(parent) if dust || g.parent_clears_min_relay(&parent, utxo) => {
-                PairLookup::Try(parent, Some(key))
-            }
-            _ => PairLookup::Remember(key),
+        match g.try_one_parent_package(child, missing, utxo, fee_deltas) {
+            Some(parent) => PairLookup::Try(parent, Some(key)),
+            None => PairLookup::Remember(key),
         }
     }
 
@@ -5508,8 +5514,9 @@ impl MempoolHub {
         let missing_c = missing.clone();
         let lookup = crate::reactor::off_pool_budgeted(move || {
             let utxo = hub.utxo_provider();
+            let deltas = hub.pair_fee_deltas(&child_c, &missing_c);
             let g = hub.lock_read();
-            hub.untried_pair_parent(&g, &child_c, &missing_c, &utxo, origin)
+            hub.untried_pair_parent(&g, &child_c, &missing_c, &utxo, origin, deltas)
         })
         .await;
         let (parent, key) = match lookup {

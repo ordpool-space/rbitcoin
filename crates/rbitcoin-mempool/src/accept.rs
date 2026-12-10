@@ -3051,9 +3051,8 @@ impl ActiveMempool {
             }
             // A fee failure is reconsiderable (Core `TX_RECONSIDERABLE` from
             // `CheckFeeRate`): a child that pays for both can still bring the
-            // body in as 1p1c. Whether the parent may enter that way is
-            // decided when the pair is tried
-            // ([`Self::parent_clears_min_relay`]).
+            // body in as 1p1c, judged on the package's modified fee
+            // ([`Self::package_clears_floor`]).
             AcceptError::Policy("min relay fee") | AcceptError::Policy("mempool min fee") => {
                 Some(AcceptFailureRecord::Extra)
             }
@@ -3124,11 +3123,14 @@ impl ActiveMempool {
     }
 
     /// 1p1c parent body from extra-compact. Parent inputs must be confirmed.
+    /// `fee_deltas` are the parent's and the child's `prioritisetransaction`
+    /// deltas (sat), in that order.
     pub fn try_one_parent_package(
         &self,
         child: &Transaction,
         missing: &BTreeSet<Txid>,
         utxos: &impl UtxoProvider,
+        fee_deltas: (i64, i64),
     ) -> Option<Transaction> {
         if missing.len() != 1 {
             return None;
@@ -3138,45 +3140,28 @@ impl ActiveMempool {
             return None;
         }
         let parent = self.extra_by_txid(pid)?.clone();
-        if !self.package_clears_floor(&parent, child, utxos) {
+        if !self.package_clears_floor(&parent, child, utxos, fee_deltas) {
             return None;
         }
         Some(parent)
     }
 
-    /// Whether a peer's 1p1c parent may enter on its child's fee. Core
-    /// `PreChecks` (`validation.cpp:945-956`) refuses a tx below the static
-    /// min relay feerate even as a package member, as `TX_MEMPOOL_POLICY`;
-    /// only a TRUC (version 3) tx is exempt. A package feerate lifts a parent
-    /// only between that and the rolling floor (`CheckFeeRate`,
-    /// `TX_RECONSIDERABLE`). `false` when a parent coin does not resolve.
-    #[doc(hidden)]
-    pub fn parent_clears_min_relay(&self, parent: &Transaction, utxos: &impl UtxoProvider) -> bool {
-        if parent.version.0 == policy::TRUC_VERSION {
-            return true;
-        }
-        let prev: Option<Vec<TxOut>> = parent
-            .input
-            .iter()
-            .map(|i| utxos.get_coin(&i.previous_output).map(|c| c.txout))
-            .collect();
-        let Some(prev) = prev else {
-            return false;
-        };
-        fee_and_adjusted_weight(parent, &prev, self.graph.bytes_per_sigop())
-            .is_some_and(|(fee, w)| policy::meets_min_relay_fee_at(fee, w, self.min_relay_sat_kvb))
-    }
-
-    /// Combined parent+child fee must meet the mempool fee floor, the rolling
-    /// minimum included, as Core checks a package against `GetMinFee`. Parent
-    /// inputs must be confirmed (no unconfirmed grandparent — same limit as
-    /// Core 1p1c).
+    /// Combined parent+child modified fee must meet the mempool fee floor,
+    /// the rolling minimum and the static min relay feerate included. Core
+    /// sums the package's modified fees and runs `CheckFeeRate` on them once
+    /// (`validation.cpp:1495-1508`); a package member skips the individual
+    /// check (`validation.cpp:945`), so a parent below either floor enters
+    /// when the package clears it. `fee_deltas` are the parent's and the
+    /// child's `prioritisetransaction` deltas (sat); the sum is signed, as
+    /// Core's `CAmount`. Parent inputs must be confirmed (no unconfirmed
+    /// grandparent, same limit as Core 1p1c).
     #[doc(hidden)]
     pub fn package_clears_floor(
         &self,
         parent: &Transaction,
         child: &Transaction,
         utxos: &impl UtxoProvider,
+        fee_deltas: (i64, i64),
     ) -> bool {
         let bps = self.graph.bytes_per_sigop();
         let pid = parent.compute_txid();
@@ -3206,8 +3191,13 @@ impl ActiveMempool {
         ) else {
             return false;
         };
+        let modified =
+            i128::from(pf) + i128::from(cf) + i128::from(fee_deltas.0) + i128::from(fee_deltas.1);
+        let Ok(modified) = u64::try_from(modified) else {
+            return false;
+        };
         policy::meets_min_relay_fee_at(
-            pf.saturating_add(cf),
+            modified,
             pw.saturating_add(cw),
             self.mempool_min_fee_sat_kvb(),
         )

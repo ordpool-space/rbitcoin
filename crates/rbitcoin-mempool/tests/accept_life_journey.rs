@@ -406,12 +406,12 @@ fn raised_min_relay_one_parent_one_child(life: &mut Life) {
     let sib = spend_tx(out(lpid, 0), 49_899);
     assert!(life
         .mp
-        .try_one_parent_package(&sib, &missing, &life.chain)
+        .try_one_parent_package(&sib, &missing, &life.chain, (0, 0))
         .is_none());
     let payer = spend_all(&[out(lpid, 1), life.chain.fund(100_000)], 1_000);
     assert_eq!(
         life.mp
-            .try_one_parent_package(&payer, &missing, &life.chain)
+            .try_one_parent_package(&payer, &missing, &life.chain, (0, 0))
             .map(|p| p.compute_txid()),
         Some(lpid)
     );
@@ -579,12 +579,12 @@ fn sigop_rbf_package_and_cluster(life: &mut Life) {
         Err(AcceptError::Policy("min relay fee"))
     ));
     assert_eq!(
-        life.mp.try_one_parent_package(&child, &missing, &utxos),
+        life.mp.try_one_parent_package(&child, &missing, &utxos, (0, 0)),
         None
     );
     life.mp.set_bytes_per_sigop(0);
     assert_eq!(
-        life.mp.try_one_parent_package(&child, &missing, &utxos),
+        life.mp.try_one_parent_package(&child, &missing, &utxos, (0, 0)),
         Some(parent)
     );
     restore_sigop_knobs(&mut life.mp);
