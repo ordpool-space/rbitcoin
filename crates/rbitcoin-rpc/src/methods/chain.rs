@@ -732,14 +732,11 @@ pub fn off_chain_header(
             }
             fill_mtp_below(ctx, &mut times, h.0)?;
             let height = h.0.saturating_add(works.len() as u32);
-            let extra = sum_header_work(works);
-            let cw = match ctx.chain.as_ref() {
-                Some(hub) => hub
-                    .work_through_height(h.0)
-                    .map(|w| w + extra)
-                    .unwrap_or(extra),
-                None => extra,
-            };
+            let active = ctx
+                .chain
+                .as_ref()
+                .and_then(|hub| hub.work_through_height(h.0).ok());
+            let cw = sum_header_work(works.into_iter().chain(active));
             return Ok(Some(off_chain_done(
                 rec,
                 header_fk,
@@ -850,8 +847,10 @@ pub fn work_from_bits(bits: u32) -> bitcoin::Work {
     .work()
 }
 
+/// Chainwork sum that saturates to all-ones. A corrupted stored header can
+/// carry all-ones work, and `Work`'s `+` wraps in a release build.
 #[doc(hidden)]
-pub fn sum_header_work(works: Vec<bitcoin::Work>) -> bitcoin::Work {
+pub fn sum_header_work(works: impl IntoIterator<Item = bitcoin::Work>) -> bitcoin::Work {
     rbitcoin_net::sum_work(works.into_iter()).unwrap_or(bitcoin::Work::from_be_bytes([0xff; 32]))
 }
 

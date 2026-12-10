@@ -3081,6 +3081,84 @@ fn chain_work_sums_distinct_header_bits() {
     assert_eq!(hub.chain_work().unwrap(), sum);
 }
 
+/// Writes a header with `bits = 0` over confirmed slot `h`, as a corrupted
+/// store can hold. It carries all-ones work.
+fn plant_zero_target_header(hub: &ChainHub, h: u32) {
+    let (parent_fk, parent) = hub.query.header_at_height(Height(h - 1)).unwrap().unwrap();
+    let mut bad = rbitcoin_store::HeaderRecord {
+        prev_fk: parent_fk,
+        bits: 0,
+        ..parent.clone()
+    };
+    bad.hash = rbitcoin_store::block_header_hash(
+        bad.version,
+        &parent.hash,
+        &bad.merkle_root,
+        bad.timestamp,
+        bad.bits,
+        bad.nonce,
+    );
+    let bad_fk = hub.query.put_header(&bad).unwrap();
+    hub.query
+        .store()
+        .confirmed
+        .set(&rbitcoin_store::ClassCWrite::for_test(), Height(h), bad_fk)
+        .unwrap();
+}
+
+fn three_block_hub() -> (rbitcoin_query::testutil::TempDir, ChainHub) {
+    let (dir, hub) = tmp_hub();
+    hub.ensure_genesis().unwrap();
+    let mut prev = hub.tip_hash().unwrap();
+    for h in 1..=3 {
+        let b = mine(prev, 1_300_000_000 + 100 * h, h);
+        hub.accept_block(b.clone()).unwrap();
+        prev = b.block_hash();
+    }
+    assert!(hub.chain_work().is_ok());
+    (dir, hub)
+}
+
+/// A confirmed header whose `bits` decode to a zero target carries all-ones
+/// work. Both prefix builders saturate there: the append past a warm prefix
+/// and the cold fill from `header.body`. A sum on top of that prefix
+/// saturates too. A range above it is not the difference of two capped
+/// totals: that read is an error, not zero work for the tip side.
+#[test]
+fn chain_work_prefix_saturates_on_zero_target_bits() {
+    let (_dir, hub) = three_block_hub();
+    plant_zero_target_header(&hub, 2);
+    let saturated = Work::from_be_bytes([0xff; 32]);
+    hub.chain_work_prefix.write().unwrap().truncate(2);
+    assert_eq!(hub.chain_work().unwrap(), saturated, "append");
+    hub.test_clear_chain_work_prefix();
+    assert_eq!(hub.chain_work().unwrap(), saturated, "cold fill");
+    let child = mine(hub.tip_hash().unwrap(), 1_300_000_400, 4);
+    assert_eq!(
+        hub.branch_chain_work(&[Arc::new(child)]).unwrap(),
+        saturated
+    );
+    for fork in [0, 1, 2] {
+        let err = hub.work_from_fork_to_tip(Some(fork)).unwrap_err();
+        assert!(err.is_local_fault(), "fork {fork}: {err}");
+    }
+    assert_eq!(hub.work_from_fork_to_tip(None).unwrap(), saturated);
+}
+
+/// The anti-DoS window adds the tip header's work 144 times. A tip header
+/// with a zero target saturates the window instead of overflowing it.
+#[test]
+fn anti_dos_threshold_with_a_zero_target_tip_header() {
+    let (_dir, hub) = three_block_hub();
+    plant_zero_target_header(&hub, 3);
+    hub.test_clear_chain_work_prefix();
+    assert_eq!(hub.tip_header().unwrap().bits.to_consensus(), 0);
+    let floor = hub
+        .min_chain_work_floor()
+        .map_or(Work::from_be_bytes([0u8; 32]), Work::from_be_bytes);
+    assert_eq!(hub.anti_dos_work_threshold(), floor);
+}
+
 /// Multi-peer concurrent accept of the same tip block: exactly one Accepted,
 /// rest AlreadyHave; single tip height; no orphan Class C outside tip body.
 #[test]

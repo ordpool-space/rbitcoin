@@ -652,6 +652,49 @@ fn block_headers_use_hex_until_protocol_1_6() {
     assert!(cur.get("hex").is_none(), "{cur}");
 }
 
+/// On a chain with headers, `cp_height` 0 answers exactly as an omitted
+/// `cp_height`, and a non-zero one is refused even though the header exists.
+#[test]
+fn block_header_cp_height_on_populated_chain() {
+    use rbitcoin_consensus::Milestone;
+    use rbitcoin_query::accept_and_connect_block;
+
+    let (_dir, q) = tmp_store();
+    let params = ChainParams::regtest();
+    let genesis = bitcoin::blockdata::constants::genesis_block(bitcoin::Network::Regtest);
+    accept_and_connect_block(&q, &params, Height::GENESIS, &genesis, Milestone::NONE).unwrap();
+    let _ = rbitcoin_query::pad_empty_from(
+        &q,
+        &params,
+        genesis.block_hash(),
+        genesis.header.time,
+        1,
+        3,
+        0,
+    );
+    let cfg = ElectrumConfig::for_params("127.0.0.1:0".parse().unwrap(), &params);
+    let mut conn = ElectrumConn::new();
+    let mut call = |method: &str, args: Value| {
+        dispatch_with_join(method, &args, &q, &cfg, &params, None, &mut conn)
+    };
+    let header = call("blockchain.block.header", json!([2])).unwrap();
+    assert_eq!(header.as_str().map(str::len), Some(160), "{header}");
+    assert_eq!(call("blockchain.block.header", json!([2, 0])), Ok(header));
+    let headers = call("blockchain.block.headers", json!([1, 3])).unwrap();
+    assert_eq!(headers["count"], 3, "{headers}");
+    assert_eq!(
+        call("blockchain.block.headers", json!([1, 3, 0])),
+        Ok(headers)
+    );
+    for (method, args) in [
+        ("blockchain.block.header", json!([2, 5])),
+        ("blockchain.block.headers", json!([1, 3, 5])),
+    ] {
+        let err = call(method, args).unwrap_err();
+        assert!(err.contains("cp_height"), "{method}: {err}");
+    }
+}
+
 /// One line, one byte at a time. A `BufReader` can pull the next server line
 /// into its buffer and drop it, so a later read sees the wrong message.
 async fn read_exact_line(stream: &mut TcpStream) -> String {
@@ -3940,6 +3983,13 @@ async fn param_type_edges_and_subscribe_cap() {
         ("blockchain.block.header", json!([]), "expected number"),
         ("blockchain.block.header", json!([true]), "expected number"),
         ("blockchain.block.headers", json!([]), "expected number"),
+        ("blockchain.block.header", json!([0, 5]), "cp_height"),
+        ("blockchain.block.headers", json!([0, 1, 5]), "cp_height"),
+        (
+            "blockchain.block.header",
+            json!([0, true]),
+            "expected number",
+        ),
         (
             "blockchain.scripthash.get_history",
             json!([]),

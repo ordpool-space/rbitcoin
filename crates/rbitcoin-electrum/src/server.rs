@@ -3918,6 +3918,7 @@ fn dispatch_method(
         }
         "blockchain.block.header" => {
             let height = param_u32(params, 0)?;
+            refuse_cp_height(params, 1)?;
             let hdr = query
                 .wire_header_at_height(Height(height))
                 .map_err(|e| e.to_string())?;
@@ -3926,6 +3927,7 @@ fn dispatch_method(
         "blockchain.block.headers" => {
             let start = param_u32(params, 0)?;
             let count = param_u32(params, 1)?.min(2016);
+            refuse_cp_height(params, 2)?;
             let mut hexes = Vec::new();
             for h in start..start.saturating_add(count) {
                 match query.wire_header_at_height(Height(h)) {
@@ -4296,6 +4298,16 @@ pub fn header_hex(hdr: &bitcoin::block::Header) -> String {
     let mut buf = Vec::new();
     hdr.consensus_encode(&mut buf).expect("header encode");
     rbitcoin_primitives::hex_encode(&(buf))
+}
+
+/// Checkpoint proofs (`branch` and `root`) are not served, so a non-zero
+/// `cp_height` is refused rather than answered with the plain header reply.
+fn refuse_cp_height(params: &Value, idx: usize) -> Result<(), String> {
+    let asked = params.as_array().is_some_and(|a| a.len() > idx);
+    if asked && param_u32(params, idx)? != 0 {
+        return Err("cp_height is not supported; checkpoint proofs are not served".into());
+    }
+    Ok(())
 }
 
 pub fn param_u32(params: &Value, idx: usize) -> Result<u32, String> {

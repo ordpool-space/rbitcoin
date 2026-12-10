@@ -289,7 +289,7 @@ Electrum `testmempoolaccept` and Esplora `POST /txs/test` use the same walk.
 | server.ping / donation_address / peers.subscribe | done | `donation_address` is `""`; `peers.subscribe` is `[]`. |
 | JSON-RPC batch | done | A line holding a JSON array is a JSON-RPC 2.0 batch. Details follow. |
 | blockchain.tweaks.subscribe | done | `blockchain.tweaks.subscribe` streams tweak heights. Details follow. |
-| headers / block headers | done | Tip push on subscribe |
+| headers / block headers | done | Tip push on subscribe. `blockchain.block.header` and `blockchain.block.headers` refuse a non-zero `cp_height`: checkpoint proofs (`branch`, `root`) are not served. |
 | scripthash history / balance / listunspent | done | `blockchain.scripthash.get_history`, `blockchain.scripthash.get_balance` and `blockchain.scripthash.listunspent` serve scripthash rows. Details follow. |
 | scripthash.get_mempool / subscribe | done | `blockchain.scripthash.get_mempool`, `blockchain.scripthash.subscribe` and `blockchain.scripthash.unsubscribe` serve mempool rows and status. Details follow. |
 | transaction.get / get_merkle | done | `blockchain.transaction.get` and `blockchain.transaction.get_merkle` serve transaction rows. Details follow. |

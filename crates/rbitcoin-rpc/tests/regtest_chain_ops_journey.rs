@@ -3211,6 +3211,7 @@ fn chain_ops_prioritise(ctx: &RpcContext, cbs: &mut TrueCoinbases) {
     let c = cbs.take();
     let (hex, spend) =
         spend_generated_coinbase(ctx, c, generated_coinbase_value(ctx, c) - 1_000, true_spk());
+    let accept_height = dispatch(ctx, "getblockcount", vec![]).unwrap();
     let tid = dispatch(ctx, "sendrawtransaction", vec![json!(hex)]).unwrap();
     let t = tid.as_str().unwrap();
     dispatch(ctx, "prioritisetransaction", vec![tid.clone(), json!(0), json!(-1_000)]).unwrap();
@@ -3225,6 +3226,7 @@ fn chain_ops_prioritise(ctx: &RpcContext, cbs: &mut TrueCoinbases) {
     );
 
     let entry = dispatch(ctx, "getmempoolentry", vec![tid.clone()]).unwrap();
+    assert_eq!(entry["height"], accept_height, "tip height at accept, not now");
     assert!(entry["fees"]["chunk"].is_number());
     assert_eq!(entry["chunkweight"], entry["weight"]);
     let cluster = dispatch(ctx, "getmempoolcluster", vec![tid.clone()]).unwrap();

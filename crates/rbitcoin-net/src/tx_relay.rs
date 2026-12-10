@@ -1522,6 +1522,10 @@ pub struct MempoolHub {
     pub recent: Mutex<std::collections::VecDeque<RecentAccept>>,
     /// Recently confirmed txid/wtxid for INV AlreadyHave.
     pub recent_confirmed: Mutex<RecentConfirmed>,
+    /// Test hook. Runs once right after a store read in [`Self::try_contains`]
+    /// ([`Self::set_after_tip_txid_read`]). Production leaves it empty.
+    #[cfg(debug_assertions)]
+    after_tip_txid_read: Mutex<Option<crate::chain::TestHook>>,
     /// Core `m_lazy_recent_rejects` (wtxid). Forcerelay second-send skips ATMP.
     pub recent_rejects: Mutex<RecentRejects>,
     /// Lane for this node's own API clients' admits and tests (Esplora,
@@ -2128,6 +2132,8 @@ impl MempoolHub {
                 MEMPOOL_RECENT_CAP,
             )),
             recent_confirmed: Mutex::new(RecentConfirmed::new()),
+            #[cfg(debug_assertions)]
+            after_tip_txid_read: Mutex::new(None),
             recent_rejects: Mutex::new(RecentRejects::default()),
             api_script_lane: Arc::new(tokio::sync::Semaphore::new(api_script_lane_permits())),
             confirm_feerate_memory: Mutex::new(std::collections::VecDeque::with_capacity(64)),
@@ -2224,6 +2230,7 @@ impl MempoolHub {
             let mut g = hub.lock_write();
             g.set_node_clock(Arc::clone(&hub.mock_now));
             g.recompute_missing_sigops(&QueryUtxoProvider::new(&hub.query));
+            g.stamp_loaded_height(hub.query.tip_height().map_or(0, |h| h.0));
             g.take_loaded_accept_times()
         };
         // Stored accept times feed expiry and `getmempoolentry.time`. A loaded
@@ -2695,6 +2702,12 @@ impl MempoolHub {
         let ix = self.relay_index.lock().unwrap();
         let w = ix.wtxid_by_txid.get(txid)?;
         ix.accept_at.get(w).copied()
+    }
+
+    /// Entry height for `getmempoolentry.height`: the tip the admit's
+    /// commit checked, stored on the graph entry under the write lock.
+    pub fn accept_height_txid(&self, txid: &Txid) -> Option<u32> {
+        self.lock_read().graph.get(txid).map(|e| e.height)
     }
 
     /// Drop live txs (and in-mempool descendants) older than `-mempoolexpiry`.
@@ -3398,11 +3411,35 @@ impl MempoolHub {
         {
             return true;
         }
-        self.query
+        let confirmed = self
+            .query
             .tx_fk_by_txid_tip(&txid.to_byte_array())
             .ok()
             .flatten()
-            .is_some()
+            .is_some();
+        #[cfg(debug_assertions)]
+        {
+            let hook = self
+                .after_tip_txid_read
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .take();
+            if let Some(hook) = hook {
+                hook();
+            }
+        }
+        confirmed
+    }
+
+    /// Run `hook` once, right after the next store read in
+    /// [`Self::try_contains`].
+    #[cfg(debug_assertions)]
+    #[doc(hidden)]
+    pub fn set_after_tip_txid_read(&self, hook: impl FnOnce() + Send + 'static) {
+        *self
+            .after_tip_txid_read
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = Some(Box::new(hook));
     }
 
     pub fn get_tx(&self, txid: &Txid) -> Option<Transaction> {
@@ -4425,6 +4462,7 @@ impl MempoolHub {
                 for id in &parent.replaced_trust {
                     g.trust_kept.insert(*id);
                 }
+                g.kept_heights.extend(&parent.replaced_heights);
                 gone.extend(g.remove_txid_tree(&parent.txid, Removal::Undo));
                 g.forget_admits(std::slice::from_ref(parent));
             }
@@ -4468,6 +4506,9 @@ impl MempoolHub {
             let mut g = self.lock_write();
             for id in accepted.iter().flat_map(|r| r.replaced_trust.iter()) {
                 g.trust_kept.insert(*id);
+            }
+            for r in accepted {
+                g.kept_heights.extend(&r.replaced_heights);
             }
             for r in accepted.iter().rev() {
                 gone.extend(g.remove_txid_tree(&r.txid, Removal::Undo));
@@ -4677,8 +4718,10 @@ impl MempoolHub {
     }
 
     /// A failed re-admit keeps the trust mark when the tx is still in the pool.
+    /// Its kept height goes either way.
     fn drop_trust_unless_live(&self, id: &Txid) {
         let mut g = self.lock_write();
+        g.kept_heights.remove(id);
         if !g.graph.contains(id) {
             g.trust_kept.remove(id);
         }
@@ -6676,6 +6719,11 @@ impl MempoolHub {
         can_ask_back: bool,
     ) -> WtxidInvState<P> {
         if self.try_recent_reject(wtxid) {
+            let id = peer.as_ref().map_or(0, |(id, _)| *id);
+            rbitcoin_log::debug!(
+                Txrelay,
+                "skip inv wtxid={wtxid} from peer={id}: recently rejected"
+            );
             return WtxidInvState::Have;
         }
         let hit = self
@@ -8074,6 +8122,7 @@ impl MempoolHub {
             replaced_scripthashes: Vec::new(),
             replaced_txs: Vec::new(),
             replaced_accept_secs: Default::default(),
+            replaced_heights: Default::default(),
             replaced_trust: Vec::new(),
             evicted: Vec::new(),
         })

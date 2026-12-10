@@ -24,6 +24,12 @@ pub fn sum_work(iter: impl Iterator<Item = Work>) -> Result<Work, WorkOverflow> 
     Ok(acc.unwrap_or_else(|| Work::from_be_bytes([0u8; 32])))
 }
 
+/// `a + b`, saturating to all-ones. A stored header whose `bits` decode to
+/// a zero target carries all-ones work. No valid chain reaches the cap.
+pub fn saturating_add_work(a: Work, b: Work) -> Work {
+    checked_add_work(a, b).unwrap_or(Work::from_be_bytes([0xff; 32]))
+}
+
 #[doc(hidden)]
 pub fn checked_add_work(a: Work, b: Work) -> Result<Work, WorkOverflow> {
     let mut out = a.to_be_bytes();

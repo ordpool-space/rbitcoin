@@ -7,7 +7,7 @@ use bitcoin::{Block, BlockHash, CompactTarget, Target};
 use rbitcoin_log::{info, warn};
 use rbitcoin_net::chain::ChainHub;
 use rbitcoin_net::error::NetError;
-use rbitcoin_net::most_work::{sum_work, work_better, InvalidHashSet};
+use rbitcoin_net::most_work::{saturating_add_work, sum_work, work_better, InvalidHashSet};
 use rbitcoin_primitives::{Fk, Height};
 use std::collections::{HashMap, HashSet};
 use std::sync::Mutex;
@@ -283,7 +283,7 @@ pub fn shortest_heavier_header_prefix(
         let Some(w) = header_work_of(hub, *h)? else {
             return Ok(None);
         };
-        acc = acc + w;
+        acc = saturating_add_work(acc, w);
         if work_better(acc, ours) {
             return Ok(Some(i));
         }
@@ -675,7 +675,7 @@ fn chain_work_through(
         let Some(w) = header_work_of(hub, *hash)? else {
             return Ok(None);
         };
-        work = work + w;
+        work = saturating_add_work(work, w);
     }
     Ok(Some(work))
 }

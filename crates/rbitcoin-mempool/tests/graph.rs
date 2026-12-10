@@ -42,6 +42,7 @@ fn entry_for(tx: &Transaction, fee: u64, slot: u32) -> TxEntry {
         sigop_cost: 0,
         slot,
         seq: 0,
+        height: 0,
         parents: BTreeSet::new(),
         children: BTreeSet::new(),
     }

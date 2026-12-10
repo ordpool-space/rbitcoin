@@ -190,7 +190,7 @@ pub fn mempool_graph_json(mp: &MempoolHub, txid: &Txid, fee: u64, weight: u64) -
         // ancestorfees/descendantfees). Real modified value is `fees.modified`.
         "modifiedfee": sat_btc_json(fee as i64),
         "time": mp.accept_time_txid(txid).unwrap_or(0),
-        "height": 0,
+        "height": mp.accept_height_txid(txid).unwrap_or(0),
         "descendantcount": dc,
         "descendantsize": dsz,
         "descendantfees": dfee,

@@ -103,7 +103,7 @@ pub use fee_look::{
 pub use i2p_sam::{
     i2p_addr_from_sam_b64, I2pBackoff, I2pKeeper, I2pSam, SAM_RETRY, SAM_RETRY_TEST,
 };
-pub use most_work::{sum_work, WorkOverflow};
+pub use most_work::{saturating_add_work, sum_work, WorkOverflow};
 pub use msg_decode::{
     block_decode_permits, block_decode_permits_for, blocking_pool_size, blocking_pool_size_for,
     ctrl_decode_permits, ctrl_decode_permits_for, MIN_BLOCKING_POOL,

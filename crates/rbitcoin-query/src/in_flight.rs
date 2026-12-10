@@ -53,21 +53,19 @@ impl HeightKeys {
 
     fn push_out(&mut self, id: u64) {
         self.out_ids.push(id);
-        self.lowest_out = Some(match self.lowest_out {
-            Some(cur) if cur < id => cur,
-            _ => id,
-        });
+        self.lowest_out = Some(lower_id(self.lowest_out, id));
     }
 
     fn absorb_lowest(&mut self, low: Option<u64>) {
         let Some(id) = low else {
             return;
         };
-        self.lowest_out = Some(match self.lowest_out {
-            Some(cur) if cur < id => cur,
-            _ => id,
-        });
+        self.lowest_out = Some(lower_id(self.lowest_out, id));
     }
+}
+
+fn lower_id(current: Option<u64>, id: u64) -> u64 {
+    current.map_or(id, |held| held.min(id))
 }
 
 /// Create pins from the lowest live id. A middle id with no pin stays `None`.
@@ -160,7 +158,7 @@ impl OutWindow {
             self.slots.pop();
         }
         let live = self.slots.len() - self.start;
-        if self.start > 0 && self.start >= live {
+        if self.start >= live {
             self.compact();
         }
         Some(pin)
@@ -228,10 +226,7 @@ impl InFlight {
             self.note_create_fk(pin.tx().txid, fk);
             self.outs.insert(id, Arc::clone(pin));
             keys.push_out(id);
-            self.min_out = Some(match self.min_out {
-                Some(min) if min < id => min,
-                _ => id,
-            });
+            self.min_out = Some(lower_id(self.min_out, id));
             let pin_bytes =
                 40u64.saturating_add(crate::archive::create_pin_approx_bytes(pin) as u64);
             keys.approx_bytes = keys.approx_bytes.saturating_add(pin_bytes);

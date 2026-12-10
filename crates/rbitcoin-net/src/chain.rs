@@ -933,6 +933,11 @@ impl Drop for IbdTipReaders {
     }
 }
 
+/// A one-shot test callback ([`ChainHub::set_after_inv_gate`],
+/// [`crate::tx_relay::MempoolHub::set_after_tip_txid_read`]).
+#[cfg(debug_assertions)]
+pub(crate) type TestHook = Box<dyn FnOnce() + Send>;
+
 /// Thread-safe chain façade used by peer sessions.
 pub struct ChainHub {
     pub query: Arc<Query>,
@@ -965,6 +970,10 @@ pub struct ChainHub {
     #[cfg(debug_assertions)]
     #[doc(hidden)]
     pub generate_commit_parked: AtomicBool,
+    /// Test hook. Runs once right after an `inv` message's tx gate is read
+    /// ([`Self::set_after_inv_gate`]). Production leaves it empty.
+    #[cfg(debug_assertions)]
+    after_inv_gate: std::sync::Mutex<Option<TestHook>>,
     /// Optional cluster mempool (tip-mode tx relay + confirm remove).
     ///
     /// Attached once via [`Self::attach_mempool`] after the hub is in an `Arc`.
@@ -1199,6 +1208,8 @@ impl ChainHub {
             pause_before_generate_commit: AtomicBool::new(false),
             #[cfg(debug_assertions)]
             generate_commit_parked: AtomicBool::new(false),
+            #[cfg(debug_assertions)]
+            after_inv_gate: std::sync::Mutex::new(None),
             mempool: std::sync::OnceLock::new(),
             self_weak: std::sync::OnceLock::new(),
             clock: rbitcoin_consensus::NodeClock::new(),
@@ -1588,7 +1599,7 @@ impl ChainHub {
         let one = self.tip_header().map(|h| h.work()).unwrap_or(zero);
         let mut window = zero;
         for _ in 0..144 {
-            window = std::cmp::min(window + one, tip_work);
+            window = std::cmp::min(crate::most_work::saturating_add_work(window, one), tip_work);
         }
         let near = tip_work - window;
         match self.min_chain_work_floor() {
@@ -4099,7 +4110,7 @@ impl ChainHub {
                     "invariant: no chain work at fork height {fork_height}"
                 ))
             })?;
-        Ok(base + branch)
+        Ok(crate::most_work::saturating_add_work(base, branch))
     }
 
     #[doc(hidden)]
@@ -4550,6 +4561,31 @@ impl ChainHub {
         let arc = Arc::new(self);
         let _ = arc.self_weak.set(Arc::downgrade(&arc));
         arc
+    }
+
+    /// Run `hook` once, right after the next `inv` message's tx gate (relay
+    /// and IBD) is read and before any of its items is classified.
+    #[cfg(debug_assertions)]
+    #[doc(hidden)]
+    pub fn set_after_inv_gate(&self, hook: impl FnOnce() + Send + 'static) {
+        *self
+            .after_inv_gate
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = Some(Box::new(hook));
+    }
+
+    pub(crate) fn run_after_inv_gate(&self) {
+        #[cfg(debug_assertions)]
+        {
+            let hook = self
+                .after_inv_gate
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .take();
+            if let Some(hook) = hook {
+                hook();
+            }
+        }
     }
 
     /// `Some` after [`Self::into_arc`]. The clone keeps the hub alive for a
@@ -5519,6 +5555,12 @@ impl ChainHub {
         if start == 0 {
             return Ok(end);
         }
+        // A saturated prefix lost the sum, so a difference of two is not range work.
+        if end == Work::from_be_bytes([0xff; 32]) {
+            return Err(NetError::store(rbitcoin_store::StoreError::Corrupt(
+                "saturated chain work",
+            )));
+        }
         let base = p
             .get((start - 1) as usize)
             .copied()
@@ -5544,7 +5586,7 @@ impl ChainHub {
             let w = self.header_work_at_height(h)?;
             let acc = match p.last() {
                 None => w,
-                Some(&prev) => prev + w,
+                Some(&prev) => crate::most_work::saturating_add_work(prev, w),
             };
             p.push(acc);
         }
@@ -5584,7 +5626,7 @@ impl ChainHub {
             let w = header_work_bits(nbits);
             let acc = match built.last() {
                 None => w,
-                Some(&prev) => prev + w,
+                Some(&prev) => crate::most_work::saturating_add_work(prev, w),
             };
             built.push(acc);
         }

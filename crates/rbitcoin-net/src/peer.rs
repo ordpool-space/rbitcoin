@@ -5705,10 +5705,99 @@ struct CollectedInv {
     tx_inv_hex: Option<String>,
 }
 
+/// The gate `collect_inv_items` applies to the tx items of one message:
+/// relay on (node-wide or the peer's `relay` permission) and not in IBD.
+/// Read once per message, so the choice of where the message is classified
+/// and the classification itself see the same answer.
+fn inv_tx_gate(hub: &ChainHub, session: Option<&crate::peers::LivePeer>) -> bool {
+    let relay_allowed = hub.mempool().is_some_and(|m| m.relay_enabled())
+        || session.is_some_and(|s| s.session_relay_perm());
+    relay_allowed && !hub.in_ibd()
+}
+
+/// A txid item is classified with Core `AlreadyHaveTx` by txid, which reads
+/// the store (Class A at tip) for a txid the mempool lacks. A `wtxidrelay`
+/// peer's txid items are skipped inside the job without a read.
+fn inv_reads_store(relay: bool, items: &[Inventory]) -> bool {
+    relay
+        && items.iter().any(|item| {
+            matches!(
+                item,
+                Inventory::Transaction(_) | Inventory::WitnessTransaction(_)
+            )
+        })
+}
+
+/// [`collect_inv_items`] with the tx gate read once. A message that can read
+/// the store is classified off the Tokio worker: on the blocking pool when
+/// the hub and the session are shared (a live node), else on a scoped thread
+/// the caller joins (a hub without [`ChainHub::into_arc`] is not a live
+/// node). A session no longer in its peer table is closing, and its txid
+/// items are not classified. The session applies the result in message
+/// order after the join. The job holds no decode permit: the session applies
+/// no later frame before it returns, so each session has at most one job in
+/// flight.
+async fn collect_inv_items_job(
+    hub: &ChainHub,
+    session: Option<&crate::peers::LivePeer>,
+    items: &[Inventory],
+) -> Result<CollectedInv, NetError> {
+    let relay = inv_tx_gate(hub, session);
+    hub.run_after_inv_gate();
+    let gate = InvTxGate {
+        relay,
+        classify_txids: true,
+    };
+    if !inv_reads_store(relay, items) {
+        return Ok(collect_inv_items(hub, session, items, gate));
+    }
+    let Some(owned_hub) = hub.shared_arc() else {
+        return std::thread::scope(|scope| {
+            scope
+                .spawn(|| {
+                    let _region = crate::reactor::BlockingRegion::enter();
+                    collect_inv_items(hub, session, items, gate)
+                })
+                .join()
+        })
+        .map_err(|_| NetError::Protocol("txid inv job join failed"));
+    };
+    let owned_session = match session {
+        None => None,
+        Some(s) => match s.peer_hub().and_then(|peers| peers.get(s.id)) {
+            Some(owned) => Some(owned),
+            None => {
+                let gate = InvTxGate {
+                    relay,
+                    classify_txids: false,
+                };
+                return Ok(collect_inv_items(hub, session, items, gate));
+            }
+        },
+    };
+    let items = items.to_vec();
+    tokio::task::spawn_blocking(move || {
+        let _region = crate::reactor::BlockingRegion::enter();
+        collect_inv_items(&owned_hub, owned_session.as_deref(), &items, gate)
+    })
+    .await
+    .map_err(|_| NetError::Protocol("txid inv job join failed"))
+}
+
+/// The tx gate of one `inv` message, read by [`inv_tx_gate`].
+#[derive(Clone, Copy)]
+struct InvTxGate {
+    relay: bool,
+    /// False only where the message runs on the caller and its txid items
+    /// would read the store there.
+    classify_txids: bool,
+}
+
 fn collect_inv_items(
     hub: &ChainHub,
     session: Option<&crate::peers::LivePeer>,
     items: &[Inventory],
+    gate: InvTxGate,
 ) -> CollectedInv {
     let mut blocks = Vec::new();
     let mut want = Vec::new();
@@ -5717,9 +5806,6 @@ fn collect_inv_items(
     let mut tx_inv_hex: Option<String> = None;
     let mut seen_txids: HashSet<bitcoin::Txid> = HashSet::new();
     let mut seen_wtxids: HashSet<bitcoin::Wtxid> = HashSet::new();
-    let relay_allowed = hub.mempool().is_some_and(|m| m.relay_enabled())
-        || session.is_some_and(|s| s.session_relay_perm());
-    let mut relay: Option<bool> = None;
     let wtxid_peer_scan = std::cell::OnceCell::new();
     for item in items {
         match item {
@@ -5738,7 +5824,7 @@ fn collect_inv_items(
                 if !seen_txids.insert(*txid) {
                     continue;
                 }
-                let do_relay = *relay.get_or_insert_with(|| relay_allowed && !hub.in_ibd());
+                let do_relay = gate.relay && gate.classify_txids;
                 if let Some(inv) = on_inv_txid(
                     hub,
                     session,
@@ -5758,7 +5844,7 @@ fn collect_inv_items(
                 if !seen_wtxids.insert(*wtxid) {
                     continue;
                 }
-                let do_relay = *relay.get_or_insert_with(|| relay_allowed && !hub.in_ibd());
+                let do_relay = gate.relay;
                 if let Some(inv) = on_inv_wtxid(hub, session, do_relay, wtxid, &mut parent_capped) {
                     want.push(inv);
                     inv_tx_n = inv_tx_n.saturating_add(1);
@@ -6005,7 +6091,7 @@ pub async fn on_inv(
         misbehaving(&mut follow.ban_score, session);
         return Ok(());
     }
-    let collected = collect_inv_items(hub, session, items);
+    let collected = collect_inv_items_job(hub, session, items).await?;
     if let Some(mp) = hub.mempool() {
         mp.note_inv_tx(collected.inv_tx_n);
         let gd_tx = collected
@@ -6080,6 +6166,9 @@ pub fn on_inv_txid(
     if !relay {
         return None;
     }
+    // `try_contains` below reads the store for a txid the mempool lacks, so
+    // a live node calls this on the blocking pool (`collect_inv_items_job`).
+    crate::reactor::assert_not_reactor("txid inv store lookup");
     let mp = hub.mempool()?;
     // Core `AlreadyHaveTx` (without the reconsiderable set): a recent reject
     // is not asked for again, from this peer or another. The child of a
@@ -8248,14 +8337,19 @@ async fn fetch_parked_parents(
 /// Core `AlreadyHaveTx` for a received tx, which is dropped unvalidated: a
 /// recent reject, or a parked wtxid whose sender is no new announcer. Unlike
 /// Core, a mempool hit is not had here; it goes on to the duplicate handling
-/// in [`on_tx`].
+/// in [`on_tx`]. Returns why the tx is had, for the DEBUG line of the drop.
 fn already_had_unvalidated(
     mp: &crate::tx_relay::MempoolHub,
     txid: &bitcoin::Txid,
     wtxid: &bitcoin::Wtxid,
-) -> bool {
-    mp.try_recent_reject(wtxid)
-        || (mp.try_orphan_missing(wtxid).is_some() && !mp.try_contains(txid))
+) -> Option<&'static str> {
+    if mp.try_recent_reject(wtxid) {
+        return Some("recently rejected");
+    }
+    if mp.try_orphan_missing(wtxid).is_some() && !mp.try_contains(txid) {
+        return Some("already parked as an orphan");
+    }
+    None
 }
 
 pub async fn on_tx(
@@ -8286,7 +8380,12 @@ pub async fn on_tx(
             let trusted = session
                 .is_some_and(|s| s.peer_hub().is_some_and(|ph| ph.session_is_trusted_peer(s)));
             // The trusted peer already accepted the tx, so judge it again.
-            if !trusted && already_had_unvalidated(mp, &txid, &wtxid) {
+            if let Some(why) = (!trusted)
+                .then(|| already_had_unvalidated(mp, &txid, &wtxid))
+                .flatten()
+            {
+                let id = session.map(|s| s.id).unwrap_or(0);
+                rbitcoin_log::debug!(Txrelay, "skip {txid} (wtxid={wtxid}) from peer={id}: {why}");
                 mp.resolve_tx_request(&txid, &wtxid, false);
                 maybe_force_relay_recent_reject(hub, session, mp, txid, wtxid);
                 return Ok(());

@@ -81,6 +81,30 @@ fn header_blob_roundtrip() {
     assert_eq!(t.get_row_merged(Fk(2), 1, &blob).unwrap(), Some(fat));
 }
 
+/// Each index comes back with its tail. Fewer than three bytes after a tail
+/// is a short record. Three bytes that name a longer tail are refused.
+#[test]
+fn decode_ovf_blob_returns_each_tail_and_refuses_a_short_remainder() {
+    let mut two = encode_ovf_blob(&[(1, vec![0x11]), (2, vec![0x22])]).unwrap();
+    assert_eq!(
+        decode_ovf_blob(&two).unwrap(),
+        vec![(1, vec![0x11]), (2, vec![0x22])]
+    );
+
+    two.extend_from_slice(&[0x00, 0x00]);
+    let err = decode_ovf_blob(&two).unwrap_err();
+    assert!(format!("{err}").contains("short"), "{err}");
+
+    let mut three = encode_ovf_blob(&[(1, vec![0x11])]).unwrap();
+    three.extend_from_slice(&[0x00, 0x00, 0x01]);
+    let err = decode_ovf_blob(&three).unwrap_err();
+    assert!(format!("{err}").contains("overflow tail"), "{err}");
+    assert!(!format!("{err}").contains("short"), "{err}");
+
+    let err = decode_ovf_blob(&[0, 0, 2, 0xaa]).unwrap_err();
+    assert!(format!("{err}").contains("overflow tail"), "{err}");
+}
+
 #[test]
 fn leftover_txfixed_body_unlinked_on_open() {
     let dir = TempDir::labeled("txstat-leftover").unwrap();
