@@ -5705,6 +5705,9 @@ struct CollectedInv {
     inv_tx_n: u64,
     parent_capped: bool,
     tx_inv_hex: Option<String>,
+    /// Tx announcements of a peer we sent `mempool`, from its first relayed
+    /// txid entry on. `on_inv` classifies them on the blocking pool.
+    deferred: Vec<crate::mempool_sync::WaitingAnn>,
 }
 
 fn collect_inv_items(
@@ -5726,6 +5729,7 @@ fn collect_inv_items(
     let mut backlog = session
         .filter(|s| s.mempool_sync.sent())
         .map(|s| (s.mempool_sync.backlog(), hub.peer_mempool_backlog_cap()));
+    let mut deferred = Vec::new();
     for item in items {
         match item {
             Inventory::Block(h) | Inventory::WitnessBlock(h) => blocks.push(*h),
@@ -5748,6 +5752,13 @@ fn collect_inv_items(
                     hash: txid.to_byte_array(),
                     wtxid: false,
                 };
+                // A txid entry can read the store, so a peer we sent
+                // `mempool` has it classified on the blocking pool, and every
+                // later entry behind it to keep arrival order.
+                if do_relay && backlog.is_some() {
+                    deferred.push(ann);
+                    continue;
+                }
                 if do_relay && wait_in_backlog(&mut backlog, ann) {
                     continue;
                 }
@@ -5772,6 +5783,10 @@ fn collect_inv_items(
                     hash: wtxid.to_byte_array(),
                     wtxid: true,
                 };
+                if !deferred.is_empty() {
+                    deferred.push(ann);
+                    continue;
+                }
                 if do_relay && wait_in_backlog(&mut backlog, ann) {
                     continue;
                 }
@@ -5791,6 +5806,7 @@ fn collect_inv_items(
         inv_tx_n,
         parent_capped,
         tx_inv_hex,
+        deferred,
     }
 }
 
@@ -6062,7 +6078,13 @@ pub async fn on_inv(
         misbehaving(&mut follow.ban_score, session);
         return Ok(());
     }
-    let collected = collect_inv_items(hub, session, items);
+    let mut collected = collect_inv_items(hub, session, items);
+    if let Some(s) = session.filter(|_| !collected.deferred.is_empty()) {
+        let deferred = std::mem::take(&mut collected.deferred);
+        let more = crate::mempool_sync::admit_inv_anns(hub, s, deferred).await?;
+        collected.inv_tx_n = collected.inv_tx_n.saturating_add(more.len() as u64);
+        collected.want.extend(more);
+    }
     if let Some(mp) = hub.mempool() {
         mp.note_inv_tx(collected.inv_tx_n);
         let gd_tx = collected
@@ -6143,6 +6165,11 @@ pub fn on_inv_txid(
     // rejected parent is in the set by txid.
     if mp.try_recent_reject_txid(txid) {
         return None;
+    }
+    // `try_contains` can read the store. A peer we sent `mempool` has its
+    // txid entries classified on the blocking pool (`mempool_sync`).
+    if session.is_some_and(|s| s.mempool_sync.sent()) {
+        crate::reactor::assert_not_reactor("mempool reply txid inv");
     }
     // Core `AlreadyHaveTx` does not ask the orphanage by txid: a parked
     // witness may not be the one announced.

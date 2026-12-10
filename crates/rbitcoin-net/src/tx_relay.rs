@@ -6827,7 +6827,9 @@ impl MempoolHub {
             .note_inv(from, hash, now, wtxid)
     }
 
+    /// Locks the tx request tracker, so a Tokio worker never calls it.
     pub fn peer_has_waiting_tx_requests(&self, peer: u64) -> bool {
+        crate::reactor::assert_not_reactor("tx request tracker wait check");
         self.parent_req.lock().unwrap().peer_has_waiting(peer)
     }
 
