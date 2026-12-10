@@ -487,6 +487,16 @@ fn joined_spenders_at_or_below(q: &Query, script: &[u8], live_from: u32) -> Vec<
     all.into_iter().filter(|fk| below.contains(fk)).collect()
 }
 
+/// Open the store again as the node does: the spend annotations above the
+/// durable marker are replayed before anything reads them.
+fn reopen(dir: &std::path::Path) -> Query {
+    let q = Query::open_or_create_tiny(dir).unwrap();
+    rbitcoin_query::replay_spend_annotations(&q).unwrap();
+    q.set_max_sh_creates(T);
+    q.set_sh_spend_index(true).unwrap();
+    q
+}
+
 fn history(q: &Query, script: &[u8]) -> Option<(u32, Vec<Fk>, bool)> {
     q.sh_spend_history(&script_hash(script)).unwrap()
 }
@@ -733,9 +743,7 @@ fn history_marks_survive_a_reopen_and_a_cut_short_run_starts_over() {
     assert!(keys.history_done.contains(&script_hash(A)));
     drop(q);
 
-    let q = Query::open_or_create_tiny(dir.path()).unwrap();
-    q.set_max_sh_creates(T);
-    q.set_sh_spend_index(true).unwrap();
+    let q = reopen(dir.path());
     assert_eq!(q.sh_spend.snapshot().unwrap(), keys);
     assert_eq!(
         history(&q, A).unwrap(),
@@ -774,9 +782,7 @@ fn history_marks_survive_a_reopen_and_a_cut_short_run_starts_over() {
     lowered.history_done.clear();
     *lowered.keys.get_mut(&script_hash(A)).unwrap() = l - 1;
     std::fs::write(dir.path().join(SH_SPEND_KEYS_NAME), lowered.encode()).unwrap();
-    let q = Query::open_or_create_tiny(dir.path()).unwrap();
-    q.set_max_sh_creates(T);
-    q.set_sh_spend_index(true).unwrap();
+    let q = reopen(dir.path());
     assert_eq!(history(&q, A).unwrap(), (l - 1, list, false));
     round(&q);
     let (_, hist, done) = history(&q, A).unwrap();
@@ -965,7 +971,8 @@ fn pass_history_is_the_join_up_to_live_from() {
     assert_eq!(pass_round(&q, &mut || Box::new(free())).path, None);
 }
 
-/// A pass stopped while it reads resumes from its state, and a disconnect before the merge lowers `live_from` below the block
+/// A pass stopped while it reads resumes from its state after a restart,
+/// and a disconnect before the merge lowers `live_from` below the block
 /// whose spends the pass read: they stay out.
 #[test]
 fn pass_resumes_after_a_stop_in_the_read() {
@@ -1013,8 +1020,24 @@ fn pass_resumes_after_a_stop_in_the_read() {
     let on_disk = ShSpendPassState::decode(&std::fs::read(&state_file).unwrap()).unwrap();
     assert_eq!(on_disk.next_fk, info.next_fk);
     assert_eq!(on_disk.runs, info.runs);
-    // The next round reads the state from disk and goes on from its next
-    // fk; the edges read after the last run were only in RAM.
+    let join_before: Vec<Vec<Fk>> = [A, B, C]
+        .iter()
+        .map(|s| joined_spenders_above(&q, s, 0))
+        .collect();
+    drop(q);
+
+    // A restart: the next round reads the state from disk and goes on from
+    // its next fk; the edges read after the last run were only in RAM.
+    let q = reopen(dir.path());
+    let join_after: Vec<Vec<Fk>> = [A, B, C]
+        .iter()
+        .map(|s| joined_spenders_above(&q, s, 0))
+        .collect();
+    assert_eq!(join_after, join_before);
+    assert_eq!(
+        q.sh_spend_info().unwrap().history_pass.map(|p| p.next_fk),
+        Some(info.next_fk)
+    );
     g.disconnect(&q);
     let r = pass_round(&q, &mut || Box::new(free()));
     assert!(r.pass.unwrap().done);
