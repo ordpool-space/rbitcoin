@@ -152,21 +152,23 @@ pub fn check_armed_write(
     let Some(pages) = map.get(path) else {
         return Ok(());
     };
-    let Some(end) = offset.checked_add(len) else {
+    if !pages_cover(pages, offset, len) {
         return Err(StoreError::Rejected("write is outside the armed pages"));
-    };
-    let mut page = offset & !(PAGE - 1);
-    let last = end.saturating_sub(1) & !(PAGE - 1);
-    loop {
-        if !pages.contains(&page) {
-            return Err(StoreError::Rejected("write is outside the armed pages"));
-        }
-        if page >= last {
-            break;
-        }
-        page = page.saturating_add(PAGE);
     }
     Ok(())
+}
+
+/// Every page that `len` bytes at `offset` touch is in `pages`. A range that
+/// ends past `u64::MAX` is not covered. Callers pass a non-empty range.
+fn pages_cover(pages: &HashSet<u64>, offset: u64, len: u64) -> bool {
+    let Some(end) = offset.checked_add(len) else {
+        return false;
+    };
+    let first = offset & !(PAGE - 1);
+    let last = end.saturating_sub(1) & !(PAGE - 1);
+    (first..=last)
+        .step_by(PAGE as usize)
+        .all(|page| pages.contains(&page))
 }
 
 /// One process-wide hold for every mark. Arm and clear of the same path must
@@ -928,17 +930,8 @@ fn run_commit_hook() -> Result<(), StoreError> {
 #[cfg(feature = "write-probe")]
 pub(crate) fn probe_armed_covers(path: &Path, offset: u64, len: u64) -> bool {
     let map = armed_map().lock().unwrap_or_else(|e| e.into_inner());
-    let Some(pages) = map.get(path) else {
-        return false;
-    };
-    let mut page = offset & !(PAGE - 1);
-    while page < offset + len {
-        if !pages.contains(&page) {
-            return false;
-        }
-        page += PAGE;
-    }
-    true
+    map.get(path)
+        .is_some_and(|pages| pages_cover(pages, offset, len))
 }
 
 /// Write probe: `path` has an arm that images at least one page of the range.

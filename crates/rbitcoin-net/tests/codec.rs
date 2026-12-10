@@ -651,16 +651,38 @@ fn walk_witness_allows_an_empty_element_that_fills_the_tail() {
 }
 
 #[test]
-fn walk_cmpctblock_rejects_one_prefill_in_twelve_bytes() {
+fn walk_cmpctblock_rejects_one_prefill_in_ten_bytes() {
     let mut data = vec![0u8; 88];
     data.push(0);
     data.push(1);
-    data.extend_from_slice(&[0u8; 12]);
+    data.extend_from_slice(&[0u8; 10]);
     let mut cur: &[u8] = &data;
     assert!(
         matches!(walk_cmpctblock(&mut cur), Bound::TooLarge(_)),
-        "one prefill needs more than twelve bytes"
+        "one prefill needs an index byte and a ten-byte null tx"
     );
+}
+
+#[test]
+fn cmpctblock_null_tx_prefills_reach_the_decoder() {
+    for prefills in 1..=3u8 {
+        let mut payload = vec![0u8; 88];
+        payload.push(0);
+        payload.push(prefills);
+        for _ in 0..prefills {
+            payload.push(0);
+            payload.extend_from_slice(&2024i32.to_le_bytes());
+            payload.extend_from_slice(&[0, 0]);
+            payload.extend_from_slice(&0u32.to_le_bytes());
+        }
+        match frame(*b"cmpctblock\0\0", payload).try_decode() {
+            Ok(m) => assert!(
+                matches!(m.payload(), NetworkMessage::CmpctBlock(c) if c.compact_block.prefilled_txs.len() == usize::from(prefills)),
+                "{prefills} null-tx prefills"
+            ),
+            Err(e) => panic!("{prefills} null-tx prefills must decode, got {e:?}"),
+        }
+    }
 }
 
 /// Each count-prefixed command outside the tx family: the bytes before its

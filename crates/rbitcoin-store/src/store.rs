@@ -601,6 +601,63 @@ pub fn keep_unspent_vout_subsequence<T>(
     });
 }
 
+/// Note `height` on the pending word. The next spend freeze reads it.
+#[cfg(debug_assertions)]
+#[doc(hidden)]
+pub fn note_pending_at_next_spend_freeze(height: u32) {
+    SPEND_FREEZE_PENDING.with(|c| c.set(Some(height)));
+}
+
+#[cfg(debug_assertions)]
+fn take_spend_freeze_pending() -> Option<u32> {
+    SPEND_FREEZE_PENDING.with(|c| c.replace(None))
+}
+
+fn pending_height(word: &std::sync::atomic::AtomicU64) -> Option<u32> {
+    use std::sync::atomic::Ordering;
+    match word.load(Ordering::Acquire) & 0xffff_ffff {
+        0 => None,
+        h => Some(h.saturating_sub(1) as u32),
+    }
+}
+
+fn note_annotate_pending(word: &std::sync::atomic::AtomicU64, height: u32) -> u64 {
+    use std::sync::atomic::Ordering;
+    let v = u64::from(height) + 1;
+    if v > u64::from(u32::MAX) {
+        return word.load(Ordering::Acquire);
+    }
+    word.try_update(Ordering::AcqRel, Ordering::Acquire, |cur| {
+        let cur_h = cur & 0xffff_ffff;
+        let new_h = if cur_h == 0 { v } else { cur_h.min(v) };
+        let mut gen = (cur >> 32).wrapping_add(1);
+        if gen == 0 {
+            gen = 1;
+        }
+        let next = DisjointBits::place_above(new_h, gen, 32);
+        (next != cur).then_some(next)
+    })
+    .map_or(0, |prev| {
+        let cur_h = prev & 0xffff_ffff;
+        let new_h = if cur_h == 0 { v } else { cur_h.min(v) };
+        let mut gen = (prev >> 32).wrapping_add(1);
+        if gen == 0 {
+            gen = 1;
+        }
+        let next = DisjointBits::place_above(new_h, gen, 32);
+        if next == prev {
+            prev
+        } else {
+            next
+        }
+    })
+}
+
+#[cfg(debug_assertions)]
+std::thread_local! {
+    static SPEND_FREEZE_PENDING: std::cell::Cell<Option<u32>> = const { std::cell::Cell::new(None) };
+}
+
 impl Store {
     pub fn create(path: impl Into<PathBuf>) -> Result<Self, StoreError> {
         Self::create_layout(StoreLayout::single(path.into()))
@@ -2393,6 +2450,19 @@ impl Store {
         Ok(crate::spend_durable::SpendDurable::load(self.path())?.map(|m| m.annotated_through()))
     }
 
+    /// Height replay rewrites above, given a marker already clamped to the tip.
+    ///
+    /// The commit ring's sealed tip is the newest height that commit holds
+    /// spends for. A marker above it skipped spends that are in neither the
+    /// delta nor a later replay. No ring is not that gap: a chain with no
+    /// spends has a marker and an empty commit.
+    pub fn spend_replay_floor(&self, annotated: u32) -> u32 {
+        match self.txs.spend_commit_sealed_tip() {
+            Some(sealed) if sealed < annotated => sealed,
+            _ => annotated,
+        }
+    }
+
     /// `sync_data` the stems replay and the tip window read, then publish the marker at `tip`.
     ///
     /// Open replay calls this while confirm is stopped. The periodic checkpoint
@@ -2408,7 +2478,7 @@ impl Store {
             .load(std::sync::atomic::Ordering::Acquire);
         // The checkpoint syncs spenders and Class A after its freeze, before
         // the commit names a spender; the marker below names no later create.
-        self.publish_open_spend_pages(tip, |meta| self.spend_slot_still_live(meta))?;
+        self.publish_open_spend_pages(Some(tip), |meta| self.spend_slot_still_live(meta))?;
         self.store_spend_marker(tip, tip, gen)?;
         Ok(t.elapsed().as_nanos() as u64)
     }
@@ -2417,6 +2487,10 @@ impl Store {
     ///
     /// A disconnect bumps [`Self::spend_reorg_gen`] before it takes the same
     /// lock. A publish sampled at `gen` writes nothing when that word moved.
+    ///
+    /// The marker write does not read the spend delta. The disconnect
+    /// lowers the newest ring tip on its own, after it releases the utxo
+    /// view.
     #[doc(hidden)]
     pub fn store_spend_marker(
         &self,
@@ -2503,30 +2577,92 @@ impl Store {
             .drop_spends_above(tip, |meta| self.spend_slot_still_live(meta))
     }
 
+    /// The in-process freeze tip falls to the chain. Takes no writer, so
+    /// the caller can do it while it still holds the utxo view.
+    pub fn cap_spend_sealed_tip(&self) {
+        let tip = self.confirmed.tip_height().map_or(0, |h| h.0);
+        self.txs.cap_sealed_tip(tip);
+    }
+
+    /// The newest committed ring tip falls to `tip`. No new generation.
+    /// An older ring entry keeps the height this tip used to name.
+    ///
+    /// `tip` is the chain height sampled while the utxo view was held.
+    /// Reading it again after the writer wait can see a reconnect, and
+    /// the lower would then keep no record of the disconnect.
+    pub fn lower_spend_ring_tip(&self, tip: u32) -> Result<(), StoreError> {
+        self.txs.lower_sealed_tip(tip)
+    }
+
     pub fn relax_spend_pace(&self) {
         self.txs.relax_spend_pace();
     }
 
     fn publish_open_spend_pages(
         &self,
-        height: u32,
+        seal_limit: Option<u32>,
         keep: impl FnMut(&[u8; 8]) -> Result<bool, StoreError>,
     ) -> Result<(), StoreError> {
         let publish = &self.utxo_publish;
         let view = &self.utxo_view;
         let confirmed = &self.confirmed;
         let spenders = &self.spenders;
-        let txs = &self.txs;
         let durable =
             crate::spend_durable::SpendDurable::load(self.path())?.map(|m| m.durable_through());
         let reorgs = &self.spend_reorg_gen;
         let filtered = &self.spend_freeze_reorg_gen;
+        let annotate_from = &self.spend_annotate_from;
+        // A disconnect leaves the newest ring tip at the chain and an
+        // older entry above it. Drop those spends once, before this
+        // checkpoint can fold them. An unchanged ring returns here
+        // without a new generation.
+        let chain_tip = confirmed.tip_height().map_or(0, |h| h.0);
+        self.txs
+            .drop_spends_above(chain_tip, |meta| self.spend_slot_still_live(meta))?;
+        let txs = &self.txs;
         self.txs.checkpoint_spend_pages(
             |log| {
+                // A test notes a failed annotate here, after this closure
+                // starts and before the cap is read. Debug builds only,
+                // same as the commit-rename fault hook.
+                #[cfg(debug_assertions)]
+                if let Some(h) = take_spend_freeze_pending() {
+                    let _ = note_annotate_pending(annotate_from, h);
+                }
                 {
                     use std::sync::atomic::Ordering;
                     let _g = hold_view(publish, view);
-                    let tip = confirmed.tip_height().map(|h| h.0).unwrap_or(height);
+                    // Tip first, then pending. A confirm notes pending before
+                    // it publishes the tip and clears that note only after it
+                    // drops this view, so a tip read here still has the note
+                    // set. The ring must not claim a height whose spends were
+                    // never noted: replay trusts the tip.
+                    let chain = confirmed
+                        .tip_height()
+                        .map(|h| h.0)
+                        .unwrap_or_else(|| seal_limit.unwrap_or(0));
+                    // Replay names the highest height this commit may claim.
+                    // A chunk checkpoint runs while the chain is already at
+                    // the end of the gap. Sealing that end would make the
+                    // commit claim heights the marker still has ahead of it.
+                    // The periodic checkpoint does not pass a limit: its
+                    // snapshot can lag notes already in the open map, and
+                    // sealing those notes at the snapshot puts their
+                    // spenders above the ring.
+                    let mut tip = match seal_limit {
+                        Some(limit) => chain.min(limit),
+                        None => chain,
+                    };
+                    // Pending means a confirm published the tip and has not
+                    // finished the annotate. An empty map does not hold those
+                    // spends, so the ring stays below them. A map that already
+                    // holds notes is sealed at `tip` above: lowering it would
+                    // say those notes sit below their spenders.
+                    if log.open_is_empty() {
+                        if let Some(p) = pending_height(annotate_from) {
+                            tip = tip.min(p.saturating_sub(1));
+                        }
+                    }
                     let seen = reorgs.load(Ordering::Acquire);
                     let disconnected = filtered.load(Ordering::Acquire) != seen;
                     log.freeze_open(tip, disconnected.then_some(keep))?;
@@ -2574,45 +2710,12 @@ impl Store {
     /// drop the later one. The low 32 bits are `height + 1`. `u32::MAX` has
     /// no successor in those bits, so that height leaves the word unchanged.
     pub fn note_spend_annotate_pending(&self, height: u32) -> u64 {
-        use std::sync::atomic::Ordering;
-        let v = u64::from(height) + 1;
-        if v > u64::from(u32::MAX) {
-            return self.spend_annotate_token();
-        }
-        self.spend_annotate_from
-            .try_update(Ordering::AcqRel, Ordering::Acquire, |cur| {
-                let cur_h = cur & 0xffff_ffff;
-                let new_h = if cur_h == 0 { v } else { cur_h.min(v) };
-                let mut gen = (cur >> 32).wrapping_add(1);
-                if gen == 0 {
-                    gen = 1;
-                }
-                let next = DisjointBits::place_above(new_h, gen, 32);
-                (next != cur).then_some(next)
-            })
-            .map_or(0, |prev| {
-                let cur_h = prev & 0xffff_ffff;
-                let new_h = if cur_h == 0 { v } else { cur_h.min(v) };
-                let mut gen = (prev >> 32).wrapping_add(1);
-                if gen == 0 {
-                    gen = 1;
-                }
-                let next = DisjointBits::place_above(new_h, gen, 32);
-                if next == prev {
-                    prev
-                } else {
-                    next
-                }
-            })
+        note_annotate_pending(&self.spend_annotate_from, height)
     }
 
     /// Lowest height whose spend annotate did not finish in this process.
     pub fn spend_annotate_pending(&self) -> Option<u32> {
-        let v = self.spend_annotate_token() & 0xffff_ffff;
-        match v {
-            0 => None,
-            h => Some(h.saturating_sub(1) as u32),
-        }
+        pending_height(&self.spend_annotate_from)
     }
 
     /// Full in-process pending word, including the generation.
@@ -2668,11 +2771,10 @@ impl Store {
         let gen = self.spend_reorg_gen.load(Ordering::Acquire);
         after_first_read(self);
         let Some(height) = self.spend_snapshot_height() else {
-            let tip = self.confirmed.tip_height().map(|h| h.0).unwrap_or(0);
-            self.publish_open_spend_pages(tip, |meta| self.spend_slot_still_live(meta))?;
+            self.publish_open_spend_pages(None, |meta| self.spend_slot_still_live(meta))?;
             return Ok(());
         };
-        self.sync_spend_checkpoint(height, gen, during_sync)
+        self.sync_spend_checkpoint(height, gen, during_sync, None)
     }
 
     /// Appends above `height` do not bump the disconnect generation, so a
@@ -2686,7 +2788,7 @@ impl Store {
     ) -> Result<(), StoreError> {
         use std::sync::atomic::Ordering;
         let gen = self.spend_reorg_gen.load(Ordering::Acquire);
-        self.sync_spend_checkpoint(height, gen, between)
+        self.sync_spend_checkpoint(height, gen, between, Some(height))
     }
 
     #[doc(hidden)]
@@ -2695,11 +2797,12 @@ impl Store {
         height: u32,
         gen: u64,
         during_sync: impl FnOnce(&Self),
+        seal_limit: Option<u32>,
     ) -> Result<(), StoreError> {
         use std::sync::atomic::Ordering;
         // The checkpoint syncs spenders and Class A after its freeze, before
         // the commit names a spender; the marker below names no later create.
-        self.publish_open_spend_pages(height, |meta| self.spend_slot_still_live(meta))?;
+        self.publish_open_spend_pages(seal_limit, |meta| self.spend_slot_still_live(meta))?;
         during_sync(self);
         if self.spend_reorg_gen.load(Ordering::Acquire) != gen {
             return Ok(());
@@ -2749,8 +2852,9 @@ impl Store {
     /// annotated until its write finishes, so the checkpoint must not publish
     /// the old snapshot over it. The generation bump is what the in-flight
     /// checkpoint observes, including when this datadir has no marker file yet.
-    /// The spend delta is left alone: its checkpoint is the commit's only
-    /// writer, and readers already require a best-chain spender.
+    /// This does not write the spend delta. The caller lowers the newest
+    /// ring tip after it releases the utxo view, and the next checkpoint
+    /// drops committed spends above the chain.
     pub fn clamp_spend_durable(&self) -> Result<(), StoreError> {
         use std::sync::atomic::Ordering;
         self.spend_reorg_gen.fetch_add(1, Ordering::AcqRel);

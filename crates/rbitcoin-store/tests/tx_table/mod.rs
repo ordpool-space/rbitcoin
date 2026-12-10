@@ -2855,6 +2855,20 @@ fn short_or_truncated_packed_body_rejected() {
         decode_packed_tx_outs_with_spender_rels(&raw, 1),
         Err(StoreError::Corrupt(_))
     ));
+    let mut irun = Vec::new();
+    encode_input_run_secret(
+        &[InputRecord::coinbase(u32::MAX, vec![], vec![])],
+        &mut irun,
+        None,
+    );
+    assert!(matches!(
+        decode_seqsigwit_secret(&irun, u32::MAX, None),
+        Err(StoreError::Corrupt("seqsigwit input count past payload"))
+    ));
+    assert!(matches!(
+        scan_seqsigwit_prevouts(&irun, u32::MAX),
+        Err(StoreError::Corrupt("seqsigwit input count past payload"))
+    ));
 }
 
 #[test]

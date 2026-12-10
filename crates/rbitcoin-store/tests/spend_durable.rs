@@ -238,6 +238,187 @@ fn checkpoint_stops_below_a_pending_annotate() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// The ring tip is what open trusts. A pending annotate must keep that tip
+/// below the height whose spends were never noted, even when the checkpoint
+/// freezes no notes.
+#[test]
+fn empty_checkpoint_does_not_seal_a_pending_height() {
+    let dir = std::env::temp_dir().join(format!(
+        "rbitcoin-spend-pending-ring-{}-{}",
+        std::process::id(),
+        unix_ms()
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    let s = rbitcoin_store::Store::create_tiny(&dir).unwrap();
+    let pairs: Vec<_> = (0..=4u32)
+        .map(|h| (rbitcoin_primitives::Height(h), rbitcoin_primitives::Fk(1)))
+        .collect();
+    s.confirmed
+        .set_many(&rbitcoin_store::ClassCWrite::for_test(), &pairs)
+        .unwrap();
+    s.note_open_spend_slots(&[(16, [1, 0, 0, 0, 0, 0, 0, 1])])
+        .unwrap();
+    s.checkpoint_spend_through(4).unwrap();
+
+    let more: Vec<_> = (5..=7u32)
+        .map(|h| (rbitcoin_primitives::Height(h), rbitcoin_primitives::Fk(1)))
+        .collect();
+    s.confirmed
+        .set_many(&rbitcoin_store::ClassCWrite::for_test(), &more)
+        .unwrap();
+    s.note_spend_annotate_pending(6);
+    s.checkpoint_spend_through(7).unwrap();
+    let gen = s.spend_reorg_generation();
+    s.store_spend_marker(7, 7, gen).unwrap();
+    assert_eq!(
+        s.spend_replay_floor(7),
+        5,
+        "the commit must not claim the pending height"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A checkpoint asked to seal `height` must not record the chain tip
+/// when the chain is ahead. Replay treats that record as covered.
+#[test]
+fn a_checkpoint_through_a_height_does_not_seal_the_later_tip() {
+    let dir = std::env::temp_dir().join(format!(
+        "rbitcoin-spend-chunk-tip-{}-{}",
+        std::process::id(),
+        unix_ms()
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    let s = rbitcoin_store::Store::create_tiny(&dir).unwrap();
+    let pairs: Vec<_> = (0..=4u32)
+        .map(|h| (rbitcoin_primitives::Height(h), rbitcoin_primitives::Fk(1)))
+        .collect();
+    s.confirmed
+        .set_many(&rbitcoin_store::ClassCWrite::for_test(), &pairs)
+        .unwrap();
+    s.note_open_spend_slots(&[(16, [1, 0, 0, 0, 0, 0, 0, 1])])
+        .unwrap();
+    s.checkpoint_spend_through(4).unwrap();
+    let later: Vec<_> = (5..=7u32)
+        .map(|h| (rbitcoin_primitives::Height(h), rbitcoin_primitives::Fk(1)))
+        .collect();
+    s.confirmed
+        .set_many(&rbitcoin_store::ClassCWrite::for_test(), &later)
+        .unwrap();
+    s.checkpoint_spend_through(5).unwrap();
+    assert_eq!(
+        s.spend_replay_floor(7),
+        5,
+        "sealing through 5 must leave 6 and 7 for replay"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// The periodic checkpoint samples a snapshot that can sit behind notes
+/// already in the open map. Those notes have to be sealed at the chain tip.
+#[test]
+fn a_lagging_snapshot_seals_open_notes_at_the_chain_tip() {
+    let dir = std::env::temp_dir().join(format!(
+        "rbitcoin-spend-snapshot-tip-{}-{}",
+        std::process::id(),
+        unix_ms()
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    let s = rbitcoin_store::Store::create_tiny(&dir).unwrap();
+    let pairs: Vec<_> = (0..=4u32)
+        .map(|h| (rbitcoin_primitives::Height(h), rbitcoin_primitives::Fk(1)))
+        .collect();
+    s.confirmed
+        .set_many(&rbitcoin_store::ClassCWrite::for_test(), &pairs)
+        .unwrap();
+    s.note_open_spend_slots(&[(16, [1, 0, 0, 0, 0, 0, 0, 1])])
+        .unwrap();
+    s.checkpoint_spend_through(4).unwrap();
+    let later: Vec<_> = (5..=7u32)
+        .map(|h| (rbitcoin_primitives::Height(h), rbitcoin_primitives::Fk(1)))
+        .collect();
+    s.confirmed
+        .set_many(&rbitcoin_store::ClassCWrite::for_test(), &later)
+        .unwrap();
+    s.note_open_spend_slots(&[(24, [2, 0, 0, 0, 0, 0, 0, 1])])
+        .unwrap();
+    s.note_spend_snapshot(4);
+    s.checkpoint_observed_spend().unwrap();
+    assert_eq!(
+        s.spend_replay_floor(7),
+        7,
+        "open notes must not be sealed at the lagging snapshot"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A pending annotate caps an empty checkpoint. Notes already in the open
+/// map are sealed at the chain tip, or the ring says they sit below it.
+#[test]
+fn open_notes_are_not_sealed_below_a_pending_height() {
+    let dir = std::env::temp_dir().join(format!(
+        "rbitcoin-spend-pending-notes-{}-{}",
+        std::process::id(),
+        unix_ms()
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    let s = rbitcoin_store::Store::create_tiny(&dir).unwrap();
+    let pairs: Vec<_> = (0..=7u32)
+        .map(|h| (rbitcoin_primitives::Height(h), rbitcoin_primitives::Fk(1)))
+        .collect();
+    s.confirmed
+        .set_many(&rbitcoin_store::ClassCWrite::for_test(), &pairs)
+        .unwrap();
+    s.note_open_spend_slots(&[(16, [1, 0, 0, 0, 0, 0, 0, 1])])
+        .unwrap();
+    s.note_spend_annotate_pending(6);
+    s.checkpoint_spend_through(7).unwrap();
+    assert_eq!(
+        s.spend_replay_floor(7),
+        7,
+        "a note already open must not be sealed below the chain tip"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Pending is noted as the freeze starts, not before the checkpoint is
+/// called. The cap has to be read there, or the ring claims that height.
+#[test]
+fn freeze_reads_a_pending_annotate_noted_as_it_starts() {
+    let dir = std::env::temp_dir().join(format!(
+        "rbitcoin-spend-pending-late-{}-{}",
+        std::process::id(),
+        unix_ms()
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    let s = rbitcoin_store::Store::create_tiny(&dir).unwrap();
+    let pairs: Vec<_> = (0..=4u32)
+        .map(|h| (rbitcoin_primitives::Height(h), rbitcoin_primitives::Fk(1)))
+        .collect();
+    s.confirmed
+        .set_many(&rbitcoin_store::ClassCWrite::for_test(), &pairs)
+        .unwrap();
+    s.note_open_spend_slots(&[(16, [1, 0, 0, 0, 0, 0, 0, 1])])
+        .unwrap();
+    s.checkpoint_spend_through(4).unwrap();
+
+    let more: Vec<_> = (5..=7u32)
+        .map(|h| (rbitcoin_primitives::Height(h), rbitcoin_primitives::Fk(1)))
+        .collect();
+    s.confirmed
+        .set_many(&rbitcoin_store::ClassCWrite::for_test(), &more)
+        .unwrap();
+    rbitcoin_store::store::note_pending_at_next_spend_freeze(6);
+    s.checkpoint_spend_through(7).unwrap();
+    let gen = s.spend_reorg_generation();
+    s.store_spend_marker(7, 7, gen).unwrap();
+    assert_eq!(
+        s.spend_replay_floor(7),
+        5,
+        "a pending note at the start of the freeze must cap the ring"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// A clean stem still has to `sync_data` before the marker bytes change.
 /// Failing `spent` or `spenders` after the tx body has synced must leave
 /// the previous file alone. `flush` on a clean file would skip that and publish.

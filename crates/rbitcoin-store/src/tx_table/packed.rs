@@ -550,6 +550,7 @@ pub fn decode_input_run_prefix(
     buf: &[u8],
     count: u32,
 ) -> Result<(Vec<InputRecord>, usize), StoreError> {
+    check_input_count_fits(buf, count)?;
     let mut out = Vec::with_capacity(count as usize);
     let mut off = 0;
     for _ in 0..count {
@@ -558,6 +559,15 @@ pub fn decode_input_run_prefix(
         out.push(rec);
     }
     Ok((out, off))
+}
+
+/// Every input record holds at least its flags byte, so a stored count past
+/// `buf.len()` is Corrupt before any reservation sized by that count.
+fn check_input_count_fits(buf: &[u8], count: u32) -> Result<(), StoreError> {
+    if count as usize > buf.len() {
+        return Err(StoreError::Corrupt("seqsigwit input count past payload"));
+    }
+    Ok(())
 }
 
 /// OS page size (legacy constant; body packing is 8-byte aligned only in schema 13).
@@ -922,6 +932,7 @@ pub fn txout_first_page_covers_need(raw: &[u8], n_out: u32, need_vouts: &[u32]) 
 ///
 /// Each edge is `(create_fk, vout)`; coinbase → `(Fk::NULL, u32::MAX)`.
 pub fn scan_seqsigwit_prevouts(raw: &[u8], in_count: u32) -> Result<Vec<(Fk, u32)>, StoreError> {
+    check_input_count_fits(raw, in_count)?;
     let mut off = 0usize;
     let mut prevouts = Vec::with_capacity(in_count as usize);
     for _ in 0..in_count {

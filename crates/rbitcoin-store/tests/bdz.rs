@@ -640,6 +640,40 @@ fn g_page_waves_reuse_the_page_pool() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// A directory pread completes with a negative cqe. The stored errno stays positive.
+#[test]
+fn stream_g_pages_directory_pread_is_io() {
+    if !rbitcoin_store::bulk_io::io_uring_enabled() {
+        return;
+    }
+    let dir = rbitcoin_store::testutil::TempDir::labeled("bdz-g-dir").unwrap();
+    let file = std::fs::File::open(&dir).unwrap();
+    let mut session = rbitcoin_store::uring_session::UringSession::new(
+        rbitcoin_store::uring_session::DEFAULT_ENTRIES,
+    )
+    .unwrap();
+    let pages = [0u32];
+    let err = stream_g_pages(
+        &mut session,
+        &file,
+        &dir,
+        0,
+        16,
+        &pages,
+        &mut |_page, _got: &[u8]| panic!("directory pread must not fill"),
+    );
+    match err {
+        Err(StoreError::Io { source, .. }) => {
+            let n = source.raw_os_error().expect("os errno");
+            assert!(
+                n > 0,
+                "negated cqe res must be a positive os error, got {n}"
+            );
+        }
+        other => panic!("directory g-page must be Io, got {other:?}"),
+    }
+}
+
 /// Mix, hash3 collision repair, resident sizes, one-key assigned index,
 /// compact vertex count, occupancy rank, and a directory pread. Construction
 /// already reaches these cells; the goldens distinguish the arithmetic.

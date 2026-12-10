@@ -1638,6 +1638,13 @@ fn isolate_clears_only_after_original_batch_last_height() {
         u32::MAX,
         "tip through the original batch last height clears isolate"
     );
+    feed.request_single_block(120);
+    feed.release_isolate_if_tip(107);
+    assert_eq!(
+        feed.isolate_until(),
+        120,
+        "a newer request survives a release at the old last height"
+    );
 
     let feed_n1 = ConfirmFeed::new();
     emit_confirm_reject(

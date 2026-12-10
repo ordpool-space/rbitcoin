@@ -1813,6 +1813,26 @@ impl Query {
                 height.0
             );
         }
+        // Cap and sample the tip before the view drops. A checkpoint
+        // waiting on this view would otherwise freeze the old tip, and
+        // a reconnect can raise the ring before this write takes the
+        // delta writer. The write is after the view: the checkpoint
+        // holds that writer and then this view. The newest ring tip
+        // has to fall to the sampled height, or a copy of this
+        // directory paired with a later marker skips replacement
+        // spends at or below the old tip. A failed write leaves the
+        // tip high until a filter runs while the chain is still below
+        // it. Failing this disconnect would drop transactions the
+        // reorg caller already read.
+        self.store.cap_spend_sealed_tip();
+        let ring_tip = self.tip_height().map_or(0, |h| h.0);
+        drop(_utxo_view);
+        if let Err(e) = self.store.lower_spend_ring_tip(ring_tip) {
+            rbitcoin_log::warn!(
+                "spend delta: disconnect at height {} left the ring tip unchanged ({e})",
+                height.0
+            );
+        }
         Ok(())
     }
 

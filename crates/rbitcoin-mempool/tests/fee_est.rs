@@ -343,6 +343,13 @@ fn bucket_edge_and_strict_floor_keep_the_ladder() {
     assert_eq!(FEE_BUCKET_EDGES_SAT_PER_KVB[100], 1_000);
     let floor = FEE_BUCKET_EDGES_SAT_PER_KVB[0];
     assert_eq!(first_bucket_above(floor), 1);
+    let edges = &FEE_BUCKET_EDGES_SAT_PER_KVB;
+    let open = edges.last().expect("edges") + 1;
+    assert_eq!(
+        first_bucket_above(*edges.last().expect("edges")),
+        edges.len()
+    );
+    assert_eq!(first_bucket_above(open), edges.len() + 1);
 }
 
 #[test]

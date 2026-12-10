@@ -3437,7 +3437,7 @@ fn chain_ops_template_orders_rate_then_fee(ctx: &RpcContext, cbs: &mut TrueCoinb
 
 /// A hotter child shares the parent's base-fee chunk. Deprioritising that
 /// child below zero splits the chunk: the template and `fees.chunk` keep
-/// the parent, and the diagram drops the negative child.
+/// the parent, and the diagram ends on the negative child.
 fn chain_ops_deprioritised_child_keeps_parent(ctx: &RpcContext, cbs: &mut TrueCoinbases) {
     assert_eq!(
         dispatch(ctx, "getrawmempool", vec![]).unwrap(),
@@ -3495,9 +3495,19 @@ fn chain_ops_deprioritised_child_keeps_parent(ctx: &RpcContext, cbs: &mut TrueCo
     assert!(chunks[1]["chunkfee"].as_f64().unwrap() < 0.0, "{cluster}");
     let diagram = dispatch(ctx, "getmempoolfeeratediagram", vec![]).unwrap();
     let points = diagram.as_array().unwrap();
-    assert_eq!(points.len(), 1, "{diagram}");
-    assert_eq!(points[0]["fee"], parent_entry["fees"]["base"]);
-    assert_eq!(points[0]["weight"], parent_entry["weight"]);
+    assert_eq!(points.len(), 3, "{diagram}");
+    assert_eq!(points[0]["weight"], 0, "{diagram}");
+    assert_eq!(points[0]["fee"], sat_btc_json(0), "{diagram}");
+    assert_eq!(points[1]["fee"], parent_entry["fees"]["base"]);
+    assert_eq!(points[1]["weight"], parent_entry["weight"]);
+    let pool_weight =
+        parent_entry["weight"].as_u64().unwrap() + child_entry["weight"].as_u64().unwrap();
+    assert_eq!(points[2]["weight"], pool_weight, "{diagram}");
+    assert_eq!(
+        points[2]["fee"],
+        sat_btc_json((parent_fee + child_fee) as i64 + delta),
+        "{diagram}"
+    );
     dispatch(
         ctx,
         "prioritisetransaction",

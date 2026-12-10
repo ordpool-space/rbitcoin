@@ -539,7 +539,8 @@ impl ParentTracker {
 
     /// The peer answered notfound for hashes we asked it for. Each matching
     /// in-flight request ends, and waiters of the same kind become due at
-    /// their announcement.
+    /// their announcement. A hash whose announcements have all failed is
+    /// removed.
     pub fn note_not_found(&mut self, peer: u64, hashes: impl IntoIterator<Item = [u8; 32]>) {
         if !self.inflight_exp_by_peer.contains_key(&peer) {
             return;
@@ -557,6 +558,12 @@ impl ParentTracker {
                     self.fail_inflight(&hash, peer, exp, wtxid);
                     self.release_waiters(&hash, wtxid);
                 }
+            }
+            // Core `MakeCompleted`: when the last open announcement of a
+            // hash completes, every announcement of it goes, and with them
+            // their charge against each announcer's cap.
+            if self.slot_all_failed(&hash) {
+                self.remove_hash(&hash);
             }
             if !self.inflight_exp_by_peer.contains_key(&peer) {
                 break;

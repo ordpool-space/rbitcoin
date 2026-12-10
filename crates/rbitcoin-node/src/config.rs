@@ -1619,7 +1619,7 @@ impl NodeConfig {
                 }
             }
             "no_discover" => {
-                self.listen.discover = !is_conf_true(val);
+                self.listen.discover = !conf_bool("no_discover", val)?;
             }
             "discover_from_peers" => {
                 self.listen.discover_from_peers = conf_bool("discover_from_peers", val)?
@@ -2255,7 +2255,7 @@ impl NodeConfig {
                     self.alert_notify = Some(val.to_string());
                 }
             }
-            "no_seeds" => self.listen.use_seeds = !is_conf_true(val),
+            "no_seeds" => self.listen.use_seeds = !conf_bool("no_seeds", val)?,
             "regtest" => {
                 if conf_network_bool("regtest", val)? {
                     self.network = Network::Regtest;
@@ -2314,14 +2314,6 @@ pub fn is_listen_off(val: &str) -> bool {
     matches!(
         val.to_ascii_lowercase().as_str(),
         "0" | "false" | "off" | "no"
-    )
-}
-
-#[doc(hidden)]
-pub fn is_conf_true(val: &str) -> bool {
-    matches!(
-        val.to_ascii_lowercase().as_str(),
-        "1" | "true" | "yes" | "on" | ""
     )
 }
 

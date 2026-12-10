@@ -259,6 +259,10 @@ pub const MIN_OUTPUT_BYTES: u64 = 9;
 /// Marker, flag, empty input list, empty output list, and locktime.
 #[doc(hidden)]
 pub const MIN_TX_BYTES: u64 = 12;
+/// Core's null tx: version, empty input list, flags 0, and locktime. A
+/// `cmpctblock` prefill decodes with `decode_tx_with_witness`, which reads it.
+#[doc(hidden)]
+pub const MIN_PREFILLED_TX_BYTES: u64 = 10;
 
 #[doc(hidden)]
 pub enum Bound {
@@ -476,7 +480,7 @@ pub fn walk_cmpctblock(data: &mut &[u8]) -> Bound {
     let Some(prefills) = read_compact_size(data) else {
         return Bound::Undecided;
     };
-    if exceeds(prefills, 1 + MIN_TX_BYTES, data.len()) {
+    if exceeds(prefills, 1 + MIN_PREFILLED_TX_BYTES, data.len()) {
         return Bound::TooLarge(too_large_n(prefills));
     }
     let Some(n) = usize::try_from(prefills).ok() else {

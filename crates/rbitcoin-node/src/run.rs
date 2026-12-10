@@ -1371,10 +1371,7 @@ pub async fn run_p2p(config: NodeConfig) -> Result<(), NodeError> {
             warn!("node: tip entry interrupted — restart to resume");
         }
     } else if !shutdown.requested() {
-        warn!(
-            "node: catch-up not complete tip={:?} — skip tip mode; restart to resume IBD",
-            node.tip_height()
-        );
+        end_incomplete_catch_up(node.tip_height(), config.max_run_secs, &shutdown);
     }
 
     let mut seednode_now = false;
@@ -3825,6 +3822,21 @@ pub fn enter_tip_mode(
         query.scripthash_entry_count()
     );
     sh_tip_ready_gates(query)
+}
+
+/// A catch-up that ends unfinished, with no stop requested, fails the
+/// process so `Restart=on-failure` resumes IBD, as Core exits non-zero on a
+/// fatal error. A run capped by `max_run_secs` gives up on purpose and
+/// exits 0.
+#[doc(hidden)]
+pub fn end_incomplete_catch_up(tip: Option<u32>, max_run_secs: Option<u64>, shutdown: &Shutdown) {
+    if max_run_secs.is_some() {
+        warn!("node: catch-up not complete tip={tip:?} — skip tip mode; restart to resume IBD");
+        return;
+    }
+    shutdown.fail(NodeError::Init(format!(
+        "catch-up not complete tip={tip:?}; restart to resume IBD"
+    )));
 }
 
 /// No-peer policy for the startup catch-up. With tip indexes a give-up still

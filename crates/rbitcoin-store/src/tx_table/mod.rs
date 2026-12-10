@@ -3138,6 +3138,11 @@ impl TxTable {
         self.spend_pages.stats()
     }
 
+    /// Highest tip `spent.delta/commit` says it sealed. `None` with no ring.
+    pub(crate) fn spend_commit_sealed_tip(&self) -> Option<u32> {
+        self.spend_pages.commit_sealed_tip()
+    }
+
     pub(crate) fn bind_spend_sync_wake(&self, wake: crate::spend_delta::SpendSyncWake) {
         self.spend_pages.bind_sync_wake(wake);
     }
@@ -3164,6 +3169,14 @@ impl TxTable {
         K: FnMut(&[u8; OutputRecord::SPENT_SLOT_LEN]) -> Result<bool, StoreError>,
     {
         self.spend_pages.drop_spends_above(tip, keep)
+    }
+
+    pub(crate) fn cap_sealed_tip(&self, tip: u32) {
+        self.spend_pages.cap_sealed_tip(tip);
+    }
+
+    pub(crate) fn lower_sealed_tip(&self, tip: u32) -> Result<(), StoreError> {
+        self.spend_pages.lower_sealed_tip(tip)
     }
 
     /// Record one decided spend slot as a delta note. Class A writes no

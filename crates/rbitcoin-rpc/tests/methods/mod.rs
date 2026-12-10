@@ -4003,6 +4003,29 @@ fn sendraw_unknown_input_is_missing_or_spent() {
     assert_eq!(err["message"], "bad-txns-inputs-missingorspent", "{err}");
 }
 
+/// Core `BroadcastTransaction` tests the tx before `max_tx_fee`. An overspend
+/// or a repeated input is its own `-26` reason, not the fee cap.
+#[test]
+fn sendraw_invalid_tx_is_its_reject_not_the_fee_cap() {
+    use bitcoin::consensus::encode::serialize;
+    let (ctx, _dir, _hub) = ctx_from_mature_pad(300_000_000);
+    let spk = ScriptBuf::from_bytes(vec![0x51]);
+    let over = generated_coinbase_value(&ctx, 1) + 1;
+    let (overspend, _) = spend_generated_coinbase(&ctx, 1, over, spk.clone());
+    let (_, mut repeated) = spend_generated_coinbase(&ctx, 2, 1_000, spk);
+    repeated.input.push(repeated.input[0].clone());
+    let repeated = rbitcoin_primitives::hex_encode(serialize(&repeated));
+    for (hex, reason) in [
+        (overspend, "bad-txns-in-belowout"),
+        (repeated, "bad-txns-inputs-duplicate"),
+    ] {
+        let err = dispatch(&ctx, "sendrawtransaction", vec![json!(hex)]).unwrap_err();
+        assert_eq!(err["code"], ERR_VERIFY_REJECTED, "{err}");
+        let msg = err["message"].as_str().unwrap_or("");
+        assert!(msg.starts_with(reason), "{err}");
+    }
+}
+
 /// `gettxout` describes its coin with the same `scriptPubKey` object as
 /// `getrawtransaction`, in the mempool and once confirmed: Core's `type`
 /// and, for a standard script, `address`.

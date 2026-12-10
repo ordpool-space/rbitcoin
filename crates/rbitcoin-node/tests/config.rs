@@ -817,6 +817,8 @@ fn conf_keys_parse_and_error_paths() {
         ("log_level=\n", "log_level"),
         ("network=notanet\n", "network"),
         ("milestone=x\n", "milestone"),
+        ("no_seeds=2\n", "no_seeds"),
+        ("no_discover=y\n", "no_discover"),
     ] {
         let p = dir.join(format!("bad-{needle}.conf"));
         std::fs::write(&p, body).unwrap();

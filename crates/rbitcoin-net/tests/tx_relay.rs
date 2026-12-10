@@ -1584,22 +1584,34 @@ fn open_recomputes_unknown_sigops_and_drops_unresolvable() {
     let _ = std::fs::remove_dir_all(&mp);
 }
 
+/// Open a hub over a pool whose live rows carry `(tx, fee, weight, sigop_cost)`.
+fn hub_with_live_rows(
+    q: &Arc<Query>,
+    rows: &[(&Transaction, u64, u64, u64)],
+) -> (std::path::PathBuf, Arc<MempoolHub>) {
+    let mp = tmp();
+    {
+        let mut store = rbitcoin_mempool::Mempool::open_or_create(&mp).unwrap();
+        for (tx, fee, weight, sigops) in rows {
+            let (tid, wtxid) = (tx.compute_txid(), tx.compute_wtxid());
+            store
+                .append_live_tx(tx, &tid, &wtxid, *fee, *weight, *sigops, 1_700_000_000, &[])
+                .unwrap();
+        }
+        store.flush().unwrap();
+    }
+    let hub = MempoolHub::open(&mp, Arc::clone(q)).unwrap();
+    (mp, hub)
+}
+
 #[test]
 fn sigop_adjusted_weight_feeds_cluster_and_confirm_memory() {
     let (_store, q, cbs) = pad_cbs(12);
     let spk = ScriptBuf::from_bytes(vec![0x51]);
     // Sigop-adjusted weight: max(400, 100 * 20) until bps is 0.
-    let mp = tmp();
     let tx = spend_true(cbs[0], 1_000, spk.clone());
-    let (tid, wtxid) = (tx.compute_txid(), tx.compute_wtxid());
-    {
-        let mut store = rbitcoin_mempool::Mempool::open_or_create(&mp).unwrap();
-        store
-            .append_live_tx(&tx, &tid, &wtxid, 1_000, 400, 100, 1_700_000_000, &[])
-            .unwrap();
-        store.flush().unwrap();
-    }
-    let hub = MempoolHub::open(&mp, Arc::clone(&q)).unwrap();
+    let tid = tx.compute_txid();
+    let (mp, hub) = hub_with_live_rows(&q, &[(&tx, 1_000, 400, 100)]);
     assert_eq!(hub.get_live_adjusted_weight(&tid), Some(2_000));
     // Core `getmempoolcluster` `clusterweight` is sigop-adjusted.
     assert_eq!(hub.cluster_rpc(&tid).unwrap().0, 2_000);
@@ -1614,6 +1626,53 @@ fn sigop_adjusted_weight_feeds_cluster_and_confirm_memory() {
     hub.set_relay_enabled(true);
     assert_eq!(hub.remove_for_block(&[tid]), 1);
     assert_eq!(hub.confirm_memory_floor_sat_per_kvb(), Some(2_000));
+    let _ = std::fs::remove_dir_all(&mp);
+}
+
+/// Core `getmempoolfeeratediagram`: `(0, 0)`, then running totals of
+/// sigop-adjusted weight and modified fee over every chunk in Core's chunk
+/// order. `high` and `low` both truncate to 1980 sat/kvB; the cheaper one
+/// (1000 / 2020 WU) is the higher feerate and comes first. A parent and its
+/// child at the same feerate stay two chunks and come out in linearization
+/// order (equal-feerate prefix weight), the larger parent first. A chunk
+/// prioritised below zero is the last point.
+#[test]
+fn feerate_diagram_is_cumulative_in_core_chunk_order() {
+    let (_store, q, cbs) = pad_cbs(12);
+    let spk = ScriptBuf::from_bytes(vec![0x51]);
+    let high = spend_true(cbs[0], 1_000, spk.clone());
+    let low = spend_true(cbs[1], 1_089, spk.clone());
+    let parent = spend_true(cbs[2], 600, spk.clone());
+    let child = spend_vout(
+        OutPoint {
+            txid: parent.compute_txid(),
+            vout: 0,
+        },
+        parent.output[0].value.to_sat() - 200,
+    );
+    let neg = spend_true(cbs[3], 100, spk);
+    let (mp, hub) = hub_with_live_rows(
+        &q,
+        &[
+            (&low, 1_089, 2_200, 0),
+            (&high, 1_000, 400, 101),
+            (&parent, 600, 600, 0),
+            (&child, 200, 200, 0),
+            (&neg, 100, 400, 0),
+        ],
+    );
+    hub.prioritise_tx(neg.compute_txid(), -300);
+    assert_eq!(
+        hub.feerate_diagram(),
+        vec![
+            (0, 0),
+            (600, 600),
+            (800, 800),
+            (2_820, 1_800),
+            (5_020, 2_889),
+            (5_420, 2_689),
+        ]
+    );
     let _ = std::fs::remove_dir_all(&mp);
 }
 
@@ -8460,6 +8519,7 @@ fn cpfp_package_meters_the_chunk_once() {
             txids: Vec::new(),
             fee_sat,
             weight,
+            equal_feerate_prefix_weight: weight,
         }
         .fee_rate_sat_per_kvb()
     }
@@ -8607,6 +8667,7 @@ fn admit_1p1c_meters_the_chunk_before_orphan_promotion() {
             txids: Vec::new(),
             fee_sat,
             weight,
+            equal_feerate_prefix_weight: weight,
         }
         .fee_rate_sat_per_kvb()
     }

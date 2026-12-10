@@ -648,12 +648,14 @@ pub const REPLAY_BATCH: usize = 8;
 #[doc(hidden)]
 pub const REPLAY_STATUS_MS: u64 = 10_000;
 
-/// Rewrite spend annotations above the durable marker, then `sync_data` and advance it.
+/// Rewrite spend annotations the durable marker does not cover, then `sync_data` and advance it.
 ///
 /// Idempotent. A missing marker has no device-flushed cursor, so every height
 /// above genesis is rewritten before the marker is published at the surviving tip.
-/// Returns how many heights were rewritten. Call this on process open after
-/// tip-window revalidation.
+/// A marker ahead of the spend-delta commit's sealed tip rewrites from that
+/// tip: the commit does not hold the spends in between. Returns how many
+/// heights were rewritten. Call this on process open after tip-window
+/// revalidation.
 pub fn replay_spend_annotations(query: &Query) -> Result<u32, ConfirmError> {
     // Before any return: a crash can leave no block at all, and every delta
     // spend is then above the tip.
@@ -683,7 +685,16 @@ pub fn replay_spend_annotations(query: &Query) -> Result<u32, ConfirmError> {
         .spend_annotated_through()
         .map_err(ConfirmError::from)?;
     let a = match annotated {
-        Some(h) => h.min(tip),
+        Some(h) => {
+            let marker = h.min(tip);
+            let floor = query.store().spend_replay_floor(marker);
+            if floor < marker {
+                rbitcoin_log::info!(
+                    "store: spend durable marker {marker} is ahead of spent.delta sealed tip {floor}; replaying ({floor}, {tip}]"
+                );
+            }
+            floor
+        }
         None => {
             rbitcoin_log::info!("store: no spend durable marker; replaying (0, {tip}]");
             0

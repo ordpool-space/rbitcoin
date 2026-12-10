@@ -532,7 +532,13 @@ impl ConfirmFeed {
     pub fn release_isolate_if_tip(&self, tip: u32) {
         let until = self.isolate_until();
         if until != u32::MAX && tip >= until {
-            self.force_single_until.store(u32::MAX, Ordering::Release);
+            // A request stored after the load is newer than `until` and stays.
+            let _ = self.force_single_until.compare_exchange(
+                until,
+                u32::MAX,
+                Ordering::Release,
+                Ordering::Relaxed,
+            );
         }
     }
 

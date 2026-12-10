@@ -2543,29 +2543,9 @@ async fn long_poll_does_not_hold_the_work_queue() {
         "POST / HTTP/1.1\r\nHost: rpc\r\nAuthorization: {}\r\nContent-Type: application/json\r\nContent-Length: 100\r\n\r\n{{",
         auth_header(&handle.auth)
     ).as_bytes()).await.unwrap();
-    tokio::time::timeout(std::time::Duration::from_secs(2), async {
-        loop {
-            let info = post_rpc(
-                tcp_addr(&handle),
-                &handle.auth,
-                "getrpcinfo",
-                serde_json::json!([]),
-            )
-            .await
-            .unwrap();
-            if info["result"]["active_commands"]
-                .as_array()
-                .unwrap()
-                .iter()
-                .any(|cmd| cmd["method"] == "waitfornewblock")
-            {
-                break;
-            }
-            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
-        }
-    })
-    .await
-    .expect("waitfornewblock parks");
+    // Not a getrpcinfo probe: it would take the one work-queue slot and
+    // could turn the waiter away with a 503.
+    wait_for_active_call(&handle.active, "waitfornewblock", true).await;
     let (st, body) = tokio::time::timeout(
         std::time::Duration::from_secs(2),
         post_raw(
