@@ -50,8 +50,60 @@ impl Drop for ShSpendReaderAllowed {
     }
 }
 
+/// Store pages a reader page reads per ten create and spender entries in
+/// the worst case, rounded up: every entry at one height, so the window
+/// walk reads each entry's height and its block. Measured with
+/// [`rbitcoin_store::read_count`]: 5034 pages for 4000 entries, 20087 for
+/// 16000, 80287 for 64000 (1.26 pages per entry at most). Spread over
+/// blocks of 100 entries, a page read 525 pages for 16000 entries and 536
+/// for 64000.
+pub const SH_SPEND_READER_PAGES_PER_10_ENTRIES: u64 = 13;
+
+thread_local! {
+    static SH_SPEND_READER_MAX_ENTRIES: std::cell::Cell<Option<u64>> =
+        const { std::cell::Cell::new(None) };
+}
+
+/// Create and spender entries above which the reader is not used and the
+/// cap answers: at [`SH_SPEND_READER_PAGES_PER_10_ENTRIES`] a reader page
+/// of more entries can read more pages than a join of `cap` creates at
+/// [`crate::sh_spend_index::SH_SPEND_RANDOM_PAGES_PER_CREATE`] pages each.
+/// `cap` 0 has no bound.
+pub fn sh_spend_reader_max_entries(cap: u32) -> u64 {
+    if cap == 0 {
+        return u64::MAX;
+    }
+    u64::from(cap)
+        .saturating_mul(crate::sh_spend_index::SH_SPEND_RANDOM_PAGES_PER_CREATE)
+        .saturating_mul(10)
+        / SH_SPEND_READER_PAGES_PER_10_ENTRIES
+}
+
+/// While held, the reader on this thread takes `n` as its entry bound in
+/// place of [`sh_spend_reader_max_entries`]. For tests whose scripts are
+/// far above a small cap.
+#[doc(hidden)]
+#[must_use]
+pub struct ShSpendReaderMaxEntries {
+    was: Option<u64>,
+    _thread: std::marker::PhantomData<*const ()>,
+}
+
+#[doc(hidden)]
+pub fn set_sh_spend_reader_max_entries(n: u64) -> ShSpendReaderMaxEntries {
+    ShSpendReaderMaxEntries {
+        was: SH_SPEND_READER_MAX_ENTRIES.with(|c| c.replace(Some(n))),
+        _thread: std::marker::PhantomData,
+    }
+}
+
+impl Drop for ShSpendReaderMaxEntries {
+    fn drop(&mut self) {
+        SH_SPEND_READER_MAX_ENTRIES.with(|c| c.set(self.was));
+    }
+}
+
 /// The spending transactions of one script with a complete history.
-#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ShSpendReader {
     pub live_from: u32,
     /// History, live list and the spenders of the blocks above the applied
@@ -61,16 +113,26 @@ pub struct ShSpendReader {
     pub spenders: Vec<Fk>,
     /// The spend index's applied height when the lists were read.
     pub applied: u32,
+    /// Creates plus history and live entries, counted before the lists are
+    /// read.
+    pub entries: u64,
+    /// The heavy turn when `entries` is above `--heavy-sh-creates`, held
+    /// for the whole page.
+    _admit: crate::scripthash::JoinAdmit,
 }
 
 impl Query {
     /// The reader of `scripthash` at `view`, when this thread holds
     /// [`ShSpendReaderAllowed`], the index is on, the script is tracked
-    /// with a complete history, the applied height is known, and the view
-    /// is at most [`SH_SPEND_READER_MAX_GAP`] blocks above it.
+    /// with a complete history, the applied height is known, the view is
+    /// at most [`SH_SPEND_READER_MAX_GAP`] blocks above it, and its
+    /// `creates` plus list entries are at most
+    /// [`sh_spend_reader_max_entries`]. Above `--heavy-sh-creates` entries
+    /// it takes the heavy turn before it reads the lists.
     pub fn sh_spend_reader(
         &self,
         scripthash: &[u8; 32],
+        creates: u32,
         view: &ChainView,
     ) -> Result<Option<ShSpendReader>, QueryError> {
         if !SH_SPEND_READER_ALLOWED.with(std::cell::Cell::get) || !self.sh_spend_index_enabled() {
@@ -93,19 +155,41 @@ impl Query {
         let Some(applied) = self.sh_spend.applied_height() else {
             return Ok(None);
         };
+        if view.height.0 > applied.saturating_add(SH_SPEND_READER_MAX_GAP) {
+            return Ok(None);
+        }
+        let history_key = sh_spend_history_key(scripthash);
+        let live_key = sh_spend_live_key(scripthash);
+        let entries = {
+            let guard = self.sh_spend.table_read();
+            let Some(table) = guard.as_ref() else {
+                return Ok(None);
+            };
+            u64::from(creates)
+                + u64::from(table.create_count(&history_key)?)
+                + u64::from(table.create_count(&live_key)?)
+        };
+        let bound = SH_SPEND_READER_MAX_ENTRIES
+            .with(std::cell::Cell::get)
+            .unwrap_or_else(|| sh_spend_reader_max_entries(self.max_sh_creates()));
+        if entries > bound {
+            rbitcoin_log::debug!(
+                Query,
+                "sh-spend-index: reader not used entries={entries} bound={bound}"
+            );
+            return Ok(None);
+        }
+        let admit = self.heavy_turn(u32::try_from(entries).unwrap_or(u32::MAX))?;
         let (history, live) = {
             let guard = self.sh_spend.table_read();
             let Some(table) = guard.as_ref() else {
                 return Ok(None);
             };
             (
-                table.create_fks(&sh_spend_history_key(scripthash))?,
-                table.create_fks(&sh_spend_live_key(scripthash))?,
+                table.create_fks(&history_key)?,
+                table.create_fks(&live_key)?,
             )
         };
-        if view.height.0 > applied.saturating_add(SH_SPEND_READER_MAX_GAP) {
-            return Ok(None);
-        }
         let mut spenders = history;
         spenders.extend(live);
         for h in applied.saturating_add(1)..=view.height.0 {
@@ -133,6 +217,8 @@ impl Query {
             live_from,
             spenders,
             applied,
+            entries,
+            _admit: admit,
         }))
     }
 }

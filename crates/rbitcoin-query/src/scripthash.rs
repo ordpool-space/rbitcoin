@@ -940,7 +940,7 @@ impl Query {
     /// turn is never waited for on this thread: the [`heavy_turn_job`] that
     /// holds it admits, a free turn is taken, and a taken one refuses so the
     /// job's caller can wait on its task.
-    fn heavy_turn(&self, creates: u32) -> Result<JoinAdmit, QueryError> {
+    pub(crate) fn heavy_turn(&self, creates: u32) -> Result<JoinAdmit, QueryError> {
         let heavy = self.heavy_sh_creates();
         if heavy == 0 || creates <= heavy {
             return Ok(JoinAdmit {
@@ -1486,6 +1486,42 @@ impl Query {
         filter.limit.is_some() && filter.order == HistoryOrder::NewestFirst
     }
 
+    /// An oldest-first page of a script above `--max-sh-creates` from the
+    /// spend index when the script's history is complete. `None` leaves the
+    /// page to the paged join, which serves an ascending page above the cap
+    /// as it always does.
+    fn oldest_limited_summaries(
+        &self,
+        scripthash: &[u8; 32],
+        filter: &HistoryFilter,
+        view: &ChainView,
+    ) -> Result<Option<FilteredHistory<ScriptHashTxSummary>>, QueryError> {
+        let Some(k) = filter.limit else {
+            return Ok(None);
+        };
+        if filter.order != HistoryOrder::HeightAsc {
+            return Ok(None);
+        }
+        let creates = self.scripthash_create_count(scripthash)?;
+        if !self.sh_creates_over_cap(creates) {
+            return Ok(None);
+        }
+        if filter.from_height > 0 || filter.to_height.is_some() || filter.after_absent_keeps_older {
+            return Ok(None);
+        }
+        let Some(reader) = self.sh_spend_reader(scripthash, creates, view)? else {
+            return Ok(None);
+        };
+        let Some(scan) = self.newest_page_scan(filter, view)? else {
+            return Ok(Some(FilteredHistory {
+                rows: Vec::new(),
+                cursor_missing: true,
+            }));
+        };
+        self.reader_page(scripthash, filter, view, &scan, k, &reader)
+            .map(Some)
+    }
+
     #[doc(hidden)]
     pub fn newest_page_scan(
         &self,
@@ -1691,6 +1727,71 @@ impl Query {
         })
     }
 
+    /// [`NewestWindow`] from the oldest end: strong creates at or above
+    /// `low` in fk order, `bound` the height of the `k`-th counted one. A
+    /// strict cursor does not count its own height.
+    #[doc(hidden)]
+    pub fn oldest_create_window(
+        &self,
+        fks: &[Fk],
+        k: usize,
+        low: u32,
+        strict: bool,
+        view: &ChainView,
+    ) -> Result<NewestWindow, QueryError> {
+        let genesis = self.genesis_coinbase_fk()?;
+        let mut out = Vec::new();
+        let mut idx = 0usize;
+        let mut counted = 0usize;
+        let mut bound: Option<u32> = None;
+        while idx < fks.len() {
+            let end = idx.saturating_add(NEWEST_TAIL_CHUNK).min(fks.len());
+            let chunk = &fks[idx..end];
+            let heights = self.store.tx_height_get_batch(chunk)?;
+            if heights.len() != chunk.len() {
+                return Err(StoreError::Corrupt(
+                    "invariant: SH create height batch length",
+                ));
+            }
+            for (fk, h) in chunk.iter().zip(heights) {
+                if Some(*fk) == genesis {
+                    continue;
+                }
+                let h = h.unwrap_or(0);
+                if h < low || !self.confirmed_strong_in(*fk, view)? {
+                    continue;
+                }
+                out.push((h, *fk));
+                if strict {
+                    if h <= low {
+                        continue;
+                    }
+                }
+                counted = counted.saturating_add(1);
+                if counted == k {
+                    bound = Some(h);
+                }
+            }
+            idx = end;
+            if let Some(t) = bound {
+                if out.last().is_some_and(|(h, _)| *h > t) {
+                    break;
+                }
+            }
+        }
+        let Some(high) = bound else {
+            return Ok(NewestWindow {
+                bound: None,
+                creates: out,
+            });
+        };
+        out.retain(|(h, _)| *h <= high);
+        Ok(NewestWindow {
+            bound: Some(high),
+            creates: out,
+        })
+    }
+
     /// Spends of a posting list shorter than the page limit.
     ///
     /// Every create that can still land on the page is in `creates`, so the
@@ -1876,8 +1977,8 @@ impl Query {
         let over = |n: usize| n > k;
         let creates = self.scripthash_create_count(scripthash)?;
         if self.sh_creates_over_cap(creates) {
-            if let Some(reader) = self.sh_spend_reader(scripthash, view)? {
-                return self.newest_reader_page(scripthash, filter, view, &scan, k, &reader);
+            if let Some(reader) = self.sh_spend_reader(scripthash, creates, view)? {
+                return self.reader_page(scripthash, filter, view, &scan, k, &reader);
             }
         }
         let t0 = std::time::Instant::now();
@@ -1927,13 +2028,15 @@ impl Query {
         Ok(page)
     }
 
-    /// A newest-first page of a script with a complete spend history, from
-    /// the spend index ([`crate::sh_spend_reader`]): the newest `k` creates
-    /// and the newest `k` spenders by the same window walk, both kept from
-    /// the higher of their two bounds down, so every row newer than the
-    /// page's last is there. A spender's rows come from its inputs. Logs
+    /// A page of a script with a complete spend history, from the spend
+    /// index ([`crate::sh_spend_reader`]). Newest first: the newest `k`
+    /// creates and the newest `k` spenders by the same window walk, both
+    /// kept from the higher of their two bounds down, so every row newer
+    /// than the page's last is there. Oldest first ([`HistoryOrder::HeightAsc`]):
+    /// the oldest `k` of each from the cursor's height up, kept up to the
+    /// lower of the two bounds. A spender's rows come from its inputs. Logs
     /// the reads at INFO.
-    fn newest_reader_page(
+    fn reader_page(
         &self,
         scripthash: &[u8; 32],
         filter: &HistoryFilter,
@@ -1945,14 +2048,27 @@ impl Query {
         let t0 = std::time::Instant::now();
         let r0 = rbitcoin_store::read_count::now();
         let postings = self.stable_sh_create_fks(scripthash)?;
-        let creates = self.newest_create_window(&postings, k, scan.high, scan.strict, view)?;
-        let spenders =
-            self.newest_create_window(&reader.spenders, k, scan.high, scan.strict, view)?;
-        let low = match (creates.bound, spenders.bound) {
-            (Some(a), Some(b)) => Some(a.max(b)),
-            (a, b) => a.or(b),
-        };
-        let keep = |h: u32| low.is_none_or(|l| h >= l);
+        let asc = filter.order == HistoryOrder::HeightAsc;
+        let (creates, spenders, keep): (NewestWindow, NewestWindow, Box<dyn Fn(u32) -> bool>) =
+            if asc {
+                let low = if scan.strict { scan.high } else { 0 };
+                let c = self.oldest_create_window(&postings, k, low, scan.strict, view)?;
+                let s = self.oldest_create_window(&reader.spenders, k, low, scan.strict, view)?;
+                let high = match (c.bound, s.bound) {
+                    (Some(a), Some(b)) => Some(a.min(b)),
+                    (a, b) => a.or(b),
+                };
+                (c, s, Box::new(move |h: u32| high.is_none_or(|x| h <= x)))
+            } else {
+                let c = self.newest_create_window(&postings, k, scan.high, scan.strict, view)?;
+                let s =
+                    self.newest_create_window(&reader.spenders, k, scan.high, scan.strict, view)?;
+                let low = match (c.bound, s.bound) {
+                    (Some(a), Some(b)) => Some(a.max(b)),
+                    (a, b) => a.or(b),
+                };
+                (c, s, Box::new(move |h: u32| low.is_none_or(|l| h >= l)))
+            };
         let page_creates: Vec<(u32, Fk)> = creates
             .creates
             .into_iter()
@@ -1979,14 +2095,15 @@ impl Query {
         let reads = rbitcoin_store::read_count::now().since(r0);
         rbitcoin_log::info!(
             "sh-spend-index: reader page creates={} spenders={} rows={} reads={} read_bytes={} \
-             pages={} elapsed_ms={}",
+             pages={} elapsed_ms={} order={}",
             postings.len(),
             reader.spenders.len(),
             page.rows.len(),
             reads.reads,
             reads.bytes,
             reads.pages,
-            t0.elapsed().as_millis()
+            t0.elapsed().as_millis(),
+            if asc { "asc" } else { "desc" }
         );
         Ok(page)
     }
@@ -2222,8 +2339,12 @@ impl Query {
         filter: &HistoryFilter,
         view: &ChainView,
     ) -> Result<FilteredHistory<ScriptHashHistoryItem>, QueryError> {
-        if self.newest_limited_page(filter) {
-            let page = self.newest_limited_summaries(scripthash, filter, view)?;
+        let page = if self.newest_limited_page(filter) {
+            Some(self.newest_limited_summaries(scripthash, filter, view)?)
+        } else {
+            self.oldest_limited_summaries(scripthash, filter, view)?
+        };
+        if let Some(page) = page {
             return Ok(FilteredHistory {
                 cursor_missing: page.cursor_missing,
                 rows: page
@@ -2334,6 +2455,9 @@ impl Query {
     ) -> Result<FilteredHistory<ScriptHashTxSummary>, QueryError> {
         if self.newest_limited_page(filter) {
             return self.newest_limited_summaries(scripthash, filter, view);
+        }
+        if let Some(page) = self.oldest_limited_summaries(scripthash, filter, view)? {
+            return Ok(page);
         }
         let joined = self.sh_join_limited(
             scripthash,

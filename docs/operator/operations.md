@@ -688,8 +688,15 @@ Spends at or below it are the script's history.
   slot. The lists must hold every block up to at most 8 blocks below the
   page's view (the write-behind lag, a short `?asof=`); those blocks are
   read from the block. A farther view, a script whose history is not
-  complete, and every Electrum call keep the cap. Each such page logs
-  `sh-spend-index: reader page creates=… spenders=… rows=… reads=… read_bytes=… pages=… elapsed_ms=…`:
+  complete, and every Electrum call keep the cap. So does a script with
+  more than `--max-sh-creates × 3 × 10 / 13` creates plus spending
+  transactions (23076 at the default): a page reads at most 1.3 store
+  pages per entry, when every entry sits at one height, and above that
+  bound it could read more than a join at the cap (3 pages per create).
+  Above `--heavy-sh-creates` creates plus spending transactions a page
+  takes the heavy turn. Pages with `?order=asc` (oldest first) are read
+  the same way from the oldest end. Each such page logs
+  `sh-spend-index: reader page creates=… spenders=… rows=… reads=… read_bytes=… pages=… elapsed_ms=… order=asc|desc`:
   the reads the request handed the kernel on its thread (`pages` are the
   4 KiB pages they touch, from the page cache or the disk). The same page
   through the join, under the cap or with it raised, logs the same numbers

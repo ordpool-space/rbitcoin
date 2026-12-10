@@ -105,7 +105,11 @@ joins with more than N creates. Esplora answers HTTP **503**. Electrum answers t
 Once a script's history in it is complete, the Esplora `/address/:address` and `/scripthash/:hash`
 pages (`/txs`, `/txs/chain`, `/txs/summary`, every cursor) answer above the cap with the body the
 uncapped join gives. The index must hold every block up to at most 8 blocks below the page's view;
-those are read from the blocks. Otherwise, and on Electrum, the cap stays.
+those are read from the blocks. Otherwise, and on Electrum, the cap stays. The index serves a script
+with at most `N * 3 * 10 / 13` creates plus spending transactions (23076 at the default cap): a page
+reads at most 1.3 store pages per entry, so a larger script could read more than a join of N creates
+at 3 pages each; above that the cap answers. Above `--heavy-sh-creates` creates plus spending
+transactions the page takes the heavy turn.
 
 `--sh-totals` (default **off**) keeps the chain stats of scripts above the cap, so Esplora
 `/address/:address` and `/scripthash/:hash` answer them (same body as an uncapped join) instead of
@@ -738,6 +742,13 @@ This row covers stats + `/utxo` + `/txs` + `/txs/mempool` + `/txs/chain[/:last_s
 `/txs` and `/txs/mempool` use full Esplora tx JSON for mempool-only rows (wire from the hub).
 `?after_txid=` on `/txs` and `/txs/summary` skips through that tx (mempool then chain).
 Unknown or unparseable → **422** `after_txid not found`.
+`?limit=N` and `?order=asc|desc` (an extension; not in Esplora) on `/txs`, `/txs/chain[/:last_seen_txid]` and `/txs/summary[/:last_seen_txid]` of `/address/:address` and `/scripthash/:hash` set the confirmed page's length and direction.
+`limit` is 1 to **1000** on `/txs` and `/txs/chain` (mempool/electrs `--rest-max-mempool-page-size`, its largest full-transaction page) and 1 to **5000** on `/txs/summary` (mempool/electrs `--rest-default-max-address-summary-txs`); `order=desc` is newest first, the default.
+Anything else is **400** `limit must be an integer from 1 to <max>` or `order must be asc or desc`.
+Without either parameter the page is Esplora's, byte for byte.
+`order=asc` is oldest first (height, then txid, ascending: the reverse of newest first) and keyset: a cursor gives the rows after that tx in that order.
+On `/txs`, `order=asc` pages the confirmed history only; the mempool rows are on `/txs/mempool`.
+With `order=desc`, `limit` sets the confirmed part of `/txs`; the mempool part stays up to 50.
 A mempool-only cursor past the first 50 mempool rows returns the confirmed page.
 `POST /addresses/txs` and `POST /scripthashes/txs` (and `/txs/summary`) take a JSON array (max **300**; over → **422** `body too long`).
 Unique scripts join once per request and merge newest-first into one page of 25 confirmed rows (mempool rows stay in front on `/txs`, up to 50 per page merged from each script's first 50; continuing through mempool rows beyond 50 requires passing the 50th mempool txid as `?after_txid=`, since a confirmed cursor advances only the confirmed page).
@@ -759,7 +770,7 @@ The error is for a longer hold or one that starts during the read.
 
 **Not** in Blockstream Esplora [`API.md`](https://github.com/Blockstream/esplora/blob/master/API.md).
 The row is compact `{txid, value, height, time, tx_position}` like mempool.space `/address/:addr/txs/summary`.
-It is confirmed only (25/page, newest first, including a multi-script post of that same merged page).
+It is confirmed only (25/page, newest first, including a multi-script post of that same merged page; `?limit=` and `?order=` on the single-script routes, see above).
 The path cursor is `/:last_seen_txid`, and mempool.space `?after_txid=` works (unknown → **422**).
 `value` is net sats for that script in that tx (funded − spent).
 `time` is the confirming header timestamp (`0` if the header is missing).
