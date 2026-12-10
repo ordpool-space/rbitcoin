@@ -37,6 +37,7 @@
 
 use super::*;
 use crate::sh_spend_backfill::{throttle_wait, ShSpendBackfillThrottle, ShSpendPacer};
+use rbitcoin_store::durability::Durable as _;
 use rbitcoin_store::{output_flags, spent_abs};
 use std::collections::BinaryHeap;
 use std::io::{BufReader, BufWriter, Read, Write};
@@ -177,7 +178,8 @@ fn write_run(path: &Path, edges: &mut Vec<u128>) -> Result<u64, QueryError> {
     let file = w
         .into_inner()
         .map_err(|e| StoreError::io(path, e.into_error()))?;
-    file.sync_all().map_err(|e| StoreError::io(path, e))?;
+    file.durable_sync_all()
+        .map_err(|e| StoreError::io(path, e))?;
     let bytes = (edges.len() * SH_SPEND_PASS_EDGE_LEN) as u64;
     edges.clear();
     Ok(bytes)
