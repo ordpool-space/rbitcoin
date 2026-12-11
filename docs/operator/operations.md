@@ -736,27 +736,35 @@ Spends at or below it are the script's history.
   not tracked yet or whose history is not complete,
   `scripthash spend index: view too far ahead` with `Retry-After: 10` for
   a farther view, and `scripthash spend index: page read budget exceeded`
-  without `Retry-After` for a script with more than
-  `--max-sh-creates × 3 × 10 / 13` creates plus spending transactions
-  (23076 at the default): a page reads at most 1.3 store pages per entry,
-  when every entry sits at one height, and above that bound it could read
-  more than a join at the cap (3 pages per create). A cursor that is not
+  without `Retry-After` for a page that read more than
+  `--max-sh-creates × 3` store pages of 4 KiB (30000 at the default), what
+  a join at the cap reads at 3 pages per create. The pages are counted on
+  the request's thread from before the spend lists are read; the page
+  checks them after the lists and each block of the gap, before each
+  spending transaction's inputs are read, and once more when it is built. A cursor that is not
   the script's history is 422 `after_txid not found` first.
   Above `--heavy-sh-creates` creates plus spending transactions a page
   takes the heavy turn. Pages with `?order=asc` (oldest first) are read
   the same way from the oldest end, and refused the same way. Each such page logs
-  `sh-spend-index: reader page creates=… spenders=… rows=… reads=… read_bytes=… pages=… elapsed_ms=… order=asc|desc`:
+  `sh-spend-index: reader page creates=… spenders=… rows=… reads=… read_bytes=… pages=… elapsed_ms=… order=asc|desc budget_pages=… budget=…`:
   the reads the request handed the kernel on its thread (`pages` are the
-  4 KiB pages they touch, from the page cache or the disk). The same page
+  4 KiB pages they touch, from the page cache or the disk; `budget_pages`
+  the pages counted against `budget`, including the list reads). The same page
   through the join, under the cap or with it raised, logs the same numbers
   at DEBUG in the `query` category (`rbitcoin-cli logging '["query"]'`):
   `sh-page: join page creates=… rows=… reads=… read_bytes=… pages=… elapsed_ms=…`.
 - **`/utxo` and stats above the cap:** the same script answers Esplora
   `/utxo` and the `/address` and `/scripthash` stats from its lists, under
-  the same gap, entry bound and heavy turn, and with the same 503 bodies: each output's spender is taken
-  from the script's spending transactions, not from its spend slot. Each
+  the same gap and heavy turn, and with the same 503 bodies: each output's spender is taken
+  from the script's spending transactions, not from its spend slot. They
+  read every create and spending transaction, so their cost grows with
+  the script and their bound is on entries: above
+  `--max-sh-creates × 3 × 10 / 13` creates plus spending transactions
+  (23076 at the default) they stay 503
+  `scripthash spend index: page read budget exceeded`, before the lists
+  are read. Each
   such read logs
-  `sh-spend-index: reader join outs=… spenders=… reads=… read_bytes=… pages=… elapsed_ms=…`.
+  `sh-spend-index: reader join outs=… spenders=… reads=… read_bytes=… pages=… elapsed_ms=… budget_pages=… budget=…`.
   `--utxos-limit N` (conf `utxos_limit=`, default 500, as Blockstream
   electrs) answers such a `/utxo` with 400 `Too many unspent outputs` when
   it holds more than N unspent outputs, before or after the mempool is
@@ -1161,8 +1169,10 @@ fields `ready`, `phase`, `scan_done`, `tracked`, `history_done`,
 is complete; from then on no read above `--max-sh-creates` answers
 `scripthash spend index: building`. `phase` is `wait`, `scan`, `script`,
 `pass` or `merge`. `done` and `total` are the scan's 8-byte head words or the
-pass read's bytes, `null` in the other phases, and `eta_secs` is the rest of
-that phase at its rate since it started.
+pass read's bytes, `null` in the other phases. `eta_secs` is `null` until
+the phase's run is 60 s old; in the scan it is then the `eta_s` of the
+scan's progress line (the rate of this run on the scan's clock), in the
+pass the rest at its rate since the pass started.
 
 | `stage` | `phase` | Unit of `done` / `total` | Matching INFO line |
 |---------|---------|--------------------------|-------------------------------|

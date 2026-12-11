@@ -397,6 +397,16 @@ impl ShSpendScanCharge {
 /// sleeps, so a rate taken over less than this does not hold for the rest.
 pub const SH_SPEND_SCAN_ETA_AFTER: Duration = Duration::from_secs(60);
 
+/// The remaining time a progress line, `/progress` and
+/// `/internal/sh-spend-index` name: `None` until `run` is
+/// [`SH_SPEND_SCAN_ETA_AFTER`] old, then [`sh_spend_scan_eta`].
+pub fn sh_spend_run_eta(done: u64, left: u64, run: Duration) -> Option<Duration> {
+    if run < SH_SPEND_SCAN_ETA_AFTER {
+        return None;
+    }
+    sh_spend_scan_eta(done, left, run)
+}
+
 /// Time still to go when `done` head-word bytes took `run` and `left` remain;
 /// `None` before any progress.
 pub fn sh_spend_scan_eta(done: u64, left: u64, run: Duration) -> Option<Duration> {
@@ -462,15 +472,11 @@ impl ShSpendScanRun<'_, '_> {
     /// Where the run is, for the progress line.
     fn position(&mut self, thread: Option<ProcIo>, charged: u64) -> ShSpendScanPosition {
         let run = self.meter.elapsed();
-        let eta = if run < SH_SPEND_SCAN_ETA_AFTER {
-            None
-        } else {
-            sh_spend_scan_eta(
-                self.at.saturating_sub(self.start_at),
-                self.total.saturating_sub(self.at),
-                run,
-            )
-        };
+        let eta = sh_spend_run_eta(
+            self.at.saturating_sub(self.start_at),
+            self.total.saturating_sub(self.at),
+            run,
+        );
         ShSpendScanPosition {
             slots: self.at / 8,
             slots_total: self.total / 8,
@@ -620,6 +626,9 @@ struct ShSpendLive {
     at: Option<(u64, u64)>,
     started: Instant,
     at_start: u64,
+    /// The scan's remaining time as its last position named it; the scan
+    /// runs on the meter's clock, so the status takes it from there.
+    scan_eta: Option<Option<Duration>>,
 }
 
 /// What the spend index is doing and whether it can answer, for the health
@@ -1827,6 +1836,7 @@ impl Query {
             (Some(scan), _) => Some((scan.slots, scan.slots_total)),
             (None, at) => at,
         };
+        let scan_eta = pos.scan.map(|scan| scan.eta);
         let mut live = self.sh_spend.live.lock().unwrap_or_else(|e| e.into_inner());
         let restart = match *live {
             Some(l) => l.phase != pos.phase || (l.at.is_none() && at.is_some()),
@@ -1838,9 +1848,11 @@ impl Query {
                 at,
                 started: now,
                 at_start: at.map_or(0, |(a, _)| a),
+                scan_eta,
             });
         } else if let Some(l) = live.as_mut() {
             l.at = at;
+            l.scan_eta = scan_eta;
         }
     }
 
@@ -1874,13 +1886,18 @@ impl Query {
         let history_pending = tracked - history_done;
         let live = *self.sh_spend.live.lock().unwrap_or_else(|e| e.into_inner());
         let at = live.and_then(|l| l.at);
-        let eta = live.and_then(|l| {
-            let (at, total) = l.at?;
-            sh_spend_scan_eta(
-                at.saturating_sub(l.at_start),
-                total.saturating_sub(at),
-                now.saturating_duration_since(l.started),
-            )
+        // The scan's remaining time is the one its progress line names;
+        // other phases take the same rule over the time since they began.
+        let eta = live.and_then(|l| match l.scan_eta {
+            Some(eta) => eta,
+            None => {
+                let (at, total) = l.at?;
+                sh_spend_run_eta(
+                    at.saturating_sub(l.at_start),
+                    total.saturating_sub(at),
+                    now.saturating_duration_since(l.started),
+                )
+            }
         });
         Some(ShSpendStatus {
             ready: scan_done && history_pending == 0 && disabled_reason.is_none(),

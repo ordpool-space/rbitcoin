@@ -919,7 +919,14 @@ impl Query {
         if !self.sh_creates_over_cap(creates) {
             return Ok(None);
         }
-        match self.sh_spend_reader_or_miss(scripthash, creates, view)? {
+        // An unpaged answer reads every create and spender: its bound is on
+        // entries, a page's on the pages it reads.
+        match self.sh_spend_reader_or_miss(
+            scripthash,
+            creates,
+            view,
+            crate::sh_spend_reader::ShSpendBound::Entries,
+        )? {
             Ok(reader) => Ok(Some(reader)),
             Err(crate::sh_spend_reader::ShSpendMiss::Unused) => Ok(None),
             Err(crate::sh_spend_reader::ShSpendMiss::Refused(r)) => {
@@ -2222,6 +2229,7 @@ impl Query {
             if !keep(h) {
                 continue;
             }
+            reader.budget.check()?;
             for (parent, vout) in self.tx_prevouts_for_fk(spender)? {
                 if parent.is_null() {
                     continue;
@@ -2238,7 +2246,7 @@ impl Query {
         let reads = rbitcoin_store::read_count::now().since(r0);
         rbitcoin_log::info!(
             "sh-spend-index: reader page creates={} spenders={} rows={} reads={} read_bytes={} \
-             pages={} elapsed_ms={} order={}",
+             pages={} elapsed_ms={} order={} budget_pages={} budget={}",
             postings.len(),
             reader.spenders.len(),
             page.rows.len(),
@@ -2246,8 +2254,13 @@ impl Query {
             reads.bytes,
             reads.pages,
             t0.elapsed().as_millis(),
-            if asc { "asc" } else { "desc" }
+            if asc { "asc" } else { "desc" },
+            reader.budget.pages(),
+            reader.budget.limit
         );
+        // The last check covers the reads after the loop's: a page that read
+        // more than its budget is refused even when complete.
+        reader.budget.check()?;
         Ok(page)
     }
 

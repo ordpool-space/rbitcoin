@@ -7,8 +7,8 @@ use rbitcoin_log::Level;
 use rbitcoin_query::scripthash::{HistoryFilter, HistoryOrder, ScriptHashTxSummary};
 use rbitcoin_query::sh_spend_index::SH_SPEND_APPLIED_NAME;
 use rbitcoin_query::sh_spend_reader::{
-    allow_sh_spend_reader, set_sh_spend_reader_max_entries, sh_spend_reader_max_entries,
-    SH_SPEND_READER_MAX_GAP,
+    allow_sh_spend_reader, set_sh_spend_reader_max_entries, set_sh_spend_reader_page_budget,
+    sh_spend_reader_max_entries, sh_spend_reader_page_budget, SH_SPEND_READER_MAX_GAP,
 };
 use rbitcoin_store::error::{ShSpendRefusal, StoreError as QueryError};
 
@@ -20,7 +20,7 @@ fn filter(after: Option<[u8; 32]>, k: usize) -> HistoryFilter {
 }
 
 /// A page as Esplora asks for it: the reader allowed, the cap in force.
-/// The entry bound is lifted: these scripts are far above the small cap.
+/// The page budget is lifted: these scripts are far above the small cap.
 fn reader_page(
     q: &Query,
     script: &[u8],
@@ -29,7 +29,7 @@ fn reader_page(
 ) -> Result<Vec<ScriptHashTxSummary>, QueryError> {
     let view = q.pin_sh_chain_view().unwrap().expect("sh view");
     let _allow = allow_sh_spend_reader();
-    let _max = set_sh_spend_reader_max_entries(u64::MAX);
+    let _max = set_sh_spend_reader_page_budget(u64::MAX);
     q.scripthash_history_summary_filtered_in(&script_hash(script), &filter(after, k), &view)
         .map(|p| {
             assert!(!p.cursor_missing);
@@ -321,7 +321,7 @@ fn disconnects_after_done_keep_pages_on_the_join() {
     g.spend(&q, &[a[23]], 1);
     assert_eq!(q.sh_spend.applied_height(), Some(stale.height.0));
     let _allow = allow_sh_spend_reader();
-    let _max = set_sh_spend_reader_max_entries(u64::MAX);
+    let _max = set_sh_spend_reader_page_budget(u64::MAX);
     let creates = q.scripthash_create_count(&script_hash(A)).unwrap();
     assert!(matches!(
         q.sh_spend_reader(&script_hash(A), creates, &stale),
@@ -378,7 +378,7 @@ fn tracked(q: &Query, g: &mut Gen, creates: u32, spends: usize) {
     }
 }
 
-/// A page as Esplora asks for it, with the reader's own entry bound.
+/// A page as Esplora asks for it, with the reader's own page budget.
 fn bounded_page(q: &Query, f: &HistoryFilter) -> Result<Vec<ScriptHashTxSummary>, QueryError> {
     let view = q.pin_sh_chain_view().unwrap().expect("sh view");
     let _allow = allow_sh_spend_reader();
@@ -386,28 +386,136 @@ fn bounded_page(q: &Query, f: &HistoryFilter) -> Result<Vec<ScriptHashTxSummary>
         .map(|p| p.rows)
 }
 
-/// The reader serves a script with up to `cap * 3 * 10 / 13` creates plus
-/// spenders, counting both; one entry more and the cap answers.
+/// The reader's page budget is what a join of `cap` creates reads at three
+/// pages each; unpaged answers keep `cap * 3 * 10 / 13` entries. A page is served at exactly the pages it reads, counted
+/// from before the spend lists are read, and refused one page below.
 #[test]
-fn the_reader_serves_up_to_its_entry_bound_counting_spenders() {
+fn the_reader_serves_within_its_page_budget_counting_the_lists() {
+    assert_eq!(sh_spend_reader_page_budget(T), 30);
+    assert_eq!(sh_spend_reader_page_budget(10_000), 30_000);
+    assert_eq!(sh_spend_reader_page_budget(0), u64::MAX);
     assert_eq!(sh_spend_reader_max_entries(T), 23);
     assert_eq!(sh_spend_reader_max_entries(10_000), 23_076);
     assert_eq!(sh_spend_reader_max_entries(0), u64::MAX);
-    for (spends, served) in [(2usize, true), (3, false)] {
-        let (_dir, q) = new_query("shsr-bound");
-        let mut g = Gen::default();
-        tracked(&q, &mut g, 21, spends);
+    let (_dir, q) = new_query("shsr-budget");
+    let mut g = Gen::default();
+    tracked(&q, &mut g, 21, 3);
+    let f = filter(None, 3);
+    let want = joined_page(&q, A, None, 3);
+    let (page, pages) = {
+        let _max = set_sh_spend_reader_page_budget(u64::MAX);
+        reader_budget_pages(|| bounded_page(&q, &f))
+    };
+    assert_eq!(page.unwrap(), want);
+    // The page's own `pages=` starts after the lists; the budget's count
+    // starts before them, so it is larger.
+    let line = {
+        let _max = set_sh_spend_reader_page_budget(u64::MAX);
         rbitcoin_log::capture_logs(true);
-        let r = bounded_page(&q, &filter(None, 3));
+        bounded_page(&q, &f).unwrap();
         let logs = rbitcoin_log::take_logs();
         rbitcoin_log::capture_logs(false);
-        if served {
-            assert_eq!(r.unwrap(), joined_page(&q, A, None, 3), "21 + 2 entries");
-            assert!(logs.iter().any(|l| l.1.contains("reader page")), "{logs:?}");
-        } else {
-            assert!(refused_as(r, ShSpendRefusal::PageBudget), "21 + 3 entries");
-        }
+        logs.into_iter()
+            .map(|l| l.1)
+            .find(|l| l.contains("reader page"))
+            .expect("reader line")
+    };
+    let page_pages: u64 = line
+        .split(" pages=")
+        .nth(1)
+        .and_then(|t| t.split_whitespace().next())
+        .and_then(|n| n.parse().ok())
+        .expect(&line);
+    assert!(pages > page_pages, "the lists are counted: {line}");
+    {
+        let _at = set_sh_spend_reader_page_budget(pages);
+        assert_eq!(bounded_page(&q, &f).unwrap(), want, "at {pages} pages");
     }
+    let _below = set_sh_spend_reader_page_budget(pages - 1);
+    assert!(
+        refused_as(bounded_page(&q, &f), ShSpendRefusal::PageBudget),
+        "one page below {pages}"
+    );
+}
+
+/// A done script of `n` creates, `per_block` to a block, half spent before
+/// the scan and half after.
+fn large_script(q: &Query, g: &mut Gen, n: u32, per_block: u32) {
+    g.first(q);
+    let mut a = Vec::new();
+    for _ in 0..n / per_block {
+        a.extend(g.pay_each(q, A, per_block));
+    }
+    for c in a[..(n as usize) / 2].chunks(per_block as usize) {
+        g.spend(q, c, 1);
+    }
+    q.set_sh_spend_index(true).unwrap();
+    let stop = AtomicBool::new(false);
+    q.sh_spend_activate(ShSpendBackfillThrottle::default(), &stop)
+        .unwrap()
+        .expect("scan ran");
+    assert!(!round(q).stopped);
+    for c in a[(n as usize) / 2..].chunks(per_block as usize) {
+        g.spend(q, c, 1);
+    }
+}
+
+/// The budget is on pages read, not on list length: 2000 creates and 2000
+/// spenders spread 100 to a block are served in both orders under the
+/// default budget of a cap of 200 (600 pages), far more entries than that
+/// cap's creates.
+#[test]
+fn a_spread_script_is_served_under_the_default_budget_however_long_its_lists() {
+    let (_dir, q) = new_query("shsr-budget-spread");
+    let mut g = Gen::default();
+    large_script(&q, &mut g, 2_000, 100);
+    q.set_max_sh_creates(200);
+    for order in [HistoryOrder::NewestFirst, HistoryOrder::HeightAsc] {
+        let f = HistoryFilter {
+            order,
+            ..filter(None, 25)
+        };
+        let want = {
+            let _lift = lift_max_sh_creates();
+            bounded_page(&q, &f).unwrap()
+        };
+        assert_eq!(want.len(), 25);
+        let (page, pages) = reader_budget_pages(|| bounded_page(&q, &f));
+        assert_eq!(page.unwrap(), want, "{order:?}");
+        assert!(pages <= 600, "{order:?} read {pages} pages");
+    }
+}
+
+/// With every entry at one height a newest page reads more than the
+/// budget and stops partway: it is refused having read fewer pages than
+/// the whole page reads with the budget lifted.
+#[test]
+fn a_bunched_page_over_the_budget_stops_before_it_reads_the_page() {
+    let (_dir, q) = new_query("shsr-budget-bunched");
+    let mut g = Gen::default();
+    large_script(&q, &mut g, 2_000, 2_000);
+    q.set_max_sh_creates(200);
+    let f = filter(None, 25);
+    let full = {
+        let _max = set_sh_spend_reader_page_budget(u64::MAX);
+        let r0 = rbitcoin_store::read_count::now();
+        assert_eq!(bounded_page(&q, &f).unwrap().len(), 25);
+        rbitcoin_store::read_count::now().since(r0).pages
+    };
+    let r0 = rbitcoin_store::read_count::now();
+    let r = bounded_page(&q, &f);
+    let stopped = rbitcoin_store::read_count::now().since(r0).pages;
+    assert!(refused_as(r, ShSpendRefusal::PageBudget));
+    assert!(
+        stopped > 600,
+        "read past the budget before it stopped: {stopped}"
+    );
+    // A bunched page's pages go to its spenders' inputs; it checks before
+    // each spender's, so it stops long before the whole page.
+    assert!(
+        stopped < full / 2,
+        "stopped at {stopped} pages, the whole page reads {full}"
+    );
 }
 
 /// Above `--heavy-sh-creates` creates plus spenders the reader takes the
@@ -479,14 +587,14 @@ fn oldest_first_reader_pages_are_the_joined_pages_reversed() {
 fn reader_page_with(q: &Query, f: &HistoryFilter) -> Result<Vec<ScriptHashTxSummary>, QueryError> {
     let view = q.pin_sh_chain_view().unwrap().expect("sh view");
     let _allow = allow_sh_spend_reader();
-    let _max = set_sh_spend_reader_max_entries(u64::MAX);
+    let _max = set_sh_spend_reader_page_budget(u64::MAX);
     rbitcoin_log::capture_logs(true);
     let r = q.scripthash_history_summary_filtered_in(&script_hash(A), f, &view);
     let logs = rbitcoin_log::take_logs();
     rbitcoin_log::capture_logs(false);
     assert!(
         logs.iter()
-            .any(|l| l.1.contains("reader page") && l.1.ends_with("order=asc")),
+            .any(|l| l.1.contains("reader page") && l.1.contains(" order=asc ")),
         "{logs:?}"
     );
     r.map(|p| {
@@ -495,15 +603,18 @@ fn reader_page_with(q: &Query, f: &HistoryFilter) -> Result<Vec<ScriptHashTxSumm
     })
 }
 
-/// Store pages a reader page reads per list entry, for
-/// `SH_SPEND_READER_ENTRIES_PER_PAGE`. Run with `--ignored --nocapture`.
+/// Store pages one reader answer reads, for
+/// `sh_spend_reader_page_budget`: a newest page, an oldest page and the
+/// unpaged `/utxo`, on scripts with every entry at one height (bunched) and
+/// spread over blocks of 100. Run with `--ignored --nocapture`.
 #[test]
 #[ignore]
-fn measure_reader_pages_per_entry() {
+fn measure_reader_pages_per_answer() {
     for (n, per_block) in [
         (2_000u32, 2_000u32),
         (8_000, 8_000),
         (32_000, 32_000),
+        (2_000, 100),
         (8_000, 100),
         (32_000, 100),
     ] {
@@ -528,30 +639,30 @@ fn measure_reader_pages_per_entry() {
         }
         let view = q.pin_sh_chain_view().unwrap().expect("sh view");
         let sh = script_hash(A);
-        let creates = q.scripthash_create_count(&sh).unwrap();
         let _allow = allow_sh_spend_reader();
-        let _max = set_sh_spend_reader_max_entries(u64::MAX);
+        let _max = set_sh_spend_reader_page_budget(u64::MAX);
+        let mut pages = Vec::new();
+        for order in [HistoryOrder::NewestFirst, HistoryOrder::HeightAsc] {
+            let f = HistoryFilter {
+                order,
+                ..filter(None, 25)
+            };
+            let r0 = rbitcoin_store::read_count::now();
+            let page = q
+                .scripthash_history_summary_filtered_in(&sh, &f, &view)
+                .unwrap();
+            assert_eq!(page.rows.len(), 25);
+            pages.push(rbitcoin_store::read_count::now().since(r0).pages);
+        }
         let r0 = rbitcoin_store::read_count::now();
-        let reader = q
-            .sh_spend_reader(&sh, creates, &view)
-            .unwrap()
-            .expect("reader");
-        let lists = rbitcoin_store::read_count::now().since(r0);
-        let entries = reader.entries;
-        drop(reader);
-        let r1 = rbitcoin_store::read_count::now();
-        let page = q
-            .scripthash_history_summary_filtered_in(&sh, &filter(None, 25), &view)
-            .unwrap();
-        let all = rbitcoin_store::read_count::now().since(r1);
+        let utxos = q.scripthash_listunspent_in(&sh, &view).unwrap();
+        pages.push(rbitcoin_store::read_count::now().since(r0).pages);
         println!(
-            "measure n={n} per_block={per_block} entries={entries} rows={} list_pages={} list_bytes={} page_pages={} page_bytes={} page_reads={}",
-            page.rows.len(),
-            lists.pages,
-            lists.bytes,
-            all.pages,
-            all.bytes,
-            all.reads
+            "measure n={n} per_block={per_block} utxos={} desc_pages={} asc_pages={} utxo_pages={}",
+            utxos.len(),
+            pages[0],
+            pages[1],
+            pages[2]
         );
     }
 }

@@ -5,7 +5,8 @@ use super::*;
 use rbitcoin_query::scripthash::{HistoryFilter, HistoryOrder, ScriptHashTxSummary};
 use rbitcoin_query::sh_spend_index::ShSpendStatus;
 use rbitcoin_query::sh_spend_reader::{
-    allow_sh_spend_reader, set_sh_spend_reader_max_entries, SH_SPEND_READER_MAX_GAP,
+    allow_sh_spend_reader, set_sh_spend_reader_max_entries, set_sh_spend_reader_page_budget,
+    SH_SPEND_READER_MAX_GAP,
 };
 use rbitcoin_store::error::{ShSpendRefusal, StoreError as QueryError, SH_SPEND_REFUSAL_PREFIX};
 use std::time::Duration;
@@ -68,8 +69,9 @@ fn each_refusal_has_the_prefix_its_cause_and_a_retry_time() {
 
 /// While the history is pending every read above the cap, in both orders
 /// and unpaged, is refused as building; once it is done they are served. A
-/// gap above the limit is refused as the view too far ahead, a script above
-/// the entry bound as over the page budget, in both orders.
+/// gap above the limit is refused as the view too far ahead, a page one
+/// page above its reads as over the page budget in both orders, and an
+/// unpaged answer above the entry bound with the same cause.
 #[test]
 fn reads_above_the_cap_are_refused_with_their_cause_in_both_orders() {
     let (_dir, q) = new_query("shsr-refusal-cause");
@@ -92,7 +94,7 @@ fn reads_above_the_cap_are_refused_with_their_cause_in_both_orders() {
     assert_eq!(refused(guarded_unpaged(&q)), ShSpendRefusal::Building);
     assert!(!round(&q).stopped);
     assert!(history(&q, A).unwrap().2, "history done");
-    let _max = set_sh_spend_reader_max_entries(u64::MAX);
+    let _max = set_sh_spend_reader_page_budget(u64::MAX);
     for order in ORDERS {
         assert_eq!(
             guarded(&q, &page(None, order)).unwrap().1.len(),
@@ -124,19 +126,27 @@ fn reads_above_the_cap_are_refused_with_their_cause_in_both_orders() {
         3
     );
 
-    let _max = set_sh_spend_reader_max_entries(20);
-    assert!(
-        guarded(&q, &page(None, HistoryOrder::NewestFirst)).is_ok(),
-        "20 creates at 20"
-    );
     g.spend(&q, &a[..1], 1);
     for order in ORDERS {
+        let f = page(None, order);
+        let (_, pages) = reader_budget_pages(|| guarded(&q, &f));
+        {
+            let _at = set_sh_spend_reader_page_budget(pages);
+            assert!(guarded(&q, &f).is_ok(), "{order:?} at {pages} pages");
+        }
+        let _below = set_sh_spend_reader_page_budget(pages - 1);
         assert_eq!(
-            refused(guarded(&q, &page(None, order))),
+            refused(guarded(&q, &f)),
             ShSpendRefusal::PageBudget,
-            "{order:?}"
+            "{order:?} one page below {pages}"
         );
     }
+    // Unpaged answers keep the entry bound: 20 creates and 1 spender.
+    {
+        let _at = set_sh_spend_reader_max_entries(21);
+        assert_eq!(guarded_unpaged(&q).unwrap(), 21, "21 entries at 21");
+    }
+    let _below = set_sh_spend_reader_max_entries(20);
     assert_eq!(refused(guarded_unpaged(&q)), ShSpendRefusal::PageBudget);
 }
 
@@ -225,8 +235,9 @@ fn an_oldest_first_window_above_the_cap_is_refused() {
 
 /// The state `/progress` and `/internal/sh-spend-index` show: `None`
 /// without the index; not ready while the history is pending; the pass
-/// position with the rest at its rate since the phase started; ready once
-/// every history is done.
+/// position, with no remaining time while the phase is younger than
+/// `SH_SPEND_SCAN_ETA_AFTER` and then the rest at its rate since the phase
+/// started; ready once every history is done.
 #[test]
 fn the_status_shows_readiness_phase_position_and_eta() {
     let (_dir, q) = new_query("shsr-refusal-status");
@@ -250,7 +261,15 @@ fn the_status_shows_readiness_phase_position_and_eta() {
     q.sh_spend_progress(pass(100), t);
     q.sh_spend_progress(pass(300), t + Duration::from_secs(10));
     assert_eq!(
-        q.sh_spend_status_at(t + Duration::from_secs(10)),
+        q.sh_spend_status_at(t + Duration::from_secs(10))
+            .unwrap()
+            .eta,
+        None,
+        "10 s into the phase"
+    );
+    q.sh_spend_progress(pass(300), t + Duration::from_secs(80));
+    assert_eq!(
+        q.sh_spend_status_at(t + Duration::from_secs(80)),
         Some(ShSpendStatus {
             ready: false,
             phase: Some("pass"),
@@ -260,7 +279,7 @@ fn the_status_shows_readiness_phase_position_and_eta() {
             history_pending: 2,
             done: Some(300),
             total: Some(1000),
-            eta: Some(Duration::from_secs(35)),
+            eta: Some(Duration::from_secs(280)),
             disabled_reason: None,
         })
     );
@@ -271,9 +290,9 @@ fn the_status_shows_readiness_phase_position_and_eta() {
             read_bytes: None,
             scan: None,
         },
-        t + Duration::from_secs(11),
+        t + Duration::from_secs(81),
     );
-    let merge = q.sh_spend_status_at(t + Duration::from_secs(12)).unwrap();
+    let merge = q.sh_spend_status_at(t + Duration::from_secs(82)).unwrap();
     assert_eq!(
         (merge.phase, merge.done, merge.total, merge.eta),
         (Some("merge"), None, None, None)
@@ -282,6 +301,59 @@ fn the_status_shows_readiness_phase_position_and_eta() {
     let done = q.sh_spend_status().unwrap();
     assert!(done.ready, "{done:?}");
     assert_eq!((done.history_done, done.history_pending), (2, 0));
+}
+
+/// During the scan the status names the remaining time the scan's own
+/// position names, the one its progress line prints: none for a fresh run
+/// that already moved many slots, and after the interval the line's value.
+#[test]
+fn the_status_takes_the_scan_eta_of_its_progress_line() {
+    use rbitcoin_query::sh_spend_index::{ShSpendScanPosition, SH_SPEND_PROGRESS_EVERY};
+    let (_dir, q) = new_query("shsr-refusal-scan-eta");
+    q.set_sh_spend_index(true).unwrap();
+    let t = std::time::Instant::now();
+    let scan = |slots: u64, run: Duration, eta: Option<Duration>| ShSpendPosition {
+        phase: ShSpendPhase::Scan,
+        at_bytes: None,
+        read_bytes: None,
+        scan: Some(ShSpendScanPosition {
+            slots,
+            slots_total: 1_000_000,
+            run,
+            eta,
+            slept: Duration::ZERO,
+            counted_bytes: 0,
+            charged_bytes: 0,
+            thread: None,
+        }),
+    };
+    let first = q
+        .sh_spend_progress(scan(1_000, Duration::ZERO, None), t)
+        .expect("a new phase logs");
+    assert!(first.contains("eta_s=unknown"), "{first}");
+    q.sh_spend_progress(
+        scan(100_000, Duration::from_secs(1), None),
+        t + Duration::from_secs(1),
+    );
+    let fresh = q.sh_spend_status_at(t + Duration::from_secs(1)).unwrap();
+    assert_eq!((fresh.done, fresh.eta), (Some(100_000), None), "fresh run");
+    let later = t + SH_SPEND_PROGRESS_EVERY + Duration::from_secs(1);
+    let line = q
+        .sh_spend_progress(
+            scan(
+                400_000,
+                SH_SPEND_PROGRESS_EVERY,
+                Some(Duration::from_secs(4321)),
+            ),
+            later,
+        )
+        .expect("the interval passed");
+    assert!(line.contains("eta_s=4321"), "{line}");
+    assert_eq!(
+        q.sh_spend_status_at(later).unwrap().eta,
+        Some(Duration::from_secs(4321)),
+        "the line's value"
+    );
 }
 
 /// A multi-script page keeps the rows older than a cursor another script
@@ -305,7 +377,7 @@ fn a_multi_script_page_keeps_rows_older_than_a_foreign_cursor() {
         after_absent_keeps_older: true,
         ..page(Some(other[0]), HistoryOrder::NewestFirst)
     };
-    let _max = set_sh_spend_reader_max_entries(u64::MAX);
+    let _max = set_sh_spend_reader_page_budget(u64::MAX);
     let (missing, rows) = guarded(&q, &keep).unwrap();
     assert!(missing);
     assert_eq!(rows.len(), 3, "three of the 20 older creates");

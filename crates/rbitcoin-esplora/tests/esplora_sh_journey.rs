@@ -1497,9 +1497,12 @@ async fn reads_above_the_cap_while_the_index_builds_are_503_building() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-/// A script above the reader's entry bound is 503 `scripthash spend index:
-/// page read budget exceeded` without `Retry-After`, in both orders; the
-/// same page with the cap lifted is 200.
+/// `/utxo` of a script above the reader's entry bound is 503 `scripthash
+/// spend index: page read budget exceeded` without `Retry-After`; the
+/// history pages of the same script read fewer pages than the budget of the
+/// cap and are 200 in both orders, the body the uncapped join gives. At a
+/// cap of 1 (a budget of 3 pages, fewer than the spend lists alone) the
+/// pages are 503 with the same text.
 #[tokio::test]
 async fn reads_above_the_entry_bound_are_503_page_read_budget_exceeded() {
     let (addr, spk) = regtest_p2wpkh();
@@ -1508,22 +1511,33 @@ async fn reads_above_the_entry_bound_are_503_page_read_budget_exceeded() {
     let q = Arc::new(q);
     let cfg = EsploraConfig::with_network("127.0.0.1:0".parse().unwrap(), Network::Regtest);
     let handle = run_esplora(cfg, Arc::clone(&q), None).await.expect("listen");
-    for r in [
-        format!("/address/{addr}/txs"),
-        format!("/address/{addr}/txs/chain?order=asc"),
-        format!("/address/{addr}/utxo"),
-    ] {
-        let (st, ct, retry, body) = refusal_get(handle.local_addr, &r).await;
+    let refused = |r: &str, st: u16, ct: Option<String>, retry: Option<String>, body: String| {
         assert_eq!(
             (st, body.as_str(), retry),
             (503, "scripthash spend index: page read budget exceeded", None),
             "{r}"
         );
         assert!(ct.as_deref().is_some_and(|c| c.starts_with("text/plain")), "{r}: {ct:?}");
+    };
+    let utxo = format!("/address/{addr}/utxo");
+    let (st, ct, retry, body) = refusal_get(handle.local_addr, &utxo).await;
+    refused(&utxo, st, ct, retry, body);
+    q.set_max_sh_creates(0);
+    let (st, body) = http_get(handle.local_addr, &utxo).await;
+    assert_eq!(st, 200, "{utxo} uncapped: {body}");
+    let pages = [
+        format!("/address/{addr}/txs"),
+        format!("/address/{addr}/txs/chain?order=asc"),
+    ];
+    for r in &pages {
         q.set_max_sh_creates(0);
-        let (st, body) = http_get(handle.local_addr, &r).await;
-        assert_eq!(st, 200, "{r} uncapped: {body}");
+        let uncapped = http_get(handle.local_addr, r).await;
+        assert_eq!(uncapped.0, 200, "{r} uncapped: {}", uncapped.1);
         q.set_max_sh_creates(14);
+        assert_eq!(http_get(handle.local_addr, r).await, uncapped, "{r} within the budget");
+        q.set_max_sh_creates(1);
+        let (st, ct, retry, body) = refusal_get(handle.local_addr, r).await;
+        refused(r, st, ct, retry, body);
     }
     handle.shutdown().await;
     let _ = std::fs::remove_dir_all(&dir);

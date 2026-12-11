@@ -50,7 +50,12 @@ impl Drop for ShSpendReaderAllowed {
     }
 }
 
-/// Store pages a reader page reads per ten create and spender entries in
+thread_local! {
+    static SH_SPEND_READER_PAGE_BUDGET: std::cell::Cell<Option<u64>> =
+        const { std::cell::Cell::new(None) };
+}
+
+/// Store pages a reader answer reads per ten create and spender entries in
 /// the worst case, rounded up: every entry at one height, so the window
 /// walk reads each entry's height and its block. Measured with
 /// [`rbitcoin_store::read_count`]: 5034 pages for 4000 entries, 20087 for
@@ -64,9 +69,14 @@ thread_local! {
         const { std::cell::Cell::new(None) };
 }
 
-/// Create and spender entries above which the reader is not used and the
-/// cap answers: at [`SH_SPEND_READER_PAGES_PER_10_ENTRIES`] a reader page
-/// of more entries can read more pages than a join of `cap` creates at
+/// Create and spender entries above which an unpaged answer (`/utxo`,
+/// the stats) is refused with the page budget's cause, before the lists
+/// are read. Unpaged answers read every create and every spender, so their
+/// cost grows with the script's entries and a bound on entries is the
+/// measure; pages are bounded by [`sh_spend_reader_page_budget`] instead,
+/// whose cost depends on how the entries sit in the chain. At
+/// [`SH_SPEND_READER_PAGES_PER_10_ENTRIES`] more entries can read more
+/// pages than a join of `cap` creates at
 /// [`crate::sh_spend_index::SH_SPEND_RANDOM_PAGES_PER_CREATE`] pages each.
 /// `cap` 0 has no bound.
 pub fn sh_spend_reader_max_entries(cap: u32) -> u64 {
@@ -103,6 +113,79 @@ impl Drop for ShSpendReaderMaxEntries {
     }
 }
 
+/// Store pages one reader page may read: what a join of `cap` creates
+/// reads at [`crate::sh_spend_index::SH_SPEND_RANDOM_PAGES_PER_CREATE`]
+/// pages each. A page reads the newest or oldest creates and spenders, so
+/// its cost depends on how the entries sit in the chain, not on how many
+/// there are, and the bound is on the pages it reads; unpaged answers keep
+/// [`sh_spend_reader_max_entries`]. Counted with [`rbitcoin_store::read_count`] from before the
+/// spend lists are read; above it the answer stops at its next check with
+/// [`ShSpendRefusal::PageBudget`]. `cap` 0 has no budget.
+///
+/// [`ShSpendRefusal::PageBudget`]: rbitcoin_store::error::ShSpendRefusal::PageBudget
+pub fn sh_spend_reader_page_budget(cap: u32) -> u64 {
+    if cap == 0 {
+        return u64::MAX;
+    }
+    u64::from(cap).saturating_mul(crate::sh_spend_index::SH_SPEND_RANDOM_PAGES_PER_CREATE)
+}
+
+/// While held, the reader on this thread takes `n` as its page budget in
+/// place of [`sh_spend_reader_page_budget`]. For tests whose scripts are
+/// far above a small cap.
+#[doc(hidden)]
+#[must_use]
+pub struct ShSpendReaderPageBudget {
+    was: Option<u64>,
+    _thread: std::marker::PhantomData<*const ()>,
+}
+
+#[doc(hidden)]
+pub fn set_sh_spend_reader_page_budget(n: u64) -> ShSpendReaderPageBudget {
+    ShSpendReaderPageBudget {
+        was: SH_SPEND_READER_PAGE_BUDGET.with(|c| c.replace(Some(n))),
+        _thread: std::marker::PhantomData,
+    }
+}
+
+impl Drop for ShSpendReaderPageBudget {
+    fn drop(&mut self) {
+        SH_SPEND_READER_PAGE_BUDGET.with(|c| c.set(self.was));
+    }
+}
+
+/// The pages a reader answer has read since `start`, against `limit`.
+#[derive(Clone, Copy, Debug)]
+pub struct ShSpendReadBudget {
+    pub start: rbitcoin_store::read_count::ReadCount,
+    pub limit: u64,
+}
+
+impl ShSpendReadBudget {
+    /// Pages this thread read since the answer began.
+    pub fn pages(&self) -> u64 {
+        rbitcoin_store::read_count::now().since(self.start).pages
+    }
+
+    /// [`StoreError::ShSpendUnavailable`] with
+    /// [`rbitcoin_store::error::ShSpendRefusal::PageBudget`] once more pages
+    /// than `limit` were read.
+    pub fn check(&self) -> Result<(), QueryError> {
+        let pages = self.pages();
+        if pages > self.limit {
+            rbitcoin_log::debug!(
+                Query,
+                "sh-spend-index: reader stopped pages={pages} budget={}",
+                self.limit
+            );
+            return Err(StoreError::ShSpendUnavailable(
+                rbitcoin_store::error::ShSpendRefusal::PageBudget,
+            ));
+        }
+        Ok(())
+    }
+}
+
 /// The spending transactions of one script with a complete history.
 pub struct ShSpendReader {
     pub live_from: u32,
@@ -116,9 +199,21 @@ pub struct ShSpendReader {
     /// Creates plus history and live entries, counted before the lists are
     /// read.
     pub entries: u64,
+    /// The answer's page budget, counted from before the lists were read.
+    pub budget: ShSpendReadBudget,
     /// The heavy turn when `entries` is above `--heavy-sh-creates`, held
     /// for the whole page.
     _admit: crate::scripthash::JoinAdmit,
+}
+
+/// Which bound a reader answer runs under.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ShSpendBound {
+    /// A page: [`sh_spend_reader_page_budget`], checked while it reads.
+    Pages,
+    /// An unpaged answer: [`sh_spend_reader_max_entries`], checked before
+    /// the lists are read.
+    Entries,
 }
 
 /// Why [`Query::sh_spend_reader_or_miss`] has no reader.
@@ -140,7 +235,7 @@ impl Query {
         view: &ChainView,
     ) -> Result<Option<ShSpendReader>, QueryError> {
         Ok(self
-            .sh_spend_reader_or_miss(scripthash, creates, view)?
+            .sh_spend_reader_or_miss(scripthash, creates, view, ShSpendBound::Pages)?
             .ok())
     }
 
@@ -154,7 +249,7 @@ impl Query {
         creates: u32,
         view: &ChainView,
     ) -> Result<ShSpendReader, QueryError> {
-        match self.sh_spend_reader_or_miss(scripthash, creates, view)? {
+        match self.sh_spend_reader_or_miss(scripthash, creates, view, ShSpendBound::Pages)? {
             Ok(reader) => Ok(reader),
             Err(ShSpendMiss::Refused(r)) => Err(StoreError::ShSpendUnavailable(r)),
             Err(ShSpendMiss::Unused) => Err(StoreError::ShCreatesCap {
@@ -167,10 +262,15 @@ impl Query {
     /// The reader of `scripthash` at `view`, when this thread holds
     /// [`ShSpendReaderAllowed`], the index is on, the script is tracked
     /// with a complete history, the applied height is known, the view is
-    /// at most [`SH_SPEND_READER_MAX_GAP`] blocks above it, and its
-    /// `creates` plus list entries are at most
-    /// [`sh_spend_reader_max_entries`]. Above `--heavy-sh-creates` entries
-    /// it takes the heavy turn before it reads the lists.
+    /// at most [`SH_SPEND_READER_MAX_GAP`] blocks above it, and `bound`
+    /// holds: for [`ShSpendBound::Pages`] reading the lists and the gap stays
+    /// within [`sh_spend_reader_page_budget`], for [`ShSpendBound::Entries`]
+    /// `creates` plus list entries are at most [`sh_spend_reader_max_entries`]
+    /// ([`ShSpendRefusal::PageBudget`] otherwise). Above
+    /// `--heavy-sh-creates` creates plus list entries it takes the heavy
+    /// turn before it reads the lists.
+    ///
+    /// [`ShSpendRefusal::PageBudget`]: rbitcoin_store::error::ShSpendRefusal::PageBudget
     /// Otherwise the reason ([`ShSpendMiss`]). A view a disconnect took out
     /// while the lists were read is [`StoreError::Stale`].
     pub fn sh_spend_reader_or_miss(
@@ -178,6 +278,7 @@ impl Query {
         scripthash: &[u8; 32],
         creates: u32,
         view: &ChainView,
+        bound: ShSpendBound,
     ) -> Result<Result<ShSpendReader, ShSpendMiss>, QueryError> {
         use rbitcoin_store::error::ShSpendRefusal;
         let refused = |r| Ok(Err(ShSpendMiss::Refused(r)));
@@ -204,6 +305,7 @@ impl Query {
         if view.height.0 > applied.saturating_add(SH_SPEND_READER_MAX_GAP) {
             return refused(ShSpendRefusal::ViewAhead);
         }
+        let start = rbitcoin_store::read_count::now();
         let history_key = sh_spend_history_key(scripthash);
         let live_key = sh_spend_live_key(scripthash);
         let entries = {
@@ -215,16 +317,25 @@ impl Query {
                 + u64::from(table.create_count(&history_key)?)
                 + u64::from(table.create_count(&live_key)?)
         };
-        let bound = SH_SPEND_READER_MAX_ENTRIES
-            .with(std::cell::Cell::get)
-            .unwrap_or_else(|| sh_spend_reader_max_entries(self.max_sh_creates()));
-        if entries > bound {
-            rbitcoin_log::debug!(
-                Query,
-                "sh-spend-index: reader not used entries={entries} bound={bound}"
-            );
-            return refused(ShSpendRefusal::PageBudget);
-        }
+        let limit = match bound {
+            ShSpendBound::Pages => SH_SPEND_READER_PAGE_BUDGET
+                .with(std::cell::Cell::get)
+                .unwrap_or_else(|| sh_spend_reader_page_budget(self.max_sh_creates())),
+            ShSpendBound::Entries => {
+                let max = SH_SPEND_READER_MAX_ENTRIES
+                    .with(std::cell::Cell::get)
+                    .unwrap_or_else(|| sh_spend_reader_max_entries(self.max_sh_creates()));
+                if entries > max {
+                    rbitcoin_log::debug!(
+                        Query,
+                        "sh-spend-index: reader not used entries={entries} bound={max}"
+                    );
+                    return refused(ShSpendRefusal::PageBudget);
+                }
+                u64::MAX
+            }
+        };
+        let budget = ShSpendReadBudget { start, limit };
         let admit = self.heavy_turn(u32::try_from(entries).unwrap_or(u32::MAX))?;
         let (history, live) = {
             let guard = self.sh_spend.table_read();
@@ -236,9 +347,15 @@ impl Query {
                 table.create_fks(&live_key)?,
             )
         };
+        if budget.check().is_err() {
+            return refused(ShSpendRefusal::PageBudget);
+        }
         let mut spenders = history;
         spenders.extend(live);
         for h in applied.saturating_add(1)..=view.height.0 {
+            if budget.check().is_err() {
+                return refused(ShSpendRefusal::PageBudget);
+            }
             let Some((header_fk, _)) = self.header_at_height(Height(h))? else {
                 return refused(ShSpendRefusal::ViewAhead);
             };
@@ -264,6 +381,7 @@ impl Query {
             spenders,
             applied,
             entries,
+            budget,
             _admit: admit,
         }))
     }

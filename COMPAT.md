@@ -77,12 +77,12 @@ With `--sh-spend-index`, an Esplora read of a script above `--max-sh-creates` th
 | Body | Cause | `Retry-After` |
 |---|---|---|
 | `scripthash spend index: building` | the script is not tracked yet or its spend history is not complete: the activation scan, the per-script backfill or the sequential pass is still running, or the index has no applied height yet | `60` |
-| `scripthash spend index: page read budget exceeded` | the script has more creates plus spending transactions than the reader serves for one page (see the flag) | none: asking again gives the same answer |
+| `scripthash spend index: page read budget exceeded` | a page read more than `--max-sh-creates × 3` store pages, or `/utxo` and the stats have more than `--max-sh-creates × 3 × 10 / 13` creates plus spending transactions | none: asking again gives the same answer |
 | `scripthash spend index: view too far ahead` | the page's view is more than 8 blocks above the index's applied height, so the gap would be read from too many blocks | `10` |
 
 They are answered on the paged routes in both orders, on `/utxo` and on the stats, on the address and the scripthash routes alike. A cursor that is not the script's history is **422** `after_txid not found` before any of them. Without `--sh-spend-index`, on Electrum and on the `/internal` routes the cap answers as before (`scripthash join exceeds --max-sh-creates`). `scripthash index rebuilding` and `scripthash index updating` above stay separate bodies.
 
-Whether the index is ready is visible from outside: health `GET /progress` carries `sh_spend_index`, and the unix-socket Esplora route `GET /internal/sh-spend-index` answers the same object. It is `null` without `--sh-spend-index`, else `{"ready", "phase", "scan_done", "tracked", "history_done", "history_pending", "done", "total", "percent", "eta_secs", "disabled_reason"}`. `ready` is true once the scan is done and every tracked script's history is complete; from then on no read answers `building`. `phase` is `wait`, `scan`, `script`, `pass` or `merge` (`null` before the thread's first report). `done` and `total` are the scan's 8-byte head words or the pass read's bytes, `null` in the other phases; `eta_secs` is the rest of that phase at its rate since the phase started, `null` before it moved.
+Whether the index is ready is visible from outside: health `GET /progress` carries `sh_spend_index`, and the unix-socket Esplora route `GET /internal/sh-spend-index` answers the same object. It is `null` without `--sh-spend-index`, else `{"ready", "phase", "scan_done", "tracked", "history_done", "history_pending", "done", "total", "percent", "eta_secs", "disabled_reason"}`. `ready` is true once the scan is done and every tracked script's history is complete; from then on no read answers `building`. `phase` is `wait`, `scan`, `script`, `pass` or `merge` (`null` before the thread's first report). `done` and `total` are the scan's 8-byte head words or the pass read's bytes, `null` in the other phases; `eta_secs` is `null` until the phase's run is 60 s old and before it moved; in the scan it is then the remaining time the scan's progress line names, in the pass the rest at its rate since the pass started.
 
 ### Query surface intent: wallet clients, plus 0.8 electrs drop-in
 
@@ -120,15 +120,17 @@ Once a script's history in it is complete, the Esplora `/address/:address` and `
 pages (`/txs`, `/txs/chain`, `/txs/summary`, every cursor, both orders) answer above the cap with the
 body the uncapped join gives; until then they answer one of the bodies under
 [scripthash spend index](#scripthash-spend-index). The index must hold every block up to at most 8 blocks below the page's view;
-those are read from the blocks. Otherwise the page is `view too far ahead`; on Electrum the cap stays. The index serves a script
-with at most `N * 3 * 10 / 13` creates plus spending transactions (23076 at the default cap): a page
-reads at most 1.3 store pages per entry, so a larger script could read more than a join of N creates
-at 3 pages each; above that the page is `page read budget exceeded`. Above `--heavy-sh-creates` creates plus spending
-transactions the page takes the heavy turn.
+those are read from the blocks. Otherwise the page is `view too far ahead`; on Electrum the cap stays. A page from the index
+may read `N * 3` store pages of 4 KiB (30000 at the default cap), what a join of N creates reads at 3 pages each, counted from
+before the spend lists are read. A page that reads more stops at its next check, or after it is built, and is
+`page read budget exceeded`. Above `--heavy-sh-creates` creates plus spending transactions the page takes the heavy turn.
 The same script answers Esplora `/utxo` and the `/address/:address` and `/scripthash/:hash` stats
 above the cap from the index, with the body the uncapped join gives: each output's spender comes from
-the script's spending transactions instead of its spend slot, under the same 8-block gap, entry
-bound and heavy turn.
+the script's spending transactions instead of its spend slot, under the same 8-block gap and heavy turn.
+These answers read every create and every spending transaction, so their cost grows with the script and
+their bound is on entries, not pages: at most `N * 3 * 10 / 13` creates plus spending transactions
+(23076 at the default cap). Above it `/utxo` and the stats stay 503 `scripthash spend index: page read budget exceeded`,
+before the lists are read.
 
 `--utxos-limit N` (default **500**) refuses such a `/utxo` with more than N unspent outputs, before
 or after the mempool is laid over it: **400** `Too many unspent outputs`. Flag, default, text and
