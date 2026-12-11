@@ -10,6 +10,7 @@
 
 use bitcoin::{Transaction, Txid, Wtxid};
 use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
+use std::sync::{Arc, Mutex};
 
 /// Reserved orphan weight per peer.
 pub const ORPHAN_RESERVED_WEIGHT_PER_PEER: u64 = 404_000;
@@ -96,8 +97,9 @@ pub struct Orphanage {
     /// the repark uses the result instead of the announcer list from the take.
     taken: HashMap<Wtxid, TakenOrphan>,
     /// Wtxids an admit in progress judges itself, with a count per caller.
-    /// Promotion and 1p1c pairing leave a held orphan parked.
-    held: HashMap<Wtxid, u32>,
+    /// Promotion and 1p1c pairing leave a held orphan parked. A leaf lock
+    /// of its own, so an [`OrphanHold`] releases without the pool lock.
+    held: Arc<Mutex<HashMap<Wtxid, u32>>>,
     /// Next generation for [`Self::taken`]. Zero is never assigned.
     next_taken_gen: u64,
     evicted: EvictionTally,
@@ -105,6 +107,31 @@ pub struct Orphanage {
     evicted_since_ms: Option<u64>,
     /// When the last INFO summary went out.
     summary_at_ms: Option<u64>,
+}
+
+/// One [`Orphanage::hold`] of a wtxid. Dropping it releases the hold.
+#[must_use = "the hold ends when this guard drops"]
+#[derive(Debug)]
+pub struct OrphanHold {
+    held: Arc<Mutex<HashMap<Wtxid, u32>>>,
+    wtxid: Wtxid,
+}
+
+impl Drop for OrphanHold {
+    fn drop(&mut self) {
+        let mut held = lock_held(&self.held);
+        if let Some(n) = held.get_mut(&self.wtxid) {
+            *n -= 1;
+            if *n == 0 {
+                held.remove(&self.wtxid);
+            }
+        }
+    }
+}
+
+/// The held set stays usable after a holder panicked under its lock.
+fn lock_held(held: &Mutex<HashMap<Wtxid, u32>>) -> std::sync::MutexGuard<'_, HashMap<Wtxid, u32>> {
+    held.lock().unwrap_or_else(|e| e.into_inner())
 }
 
 /// Announcers copied at take time. `drop` means a disconnect removed the last one.
@@ -139,7 +166,7 @@ impl Orphanage {
             max_weight: max_weight.max(MAX_ORPHAN_TX_WEIGHT),
             max_count: max_count.max(1),
             taken: HashMap::new(),
-            held: HashMap::new(),
+            held: Arc::new(Mutex::new(HashMap::new())),
             next_taken_gen: 0,
             evicted: EvictionTally::default(),
             evicted_since_ms: None,
@@ -528,6 +555,21 @@ impl Orphanage {
         }
     }
 
+    /// Keep `wtxid` out of promotion and 1p1c pairing until the returned
+    /// guard drops, also when the holder unwinds or its future is dropped.
+    /// Holds nest.
+    pub fn hold(&self, wtxid: Wtxid) -> OrphanHold {
+        *lock_held(&self.held).entry(wtxid).or_default() += 1;
+        OrphanHold {
+            held: Arc::clone(&self.held),
+            wtxid,
+        }
+    }
+
+    pub fn is_held(&self, wtxid: &Wtxid) -> bool {
+        lock_held(&self.held).contains_key(wtxid)
+    }
+
     /// Take all orphans that listed `parent` as missing (for re-accept).
     ///
     /// The announcer list comes with the transaction. A child that still
@@ -537,26 +579,6 @@ impl Orphanage {
     /// enter. Core leaves such an orphan when it entered the mempool other
     /// than by relay (an RPC package), or when a version with a different
     /// witness entered. `Find1P1CPackage`, a block, or expiry erases it.
-    /// Keep `wtxid` out of promotion and 1p1c pairing until a matching
-    /// [`Self::release`]. Holds nest.
-    pub fn hold(&mut self, wtxid: Wtxid) {
-        *self.held.entry(wtxid).or_default() += 1;
-    }
-
-    /// Undo one [`Self::hold`] of `wtxid`.
-    pub fn release(&mut self, wtxid: &Wtxid) {
-        if let Some(n) = self.held.get_mut(wtxid) {
-            *n -= 1;
-            if *n == 0 {
-                self.held.remove(wtxid);
-            }
-        }
-    }
-
-    pub fn is_held(&self, wtxid: &Wtxid) -> bool {
-        self.held.contains_key(wtxid)
-    }
-
     pub fn take_children_of(
         &mut self,
         parent: &Txid,
@@ -568,9 +590,7 @@ impl Orphanage {
         let mut out = Vec::with_capacity(children.len());
         let mut stay = HashSet::new();
         for cid in children {
-            if self.held.contains_key(&cid)
-                || self.by_wtxid.get(&cid).is_some_and(|e| pooled(&e.txid))
-            {
+            if self.is_held(&cid) || self.by_wtxid.get(&cid).is_some_and(|e| pooled(&e.txid)) {
                 stay.insert(cid);
                 continue;
             }

@@ -3487,19 +3487,10 @@ impl MempoolHub {
             .unwrap_or_else(|e| e.into_inner()) = Some(Box::new(hook));
     }
 
-    /// [`rbitcoin_mempool::Orphanage::hold`] `wtxid` when `on`, else release
-    /// one hold, off the reactor.
-    async fn hold_orphan(self: &Arc<Self>, wtxid: Wtxid, on: bool) {
+    /// [`rbitcoin_mempool::Orphanage::hold`] `wtxid`, off the reactor.
+    async fn hold_orphan(self: &Arc<Self>, wtxid: Wtxid) -> rbitcoin_mempool::OrphanHold {
         let hub = Arc::clone(self);
-        crate::reactor::off_pool(move || {
-            let mut g = hub.lock_write();
-            if on {
-                g.orphanage.hold(wtxid);
-            } else {
-                g.orphanage.release(&wtxid);
-            }
-        })
-        .await;
+        crate::reactor::off_pool(move || hub.lock_read().orphanage.hold(wtxid)).await
     }
 
     /// Runs the hook [`Self::set_before_lone_parent`] installed, once.
@@ -4111,8 +4102,7 @@ impl MempoolHub {
                         // this call has its verdict. A parent that does not
                         // enter leaves the child to wait in the orphanage.
                         PairAdmit::ParentAlone(parent) => {
-                            let wtxid = tx.compute_wtxid();
-                            self.lock_write().orphanage.hold(wtxid);
+                            let hold = self.lock_read().orphanage.hold(tx.compute_wtxid());
                             self.run_before_lone_parent();
                             let alone = self.accept_with_utxo(
                                 &parent,
@@ -4125,11 +4115,10 @@ impl MempoolHub {
                                 self.meter_accept_stages(lock_us, stages);
                                 let result =
                                     self.accept_with_utxo(tx, utxo, origin, path, announcers);
-                                self.lock_write().orphanage.release(&wtxid);
+                                drop(hold);
                                 self.promote_orphans_staged(parent.compute_txid(), utxo);
                                 return result;
                             }
-                            self.lock_write().orphanage.release(&wtxid);
                         }
                         PairAdmit::Not => {}
                     }
@@ -5522,9 +5511,8 @@ impl MempoolHub {
                 // the parent goes without one. A parent that does not enter
                 // leaves the child to wait in the orphanage.
                 Ok(PairAdmit::ParentAlone(parent)) => {
-                    let wtxid = tx.compute_wtxid();
                     let pid = parent.compute_txid();
-                    self.hold_orphan(wtxid, true).await;
+                    let hold = self.hold_orphan(tx.compute_wtxid()).await;
                     self.run_before_lone_parent();
                     let alone = Box::pin(self.accept_with_utxo_async(
                         parent,
@@ -5546,11 +5534,10 @@ impl MempoolHub {
                             max_fee_sat_kvb,
                         ))
                         .await;
-                        self.hold_orphan(wtxid, false).await;
+                        drop(hold);
                         self.promote_orphans_async(pid).await;
                         return result;
                     }
-                    self.hold_orphan(wtxid, false).await;
                 }
                 Ok(PairAdmit::Not) => {}
             }

@@ -10621,6 +10621,68 @@ fn held_child_does_not_pair_with_a_peer_parent() {
     assert_eq!(hub.orphan_count(), 1);
 }
 
+/// A capped broadcast dropped while it holds the child (a client that went
+/// away, a timeout) releases the hold: the parked copy can be promoted
+/// again afterwards.
+#[test]
+fn dropped_lone_parent_call_releases_its_hold() {
+    let (_store, q, cbs) = pad_cbs(1);
+    let hub = MempoolHub::open(tmp(), Arc::clone(&q)).unwrap();
+    hub.set_relay_enabled(true);
+    hub.lock_write().note_evicted_feerate(5_000);
+
+    let (parent, child) = cpfp_pair(cbs[0], 100, 50_000, false);
+    let pid = parent.compute_txid();
+    let err = from_peer(&hub, &child, 8, false).expect_err("orphan");
+    assert!(matches!(err, AcceptError::Orphaned { .. }), "{err:?}");
+    let err = hub.admit(&parent).expect_err("parent alone");
+    assert!(
+        matches!(err, AcceptError::Policy("mempool min fee")),
+        "{err:?}"
+    );
+    hub.prioritise_tx(pid, 50_000);
+    let ran = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let ran_hook = Arc::clone(&ran);
+    hub.set_before_lone_parent(move || ran_hook.store(true, Ordering::Release));
+
+    // Poll the broadcast until it has passed the hook and is pending, then
+    // drop it there.
+    let mut send = Box::pin(hub.broadcast_client_async(child.clone()));
+    block_on(async {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            let ready = std::future::poll_fn(|cx| {
+                std::task::Poll::Ready(std::future::Future::poll(send.as_mut(), cx).is_ready())
+            })
+            .await;
+            assert!(!ready, "the broadcast finished before it was dropped");
+            if ran.load(Ordering::Acquire) {
+                break;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "the broadcast did not reach the hook"
+            );
+            tokio::task::yield_now().await;
+        }
+    });
+    drop(send);
+
+    // The parent may have entered before the drop. Admit it if not, then
+    // promote its orphans.
+    match hub.admit(&parent) {
+        Ok(_) | Err(AcceptError::Duplicate(_)) => {}
+        Err(e) => panic!("parent: {e:?}"),
+    }
+    hub.promote_orphans_staged(pid, &hub.utxo_provider());
+    assert!(hub.contains(&pid));
+    assert!(
+        hub.contains(&child.compute_txid()),
+        "the dropped call released its hold"
+    );
+    assert_eq!(hub.orphan_count(), 0);
+}
+
 /// A lifted parent that fails its lone admit leaves the child's parked copy
 /// as it was: the original announcer still owns it, so that peer's
 /// disconnect drops it.

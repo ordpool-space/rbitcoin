@@ -80,7 +80,7 @@ pub use graph::{
     frontier_feerate_from_chunks, weight_above_from_chunks, Chunk, Cluster, MempoolGraphStats,
     SelectBudget, Selected, StockAbove, TxEntry, TxGraph, MAX_CLUSTER_COUNT, MAX_CLUSTER_VSIZE,
 };
-pub use orphanage::{OrphanSnapshot, Orphanage};
+pub use orphanage::{OrphanHold, OrphanSnapshot, Orphanage};
 pub use packed::VinAux;
 #[doc(hidden)]
 pub use sequence::{PoolSequence, REMOVED_ROWS};
