@@ -405,6 +405,28 @@ impl Query {
         self.sh_read_latching(|| self.store.scripthash.create_fks(scripthash))
     }
 
+    /// `ScriptHashTable::create_fks_before` for a request, latching like
+    /// [`Self::sh_create_fks`].
+    pub(crate) fn sh_create_fks_before(
+        &self,
+        scripthash: &[u8; 32],
+        hi: u64,
+        n: usize,
+    ) -> Result<Vec<Fk>, QueryError> {
+        self.sh_read_latching(|| self.store.scripthash.create_fks_before(scripthash, hi, n))
+    }
+
+    /// `ScriptHashTable::create_fks_from` for a request, latching like
+    /// [`Self::sh_create_fks`].
+    pub(crate) fn sh_create_fks_from(
+        &self,
+        scripthash: &[u8; 32],
+        lo: u64,
+        n: usize,
+    ) -> Result<Vec<Fk>, QueryError> {
+        self.sh_read_latching(|| self.store.scripthash.create_fks_from(scripthash, lo, n))
+    }
+
     /// `ScriptHashTable::create_count` for a request, latching like
     /// [`Self::sh_create_fks`].
     pub(crate) fn sh_create_count(&self, scripthash: &[u8; 32]) -> Result<u32, QueryError> {

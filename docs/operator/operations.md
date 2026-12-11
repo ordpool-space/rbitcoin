@@ -740,8 +740,12 @@ Spends at or below it are the script's history.
   `--max-sh-creates × 3` store pages of 4 KiB (30000 at the default), what
   a join at the cap reads at 3 pages per create. The pages are counted on
   the request's thread from before the spend lists are read; the page
-  checks them after the lists and each block of the gap, before each
-  spending transaction's inputs are read, and once more when it is built. A cursor that is not
+  checks them after each block of the gap, after each read of the lists,
+  before each spending transaction's inputs are read, and once more when
+  it is built. A page reads the create list and the spend lists by fk
+  range from the first transaction of the cursor's block (newest first:
+  of the block above it), a few store pages at a time, never the whole
+  list. A cursor that is not
   the script's history is 422 `after_txid not found` first.
   Above `--heavy-sh-creates` creates plus spending transactions a page
   takes the heavy turn. Pages with `?order=asc` (oldest first) are read
@@ -749,7 +753,9 @@ Spends at or below it are the script's history.
   `sh-spend-index: reader page creates=… spenders=… rows=… reads=… read_bytes=… pages=… elapsed_ms=… order=asc|desc budget_pages=… budget=…`:
   the reads the request handed the kernel on its thread (`pages` are the
   4 KiB pages they touch, from the page cache or the disk; `budget_pages`
-  the pages counted against `budget`, including the list reads). The same page
+  the pages counted against `budget`, including the gap's blocks;
+  `creates` the script's creates, `spenders` its list entries plus the
+  gap's spending transactions). The same page
   through the join, under the cap or with it raised, logs the same numbers
   at DEBUG in the `query` category (`rbitcoin-cli logging '["query"]'`):
   `sh-page: join page creates=… rows=… reads=… read_bytes=… pages=… elapsed_ms=…`.

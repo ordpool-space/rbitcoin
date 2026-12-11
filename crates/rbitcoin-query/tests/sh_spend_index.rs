@@ -142,6 +142,16 @@ impl Gen {
         self.tip = Some((h.0, hfk, rec.hash));
     }
 
+    /// Connects the stored block `hash` again at height `h` on the tip: a
+    /// block a disconnect took out, reconnected with the fks it has.
+    fn reconnect(&mut self, q: &Query, h: u32, hash: [u8; 32]) {
+        let hfk = q.confirm_block(Height(h), &hash).unwrap();
+        self.tip = Some((h, hfk, hash));
+        if !self.no_apply {
+            q.apply_sh_pending().unwrap();
+        }
+    }
+
     /// A coinbase funding `n` transactions, each paying `to` at vout 0 and
     /// C at vout 1, in one block. Returns the paying txids.
     fn pay_each(&mut self, q: &Query, to: &[u8], n: u32) -> Vec<[u8; 32]> {

@@ -189,11 +189,20 @@ impl ShSpendReadBudget {
 /// The spending transactions of one script with a complete history.
 pub struct ShSpendReader {
     pub live_from: u32,
-    /// History, live list and the spenders of the blocks above the applied
-    /// height up to the view, in fk order, each once. Not yet checked
-    /// against the view: a reader keeps those confirmed-strong at or below
-    /// the view's height.
+    /// For [`ShSpendBound::Entries`]: history, live list and the spenders of
+    /// the blocks above the applied height up to the view, in fk order, each
+    /// once. Empty for [`ShSpendBound::Pages`]: a page reads the lists by fk
+    /// range ([`Query::sh_spend_spenders_before`],
+    /// [`Query::sh_spend_spenders_from`]). Not yet checked against the view:
+    /// a reader keeps those confirmed-strong at or below the view's height.
     pub spenders: Vec<Fk>,
+    /// The spenders of the blocks above the applied height up to the view,
+    /// in fk order, each once.
+    pub gap: Vec<Fk>,
+    /// History and live entries, counted before any list is read.
+    pub listed: u64,
+    history_key: [u8; 32],
+    live_key: [u8; 32],
     /// The spend index's applied height when the lists were read.
     pub applied: u32,
     /// Creates plus history and live entries, counted before the lists are
@@ -263,8 +272,9 @@ impl Query {
     /// [`ShSpendReaderAllowed`], the index is on, the script is tracked
     /// with a complete history, the applied height is known, the view is
     /// at most [`SH_SPEND_READER_MAX_GAP`] blocks above it, and `bound`
-    /// holds: for [`ShSpendBound::Pages`] reading the lists and the gap stays
-    /// within [`sh_spend_reader_page_budget`], for [`ShSpendBound::Entries`]
+    /// holds: for [`ShSpendBound::Pages`] reading the gap stays within
+    /// [`sh_spend_reader_page_budget`], and the page reads the lists by range
+    /// under the same budget; for [`ShSpendBound::Entries`]
     /// `creates` plus list entries are at most [`sh_spend_reader_max_entries`]
     /// ([`ShSpendRefusal::PageBudget`] otherwise). Above
     /// `--heavy-sh-creates` creates plus list entries it takes the heavy
@@ -337,21 +347,21 @@ impl Query {
         };
         let budget = ShSpendReadBudget { start, limit };
         let admit = self.heavy_turn(u32::try_from(entries).unwrap_or(u32::MAX))?;
-        let (history, live) = {
+        // A page reads its lists by range from the cursor's bound; an
+        // unpaged answer needs every spender.
+        let mut spenders = Vec::new();
+        if bound == ShSpendBound::Entries {
             let guard = self.sh_spend.table_read();
             let Some(table) = guard.as_ref() else {
                 return Ok(Err(ShSpendMiss::Unused));
             };
-            (
-                table.create_fks(&history_key)?,
-                table.create_fks(&live_key)?,
-            )
-        };
-        if budget.check().is_err() {
-            return refused(ShSpendRefusal::PageBudget);
+            #[cfg(debug_assertions)]
+            self.sh_spend_list_loads
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            spenders = table.create_fks(&history_key)?;
+            spenders.extend(table.create_fks(&live_key)?);
         }
-        let mut spenders = history;
-        spenders.extend(live);
+        let mut gap = Vec::new();
         for h in applied.saturating_add(1)..=view.height.0 {
             if budget.check().is_err() {
                 return refused(ShSpendRefusal::PageBudget);
@@ -366,7 +376,7 @@ impl Query {
                 .sh_block_rows(&fks, |k| k == scripthash)?
                 .get(scripthash)
             {
-                spenders.extend(rows.spends.iter().map(|s| s.spender_fk));
+                gap.extend(rows.spends.iter().map(|s| s.spender_fk));
             }
         }
         // A view a reorg took out matches neither the lists nor the blocks
@@ -374,15 +384,85 @@ impl Query {
         if !view.still_live(self)? {
             return Err(StoreError::Stale("chain view moved"));
         }
-        spenders.sort_unstable_by_key(|f| f.0);
-        spenders.dedup();
+        gap.sort_unstable_by_key(|f| f.0);
+        gap.dedup();
+        if bound == ShSpendBound::Entries {
+            spenders.extend(gap.iter().copied());
+            spenders.sort_unstable_by_key(|f| f.0);
+            spenders.dedup();
+        }
         Ok(Ok(ShSpendReader {
             live_from,
             spenders,
+            gap,
+            listed: entries - u64::from(creates),
+            history_key,
+            live_key,
             applied,
             entries,
             budget,
             _admit: admit,
         }))
+    }
+    /// At least `n` of the newest spenders of `reader` below fk `hi`, in fk
+    /// order, or every one below `hi` when there are fewer (see
+    /// [`ScriptHashTable::create_fks_before`]): history, live list and gap,
+    /// each read from the page that holds `hi`. Checks the reader's budget
+    /// after the lists.
+    ///
+    /// [`ScriptHashTable::create_fks_before`]: rbitcoin_store::scripthash::ScriptHashTable::create_fks_before
+    pub fn sh_spend_spenders_before(
+        &self,
+        reader: &ShSpendReader,
+        hi: u64,
+        n: usize,
+    ) -> Result<Vec<Fk>, QueryError> {
+        let (history, live) = {
+            let guard = self.sh_spend.table_read();
+            let Some(table) = guard.as_ref() else {
+                return Err(StoreError::ShSpendUnavailable(
+                    rbitcoin_store::error::ShSpendRefusal::Building,
+                ));
+            };
+            (
+                table.create_fks_before(&reader.history_key, hi, n)?,
+                table.create_fks_before(&reader.live_key, hi, n)?,
+            )
+        };
+        reader.budget.check()?;
+        let gap: Vec<Fk> = reader.gap.iter().copied().filter(|f| f.0 < hi).collect();
+        Ok(crate::scripthash::merge_before(
+            n,
+            vec![(history, false), (live, false), (gap, true)],
+        ))
+    }
+
+    /// At least `n` of the oldest spenders of `reader` at or above fk `lo`,
+    /// in fk order, or every one from `lo` when there are fewer, as
+    /// [`Self::sh_spend_spenders_before`] reads them.
+    pub fn sh_spend_spenders_from(
+        &self,
+        reader: &ShSpendReader,
+        lo: u64,
+        n: usize,
+    ) -> Result<Vec<Fk>, QueryError> {
+        let (history, live) = {
+            let guard = self.sh_spend.table_read();
+            let Some(table) = guard.as_ref() else {
+                return Err(StoreError::ShSpendUnavailable(
+                    rbitcoin_store::error::ShSpendRefusal::Building,
+                ));
+            };
+            (
+                table.create_fks_from(&reader.history_key, lo, n)?,
+                table.create_fks_from(&reader.live_key, lo, n)?,
+            )
+        };
+        reader.budget.check()?;
+        let gap: Vec<Fk> = reader.gap.iter().copied().filter(|f| f.0 >= lo).collect();
+        Ok(crate::scripthash::merge_from(
+            n,
+            vec![(history, false), (live, false), (gap, true)],
+        ))
     }
 }

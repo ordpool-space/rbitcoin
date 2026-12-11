@@ -122,7 +122,8 @@ body the uncapped join gives; until then they answer one of the bodies under
 [scripthash spend index](#scripthash-spend-index). The index must hold every block up to at most 8 blocks below the page's view;
 those are read from the blocks. Otherwise the page is `view too far ahead`; on Electrum the cap stays. A page from the index
 may read `N * 3` store pages of 4 KiB (30000 at the default cap), what a join of N creates reads at 3 pages each, counted from
-before the spend lists are read. A page that reads more stops at its next check, or after it is built, and is
+before the spend lists are read. It reads its create list and spend lists from the cursor's block on, never whole, so a page
+deep in the history reads about what the first page reads. A page that reads more stops at its next check, or after it is built, and is
 `page read budget exceeded`. Above `--heavy-sh-creates` creates plus spending transactions the page takes the heavy turn.
 The same script answers Esplora `/utxo` and the `/address/:address` and `/scripthash/:hash` stats
 above the cap from the index, with the body the uncapped join gives: each output's spender comes from

@@ -1,0 +1,316 @@
+//! Range reads of a scripthash list: the fks below or from a bound, read a
+//! page at a time from the page that holds the bound.
+//!
+//! A list is strictly increasing along its chain. An extent's pages are
+//! contiguous from `extent_base`, so the page that holds a bound is found by
+//! a binary search over the first fk of each page; the linked pages after
+//! the extent hold the newest fks and are walked from the first. Inline and
+//! slab lists are one read and are filtered whole. A chain whose pages do
+//! not link as the extent says is read whole, as [`ScriptHashTable::create_fks`]
+//! reads it.
+
+use crate::error::StoreError;
+use crate::file::TableFile;
+use crate::scripthash::{read_sh_page_bytes, KeyHome, ScriptHashTable, SH_PAGE_CHAIN_MAX};
+use crate::scripthash_layout::ShHeadValue;
+use crate::scripthash_pages::{
+    sh_page_as_array, sh_page_decode_slice_into, sh_page_extent, sh_page_is_last, SH_PAGE_SIZE,
+};
+use rbitcoin_primitives::Fk;
+use std::collections::HashMap;
+
+/// One decoded page: its `next` (0 on the chain's last page) and its fks.
+struct Page {
+    next: u64,
+    fks: Vec<Fk>,
+}
+
+/// An extent chain: `n` contiguous pages from `base`, then the linked pages
+/// from `tail` (0 without any). Pages read once are kept.
+struct Chain<'a> {
+    body: &'a TableFile,
+    base: u64,
+    n: u64,
+    last_page: u64,
+    tail: u64,
+    pages: HashMap<u64, Page>,
+}
+
+/// Why a range read falls back to the whole list.
+enum Walk<T> {
+    Done(T),
+    Whole,
+}
+
+impl<'a> Chain<'a> {
+    fn page(&mut self, off: u64) -> Result<&Page, StoreError> {
+        if !self.pages.contains_key(&off) {
+            let mut buf = [0u8; SH_PAGE_SIZE];
+            read_sh_page_bytes(self.body, off, &mut buf)?;
+            let mut fks = Vec::new();
+            let next = sh_page_decode_slice_into(&buf, &mut fks)?;
+            for w in fks.windows(2) {
+                if w[1].0 <= w[0].0 {
+                    return Err(StoreError::Corrupt(
+                        "invariant: scripthash page create_fks not strictly increasing",
+                    ));
+                }
+            }
+            self.pages.insert(off, Page { next, fks });
+        }
+        self.pages
+            .get(&off)
+            .ok_or(StoreError::Corrupt("scripthash range page cache"))
+    }
+
+    fn off(&self, i: u64) -> u64 {
+        self.base + i * SH_PAGE_SIZE as u64
+    }
+
+    /// Page `i` of the extent, when it links as an extent page: to the next
+    /// page before the last one, and the last one to the tail or the end.
+    fn extent_page(&mut self, i: u64) -> Result<Option<Vec<Fk>>, StoreError> {
+        let off = self.off(i);
+        let (last_page, tail, n) = (self.last_page, self.tail, self.n);
+        let page = self.page(off)?;
+        let links = if i + 1 < n {
+            page.next == off + SH_PAGE_SIZE as u64
+        } else if off == last_page {
+            page.next == 0
+        } else {
+            page.next == tail && tail != 0
+        };
+        if !links || page.fks.is_empty() {
+            return Ok(None);
+        }
+        Ok(Some(page.fks.clone()))
+    }
+
+    /// The highest extent page whose first fk satisfies `below`, by binary
+    /// search over first fks; `None` when page 0's does not.
+    fn search(&mut self, below: impl Fn(u64) -> bool) -> Result<Walk<Option<u64>>, StoreError> {
+        let Some(first) = self.extent_page(0)? else {
+            return Ok(Walk::Whole);
+        };
+        if !below(first[0].0) {
+            return Ok(Walk::Done(None));
+        }
+        let (mut lo, mut hi) = (0u64, self.n - 1);
+        while lo < hi {
+            let mid = lo + (hi - lo).div_ceil(2);
+            let Some(fks) = self.extent_page(mid)? else {
+                return Ok(Walk::Whole);
+            };
+            if below(fks[0].0) {
+                lo = mid;
+            } else {
+                hi = mid - 1;
+            }
+        }
+        Ok(Walk::Done(Some(lo)))
+    }
+
+    /// The linked pages after the extent, in chain order, each passed to
+    /// `keep` until it returns false.
+    fn tail_pages(&mut self, mut keep: impl FnMut(&[Fk]) -> bool) -> Result<Walk<()>, StoreError> {
+        let mut off = self.tail;
+        let mut guard = 0u32;
+        while off != 0 {
+            guard = guard.saturating_add(1);
+            if guard > SH_PAGE_CHAIN_MAX {
+                return Err(StoreError::Corrupt("scripthash page chain cycle"));
+            }
+            let page = self.page(off)?;
+            let (next, fks) = (page.next, page.fks.clone());
+            if (next == 0) != (off == self.last_page) {
+                return Ok(Walk::Whole);
+            }
+            if !keep(&fks) {
+                break;
+            }
+            off = next;
+        }
+        Ok(Walk::Done(()))
+    }
+}
+
+impl ScriptHashTable {
+    /// At least `n` of the newest fks of `scripthash` below `hi`, oldest
+    /// first, or every one below `hi` when there are fewer: fewer than `n`
+    /// means none is left below the first. Reads from the page that holds
+    /// `hi` down, whole pages, so it can return more than `n`.
+    pub fn create_fks_before(
+        &self,
+        scripthash: &[u8; 32],
+        hi: u64,
+        n: usize,
+    ) -> Result<Vec<Fk>, StoreError> {
+        let below = |fks: Vec<Fk>| fks.into_iter().filter(|f| f.0 < hi).collect::<Vec<_>>();
+        let Some((val, home)) = self.locate_head(scripthash)? else {
+            return Ok(Vec::new());
+        };
+        let body = self.body_for(scripthash, KeyHome::from(home));
+        let Some(mut chain) = extent_chain(body, &val)? else {
+            return Ok(below(self.collect_entries_from(body, &val)?));
+        };
+        match before_on(&mut chain, hi, n)? {
+            Walk::Done(out) => Ok(out),
+            Walk::Whole => Ok(below(self.collect_entries_from(body, &val)?)),
+        }
+    }
+
+    /// At least `n` of the oldest fks of `scripthash` at or above `lo`,
+    /// oldest first, or every one from `lo` when there are fewer: fewer than
+    /// `n` means none is left above the last. Reads from the page that holds
+    /// `lo` up, whole pages, so it can return more than `n`.
+    pub fn create_fks_from(
+        &self,
+        scripthash: &[u8; 32],
+        lo: u64,
+        n: usize,
+    ) -> Result<Vec<Fk>, StoreError> {
+        let from = |fks: Vec<Fk>| fks.into_iter().filter(|f| f.0 >= lo).collect::<Vec<_>>();
+        let Some((val, home)) = self.locate_head(scripthash)? else {
+            return Ok(Vec::new());
+        };
+        let body = self.body_for(scripthash, KeyHome::from(home));
+        let Some(mut chain) = extent_chain(body, &val)? else {
+            return Ok(from(self.collect_entries_from(body, &val)?));
+        };
+        match from_on(&mut chain, lo, n)? {
+            Walk::Done(out) => Ok(out),
+            Walk::Whole => Ok(from(self.collect_entries_from(body, &val)?)),
+        }
+    }
+}
+
+/// The extent chain of `val`; `None` for an inline or slab list, and for an
+/// extent whose pages do not fit the file, which is read whole.
+fn extent_chain<'a>(
+    body: &'a TableFile,
+    val: &ShHeadValue,
+) -> Result<Option<Chain<'a>>, StoreError> {
+    let ShHeadValue::Extent { last_page } = *val else {
+        return Ok(None);
+    };
+    if last_page == 0 {
+        return Err(StoreError::Corrupt("scripthash extent: null last_page"));
+    }
+    let mut buf = [0u8; SH_PAGE_SIZE];
+    read_sh_page_bytes(body, last_page, &mut buf)?;
+    let page = sh_page_as_array(&buf)?;
+    let Some((base, n)) = sh_page_extent(page)? else {
+        return Err(StoreError::Corrupt("scripthash extent last page not ver=2"));
+    };
+    if !sh_page_is_last(page)? {
+        return Err(StoreError::Corrupt(
+            "scripthash extent last page is not the extent tail",
+        ));
+    }
+    let n = u64::from(n);
+    let end = base.saturating_add(n.saturating_mul(SH_PAGE_SIZE as u64));
+    if end > body.logical_len() {
+        return Ok(None);
+    }
+    let last_in_ext = base + (n - 1) * SH_PAGE_SIZE as u64;
+    if last_page >= base && last_page < last_in_ext {
+        return Ok(None);
+    }
+    let mut fks = Vec::new();
+    sh_page_decode_slice_into(&buf, &mut fks)?;
+    let mut chain = Chain {
+        body,
+        base,
+        n,
+        last_page,
+        tail: 0,
+        pages: HashMap::new(),
+    };
+    chain.pages.insert(last_page, Page { next: 0, fks });
+    if last_page != last_in_ext {
+        let next = chain.page(last_in_ext)?.next;
+        if next == 0 {
+            return Ok(None);
+        }
+        chain.tail = next;
+    }
+    Ok(Some(chain))
+}
+
+fn before_on(chain: &mut Chain<'_>, hi: u64, n: usize) -> Result<Walk<Vec<Fk>>, StoreError> {
+    let mut out: Vec<Fk> = Vec::new();
+    if chain.tail != 0 {
+        let first = chain.page(chain.tail)?.fks.first().map(|f| f.0);
+        if first.is_some_and(|f| f < hi) {
+            let walk = chain.tail_pages(|fks| {
+                out.extend(fks.iter().copied().filter(|f| f.0 < hi));
+                fks.last().is_some_and(|f| f.0 < hi)
+            })?;
+            if matches!(walk, Walk::Whole) {
+                return Ok(Walk::Whole);
+            }
+            if out.len() >= n {
+                return Ok(Walk::Done(out));
+            }
+        }
+    }
+    let top = match chain.search(|f| f < hi)? {
+        Walk::Whole => return Ok(Walk::Whole),
+        Walk::Done(None) => return Ok(Walk::Done(out)),
+        Walk::Done(Some(i)) => i,
+    };
+    let mut older: Vec<Vec<Fk>> = Vec::new();
+    let mut have = out.len();
+    let mut i = top;
+    loop {
+        let Some(fks) = chain.extent_page(i)? else {
+            return Ok(Walk::Whole);
+        };
+        let kept: Vec<Fk> = fks.into_iter().filter(|f| f.0 < hi).collect();
+        have += kept.len();
+        older.push(kept);
+        if have >= n || i == 0 {
+            break;
+        }
+        i -= 1;
+    }
+    let mut all: Vec<Fk> = older.into_iter().rev().flatten().collect();
+    if all.last().zip(out.first()).is_some_and(|(a, b)| a.0 >= b.0) {
+        return Ok(Walk::Whole);
+    }
+    all.extend(out);
+    Ok(Walk::Done(all))
+}
+
+fn from_on(chain: &mut Chain<'_>, lo: u64, n: usize) -> Result<Walk<Vec<Fk>>, StoreError> {
+    let start = match chain.search(|f| f <= lo)? {
+        Walk::Whole => return Ok(Walk::Whole),
+        Walk::Done(i) => i.unwrap_or(0),
+    };
+    let mut out: Vec<Fk> = Vec::new();
+    for i in start..chain.n {
+        let Some(fks) = chain.extent_page(i)? else {
+            return Ok(Walk::Whole);
+        };
+        out.extend(fks.into_iter().filter(|f| f.0 >= lo));
+        if out.len() >= n {
+            return Ok(Walk::Done(out));
+        }
+    }
+    if chain.tail == 0 {
+        return Ok(Walk::Done(out));
+    }
+    let before = out.last().map(|f| f.0);
+    let at = out.len();
+    let walk = chain.tail_pages(|fks| {
+        out.extend(fks.iter().copied().filter(|f| f.0 >= lo));
+        out.len() < n
+    })?;
+    if matches!(walk, Walk::Whole) {
+        return Ok(Walk::Whole);
+    }
+    if before.zip(out.get(at)).is_some_and(|(a, b)| b.0 <= a) {
+        return Ok(Walk::Whole);
+    }
+    Ok(Walk::Done(out))
+}

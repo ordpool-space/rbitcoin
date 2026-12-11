@@ -92,6 +92,8 @@ pub mod scripthash_overflow;
 #[doc(hidden)]
 pub mod scripthash_pages;
 #[doc(hidden)]
+pub mod scripthash_range;
+#[doc(hidden)]
 pub mod scripthash_slabs;
 #[doc(hidden)]
 pub mod scripthash_sorted_head;

@@ -898,3 +898,270 @@ fn the_utxos_limit_refuses_only_above_the_cap() {
         "a lifted cap reads every create"
     );
 }
+
+/// The page of `k` after `after` in `order`: from the reader as Esplora
+/// asks for it (budget lifted) when `reader`, else with the cap lifted.
+fn page_in(
+    q: &Query,
+    after: Option<[u8; 32]>,
+    order: HistoryOrder,
+    k: usize,
+    reader: bool,
+) -> rbitcoin_query::FilteredHistory<ScriptHashTxSummary> {
+    let view = q.pin_sh_chain_view().unwrap().expect("sh view");
+    let f = HistoryFilter {
+        limit: Some(k),
+        after_txid: after,
+        order,
+        ..HistoryFilter::open()
+    };
+    let sh = script_hash(A);
+    if reader {
+        let _allow = allow_sh_spend_reader();
+        let _max = set_sh_spend_reader_page_budget(u64::MAX);
+        q.scripthash_history_summary_filtered_in(&sh, &f, &view)
+            .unwrap()
+    } else {
+        let _lift = lift_max_sh_creates();
+        q.scripthash_history_summary_filtered_in(&sh, &f, &view)
+            .unwrap()
+    }
+}
+
+/// From every cursor of A's history, and from none, in both orders: the
+/// reader's page is the lifted page and the `k` rows right after the
+/// cursor in the whole history, so a cursor inside a block continues with
+/// the next row of that block.
+fn assert_every_cursor_is_join(q: &Query, k: usize) {
+    for order in [HistoryOrder::NewestFirst, HistoryOrder::HeightAsc] {
+        let mut all = joined_all(q, A);
+        if order == HistoryOrder::HeightAsc {
+            all.reverse();
+        }
+        let cursors = std::iter::once(None).chain(all.iter().map(|r| Some(r.txid)));
+        for (i, after) in cursors.enumerate() {
+            let page = page_in(q, after, order, k, true);
+            assert!(!page.cursor_missing, "{order:?} after {after:?}");
+            let want: Vec<_> = all.iter().skip(i).take(k).cloned().collect();
+            assert_eq!(page.rows, want, "{order:?} k={k} after row {i}");
+            assert_eq!(
+                page.rows,
+                page_in(q, after, order, k, false).rows,
+                "{order:?} k={k} after row {i}: lifted"
+            );
+        }
+    }
+}
+
+/// A cursor on a tx in the middle of a block that pays A many times:
+/// the next page starts with the row right after it, in both orders. Rows
+/// of one height are in txid order, so the reader reads the cursor's
+/// whole block, not from the cursor's own fk.
+#[test]
+fn a_cursor_inside_a_block_continues_right_after_it_in_both_orders() {
+    let (_dir, q) = new_query("shsr-deep-tie");
+    let mut g = Gen::default();
+    tracked(&q, &mut g, 21, 3);
+    g.pay_each(&q, A, 4);
+    let all = joined_all(&q, A);
+    let h = all[0].height;
+    let mid: Vec<usize> = (1..all.len() - 1)
+        .filter(|&i| all[i - 1].height == all[i].height && all[i + 1].height == all[i].height)
+        .collect();
+    assert!(mid.len() > 10, "rows inside one block: {}", mid.len());
+    for &i in &mid {
+        let page = page_in(&q, Some(all[i].txid), HistoryOrder::NewestFirst, 3, true);
+        assert_eq!(page.rows[0], all[i + 1], "newest first after row {i}");
+        let page = page_in(&q, Some(all[i].txid), HistoryOrder::HeightAsc, 3, true);
+        assert_eq!(page.rows[0], all[i - 1], "oldest first after row {i}");
+    }
+    assert!(all.iter().any(|r| r.height < h));
+    assert_every_cursor_is_join(&q, 3);
+}
+
+/// A tx paying A and spending two outputs of A, in a block of its own
+/// with a coinbase. Returns the txs.
+fn pay_and_spend(g: &mut Gen, coins: &[[u8; 32]]) -> Vec<TxApply> {
+    let cb = g.tx(&[], &[(10_000, C), (10_000, C)]);
+    let cb_id = cb.tx.txid;
+    let pay1 = g.tx(&[(cb_id, 0)], &[(1_000, A)]);
+    let pay2 = g.tx(&[(cb_id, 1)], &[(1_000, A), (1_000, A)]);
+    let ins: Vec<([u8; 32], u32)> = coins.iter().map(|c| (*c, 0)).collect();
+    let spend = g.tx(&ins, &[(900, C)]);
+    vec![cb, pay1, pay2, spend]
+}
+
+/// A block X paying and spending A is taken out by a reorg to B, which
+/// holds the same txs at new fks, and B in turn by X again, which keeps
+/// its old fks, below the fks of the blocks after it. At each stage every
+/// cursor, in both orders, gives the joined page.
+#[test]
+fn deep_cursors_follow_the_join_across_a_reorg_and_back() {
+    let (_dir, q) = new_query("shsr-deep-reorg");
+    let mut g = Gen::default();
+    tracked(&q, &mut g, 21, 3);
+    let a2 = g.pay_each(&q, A, 6);
+    let x_txs = pay_and_spend(&mut g, &a2[..2]);
+    let hx = g.block(&q, &x_txs);
+    let x_hash = g.tip.unwrap().2;
+    let x_fks = q.block_tx_fks(Height(hx)).unwrap();
+    g.spend(&q, &[a2[2]], 1);
+    for k in [1, 2, 5] {
+        assert_every_cursor_is_join(&q, k);
+    }
+
+    // B: the same txs at the same height, at new fks.
+    g.disconnect(&q);
+    g.disconnect(&q);
+    assert_eq!(g.block(&q, &x_txs), hx);
+    let b_hash = g.tip.unwrap().2;
+    assert_ne!(b_hash, x_hash);
+    let b_fks = q.block_tx_fks(Height(hx)).unwrap();
+    assert!(
+        b_fks.iter().all(|f| f.0 > x_fks[x_fks.len() - 1].0),
+        "B takes new fks"
+    );
+    g.spend(&q, &[a2[3]], 1);
+    for k in [1, 2, 5] {
+        assert_every_cursor_is_join(&q, k);
+    }
+
+    // X again, at its old fks, above B's.
+    g.disconnect(&q);
+    g.disconnect(&q);
+    g.reconnect(&q, hx, x_hash);
+    assert_eq!(
+        q.block_tx_fks(Height(hx)).unwrap(),
+        x_fks,
+        "X keeps its fks"
+    );
+    g.pay_each(&q, A, 2);
+    g.spend(&q, &[a2[4]], 1);
+    // The list walks X's old fks, then the newer blocks' above B's.
+    let creates = q.store.scripthash.create_fks(&script_hash(A)).unwrap();
+    assert!(x_fks[1..3].iter().all(|f| creates.contains(f)));
+    assert!(!b_fks.iter().any(|f| creates.contains(f)));
+    assert!(creates.last().unwrap().0 > b_fks[b_fks.len() - 1].0);
+    for k in [1, 2, 5] {
+        assert_every_cursor_is_join(&q, k);
+    }
+}
+
+/// A cursor on a tx that only a block off the best chain holds is not the
+/// script's history: no rows and `cursor_missing` (Esplora's 422), from
+/// the reader and with the cap lifted, in both orders.
+#[test]
+fn a_cursor_off_the_best_chain_is_missing() {
+    let (_dir, q) = new_query("shsr-deep-unconfirmed");
+    let mut g = Gen::default();
+    tracked(&q, &mut g, 21, 3);
+    let gone = g.pay_each(&q, A, 2);
+    g.disconnect(&q);
+    g.pay_each(&q, A, 3);
+    g.spend(&q, &[], 1);
+    for order in [HistoryOrder::NewestFirst, HistoryOrder::HeightAsc] {
+        for reader in [true, false] {
+            let page = page_in(&q, Some(gone[0]), order, 3, reader);
+            assert!(page.cursor_missing, "{order:?} reader={reader}");
+            assert!(page.rows.is_empty(), "{order:?} reader={reader}");
+        }
+    }
+    assert_every_cursor_is_join(&q, 3);
+}
+
+/// Store pages of the reader page of 25 after `after` in `order`, budget
+/// lifted, with the rows. The page loads no list whole.
+fn page_pages(
+    q: &Query,
+    after: Option<[u8; 32]>,
+    order: HistoryOrder,
+) -> (Vec<ScriptHashTxSummary>, u64) {
+    use std::sync::atomic::Ordering::Relaxed;
+    let loads = (
+        q.sh_posting_loads.load(Relaxed),
+        q.sh_spend_list_loads.load(Relaxed),
+    );
+    let r0 = rbitcoin_store::read_count::now();
+    let page = page_in(q, after, order, 25, true);
+    let pages = rbitcoin_store::read_count::now().since(r0).pages;
+    assert!(!page.cursor_missing);
+    assert_eq!(
+        (
+            q.sh_posting_loads.load(Relaxed),
+            q.sh_spend_list_loads.load(Relaxed)
+        ),
+        loads,
+        "{order:?} after {after:?}: create list and spend lists read by range"
+    );
+    (page.rows, pages)
+}
+
+/// Entries in A's create list and both spend lists.
+fn list_entries(q: &Query) -> usize {
+    q.store
+        .scripthash
+        .create_fks(&script_hash(A))
+        .unwrap()
+        .len()
+        + history(q, A).expect("tracked").1.len()
+        + live(q, A).expect("tracked").1.len()
+}
+
+/// A done script whose every block pays A once and spends the coin the
+/// block before paid, `n` blocks, half before the scan and half after: every
+/// page holds about as many creates as spenders, wherever it starts.
+fn even_script(q: &Query, g: &mut Gen, n: u32) {
+    g.first(q);
+    let mut prev: Option<[u8; 32]> = None;
+    let block = |q: &Query, g: &mut Gen, prev: &mut Option<[u8; 32]>| {
+        let cb = g.tx(&[], &[(10_000, C)]);
+        let pay = g.tx(&[(cb.tx.txid, 0)], &[(1_000, A)]);
+        let mut txs = vec![cb];
+        if let Some(p) = *prev {
+            txs.push(g.tx(&[(p, 0)], &[(900, C)]));
+        }
+        *prev = Some(pay.tx.txid);
+        txs.push(pay);
+        g.block(q, &txs);
+    };
+    for _ in 0..n / 2 {
+        block(q, g, &mut prev);
+    }
+    q.set_sh_spend_index(true).unwrap();
+    let stop = AtomicBool::new(false);
+    q.sh_spend_activate(ShSpendBackfillThrottle::default(), &stop)
+        .unwrap()
+        .expect("scan ran");
+    assert!(!round(q).stopped);
+    for _ in n / 2..n {
+        block(q, g, &mut prev);
+    }
+}
+
+/// A deep page reads its lists from the cursor's bound and loads none
+/// whole: in both orders a page two thirds of the way in reads about the
+/// pages of the first page, on a script whose pages all hold creates and
+/// spenders alike.
+#[test]
+fn a_deep_page_reads_about_the_pages_of_the_first_page() {
+    let (_dir, q) = new_query("shsr-deep-pages");
+    let mut g = Gen::default();
+    even_script(&q, &mut g, 600);
+    assert!(list_entries(&q) > 1_000);
+    let all = joined_all(&q, A);
+    for order in [HistoryOrder::NewestFirst, HistoryOrder::HeightAsc] {
+        let (rows, first) = page_pages(&q, None, order);
+        assert_eq!(rows.len(), 25);
+        let mut ordered = all.clone();
+        if order == HistoryOrder::HeightAsc {
+            ordered.reverse();
+        }
+        let at = ordered.len() * 2 / 3;
+        let (rows, deep) = page_pages(&q, Some(ordered[at].txid), order);
+        assert_eq!(rows, ordered[at + 1..at + 26], "{order:?}");
+        assert!(
+            deep <= first + first / 4,
+            "{order:?}: deep {deep}, first {first}"
+        );
+    }
+}

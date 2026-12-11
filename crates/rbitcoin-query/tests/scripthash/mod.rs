@@ -1,4 +1,5 @@
 mod history_filter_tests;
+mod merge_range;
 mod page_walk;
 
 use rbitcoin_query::testutil::sh_join_slot_over_16mib;

@@ -186,6 +186,57 @@ pub struct NewestWindow {
     pub creates: Vec<(u32, Fk)>,
 }
 
+/// One answer of a range read: at least `n` fks next to the bound, or every
+/// one on that side (`complete`, or fewer than `n`).
+#[doc(hidden)]
+pub type RangePart = (Vec<Fk>, bool);
+
+/// Joins the answers of several lists read below one bound with `n`
+/// ([`rbitcoin_store::scripthash::ScriptHashTable::create_fks_before`]): fk
+/// order, each once, and nothing below the highest first fk of a list
+/// that returned only its newest `n`, because entries of the other lists
+/// below that fk may still be unread. The join keeps that list's `n`, so
+/// fewer than `n` means every list is complete.
+#[doc(hidden)]
+pub fn merge_before(n: usize, parts: Vec<RangePart>) -> Vec<Fk> {
+    let cut = parts
+        .iter()
+        .filter(|(fks, complete)| !complete && fks.len() >= n)
+        .filter_map(|(fks, _)| fks.first().map(|f| f.0))
+        .max();
+    let mut out: Vec<Fk> = parts
+        .into_iter()
+        .flat_map(|(fks, _)| fks)
+        .filter(|f| cut.is_none_or(|c| f.0 >= c))
+        .collect();
+    out.sort_unstable_by_key(|f| f.0);
+    out.dedup();
+    out
+}
+
+/// [`merge_before`] from a lower bound: nothing above the lowest last fk of
+/// a list that returned only its oldest `n`.
+#[doc(hidden)]
+pub fn merge_from(n: usize, parts: Vec<RangePart>) -> Vec<Fk> {
+    let cut = parts
+        .iter()
+        .filter(|(fks, complete)| !complete && fks.len() >= n)
+        .filter_map(|(fks, _)| fks.last().map(|f| f.0))
+        .min();
+    let mut out: Vec<Fk> = parts
+        .into_iter()
+        .flat_map(|(fks, _)| fks)
+        .filter(|f| cut.is_none_or(|c| f.0 <= c))
+        .collect();
+    out.sort_unstable_by_key(|f| f.0);
+    out.dedup();
+    out
+}
+
+/// Reads at least `n` fks below the first argument (or from it), as
+/// [`merge_before`] and [`merge_from`] join them.
+type RangeRead<'r> = dyn FnMut(u64, usize) -> Result<Vec<Fk>, QueryError> + 'r;
+
 /// Expanded Electrum create outpoint (Class A + height joins).
 ///
 /// Store index only holds [`ScriptHashRecord`] (scripthash + create_tx_fk).
@@ -1779,6 +1830,78 @@ impl Query {
         Ok(fks)
     }
 
+    /// At least `n` of the newest durable and pending creates below fk `hi`,
+    /// oldest first, or every one below `hi` when there are fewer, from one
+    /// even `publish_seq`, before the chain check. The durable list is read
+    /// from the page that holds `hi`.
+    fn stable_sh_create_fks_before(
+        &self,
+        scripthash: &[u8; 32],
+        hi: u64,
+        n: usize,
+    ) -> Result<Vec<Fk>, QueryError> {
+        self.read_stable_sh_publish(|query| {
+            let durable = query.sh_create_fks_before(scripthash, hi, n)?;
+            let pending: Vec<Fk> = query
+                .pending_sh_create_fks(scripthash)
+                .into_iter()
+                .filter(|f| f.0 < hi)
+                .collect();
+            Ok(merge_before(n, vec![(durable, false), (pending, true)]))
+        })
+    }
+
+    /// [`Self::stable_sh_create_fks_before`] from fk `lo` up.
+    fn stable_sh_create_fks_from(
+        &self,
+        scripthash: &[u8; 32],
+        lo: u64,
+        n: usize,
+    ) -> Result<Vec<Fk>, QueryError> {
+        self.read_stable_sh_publish(|query| {
+            let durable = query.sh_create_fks_from(scripthash, lo, n)?;
+            let pending: Vec<Fk> = query
+                .pending_sh_create_fks(scripthash)
+                .into_iter()
+                .filter(|f| f.0 >= lo)
+                .collect();
+            Ok(merge_from(n, vec![(durable, false), (pending, true)]))
+        })
+    }
+
+    /// The first create fk of the best-chain block at `height`, `None` above
+    /// the tip.
+    ///
+    /// A bound on the fks of best-chain creates by height: every create at a
+    /// height below `height` has a smaller fk, every one at or above it a
+    /// fk at least this. Class A gives a block's creates their fks when it
+    /// first archives the block, and only then: a block is archived when no
+    /// body is stored for its header (`archive_filter_need_header_fks` in
+    /// `archive.rs`), so a block a reorg takes out and later reconnects
+    /// keeps its fks (`Appended::contains` in `confirm_run/write.rs`), and
+    /// the same tx in another block takes new ones. A block is first
+    /// archived when it connects, its parent already archived, and the
+    /// ranges of a wave ascend (`debug_assert_header_ranges_ascend` in
+    /// `archive.rs`), so on the best chain fks ascend with height, after any
+    /// reorg too. Creates of blocks off the best chain sit between and are
+    /// left to the strong-chain check. A view a reorg took out meanwhile
+    /// fails the page's `still_live` check.
+    fn height_first_fk(&self, height: u32) -> Result<Option<u64>, QueryError> {
+        let Some(Some(header_fk)) = self
+            .store
+            .confirmed
+            .get_many(&[Height(height)])?
+            .first()
+            .copied()
+        else {
+            return Ok(None);
+        };
+        let Some((first, _)) = self.store.header_txs.get_range(header_fk)? else {
+            return Err(StoreError::Corrupt("confirmed header missing body list"));
+        };
+        Ok(Some(first.0))
+    }
+
     /// Durable and pending creates, oldest fk first, before the chain check.
     fn stable_sh_create_fks(&self, scripthash: &[u8; 32]) -> Result<Vec<Fk>, QueryError> {
         let (durable, pending) = self.stable_sh_postings(scripthash)?;
@@ -1817,15 +1940,38 @@ impl Query {
         strict: bool,
         view: &ChainView,
     ) -> Result<NewestWindow, QueryError> {
+        let mut before = |hi: u64, n: usize| {
+            let end = fks.partition_point(|f| f.0 < hi);
+            Ok(fks[end.saturating_sub(n)..end].to_vec())
+        };
+        self.newest_create_window_by(&mut before, u64::MAX, k, high, strict, view)
+    }
+
+    /// [`Self::newest_create_window`] over a list read by range: `before`
+    /// gives at least [`NEWEST_TAIL_CHUNK`] fks below its bound, or every
+    /// one when there are fewer, starting below `hi`.
+    #[doc(hidden)]
+    pub fn newest_create_window_by(
+        &self,
+        before: &mut RangeRead<'_>,
+        hi: u64,
+        k: usize,
+        high: u32,
+        strict: bool,
+        view: &ChainView,
+    ) -> Result<NewestWindow, QueryError> {
         let genesis = self.genesis_coinbase_fk()?;
         let mut rev = Vec::new();
-        let mut idx = fks.len();
+        let mut hi = hi;
         let mut counted = 0usize;
         let mut bound: Option<u32> = None;
-        while idx > 0 {
-            let start = idx.saturating_sub(NEWEST_TAIL_CHUNK);
-            let chunk = &fks[start..idx];
-            let heights = self.store.tx_height_get_batch(chunk)?;
+        loop {
+            let chunk = before(hi, NEWEST_TAIL_CHUNK)?;
+            let Some(first) = chunk.first() else {
+                break;
+            };
+            hi = first.0;
+            let heights = self.store.tx_height_get_batch(&chunk)?;
             if heights.len() != chunk.len() {
                 return Err(StoreError::Corrupt(
                     "invariant: SH create height batch length",
@@ -1852,7 +1998,9 @@ impl Query {
                     bound = Some(h);
                 }
             }
-            idx = start;
+            if chunk.len() < NEWEST_TAIL_CHUNK {
+                break;
+            }
             if let Some(t) = bound {
                 if rev.last().is_some_and(|(h, _)| *h < t) {
                     break;
@@ -1872,13 +2020,16 @@ impl Query {
         })
     }
 
-    /// [`NewestWindow`] from the oldest end: strong creates at or above
-    /// `low` in fk order, `bound` the height of the `k`-th counted one. A
-    /// strict cursor does not count its own height.
+    /// [`NewestWindow`] from the oldest end, over a list read by range:
+    /// strong creates at or above `low` in fk order, `bound` the height of
+    /// the `k`-th counted one. A strict cursor does not count its own
+    /// height. `from` gives at least [`NEWEST_TAIL_CHUNK`] fks at or above
+    /// its bound, or every one when there are fewer, starting at `lo`.
     #[doc(hidden)]
-    pub fn oldest_create_window(
+    pub fn oldest_create_window_by(
         &self,
-        fks: &[Fk],
+        from: &mut RangeRead<'_>,
+        lo: u64,
         k: usize,
         low: u32,
         strict: bool,
@@ -1886,13 +2037,16 @@ impl Query {
     ) -> Result<NewestWindow, QueryError> {
         let genesis = self.genesis_coinbase_fk()?;
         let mut out = Vec::new();
-        let mut idx = 0usize;
+        let mut lo = lo;
         let mut counted = 0usize;
         let mut bound: Option<u32> = None;
-        while idx < fks.len() {
-            let end = idx.saturating_add(NEWEST_TAIL_CHUNK).min(fks.len());
-            let chunk = &fks[idx..end];
-            let heights = self.store.tx_height_get_batch(chunk)?;
+        loop {
+            let chunk = from(lo, NEWEST_TAIL_CHUNK)?;
+            let Some(last) = chunk.last() else {
+                break;
+            };
+            lo = last.0.saturating_add(1);
+            let heights = self.store.tx_height_get_batch(&chunk)?;
             if heights.len() != chunk.len() {
                 return Err(StoreError::Corrupt(
                     "invariant: SH create height batch length",
@@ -1917,7 +2071,9 @@ impl Query {
                     bound = Some(h);
                 }
             }
-            idx = end;
+            if chunk.len() < NEWEST_TAIL_CHUNK {
+                break;
+            }
             if let Some(t) = bound {
                 if out.last().is_some_and(|(h, _)| *h > t) {
                     break;
@@ -2197,22 +2353,52 @@ impl Query {
     ) -> Result<FilteredHistory<ScriptHashTxSummary>, QueryError> {
         let t0 = std::time::Instant::now();
         let r0 = rbitcoin_store::read_count::now();
-        let postings = self.stable_sh_create_fks(scripthash)?;
         let asc = filter.order == HistoryOrder::HeightAsc;
+        // The lists are read by range from the cursor's fk bound
+        // ([`Self::height_first_fk`]), never from their far end.
         let (creates, spenders, keep): (NewestWindow, NewestWindow, Box<dyn Fn(u32) -> bool>) =
             if asc {
                 let low = if scan.strict { scan.high } else { 0 };
-                let c = self.oldest_create_window(&postings, k, low, scan.strict, view)?;
-                let s = self.oldest_create_window(&reader.spenders, k, low, scan.strict, view)?;
+                let lo = match low {
+                    0 => 0,
+                    h => self
+                        .height_first_fk(h)?
+                        .ok_or(StoreError::Stale("chain view moved"))?,
+                };
+                let mut c_from =
+                    |lo: u64, n: usize| self.stable_sh_create_fks_from(scripthash, lo, n);
+                let c = self.oldest_create_window_by(&mut c_from, lo, k, low, scan.strict, view)?;
+                let mut s_from = |lo: u64, n: usize| self.sh_spend_spenders_from(reader, lo, n);
+                let s = self.oldest_create_window_by(&mut s_from, lo, k, low, scan.strict, view)?;
                 let high = match (c.bound, s.bound) {
                     (Some(a), Some(b)) => Some(a.min(b)),
                     (a, b) => a.or(b),
                 };
                 (c, s, Box::new(move |h: u32| high.is_none_or(|x| h <= x)))
             } else {
-                let c = self.newest_create_window(&postings, k, scan.high, scan.strict, view)?;
-                let s =
-                    self.newest_create_window(&reader.spenders, k, scan.high, scan.strict, view)?;
+                let hi = match scan.high.checked_add(1) {
+                    Some(h) if h <= view.height.0 => self.height_first_fk(h)?.unwrap_or(u64::MAX),
+                    _ => u64::MAX,
+                };
+                let mut c_before =
+                    |hi: u64, n: usize| self.stable_sh_create_fks_before(scripthash, hi, n);
+                let c = self.newest_create_window_by(
+                    &mut c_before,
+                    hi,
+                    k,
+                    scan.high,
+                    scan.strict,
+                    view,
+                )?;
+                let mut s_before = |hi: u64, n: usize| self.sh_spend_spenders_before(reader, hi, n);
+                let s = self.newest_create_window_by(
+                    &mut s_before,
+                    hi,
+                    k,
+                    scan.high,
+                    scan.strict,
+                    view,
+                )?;
                 let low = match (c.bound, s.bound) {
                     (Some(a), Some(b)) => Some(a.max(b)),
                     (a, b) => a.or(b),
@@ -2247,8 +2433,8 @@ impl Query {
         rbitcoin_log::info!(
             "sh-spend-index: reader page creates={} spenders={} rows={} reads={} read_bytes={} \
              pages={} elapsed_ms={} order={} budget_pages={} budget={}",
-            postings.len(),
-            reader.spenders.len(),
+            reader.entries - reader.listed,
+            reader.listed + reader.gap.len() as u64,
             page.rows.len(),
             reads.reads,
             reads.bytes,
@@ -2261,6 +2447,11 @@ impl Query {
         // The last check covers the reads after the loop's: a page that read
         // more than its budget is refused even when complete.
         reader.budget.check()?;
+        // The lists were read after the reader checked the view; a reorg
+        // since then can have taken entries out of them.
+        if !view.still_live(self)? {
+            return Err(StoreError::Stale("chain view moved"));
+        }
         Ok(page)
     }
 

@@ -782,6 +782,10 @@ pub struct Query {
     /// Scripthash posting-list loads. Debug builds only.
     #[cfg(debug_assertions)]
     pub sh_posting_loads: AtomicU64,
+    /// Spend-index reader loads of a script's whole history and live
+    /// lists. Debug builds only.
+    #[cfg(debug_assertions)]
+    pub sh_spend_list_loads: AtomicU64,
     /// [`Self::block_touch`] sets built from the store. Debug builds only.
     #[cfg(debug_assertions)]
     pub block_touch_builds: AtomicU64,
@@ -1230,6 +1234,8 @@ impl Query {
             block_touch_cache: Mutex::new(VecDeque::new()),
             #[cfg(debug_assertions)]
             sh_posting_loads: AtomicU64::new(0),
+            #[cfg(debug_assertions)]
+            sh_spend_list_loads: AtomicU64::new(0),
             #[cfg(debug_assertions)]
             block_touch_builds: AtomicU64::new(0),
             genesis_coinbase_txid: std::sync::OnceLock::new(),
