@@ -95,6 +95,9 @@ pub struct Orphanage {
     /// A disconnect in that gap cannot see `by_wtxid`. It edits this map, and
     /// the repark uses the result instead of the announcer list from the take.
     taken: HashMap<Wtxid, TakenOrphan>,
+    /// Wtxids an admit in progress judges itself, with a count per caller.
+    /// Promotion and 1p1c pairing leave a held orphan parked.
+    held: HashMap<Wtxid, u32>,
     /// Next generation for [`Self::taken`]. Zero is never assigned.
     next_taken_gen: u64,
     evicted: EvictionTally,
@@ -136,6 +139,7 @@ impl Orphanage {
             max_weight: max_weight.max(MAX_ORPHAN_TX_WEIGHT),
             max_count: max_count.max(1),
             taken: HashMap::new(),
+            held: HashMap::new(),
             next_taken_gen: 0,
             evicted: EvictionTally::default(),
             evicted_since_ms: None,
@@ -533,6 +537,26 @@ impl Orphanage {
     /// enter. Core leaves such an orphan when it entered the mempool other
     /// than by relay (an RPC package), or when a version with a different
     /// witness entered. `Find1P1CPackage`, a block, or expiry erases it.
+    /// Keep `wtxid` out of promotion and 1p1c pairing until a matching
+    /// [`Self::release`]. Holds nest.
+    pub fn hold(&mut self, wtxid: Wtxid) {
+        *self.held.entry(wtxid).or_default() += 1;
+    }
+
+    /// Undo one [`Self::hold`] of `wtxid`.
+    pub fn release(&mut self, wtxid: &Wtxid) {
+        if let Some(n) = self.held.get_mut(wtxid) {
+            *n -= 1;
+            if *n == 0 {
+                self.held.remove(wtxid);
+            }
+        }
+    }
+
+    pub fn is_held(&self, wtxid: &Wtxid) -> bool {
+        self.held.contains_key(wtxid)
+    }
+
     pub fn take_children_of(
         &mut self,
         parent: &Txid,
@@ -544,7 +568,9 @@ impl Orphanage {
         let mut out = Vec::with_capacity(children.len());
         let mut stay = HashSet::new();
         for cid in children {
-            if self.by_wtxid.get(&cid).is_some_and(|e| pooled(&e.txid)) {
+            if self.held.contains_key(&cid)
+                || self.by_wtxid.get(&cid).is_some_and(|e| pooled(&e.txid))
+            {
                 stay.insert(cid);
                 continue;
             }

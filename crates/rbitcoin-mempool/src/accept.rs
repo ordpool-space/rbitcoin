@@ -2634,6 +2634,7 @@ impl ActiveMempool {
             .by_parent
             .get(&pid)?
             .iter()
+            .filter(|id| !self.orphanage.is_held(id))
             .filter_map(|id| self.orphanage.by_wtxid.get(id))
             .filter(|e| {
                 e.missing.len() == 1
