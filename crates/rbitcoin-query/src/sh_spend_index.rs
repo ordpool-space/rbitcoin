@@ -1763,9 +1763,6 @@ pub enum ShSpendHistoryPath {
     Sequential,
 }
 
-/// The path for pending scripts with `pending_creates` creates: per
-/// script when those creates at [`SH_SPEND_RANDOM_PAGES_PER_CREATE`] pages
-/// of 4 KiB each read less than one sequential pass (`pass_bytes`), else
 /// The `at_bytes` field of a progress line outside the scan.
 fn at_bytes_field(at_bytes: Option<(u64, u64)>) -> String {
     match at_bytes {
@@ -1807,6 +1804,9 @@ fn scan_fields(scan: &ShSpendScanPosition) -> String {
     )
 }
 
+/// The path for pending scripts with `pending_creates` creates: per
+/// script when those creates at [`SH_SPEND_RANDOM_PAGES_PER_CREATE`] pages
+/// of 4 KiB each read less than one sequential pass (`pass_bytes`), else
 /// the pass.
 pub fn sh_spend_history_path_for(pending_creates: u64, pass_bytes: u64) -> ShSpendHistoryPath {
     let random_bytes = pending_creates
