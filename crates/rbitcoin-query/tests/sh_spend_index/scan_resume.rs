@@ -10,11 +10,11 @@ use std::sync::atomic::Ordering;
 
 /// Slots per checkpoint: several checkpoints in the one main shard of a
 /// tiny store.
-const EVERY: u64 = 2;
+pub(super) const EVERY: u64 = 2;
 
 /// Twelve scripts above `T` and twelve below it in the sealed main shard,
 /// and one more above `T` only in the overflow, with the index on and its scan pending.
-fn sealed_store(label: &str) -> (TempDir, Query) {
+pub(super) fn sealed_store(label: &str) -> (TempDir, Query) {
     let (dir, q) = new_query(label);
     let mut g = Gen::default();
     g.first(&q);
@@ -172,10 +172,11 @@ fn scan_cut_and_resumed_after_a_reopen_tracks_what_an_uninterrupted_scan_tracks(
         .iter()
         .find(|l| l.1.contains("progress phase=scan"))
         .unwrap_or_else(|| panic!("{logs:?}"));
+    // The first line comes after the first run read past the position.
     assert!(
         progress
             .1
-            .contains(&format!("at_bytes={at_bytes} of {total} (")),
+            .contains(&format!("slots={} of {} (", pos.slot + EVERY, total / 8)),
         "{}",
         progress.1
     );
@@ -209,9 +210,7 @@ fn a_fresh_scan_says_it_starts_and_reports_its_position() {
         .map(|l| l.1.as_str())
         .collect();
     assert!(
-        progress
-            .first()
-            .is_some_and(|l| l.contains("at_bytes=0 of ")),
+        progress.first().is_some_and(|l| l.contains(" slots=")),
         "{progress:?}"
     );
 }

@@ -1027,7 +1027,7 @@ fn paced_census_reports_its_reads_and_stops_on_false() {
     };
     let mut seen = Vec::new();
     let c = sh_census_paced(&dir, None, opts(), &mut |_| {}, &mut |b| {
-        seen.push(b);
+        seen.push(b.read_bytes);
         true
     })
     .unwrap();

@@ -37,7 +37,9 @@
 //! the index again from the scan.
 
 use super::*;
-use crate::sh_spend_backfill::{throttle_wait, ShSpendBackfillThrottle, ShSpendPacer};
+use crate::sh_spend_backfill::{
+    throttle_wait, ProcIo, ProcScanMeter, ShSpendBackfillThrottle, ShSpendPacer, ShSpendScanMeter,
+};
 use rbitcoin_store::scripthash::{ScriptHashTable, ShFiles};
 use rbitcoin_store::sh_census::{
     sh_census_main_resumable, sh_census_main_shards, sh_census_overflow_bytes,
@@ -333,21 +335,92 @@ pub struct ShSpendScan {
     pub added: u64,
     /// The `live_from` of the added scripts.
     pub live_from: u32,
+    /// Bytes the scan asked of the files, page cache hits included.
     pub read_bytes: u64,
+    /// Bytes the read budget held at the end ([`ShSpendScanCharge::charged`]).
+    pub charged_bytes: u64,
+    /// Time slept for the read budget.
+    pub slept: Duration,
     pub elapsed: Duration,
+}
+
+/// What the scan's read budget holds ([`ShSpendScanMeter`]).
+#[doc(hidden)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ShSpendScanCharge {
+    /// The thread's read counters when the run started; `None` without them.
+    pub thread0: Option<ProcIo>,
+    /// Thread disk reads inside windows, charged as process reads instead.
+    pub windowed_thread: u64,
+    /// Process disk reads inside windows, or the guesses without counters.
+    pub windowed_process: u64,
+}
+
+impl ShSpendScanCharge {
+    /// The thread's disk reads since the start outside the windows plus the
+    /// process's inside them; `counted` without thread counters.
+    pub fn charged(&self, thread_now: Option<ProcIo>, counted: u64) -> u64 {
+        match (self.thread0, thread_now) {
+            (Some(t0), Some(now)) => now
+                .read_bytes
+                .saturating_sub(t0.read_bytes)
+                .saturating_sub(self.windowed_thread)
+                .saturating_add(self.windowed_process),
+            _ => counted,
+        }
+    }
+
+    /// A window of reads outside the census, with the `(thread, process)`
+    /// counters before and after it: the process's disk reads meanwhile are
+    /// charged instead of the thread's, because those reads can run on IO
+    /// worker threads. Without both counters on both sides it charges
+    /// `guess`.
+    pub fn window(
+        &mut self,
+        before: (Option<ProcIo>, Option<ProcIo>),
+        after: (Option<ProcIo>, Option<ProcIo>),
+        guess: u64,
+    ) {
+        match (before, after) {
+            ((Some(t), Some(p)), (Some(t2), Some(p2))) => {
+                self.windowed_thread = self.windowed_thread.saturating_add(t2.since(t).read_bytes);
+                self.windowed_process =
+                    self.windowed_process.saturating_add(p2.since(p).read_bytes);
+            }
+            _ => self.windowed_process = self.windowed_process.saturating_add(guess),
+        }
+    }
+}
+
+/// Time still to go when `done` head-word bytes took `run` and `left` remain;
+/// `None` before any progress.
+pub fn sh_spend_scan_eta(done: u64, left: u64, run: Duration) -> Option<Duration> {
+    if done == 0 || run.is_zero() {
+        return None;
+    }
+    Some(Duration::from_secs_f64(
+        run.as_secs_f64() * left as f64 / done as f64,
+    ))
 }
 
 /// One run of the scan: pacing, position, and what it found.
 struct ShSpendScanRun<'s, 'b> {
     throttle: ShSpendBackfillThrottle,
     stop: &'s AtomicBool,
-    t0: Instant,
-    /// Bytes read by finished census calls and by naming.
+    meter: &'b mut dyn ShSpendScanMeter,
+    /// Bytes asked of the files by finished census calls and by naming.
     done_reads: u64,
-    /// Bytes read by the census call in progress.
+    /// Bytes asked of the files by the census call in progress, from its
+    /// start.
     census_reads: u64,
-    /// Head-word bytes before the position of the last checkpoint.
+    charge: ShSpendScanCharge,
+    slept: Duration,
+    /// Head-word bytes before the position where this run started.
+    start_at: u64,
+    /// Head-word bytes before the census position.
     at: u64,
+    /// Head-word bytes of the main shards.
+    main_total: u64,
     /// Head-word bytes of the main shards plus the overflow head files.
     total: u64,
     listed: u64,
@@ -360,16 +433,65 @@ struct ShSpendScanRun<'s, 'b> {
 }
 
 impl ShSpendScanRun<'_, '_> {
-    /// Report progress and wait for the read budget. `ovf_bytes` is how far
-    /// the overflow census read; 0 in the main shards. `false` once `stop`
+    /// Bytes asked of the files so far, page cache hits included.
+    fn counted(&self) -> u64 {
+        self.done_reads.saturating_add(self.census_reads)
+    }
+
+    /// Run `f`, which reads outside the census, under
+    /// [`ShSpendScanCharge::window`].
+    fn window<T>(&mut self, guess: u64, f: impl FnOnce() -> T) -> T {
+        let before = (self.meter.thread(), self.meter.process());
+        let out = f();
+        let after = (self.meter.thread(), self.meter.process());
+        self.charge.window(before, after, guess);
+        self.done_reads = self.done_reads.saturating_add(guess);
+        out
+    }
+
+    /// Where the run is, for the progress line.
+    fn position(&mut self, thread: Option<ProcIo>, charged: u64) -> ShSpendScanPosition {
+        let run = self.meter.elapsed();
+        let eta = sh_spend_scan_eta(
+            self.at.saturating_sub(self.start_at),
+            self.total.saturating_sub(self.at),
+            run,
+        );
+        ShSpendScanPosition {
+            slots: self.at / 8,
+            slots_total: self.total / 8,
+            run,
+            eta,
+            slept: self.slept,
+            counted_bytes: self.counted(),
+            charged_bytes: charged,
+            thread: match (self.charge.thread0, thread) {
+                (Some(t0), Some(now)) => Some(now.since(t0)),
+                _ => None,
+            },
+        }
+    }
+
+    /// Report progress and wait for the read budget. `false` once `stop`
     /// is set.
-    fn pace(&mut self, q: &Query, ovf_bytes: u64) -> bool {
-        let read = self.done_reads.saturating_add(self.census_reads);
-        let at = self.at.saturating_add(ovf_bytes).min(self.total);
-        q.sh_spend_progress_now(ShSpendPhase::Scan, Some((at, self.total)));
-        let wait = throttle_wait(read, self.t0.elapsed(), self.throttle.read_kib_s);
+    fn pace(&mut self, q: &Query) -> bool {
+        let thread = self.meter.thread();
+        let charged = self.charge.charged(thread, self.counted());
+        let scan = self.position(thread, charged);
+        let read_bytes = self.meter.process().map(|io| io.read_bytes);
+        q.sh_spend_progress(
+            ShSpendPosition {
+                phase: ShSpendPhase::Scan,
+                at_bytes: None,
+                read_bytes,
+                scan: Some(scan),
+            },
+            Instant::now(),
+        );
+        let wait = throttle_wait(charged, self.meter.elapsed(), self.throttle.read_kib_s);
         if !wait.is_zero() {
-            std::thread::sleep(wait);
+            self.meter.sleep(wait);
+            self.slept += wait;
         }
         !self.stop.load(AtomicOrdering::SeqCst)
     }
@@ -445,9 +567,32 @@ pub struct ShSpendPosition {
     /// The pass read's position and end, as bytes of `txout.body` plus
     /// `spent.body` before them; `None` outside the pass read.
     pub at_bytes: Option<(u64, u64)>,
-    /// The process's read counter (`/proc/self/io` `read_bytes`), which
-    /// the read budget also holds; `None` where there is none.
+    /// The process's read counter (`/proc/self/io` `read_bytes`); `None`
+    /// where there is none.
     pub read_bytes: Option<u64>,
+    /// The scan's position and reads; `None` outside the scan.
+    pub scan: Option<ShSpendScanPosition>,
+}
+
+/// Where the activation scan is, and what it read, in this run.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ShSpendScanPosition {
+    /// 8-byte head words before the position: the `.val` slots of the main
+    /// shards, then the overflow head files in 8-byte steps.
+    pub slots: u64,
+    pub slots_total: u64,
+    /// Time since this run started.
+    pub run: Duration,
+    /// The rest at the slot rate of this run; `None` before it passed one.
+    pub eta: Option<Duration>,
+    /// Time slept for the read budget.
+    pub slept: Duration,
+    /// Bytes the scan asked of the files, page cache hits included.
+    pub counted_bytes: u64,
+    /// Bytes the read budget holds ([`ShSpendScanMeter`]).
+    pub charged_bytes: u64,
+    /// The scan thread's read counters since the run started.
+    pub thread: Option<ProcIo>,
 }
 
 /// The last progress line: its phase, time and read counter.
@@ -1121,6 +1266,28 @@ impl Query {
         between: &mut dyn FnMut(),
         checkpoint: &mut dyn FnMut(),
     ) -> Result<Option<ShSpendScan>, QueryError> {
+        self.sh_spend_scan_metered(
+            throttle,
+            stop,
+            every_slots,
+            between,
+            checkpoint,
+            &mut ProcScanMeter::new(),
+        )
+    }
+
+    /// [`Self::sh_spend_scan_with`] with the clock, sleep and read counters
+    /// of `meter`.
+    #[doc(hidden)]
+    pub fn sh_spend_scan_metered(
+        &self,
+        throttle: ShSpendBackfillThrottle,
+        stop: &AtomicBool,
+        every_slots: u64,
+        between: &mut dyn FnMut(),
+        checkpoint: &mut dyn FnMut(),
+        meter: &mut dyn ShSpendScanMeter,
+    ) -> Result<Option<ShSpendScan>, QueryError> {
         let Some(keys) = self.sh_spend.snapshot() else {
             return Ok(None);
         };
@@ -1182,6 +1349,7 @@ impl Query {
             ),
         }
         let t0 = Instant::now();
+        let thread0 = meter.thread();
         let opts = ShCensusOpts {
             min_creates: keys.threshold,
             count_spends: false,
@@ -1193,10 +1361,17 @@ impl Query {
         let mut run = ShSpendScanRun {
             throttle,
             stop,
-            t0,
+            meter,
             done_reads: 0,
             census_reads: 0,
+            charge: ShSpendScanCharge {
+                thread0,
+                ..ShSpendScanCharge::default()
+            },
+            slept: Duration::ZERO,
+            start_at: at,
             at,
+            main_total,
             total,
             listed: 0,
             unresolved: 0,
@@ -1240,10 +1415,8 @@ impl Query {
                     match self.sh_spend_scan_checkpoint(&mut r, &found, Some(next)) {
                         Ok(true) => {
                             r.at = reached;
-                            r.done_reads = r.done_reads.saturating_add(r.census_reads);
-                            r.census_reads = 0;
                             (r.checkpoint)();
-                            Ok(r.pace(self, 0))
+                            Ok(r.pace(self))
                         }
                         Ok(false) => Ok(false),
                         Err(e) => {
@@ -1262,10 +1435,11 @@ impl Query {
                     opts,
                     &mut cp,
                     &mut |line| rbitcoin_log::debug!(Query, "{line}"),
-                    &mut |bytes| {
+                    &mut |read| {
                         let mut r = run.borrow_mut();
-                        r.census_reads = bytes;
-                        r.pace(self, 0)
+                        r.census_reads = read.read_bytes;
+                        r.at = r.start_at.saturating_add(read.head_bytes).min(r.main_total);
+                        r.pace(self)
                     },
                 )
             };
@@ -1284,12 +1458,13 @@ impl Query {
             store,
             opts,
             &mut |line| rbitcoin_log::debug!(Query, "{line}"),
-            &mut |bytes| {
-                run.census_reads = bytes;
-                // The census reads each chunk of head words twice, and the
-                // extent pages it follows count too: half its reads runs
-                // ahead of the position and is capped at the total.
-                run.pace(self, bytes / 2)
+            &mut |read| {
+                run.census_reads = read.read_bytes;
+                run.at = run
+                    .main_total
+                    .saturating_add(read.head_bytes)
+                    .min(run.total);
+                run.pace(self)
             },
         ) {
             Ok(c) => c,
@@ -1298,26 +1473,32 @@ impl Query {
         };
         run.done_reads = run.done_reads.saturating_add(run.census_reads);
         run.census_reads = 0;
+        run.at = run.total;
         if !self.sh_spend_scan_checkpoint(&mut run, &ovf.large_keys, None)? {
             return Ok(None);
         }
+        let thread_now = run.meter.thread();
         let scan = ShSpendScan {
             listed: run.listed,
             unresolved: run.unresolved,
             added: run.added,
             live_from: run.live_from,
             read_bytes: run.done_reads,
+            charged_bytes: run.charge.charged(thread_now, run.counted()),
+            slept: run.slept,
             elapsed: t0.elapsed(),
         };
         rbitcoin_log::info!(
             "sh-spend-index: scan done keys_above={} threshold={} unresolved={} added={} \
-             live_from={} read_bytes={} elapsed_ms={}",
+             live_from={} read_bytes={} charged_bytes={} slept_ms={} elapsed_ms={}",
             scan.listed,
             keys.threshold,
             scan.unresolved,
             scan.added,
             scan.live_from,
             scan.read_bytes,
+            scan.charged_bytes,
+            scan.slept.as_millis(),
             scan.elapsed.as_millis()
         );
         Ok(Some(scan))
@@ -1329,7 +1510,8 @@ impl Query {
     /// are written under the appender lock before it returns, the keys file
     /// first, so the scan file on disk never names a position past a script
     /// the keys file lacks. `false` when the scan stopped or the index went
-    /// away.
+    /// away. The reads of naming and tracking are charged as process reads
+    /// ([`ShSpendScanRun::window`]).
     fn sh_spend_scan_checkpoint(
         &self,
         run: &mut ShSpendScanRun<'_, '_>,
@@ -1343,66 +1525,86 @@ impl Query {
         }
         let mut named = Vec::with_capacity(found.len());
         for key in found {
-            let sh = match key.first_create_fks() {
-                Some(first) => self.sh_of_listed_creates(&first)?,
-                None => None,
-            };
+            // Without process counters: one body read per resolved create
+            // and one head page per candidate.
+            let sh = run.window(17 * 4096, || match key.first_create_fks() {
+                Some(first) => self.sh_of_listed_creates(&first),
+                None => Ok(None),
+            })?;
             match sh {
                 Some(sh) => named.push(sh),
                 None => run.unresolved += 1,
             }
-            // One body read per resolved create and one head page per candidate.
-            run.done_reads = run.done_reads.saturating_add(17 * 4096);
-            if !run.pace(self, 0) {
+            if !run.pace(self) {
                 return Ok(false);
             }
         }
         run.listed += found.len() as u64;
         let done = next.is_none();
+        let tracked = run.window(0, || self.sh_spend_scan_track(&mut named, next, done))?;
+        match tracked {
+            None => Ok(false),
+            Some(None) => Ok(true),
+            Some(Some(live_from)) => {
+                run.added += named.len() as u64;
+                run.live_from = live_from;
+                Ok(true)
+            }
+        }
+    }
+
+    /// The tracking step of [`Self::sh_spend_scan_checkpoint`]: `named`
+    /// keeps the scripts it tracked. `None` when the index went away,
+    /// `Some(None)` when it kept only the position, else the `live_from` of
+    /// the scripts it tracked.
+    fn sh_spend_scan_track(
+        &self,
+        named: &mut Vec<[u8; 32]>,
+        next: Option<ShSpendScanAt>,
+        done: bool,
+    ) -> Result<Option<Option<u32>>, QueryError> {
         let _appender = self.sh.appender.lock().unwrap();
         if !self.sh_spend_index_enabled() {
-            return Ok(false);
+            return Ok(None);
         }
         if named.is_empty() && !done {
             let mut g = self.sh_spend.keys_write();
             let Some(k) = g.as_mut() else {
-                return Ok(false);
+                return Ok(None);
             };
             k.scan = next;
             drop(g);
             self.sh_spend.dirty.store(true, AtomicOrdering::SeqCst);
             self.persist_sh_spend_inner()?;
-            return Ok(true);
+            return Ok(Some(None));
         }
         let Some(live_from) = self.sh_indexed_through_height() else {
-            return Ok(false);
+            return Ok(None);
         };
         let table_guard = self.sh_spend.table_read();
         let Some(table) = table_guard.as_ref() else {
-            return Ok(false);
+            return Ok(None);
         };
         let tracked = self.sh_spend.snapshot().unwrap_or_default();
         named.sort_unstable();
         named.dedup();
         named.retain(|sh| !tracked.keys.contains_key(sh));
-        self.clear_sh_spend_live(table, &named)?;
+        self.clear_sh_spend_live(table, named)?;
         let mut g = self.sh_spend.keys_write();
         let Some(k) = g.as_mut() else {
-            return Ok(false);
+            return Ok(None);
         };
-        for sh in &named {
+        for sh in named.iter() {
             k.keys.insert(*sh, live_from);
         }
         k.scan = next;
         k.scan_done = done;
         drop(g);
-        run.added += named.len() as u64;
-        run.live_from = live_from;
         self.sh_spend.set_applied(|_| Some(live_from));
         self.sh_spend.dirty.store(true, AtomicOrdering::SeqCst);
         drop(table_guard);
         self.persist_sh_spend_inner()?;
-        Ok(true)
+        Ok(Some(Some(live_from)))
     }
 
     /// The index as `getindexinfo` reports it. `None` without
@@ -1453,6 +1655,7 @@ impl Query {
                 phase,
                 at_bytes,
                 read_bytes,
+                scan: None,
             },
             Instant::now(),
         );
@@ -1491,13 +1694,9 @@ impl Query {
             ),
             None => "pass=none".to_string(),
         };
-        let at = match pos.at_bytes {
-            Some((at, total)) if total > 0 => format!(
-                "at_bytes={at} of {total} ({:.1}%)",
-                at as f64 * 100.0 / total as f64
-            ),
-            Some((at, total)) => format!("at_bytes={at} of {total}"),
-            None => "at_bytes=none".to_string(),
+        let at = match (pos.scan, pos.at_bytes) {
+            (Some(scan), _) => scan_fields(&scan),
+            (None, at_bytes) => at_bytes_field(at_bytes),
         };
         let rate = match (prev, pos.read_bytes) {
             (Some(m), Some(now_read)) if m.phase == pos.phase => match m.read_bytes {
@@ -1518,7 +1717,7 @@ impl Query {
         };
         let line = format!(
             "sh-spend-index: progress phase={} scan_done={} tracked={} history_done={} \
-             history_pending={} {pass} {at} read_kib_s={rate}",
+             history_pending={} {pass} {at} proc_read_kib_s={rate}",
             pos.phase.as_str(),
             info.scan_done,
             info.tracked,
@@ -1567,6 +1766,47 @@ pub enum ShSpendHistoryPath {
 /// The path for pending scripts with `pending_creates` creates: per
 /// script when those creates at [`SH_SPEND_RANDOM_PAGES_PER_CREATE`] pages
 /// of 4 KiB each read less than one sequential pass (`pass_bytes`), else
+/// The `at_bytes` field of a progress line outside the scan.
+fn at_bytes_field(at_bytes: Option<(u64, u64)>) -> String {
+    match at_bytes {
+        Some((at, total)) if total > 0 => format!(
+            "at_bytes={at} of {total} ({:.1}%)",
+            at as f64 * 100.0 / total as f64
+        ),
+        Some((at, total)) => format!("at_bytes={at} of {total}"),
+        None => "at_bytes=none".to_string(),
+    }
+}
+
+/// The scan fields of a progress line.
+fn scan_fields(scan: &ShSpendScanPosition) -> String {
+    let pct = if scan.slots_total > 0 {
+        format!(
+            " ({:.1}%)",
+            scan.slots as f64 * 100.0 / scan.slots_total as f64
+        )
+    } else {
+        String::new()
+    };
+    let eta = scan
+        .eta
+        .map_or_else(|| "unknown".to_string(), |d| d.as_secs().to_string());
+    let (thread_read, thread_rchar) = scan.thread.map_or_else(
+        || ("unknown".to_string(), "unknown".to_string()),
+        |io| (io.read_bytes.to_string(), io.rchar.to_string()),
+    );
+    format!(
+        "slots={} of {}{pct} run_s={} eta_s={eta} slept_ms={} counted_bytes={} \
+         charged_bytes={} thread_read_bytes={thread_read} thread_rchar={thread_rchar}",
+        scan.slots,
+        scan.slots_total,
+        scan.run.as_secs(),
+        scan.slept.as_millis(),
+        scan.counted_bytes,
+        scan.charged_bytes,
+    )
+}
+
 /// the pass.
 pub fn sh_spend_history_path_for(pending_creates: u64, pass_bytes: u64) -> ShSpendHistoryPath {
     let random_bytes = pending_creates

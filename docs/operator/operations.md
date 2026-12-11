@@ -632,8 +632,15 @@ Spends at or below it are the script's history.
 - **First start with the flag:** the index starts empty and the node runs
   normally. After `node: catch-up complete` a thread of its own scans the
   scripthash heads for scripts above the threshold, at
-  `--sh-spend-backfill-read-kib-s` (default 1024) of reads averaged from its
-  start, and names each one's script. Blocks keep connecting meanwhile.
+  `--sh-spend-backfill-read-kib-s` (default 1024) of disk reads averaged
+  from its start, and names each one's script. The budget holds the disk
+  reads of the scan's thread (`read_bytes` of `/proc/thread-self/io`, which
+  the kernel counts where a read goes to the device, for a `pread` and a
+  page fault alike), so a read the page cache answers costs nothing; while
+  it names and tracks a script it holds the whole process's `read_bytes`
+  instead, because those reads can run on IO worker threads. Without
+  `/proc/thread-self/io` it holds the bytes the scan asks of the files,
+  page cache hits included. Blocks keep connecting meanwhile.
   The scan reads the sealed main shards (`store/scripthash.head/NN.val`)
   in runs of 8 MiB of head words. After each run the scripts found in it
   are tracked from the scripthash watermark of that moment, and the
@@ -648,8 +655,10 @@ Spends at or below it are the script's history.
   names a shard sealed again since starts the scan over. The overflow
   layers (`store/scripthash.ovf`) change with every block and are read
   whole at the end; then the scan logs
-  `sh-spend-index: scan done keys_above=… threshold=… unresolved=… added=… live_from=… read_bytes=… elapsed_ms=…`
-  (counts of this run) and removes the position file. A script it cannot
+  `sh-spend-index: scan done keys_above=… threshold=… unresolved=… added=… live_from=… read_bytes=… charged_bytes=… slept_ms=… elapsed_ms=…`
+  (counts of this run: `read_bytes` the bytes asked of the files,
+  `charged_bytes` the disk reads the budget held, `slept_ms` the time slept
+  for it) and removes the position file. A script it cannot
   name (`unresolved`) is tracked when a later block pays it.
 - **Per block:** after the write-behind appends a block's creates, every
   script the block paid that is not tracked and now has more creates than
@@ -685,20 +694,30 @@ Spends at or below it are the script's history.
   the pass one line per run and
   `sh-spend-index: history pass done creates=… outs=… edges=… runs=… run_bytes=… scripts_done=… spenders=… read_bytes=… slept_ms=… elapsed_ms=…`.
 - **Progress without RPC:** the background thread logs
-  `sh-spend-index: progress phase=… scan_done=… tracked=… history_done=… history_pending=… pass_next_fk=… pass_last_fk=… pass_runs=… pass_merging=… at_bytes=… of … (…%) read_kib_s=…`
+  `sh-spend-index: progress phase=… scan_done=… tracked=… history_done=… history_pending=… pass_next_fk=… pass_last_fk=… pass_runs=… pass_merging=… at_bytes=… of … (…%) proc_read_kib_s=…`
   when its phase changes (`scan`, `script`, `pass`, `merge`, `wait` between
   rounds) and every 10 minutes within a phase. The history fields are the
   `getindexinfo` ones; `pass=none` stands for the four pass fields when no
-  pass is under way. In the scan, `at_bytes` is the scan's position in the
-  head words: the main shards' `.val` bytes before the last written
-  position, of all `.val` bytes plus the overflow head files; in the
-  overflow it moves with half the census reads (each chunk is read twice),
-  capped at the total. In the pass read it is the bytes of `txout.body`
-  plus `spent.body` up to the end of the last create read, of those up to
-  its last create. Elsewhere it is `none`. `read_kib_s`
-  is the process's read rate from `/proc/self/io` since the last line of
-  the same phase, the counter the read budget holds; `unknown` on a phase's
-  first line and where the counter is missing.
+  pass is under way. In the pass read `at_bytes` is the bytes of
+  `txout.body` plus `spent.body` up to the end of the last create read, of
+  those up to its last create; outside the pass and the scan it is `none`.
+  `proc_read_kib_s` is the whole process's disk read rate from
+  `/proc/self/io` since the last line of the same phase, block connects and
+  clients included; `unknown` on a phase's first line and where the counter
+  is missing.
+- **Scan progress:** in the scan the `at_bytes` field is replaced by
+  `slots=… of … (…%) run_s=… eta_s=… slept_ms=… counted_bytes=… charged_bytes=… thread_read_bytes=… thread_rchar=…`.
+  `slots` counts 8-byte head words before the census position, updated
+  after every 1 MiB chunk: the `.val` slots of the main shards, then the
+  overflow head files in 8-byte steps. A restart counts from the last
+  written position. `run_s` is the time since this run started and `eta_s`
+  the seconds still to go at this run's slot rate (`unknown` before the
+  first chunk). `slept_ms` is the time slept for the read budget,
+  `counted_bytes` the bytes the scan asked of the files (each chunk of head
+  words twice, page cache hits included), `charged_bytes` the bytes the
+  budget holds, and `thread_read_bytes` / `thread_rchar` the scan thread's
+  disk reads and read syscall bytes in this run (`unknown` without
+  `/proc/thread-self/io`).
 - **Newest pages above the cap:** a script whose history is complete
   answers the Esplora `/address` and `/scripthash` pages (`/txs`,
   `/txs/chain`, `/txs/summary`) above `--max-sh-creates` from its lists:

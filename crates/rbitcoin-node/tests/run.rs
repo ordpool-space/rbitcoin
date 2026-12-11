@@ -4814,6 +4814,7 @@ fn sh_spend_thread_scans_once_then_backfills_until_stopped() {
         phase,
         at_bytes: None,
         read_bytes: None,
+        scan: None,
     };
     let now = std::time::Instant::now();
     assert_eq!(q.sh_spend_progress(wait(ShSpendPhase::Wait), now), None);

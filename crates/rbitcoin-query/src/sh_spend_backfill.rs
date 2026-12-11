@@ -34,7 +34,8 @@ const SH_OF_LIST_CREATES: usize = 16;
 /// How fast the backfill may read.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ShSpendBackfillThrottle {
-    /// Disk reads of the process, KiB per second, averaged from the start.
+    /// Disk reads, KiB per second, averaged from the start: the process's
+    /// for the backfill, those of [`ShSpendScanMeter`] for the scan.
     pub read_kib_s: u64,
     /// Sleep after every wave.
     pub pause: Duration,
@@ -87,6 +88,12 @@ impl ProcIo {
     /// This process's counters, `None` where `/proc/self/io` does not read.
     pub fn sample() -> Option<Self> {
         Self::parse(&std::fs::read_to_string("/proc/self/io").ok()?)
+    }
+
+    /// The calling thread's counters, `None` where `/proc/thread-self/io`
+    /// does not read.
+    pub fn sample_thread() -> Option<Self> {
+        Self::parse(&std::fs::read_to_string("/proc/thread-self/io").ok()?)
     }
 
     /// Counters since `start`.
@@ -145,6 +152,58 @@ impl ShSpendPacer for ProcPacer<'_> {
     }
     fn cancelled(&self) -> bool {
         self.cancel.load(Ordering::Relaxed)
+    }
+}
+
+/// Clock, sleep and read counters of the activation scan.
+///
+/// The budget holds the disk reads of the scan's own thread (`thread`),
+/// plus the reads of the whole process while the scan names and tracks a
+/// script (`process`), because those reads can run on IO worker threads.
+/// Without the thread counters it holds the bytes the scan asks of the
+/// files, page cache hits included.
+pub trait ShSpendScanMeter {
+    /// Read counters of the calling thread now.
+    fn thread(&mut self) -> Option<ProcIo>;
+    /// Read counters of the process now.
+    fn process(&mut self) -> Option<ProcIo>;
+    /// Time since the scan started.
+    fn elapsed(&mut self) -> Duration;
+    fn sleep(&mut self, d: Duration);
+}
+
+/// [`ShSpendScanMeter`] on the wall clock, `/proc/thread-self/io` and
+/// `/proc/self/io`.
+pub struct ProcScanMeter {
+    start: Instant,
+}
+
+impl ProcScanMeter {
+    pub fn new() -> Self {
+        Self {
+            start: Instant::now(),
+        }
+    }
+}
+
+impl Default for ProcScanMeter {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl ShSpendScanMeter for ProcScanMeter {
+    fn thread(&mut self) -> Option<ProcIo> {
+        ProcIo::sample_thread()
+    }
+    fn process(&mut self) -> Option<ProcIo> {
+        ProcIo::sample()
+    }
+    fn elapsed(&mut self) -> Duration {
+        self.start.elapsed()
+    }
+    fn sleep(&mut self, d: Duration) {
+        std::thread::sleep(d);
     }
 }
 

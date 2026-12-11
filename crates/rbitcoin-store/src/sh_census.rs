@@ -99,6 +99,17 @@ pub struct ShCensusOpts {
     pub group_creates: u64,
 }
 
+/// What a census has done when it calls `pace`, counted from its start.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ShCensusRead {
+    /// Bytes the head scan asked of the files: each chunk of head words
+    /// twice, each extent's last page with its head word again, and every
+    /// page of a walked extent once. Page cache hits included.
+    pub read_bytes: u64,
+    /// Bytes of head records passed, each once: the census position.
+    pub head_bytes: u64,
+}
+
 /// Default of [`ShCensusOpts::group_creates`]: 64 Mi creates, 512 MiB.
 pub const DEFAULT_GROUP_CREATES: u64 = 64 << 20;
 
@@ -301,16 +312,17 @@ struct Census<'a> {
     started: Instant,
     /// Bytes the head scan has read so far, for `pace`.
     read_bytes: u64,
-    /// Called after each chunk of head words with `read_bytes`; `false`
-    /// stops the census.
-    pace: &'a mut dyn FnMut(u64) -> bool,
+    /// Bytes of head records passed so far, for `pace`.
+    head_bytes: u64,
+    /// Called after each chunk of head words; `false` stops the census.
+    pace: &'a mut dyn FnMut(ShCensusRead) -> bool,
 }
 
 impl<'a> Census<'a> {
     fn new(
         opts: ShCensusOpts,
         progress: &'a mut dyn FnMut(&str),
-        pace: &'a mut dyn FnMut(u64) -> bool,
+        pace: &'a mut dyn FnMut(ShCensusRead) -> bool,
     ) -> Self {
         Census {
             out: ShCensus {
@@ -324,6 +336,7 @@ impl<'a> Census<'a> {
             progress,
             started: Instant::now(),
             read_bytes: 0,
+            head_bytes: 0,
             pace,
         }
     }
@@ -471,7 +484,12 @@ impl<'a> Census<'a> {
                 self.value(word_at(&a, rec + word_off), at, body);
             }
             i += take;
-            if !(self.pace)(self.read_bytes) {
+            self.head_bytes += len as u64;
+            let read = ShCensusRead {
+                read_bytes: self.read_bytes,
+                head_bytes: self.head_bytes,
+            };
+            if !(self.pace)(read) {
                 return Err(StoreError::Cancelled("sh-census"));
             }
         }
@@ -843,15 +861,15 @@ pub fn sh_census(
     sh_census_paced(store, cold, opts, progress, &mut |_| true)
 }
 
-/// [`sh_census`] with `pace` called after each chunk of head words with the
-/// bytes the head scan has read so far. It may sleep to hold a read budget;
+/// [`sh_census`] with `pace` called after each chunk of head words with what
+/// the head scan has read so far. It may sleep to hold a read budget;
 /// returning `false` ends the census with `Cancelled`.
 pub fn sh_census_paced(
     store: &Path,
     cold: Option<&Path>,
     opts: ShCensusOpts,
     progress: &mut dyn FnMut(&str),
-    pace: &mut dyn FnMut(u64) -> bool,
+    pace: &mut dyn FnMut(ShCensusRead) -> bool,
 ) -> Result<ShCensus, StoreError> {
     let mut c = Census::new(opts, progress, pace);
     main_heads(&mut c, store)?;
@@ -947,7 +965,7 @@ pub fn sh_census_main_resumable(
     opts: ShCensusOpts,
     cp: &mut ShCensusCheckpoints<'_>,
     progress: &mut dyn FnMut(&str),
-    pace: &mut dyn FnMut(u64) -> bool,
+    pace: &mut dyn FnMut(ShCensusRead) -> bool,
 ) -> Result<ShCensus, StoreError> {
     let mut c = Census::new(opts, progress, pace);
     main_heads_from(&mut c, store, Some(cp))?;
@@ -960,7 +978,7 @@ pub fn sh_census_overflow_paced(
     store: &Path,
     opts: ShCensusOpts,
     progress: &mut dyn FnMut(&str),
-    pace: &mut dyn FnMut(u64) -> bool,
+    pace: &mut dyn FnMut(ShCensusRead) -> bool,
 ) -> Result<ShCensus, StoreError> {
     let mut c = Census::new(opts, progress, pace);
     overflow_heads(&mut c, store)?;

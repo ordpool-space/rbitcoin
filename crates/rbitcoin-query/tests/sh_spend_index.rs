@@ -23,6 +23,7 @@ use std::sync::atomic::AtomicBool;
 
 mod catch_up;
 mod reader;
+mod scan_budget;
 mod scan_resume;
 
 /// Paid 30 times: above the threshold.
@@ -833,7 +834,7 @@ fn per_script_path_goes_fewest_creates_first() {
         progress,
         vec![
             "sh-spend-index: progress phase=script scan_done=true tracked=3 history_done=0 \
-             history_pending=3 pass=none at_bytes=none read_kib_s=unknown"
+             history_pending=3 pass=none at_bytes=none proc_read_kib_s=unknown"
         ],
         "{logs:?}"
     );
@@ -1099,16 +1100,16 @@ fn progress_line_names_the_pass_position_every_ten_minutes_and_at_phase_changes(
     let rest = lines[0]
         .strip_prefix(
             "sh-spend-index: progress phase=scan scan_done=false tracked=0 history_done=0 \
-             history_pending=0 pass=none at_bytes=",
+             history_pending=0 pass=none slots=",
         )
-        .and_then(|l| l.strip_suffix(" read_kib_s=unknown"))
+        .and_then(|l| l.strip_suffix(" proc_read_kib_s=unknown"))
         .unwrap_or_else(|| panic!("{}", lines[0]));
     let (at, of) = rest
-        .split_once(&format!(" of {total} ("))
+        .split_once(&format!(" of {} (", total / 8))
         .unwrap_or_else(|| panic!("{rest}"));
     let at: u64 = at.parse().unwrap();
-    assert!(at > 0 && at <= total, "{rest}");
-    assert!(of.ends_with("%)"), "{rest}");
+    assert!(at > 0 && at <= total / 8, "{rest}");
+    assert!(of.contains("%) run_s="), "{rest}");
     g.spend(&q, &a[10..12], 1);
     q.set_sh_spend_index(false).unwrap();
     std::fs::remove_file(dir.path().join(SH_SPEND_KEYS_NAME)).unwrap();
@@ -1162,6 +1163,7 @@ fn progress_line_names_the_pass_position_every_ten_minutes_and_at_phase_changes(
         phase,
         at_bytes: None,
         read_bytes: read,
+        scan: None,
     };
     assert_eq!(
         q.sh_spend_progress(
@@ -1169,6 +1171,7 @@ fn progress_line_names_the_pass_position_every_ten_minutes_and_at_phase_changes(
                 phase: ShSpendPhase::Pass,
                 at_bytes: Some((at, total)),
                 read_bytes: Some(1),
+                scan: None,
             },
             t
         ),
@@ -1178,7 +1181,7 @@ fn progress_line_names_the_pass_position_every_ten_minutes_and_at_phase_changes(
         format!(
             "sh-spend-index: progress phase=wait scan_done=true tracked=3 history_done=0 \
              history_pending=3 pass_next_fk={} pass_last_fk={} pass_runs={} pass_merging=false \
-             at_bytes=none read_kib_s={rate}",
+             at_bytes=none proc_read_kib_s={rate}",
             info.next_fk, info.last_fk, info.runs
         )
     };
@@ -1216,7 +1219,10 @@ fn progress_line_names_the_pass_position_every_ten_minutes_and_at_phase_changes(
     let merge_line = q
         .sh_spend_progress(pos(ShSpendPhase::Merge, Some(read + 1024)), t3 + every)
         .unwrap();
-    assert!(merge_line.ends_with(" read_kib_s=unknown"), "{merge_line}");
+    assert!(
+        merge_line.ends_with(" proc_read_kib_s=unknown"),
+        "{merge_line}"
+    );
 
     // The rest of the pass: a line as the read goes on and one as the
     // merge begins, with no script done yet.
