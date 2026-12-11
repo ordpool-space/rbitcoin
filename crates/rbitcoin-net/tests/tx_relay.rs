@@ -10483,6 +10483,62 @@ fn prioritised_parent_enters_alone_and_its_child_is_judged_alone() {
     }
 }
 
+/// A parent that arrives second and that a `prioritisetransaction` delta
+/// lifts over the floor between its own fee check and the lookup for its
+/// waiting child enters alone, and its promotion judges the waiting child,
+/// as when the child arrives second. The parent's result is returned.
+#[test]
+fn parent_lifted_while_its_child_waits_enters_alone() {
+    let (_store, q, cbs) = pad_cbs(2);
+    for (round, on_async) in [false, true].into_iter().enumerate() {
+        let hub = MempoolHub::open(tmp(), Arc::clone(&q)).unwrap();
+        hub.set_relay_enabled(true);
+        hub.lock_write().note_evicted_feerate(5_000);
+
+        let (parent, child) = cpfp_pair(cbs[round], 100, 50_000, false);
+        let err = from_peer(&hub, &child, 8, on_async).expect_err("orphan");
+        assert!(matches!(err, AcceptError::Orphaned { .. }), "{err:?}");
+        let lift = Arc::clone(&hub);
+        let pid = parent.compute_txid();
+        hub.set_before_waiting_spender(move || lift.prioritise_tx(pid, 50_000));
+        let r = from_peer(&hub, &parent, 7, on_async).expect("lifted parent");
+        assert_eq!(r.txid, pid);
+        assert!(hub.contains(&pid));
+        assert!(
+            hub.contains(&child.compute_txid()),
+            "the waiting child is promoted"
+        );
+        assert_eq!(hub.orphan_count(), 0);
+    }
+}
+
+/// A local broadcast of a child whose copy already waits in the orphanage,
+/// with a parent lifted over the floor: the parent enters alone and the
+/// broadcast judges the child with its fee cap. The parent's promotion does
+/// not admit the parked copy past the cap.
+#[test]
+fn lifted_parent_does_not_promote_a_broadcast_child_past_its_cap() {
+    let (_store, q, cbs) = pad_cbs(1);
+    let hub = MempoolHub::open(tmp(), Arc::clone(&q)).unwrap();
+    hub.set_relay_enabled(true);
+    hub.lock_write().note_evicted_feerate(5_000);
+
+    let (parent, child) = cpfp_pair(cbs[0], 100, 1_000_000, false);
+    let err = from_peer(&hub, &child, 8, false).expect_err("orphan");
+    assert!(matches!(err, AcceptError::Orphaned { .. }), "{err:?}");
+    let err = hub.admit(&parent).expect_err("parent alone");
+    assert!(
+        matches!(err, AcceptError::Policy("mempool min fee")),
+        "{err:?}"
+    );
+    hub.prioritise_tx(parent.compute_txid(), 50_000);
+
+    let err = block_on(hub.broadcast_client_async(child.clone())).expect_err("over the cap");
+    assert_eq!(err, BroadcastReject::max_fee());
+    assert!(hub.contains(&parent.compute_txid()));
+    assert!(!hub.contains(&child.compute_txid()));
+}
+
 /// A 0-fee version-2 parent whose child clears the floor alone but does not
 /// lift the package over it stays out, and the child waits in the orphanage, at the static
 /// floor (`min relay fee`) and under a raised one (`mempool min fee`). A

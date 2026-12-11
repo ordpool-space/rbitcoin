@@ -1247,6 +1247,10 @@ pub enum AcceptPath {
     /// A `submitpackage` member. The caller trims afterwards, and an orphan
     /// comes back instead of being paired or parked.
     PackageMember(Tentative),
+    /// A 1p1c parent that `prioritisetransaction` lifted over the floor,
+    /// admitted on its own: as [`Self::Relay`], except that a failure does
+    /// not look for a waiting child again.
+    Alone,
 }
 
 impl AcceptPath {
@@ -1257,7 +1261,7 @@ impl AcceptPath {
     /// The admit that holds a member this path commits until it settles.
     fn tentative(self) -> Option<Tentative> {
         match self {
-            AcceptPath::Relay => None,
+            AcceptPath::Relay | AcceptPath::Alone => None,
             AcceptPath::PackageMember(admit) => Some(admit),
         }
     }
@@ -1265,7 +1269,7 @@ impl AcceptPath {
     /// The prepare failure goes straight back to the caller.
     fn returns_failure(self, e: &AcceptError) -> bool {
         match self {
-            AcceptPath::Relay => false,
+            AcceptPath::Relay | AcceptPath::Alone => false,
             AcceptPath::PackageMember(_) => matches!(e, AcceptError::Orphaned { .. }),
         }
     }
@@ -1542,6 +1546,11 @@ pub struct MempoolHub {
     /// ([`Self::set_after_tip_txid_read`]). Production leaves it empty.
     #[cfg(debug_assertions)]
     after_tip_txid_read: Mutex<Option<crate::chain::TestHook>>,
+    /// Test hook. Runs once when a parent that failed on fee looks for its
+    /// waiting child ([`Self::set_before_waiting_spender`]). Production
+    /// leaves it empty.
+    #[cfg(debug_assertions)]
+    before_waiting_spender: Mutex<Option<crate::chain::TestHook>>,
     /// Core `m_lazy_recent_rejects` (wtxid). Forcerelay second-send skips ATMP.
     pub recent_rejects: Mutex<RecentRejects>,
     /// Lane for this node's own API clients' admits and tests (Esplora,
@@ -2150,6 +2159,8 @@ impl MempoolHub {
             recent_confirmed: Mutex::new(RecentConfirmed::new()),
             #[cfg(debug_assertions)]
             after_tip_txid_read: Mutex::new(None),
+            #[cfg(debug_assertions)]
+            before_waiting_spender: Mutex::new(None),
             recent_rejects: Mutex::new(RecentRejects::default()),
             api_script_lane: Arc::new(tokio::sync::Semaphore::new(api_script_lane_permits())),
             confirm_feerate_memory: Mutex::new(std::collections::VecDeque::with_capacity(64)),
@@ -3458,6 +3469,17 @@ impl MempoolHub {
             .unwrap_or_else(|e| e.into_inner()) = Some(Box::new(hook));
     }
 
+    /// Run `hook` once when a parent that failed on fee next looks for its
+    /// waiting child, before the pair is looked up.
+    #[cfg(debug_assertions)]
+    #[doc(hidden)]
+    pub fn set_before_waiting_spender(&self, hook: impl FnOnce() + Send + 'static) {
+        *self
+            .before_waiting_spender
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = Some(Box::new(hook));
+    }
+
     pub fn get_tx(&self, txid: &Txid) -> Option<Transaction> {
         self.lock_read().get_tx(txid).cloned()
     }
@@ -4033,15 +4055,19 @@ impl MempoolHub {
                             self.meter_accept_wall(us, true);
                             return Ok(*r);
                         }
-                        // The parent enters alone, then the child is judged
-                        // alone. A parent that does not enter leaves the
-                        // child to wait in the orphanage.
+                        // The parent enters alone, then this call judges the
+                        // child alone. A parked copy of the child leaves the
+                        // orphanage first, so the parent's promotion does not
+                        // take it on another origin. A parent that does not
+                        // enter leaves the child to wait in the orphanage.
                         PairAdmit::ParentAlone(parent) => {
+                            let wtxid = tx.compute_wtxid();
+                            let _ = self.orphan_write(|g| g.orphanage.remove_wtxid(&wtxid));
                             let alone = self.accept_with_utxo(
                                 &parent,
                                 utxo,
                                 origin.pair_parent(),
-                                AcceptPath::Relay,
+                                AcceptPath::Alone,
                                 &[],
                             );
                             if alone.is_ok() {
@@ -4066,7 +4092,10 @@ impl MempoolHub {
                 log_invalid_parent_drop(&self.lock_read(), tx, &e);
                 self.note_if_accept_failure(tx, &e);
                 self.erase_pooled_orphans_of_resent_parent(tx, &e, origin);
-                if let Some(r) = self.admit_with_waiting_spender(tx, &e, utxo, origin) {
+                let waiting = (path != AcceptPath::Alone)
+                    .then(|| self.admit_with_waiting_spender(tx, &e, utxo, origin))
+                    .flatten();
+                if let Some(r) = waiting {
                     let us = t0.elapsed().as_micros() as u64;
                     self.meter_accept_wall(us, true);
                     return Ok(r);
@@ -4298,14 +4327,18 @@ impl MempoolHub {
     ) -> Option<AcceptResult> {
         let child = self.waiting_spender(parent, e, origin)?;
         let pid = parent.compute_txid();
-        let admitted = matches!(
-            self.admit_1p1c(&child, utxo, &BTreeSet::from([pid]), origin),
-            PairAdmit::Admitted(_)
-        );
-        if !admitted {
-            self.drop_rejected_orphan(&child);
+        match self.admit_1p1c(&child, utxo, &BTreeSet::from([pid]), origin) {
+            PairAdmit::Admitted(_) => self.live_accept_result(&pid),
+            // A delta that lifted the parent since its own fee check: it
+            // enters alone, and its promotion judges the waiting child.
+            PairAdmit::ParentAlone(parent) => self
+                .accept_with_utxo(&parent, utxo, origin, AcceptPath::Alone, &[])
+                .ok(),
+            PairAdmit::Not => {
+                self.drop_rejected_orphan(&child);
+                None
+            }
         }
-        admitted.then(|| self.live_accept_result(&pid)).flatten()
     }
 
     /// A peer's parent that failed on a different witness of its txid
@@ -4352,6 +4385,17 @@ impl MempoolHub {
         let peer = origin.peer()?;
         if !fee_only {
             return None;
+        }
+        #[cfg(debug_assertions)]
+        {
+            let hook = self
+                .before_waiting_spender
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .take();
+            if let Some(hook) = hook {
+                hook();
+            }
         }
         self.lock_read().pair_child(parent, peer, |child| {
             self.try_recent_reject(&package_hash(parent, child))
@@ -5413,16 +5457,25 @@ impl MempoolHub {
                     })
                     .await;
                 }
-                // The parent enters alone, then the child is judged alone. A
-                // parent that does not enter leaves the child to wait in the
-                // orphanage.
+                // The parent enters alone, then this call judges the child
+                // alone, with its own origin and fee cap. A parked copy of the
+                // child leaves the orphanage first, so the parent's promotion
+                // does not admit it uncapped. The pair path caps only the
+                // child, so the parent goes without one. A parent that does
+                // not enter leaves the child to wait in the orphanage.
                 Ok(PairAdmit::ParentAlone(parent)) => {
+                    let hub = Arc::clone(self);
+                    let wtxid = tx.compute_wtxid();
+                    crate::reactor::off_pool(move || {
+                        let _ = hub.orphan_write(|g| g.orphanage.remove_wtxid(&wtxid));
+                    })
+                    .await;
                     let alone = Box::pin(self.accept_with_utxo_async(
                         parent,
                         origin.pair_parent(),
-                        AcceptPath::Relay,
+                        AcceptPath::Alone,
                         Vec::new(),
-                        max_fee_sat_kvb,
+                        None,
                     ))
                     .await;
                     if alone.is_ok() {
@@ -5464,7 +5517,9 @@ impl MempoolHub {
             log_invalid_parent_drop(&hub.lock_read(), &tx, &e);
             hub.note_if_accept_failure(&tx, &e);
             hub.erase_pooled_orphans_of_resent_parent(&tx, &e, origin);
-            let child = hub.waiting_spender(&tx, &e, origin);
+            let child = (path != AcceptPath::Alone)
+                .then(|| hub.waiting_spender(&tx, &e, origin))
+                .flatten();
             (tx, e, child)
         })
         .await;
@@ -5524,6 +5579,19 @@ impl MempoolHub {
                 })
                 .await;
                 return Err(e);
+            }
+            // A delta that lifted the parent since its own fee check: it
+            // enters alone, and its promotion judges the waiting child.
+            Ok(PairAdmit::ParentAlone(parent)) => {
+                let alone = Box::pin(self.accept_with_utxo_async(
+                    parent,
+                    origin,
+                    AcceptPath::Alone,
+                    Vec::new(),
+                    max_fee_sat_kvb,
+                ))
+                .await;
+                return Ok(alone.ok());
             }
             Ok(result) => matches!(result, PairAdmit::Admitted(_)),
         };
