@@ -477,3 +477,48 @@ fn replaced_view_takes_the_join() {
         "{err}"
     );
 }
+
+/// Several outputs of one transaction paying the same script count once
+/// each, in a seed block and in a block the kept totals apply: the summed
+/// block rows, the join, the seed and the kept totals all equal the
+/// outputs on the chain, while the transaction counts once.
+#[test]
+fn several_outputs_to_one_script_in_one_tx_count_each() {
+    let sh = script_hash(A);
+    let (mut c, _genesis, _coin) = over_cap_chain("sh-totals-multi-out");
+    let cb = c.coinbase(&[(546, A), (546, A), (546, A), (10_000, C), (546, A)]);
+    let cb_txid = cb.tx.txid;
+    c.block(&[cb], 0);
+    // Over-cap chain: A has 10 + 20 + 30 in three coinbases.
+    let before = ScriptHashChainStats {
+        tx_count: 4,
+        funded_txo_count: 3 + 4,
+        funded_txo_sum: 60 + 4 * 546,
+        spent_txo_count: 0,
+        spent_txo_sum: 0,
+    };
+    assert_eq!(c.summed(&sh), before);
+    assert_eq!(c.lifted(&sh), before);
+    c.q.set_sh_totals(true);
+    assert_eq!(c.joined(&sh), before, "seed");
+    assert_eq!(c.q.sh_totals.snapshot().records.get(&sh), Some(&before));
+
+    let cb2 = c.coinbase(&[(1, C)]);
+    let t = c.spend(&[(cb_txid, 3)], &[(546, A), (100, B), (546, A), (546, A)]);
+    c.block(&[cb2, t], 0);
+    let after = ScriptHashChainStats {
+        tx_count: 5,
+        funded_txo_count: 7 + 3,
+        funded_txo_sum: 60 + 7 * 546,
+        spent_txo_count: 0,
+        spent_txo_sum: 0,
+    };
+    assert_eq!(c.summed(&sh), after);
+    assert_eq!(c.lifted(&sh), after);
+    assert_eq!(
+        c.q.sh_totals.snapshot().records.get(&sh),
+        Some(&after),
+        "kept"
+    );
+    assert_eq!(c.joined(&sh), after);
+}
