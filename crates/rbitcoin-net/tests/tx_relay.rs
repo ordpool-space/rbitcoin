@@ -10446,6 +10446,43 @@ fn peer_pair_is_judged_on_modified_fees() {
     }
 }
 
+/// A parent whose own modified fee clears the floor is not a package case:
+/// Core's `AcceptPackage` admits it on its own first
+/// (`validation.cpp:1686-1691`) and judges the child alone after it,
+/// without the package feerate (`validation.cpp:1597-1607`, `:945`). A
+/// parent remembered below the floor and then prioritised over it enters
+/// when its child arrives, and a child that pays below the floor on its own
+/// is refused instead of waiting in the orphanage.
+#[test]
+fn prioritised_parent_enters_alone_and_its_child_is_judged_alone() {
+    let (_store, q, cbs) = pad_cbs(4);
+    for (round, on_async) in [false, true].into_iter().enumerate() {
+        let hub = MempoolHub::open(tmp(), Arc::clone(&q)).unwrap();
+        hub.set_relay_enabled(true);
+        hub.lock_write().note_evicted_feerate(5_000);
+        let base = round * 2;
+
+        let (parent, child) = cpfp_pair(cbs[base], 100, 100, false);
+        from_peer(&hub, &parent, 7, on_async).expect_err("alone");
+        hub.prioritise_tx(parent.compute_txid(), 50_000);
+        let err = from_peer(&hub, &child, 8, on_async).expect_err("child alone");
+        assert!(
+            matches!(err, AcceptError::Policy("mempool min fee")),
+            "{err:?}"
+        );
+        assert!(hub.contains(&parent.compute_txid()));
+        assert!(!hub.contains(&child.compute_txid()));
+        assert_eq!(hub.orphan_count(), 0);
+
+        let (parent, child) = cpfp_pair(cbs[base + 1], 100, 50_000, false);
+        from_peer(&hub, &parent, 7, on_async).expect_err("alone");
+        hub.prioritise_tx(parent.compute_txid(), 50_000);
+        from_peer(&hub, &child, 8, on_async).expect("child pays its own way");
+        assert!(hub.contains(&parent.compute_txid()));
+        assert!(hub.contains(&child.compute_txid()));
+    }
+}
+
 /// A 0-fee version-2 parent whose child clears the floor alone but does not
 /// lift the package over it stays out, and the child waits in the orphanage, at the static
 /// floor (`min relay fee`) and under a raised one (`mempool min fee`). A

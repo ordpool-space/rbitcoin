@@ -985,3 +985,56 @@ fn mempool_accept_life() {
     full_pool_evicts_worst_chunks(&mut life);
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// A 1p1c package's size is the sum of each member's vsize, as Core's
+/// `m_total_vsize` (`validation.cpp:1493-1494`), not the vsize of the summed
+/// weight. Two members whose weights are not a multiple of 4 each round up,
+/// so the package needs one vbyte more than its summed weight, and a child
+/// one sat short of that does not lift its parent.
+#[test]
+fn one_parent_package_size_sums_member_vsizes() {
+    let dir = tmp_dir();
+    let mut life = Life {
+        mp: ActiveMempool::open_or_create(&dir).unwrap(),
+        chain: LifeChain::default(),
+        tip: ChainTipCtx {
+            height: 200,
+            mtp: u32::MAX,
+        },
+    };
+    life.mp.set_min_relay_sat_kvb(1_000);
+    life.mp.set_bytes_per_sigop(0);
+    let witnessed = |mut tx: Transaction| {
+        tx.input[0].witness.push([0x01]);
+        tx
+    };
+    let parent = witnessed(spend_tx(life.chain.fund(100_000), 100_000));
+    let pid = parent.compute_txid();
+    life.mp.remember_extra_compact(&parent);
+    let missing = BTreeSet::from([pid]);
+    let child_paying = |fee: u64| witnessed(spend_tx(out(pid, 0), 100_000 - fee));
+
+    let (pw, cw) = (
+        parent.weight().to_wu(),
+        child_paying(0).weight().to_wu(),
+    );
+    assert!(pw % 4 != 0 && cw % 4 != 0, "{pw} {cw}");
+    let member_vsizes = pw.div_ceil(4) + cw.div_ceil(4);
+    assert_eq!((pw + cw).div_ceil(4) + 1, member_vsizes);
+
+    // 1 sat/vB: the fee in sat equals the vbytes it covers.
+    let short = child_paying(member_vsizes - 1);
+    assert_eq!(
+        life.mp
+            .try_one_parent_package(&short, &missing, &life.chain, (0, 0)),
+        None
+    );
+    let exact = child_paying(member_vsizes);
+    assert_eq!(
+        life.mp
+            .try_one_parent_package(&exact, &missing, &life.chain, (0, 0)),
+        Some(parent)
+    );
+    restore_sigop_knobs(&mut life.mp);
+    let _ = std::fs::remove_dir_all(&dir);
+}
