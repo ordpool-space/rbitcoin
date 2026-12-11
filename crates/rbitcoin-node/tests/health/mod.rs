@@ -243,6 +243,9 @@ fn progress_body_carries_the_spend_index_state() {
             total: Some(3),
             eta: Some(Duration::from_secs(20)),
             disabled_reason: None,
+            unresolved_total: 2,
+            unresolved: vec!["unreadable candidates=0 creates=11".into(); 2],
+            unresolved_reasons: [("unreadable".to_string(), 2)].into(),
         }),
     );
     assert_eq!(
@@ -259,6 +262,8 @@ fn progress_body_carries_the_spend_index_state() {
             "percent": 33.33,
             "eta_secs": 20,
             "disabled_reason": null,
+            "unresolved_total": 2,
+            "unresolved_reasons": { "unreadable": 2 },
         })
     );
 }

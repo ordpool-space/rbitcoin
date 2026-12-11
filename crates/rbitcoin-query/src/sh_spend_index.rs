@@ -38,7 +38,8 @@
 
 use super::*;
 use crate::sh_spend_backfill::{
-    throttle_wait, ProcIo, ProcScanMeter, ShSpendBackfillThrottle, ShSpendPacer, ShSpendScanMeter,
+    throttle_wait, ProcIo, ProcScanMeter, ShListedName, ShSpendBackfillThrottle, ShSpendPacer,
+    ShSpendScanMeter,
 };
 use rbitcoin_store::scripthash::{ScriptHashTable, ShFiles};
 use rbitcoin_store::sh_census::{
@@ -65,6 +66,14 @@ pub const SH_SPEND_APPLIED_NAME: &str = "scripthash_spend.applied";
 /// done.
 pub const SH_SPEND_SCAN_NAME: &str = "scripthash_spend.scan";
 const SH_SPEND_SCAN_MAGIC: &[u8; 8] = b"SHSPSCN1";
+/// The keys the scan listed and could not name, one line each: the reason
+/// ([`ShListedName::reason`]), `candidates=`, `creates=`, then where the
+/// census found the key ([`LargeKey::describe`]). Written before the scan
+/// position that follows them, so a resumed scan never lacks a line; it
+/// starts empty with every scan from the start.
+pub const SH_SPEND_UNRESOLVED_NAME: &str = "scripthash_spend.unresolved";
+/// Lines of [`SH_SPEND_UNRESOLVED_NAME`] in [`ShSpendStatus::unresolved`].
+pub const SH_SPEND_UNRESOLVED_SHOWN: usize = 64;
 
 /// Slots of a main shard the scan reads between two checkpoints: 8 MiB of
 /// head words.
@@ -331,6 +340,11 @@ pub struct ShSpendScan {
     pub listed: u64,
     /// Of those, keys whose script could not be named.
     pub unresolved: u64,
+    /// `unresolved` by reason, as [`ShListedName::reason`] names them.
+    pub reasons: ShSpendUnresolved,
+    /// Keys named with more than one script, all paid by the same
+    /// transactions.
+    pub shared_lists: u64,
     /// Scripts the scan added to the tracked set.
     pub added: u64,
     /// The `live_from` of the added scripts.
@@ -342,6 +356,29 @@ pub struct ShSpendScan {
     /// Time slept for the read budget.
     pub slept: Duration,
     pub elapsed: Duration,
+}
+
+/// Keys the scan could not name, by reason.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ShSpendUnresolved {
+    pub unreadable: u64,
+    pub creates_unread: u64,
+    pub no_common_script: u64,
+    pub no_matching_list: u64,
+    pub ambiguous: u64,
+}
+
+impl ShSpendUnresolved {
+    fn count(&mut self, named: &ShListedName) {
+        match named {
+            ShListedName::Named(_) => {}
+            ShListedName::Unreadable => self.unreadable += 1,
+            ShListedName::CreatesUnread => self.creates_unread += 1,
+            ShListedName::NoCommonScript => self.no_common_script += 1,
+            ShListedName::NoMatchingList { .. } => self.no_matching_list += 1,
+            ShListedName::Ambiguous { .. } => self.ambiguous += 1,
+        }
+    }
 }
 
 /// What the scan's read budget holds ([`ShSpendScanMeter`]).
@@ -445,6 +482,11 @@ struct ShSpendScanRun<'s, 'b> {
     total: u64,
     listed: u64,
     unresolved: u64,
+    reasons: ShSpendUnresolved,
+    shared_lists: u64,
+    /// The lines of [`SH_SPEND_UNRESOLVED_NAME`], those of earlier runs of
+    /// this scan first.
+    unresolved_lines: Vec<String>,
     added: u64,
     /// The `live_from` of the last insert.
     live_from: u32,
@@ -654,6 +696,11 @@ pub struct ShSpendStatus {
     pub eta: Option<Duration>,
     /// Why the index is off for the rest of the run.
     pub disabled_reason: Option<String>,
+    /// Lines of [`SH_SPEND_UNRESOLVED_NAME`], and of those the first
+    /// [`SH_SPEND_UNRESOLVED_SHOWN`] and the count per reason.
+    pub unresolved_total: u64,
+    pub unresolved: Vec<String>,
+    pub unresolved_reasons: std::collections::BTreeMap<String, u64>,
 }
 
 /// The last progress line: its phase, time and read counter.
@@ -742,6 +789,31 @@ impl Query {
 
     fn sh_spend_scan_path(&self) -> std::path::PathBuf {
         self.store.path().join(SH_SPEND_SCAN_NAME)
+    }
+
+    fn sh_spend_unresolved_path(&self) -> std::path::PathBuf {
+        self.store.path().join(SH_SPEND_UNRESOLVED_NAME)
+    }
+
+    /// The lines of [`SH_SPEND_UNRESOLVED_NAME`]; none when it is missing
+    /// or does not read.
+    fn read_sh_spend_unresolved(&self) -> Vec<String> {
+        std::fs::read_to_string(self.sh_spend_unresolved_path())
+            .map(|t| t.lines().map(str::to_string).collect())
+            .unwrap_or_default()
+    }
+
+    fn write_sh_spend_unresolved(&self, lines: &[String]) -> Result<(), QueryError> {
+        let mut text = String::new();
+        for l in lines {
+            text.push_str(l);
+            text.push('\n');
+        }
+        rbitcoin_store::file::write_synced_tmp_rename(
+            &self.sh_spend_unresolved_path(),
+            text.as_bytes(),
+        )?;
+        Ok(())
     }
 
     /// The scan position on disk. A missing file is a scan from the start;
@@ -1409,6 +1481,13 @@ impl Query {
                 shards.len()
             ),
         }
+        let unresolved_lines = match &from {
+            None => {
+                self.write_sh_spend_unresolved(&[])?;
+                Vec::new()
+            }
+            Some(_) => self.read_sh_spend_unresolved(),
+        };
         let t0 = Instant::now();
         let elapsed0 = meter.elapsed();
         let thread0 = meter.thread();
@@ -1439,6 +1518,9 @@ impl Query {
             total,
             listed: 0,
             unresolved: 0,
+            reasons: ShSpendUnresolved::default(),
+            shared_lists: 0,
+            unresolved_lines,
             added: 0,
             live_from: 0,
             between: Some(between),
@@ -1545,6 +1627,8 @@ impl Query {
         let scan = ShSpendScan {
             listed: run.listed,
             unresolved: run.unresolved,
+            reasons: run.reasons,
+            shared_lists: run.shared_lists,
             added: run.added,
             live_from: run.live_from,
             read_bytes: run.done_reads,
@@ -1553,11 +1637,20 @@ impl Query {
             elapsed: t0.elapsed(),
         };
         rbitcoin_log::info!(
-            "sh-spend-index: scan done keys_above={} threshold={} unresolved={} added={} \
+            "sh-spend-index: scan done keys_above={} threshold={} unresolved={} unreadable={} \
+             creates_unread={} no_common_script={} no_matching_list={} ambiguous={} \
+             shared_lists={} unresolved_file={} added={} \
              live_from={} read_bytes={} charged_bytes={} slept_ms={} elapsed_ms={}",
             scan.listed,
             keys.threshold,
             scan.unresolved,
+            scan.reasons.unreadable,
+            scan.reasons.creates_unread,
+            scan.reasons.no_common_script,
+            scan.reasons.no_matching_list,
+            scan.reasons.ambiguous,
+            scan.shared_lists,
+            run.unresolved_lines.len(),
             scan.added,
             scan.live_from,
             scan.read_bytes,
@@ -1588,22 +1681,35 @@ impl Query {
             }
         }
         let mut named = Vec::with_capacity(found.len());
+        let lines_before = run.unresolved_lines.len();
         for key in found {
             // Without process counters: one body read per resolved create
             // and one head page per candidate.
-            let sh = run.window(17 * 4096, || match key.first_create_fks() {
-                Some(first) => self.sh_of_listed_creates(&first),
-                None => Ok(None),
-            })?;
-            match sh {
-                Some(sh) => named.push(sh),
-                None => run.unresolved += 1,
+            let got = run.window(17 * 4096, || self.sh_name_large_key(key))?;
+            match got {
+                ShListedName::Named(shs) => {
+                    if shs.len() > 1 {
+                        run.shared_lists += 1;
+                    }
+                    named.extend(shs);
+                }
+                other => {
+                    run.unresolved += 1;
+                    run.reasons.count(&other);
+                    let line = unresolved_line(&other, key);
+                    if !run.unresolved_lines.contains(&line) {
+                        run.unresolved_lines.push(line);
+                    }
+                }
             }
             if !run.pace(self) {
                 return Ok(false);
             }
         }
         run.listed += found.len() as u64;
+        if run.unresolved_lines.len() != lines_before {
+            self.write_sh_spend_unresolved(&run.unresolved_lines)?;
+        }
         let done = next.is_none();
         let tracked = run.window(0, || self.sh_spend_scan_track(&mut named, next, done))?;
         match tracked {
@@ -1899,7 +2005,16 @@ impl Query {
                 )
             }
         });
+        let lines = self.read_sh_spend_unresolved();
+        let mut unresolved_reasons = std::collections::BTreeMap::new();
+        for l in &lines {
+            let reason = l.split(' ').next().unwrap_or_default().to_string();
+            *unresolved_reasons.entry(reason).or_insert(0u64) += 1;
+        }
         Some(ShSpendStatus {
+            unresolved_total: lines.len() as u64,
+            unresolved: lines.into_iter().take(SH_SPEND_UNRESOLVED_SHOWN).collect(),
+            unresolved_reasons,
             ready: scan_done && history_pending == 0 && disabled_reason.is_none(),
             phase: live.map(|l| l.phase.as_str()),
             scan_done,
@@ -1912,6 +2027,22 @@ impl Query {
             disabled_reason,
         })
     }
+}
+
+/// The line of [`SH_SPEND_UNRESOLVED_NAME`] for a key `named` did not name.
+fn unresolved_line(named: &ShListedName, key: &LargeKey) -> String {
+    let candidates = match named {
+        ShListedName::NoMatchingList { candidates } | ShListedName::Ambiguous { candidates } => {
+            *candidates
+        }
+        _ => 0,
+    };
+    format!(
+        "{} candidates={candidates} creates={} {}",
+        named.reason().unwrap_or("named"),
+        key.creates,
+        key.describe()
+    )
 }
 
 /// The `at_bytes` field of a progress line outside the scan.
@@ -2334,6 +2465,7 @@ fn sh_spend_disk_bytes(dir: &std::path::Path, keys: &std::path::Path) -> u64 {
         + dir_bytes(&f.dirty(dir))
         + dir_bytes(keys)
         + dir_bytes(&keys.with_file_name(SH_SPEND_SCAN_NAME))
+        + dir_bytes(&keys.with_file_name(SH_SPEND_UNRESOLVED_NAME))
         + dir_bytes(&dir.join(crate::sh_spend_history::SH_SPEND_PASS_DIR))
 }
 
@@ -2358,7 +2490,8 @@ fn remove_sh_spend_files(dir: &std::path::Path, keys: &std::path::Path) -> Resul
     }
     let applied = keys.with_file_name(SH_SPEND_APPLIED_NAME);
     let scan = keys.with_file_name(SH_SPEND_SCAN_NAME);
-    for p in [f.dirty(dir), keys.to_path_buf(), applied, scan] {
+    let unresolved = keys.with_file_name(SH_SPEND_UNRESOLVED_NAME);
+    for p in [f.dirty(dir), keys.to_path_buf(), applied, scan, unresolved] {
         match std::fs::remove_file(&p) {
             Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
                 return Err(StoreError::io(&p, e))

@@ -31,6 +31,39 @@ pub const DEFAULT_SH_SPEND_BACKFILL_READ_KIB_S: u64 = 1024;
 /// Creates whose output scripts name the script of a listed key.
 const SH_OF_LIST_CREATES: usize = 16;
 
+/// What naming a key the census listed found ([`Query::sh_name_large_key`]).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ShListedName {
+    /// The scripts whose list starts with the key's: one, or several paid
+    /// by the same transactions.
+    Named(Vec<[u8; 32]>),
+    /// The key's list did not read where the census found it.
+    Unreadable,
+    /// None of the key's first creates decoded.
+    CreatesUnread,
+    /// The key's first creates pay no script in common.
+    NoCommonScript,
+    /// `candidates` scripts in common, none whose list starts like the key's.
+    NoMatchingList { candidates: u32 },
+    /// `candidates` scripts whose first page starts like the key's list,
+    /// none whose list starts with the whole of it.
+    Ambiguous { candidates: u32 },
+}
+
+impl ShListedName {
+    /// The reason in the scan's log and file; `None` for a named key.
+    pub fn reason(&self) -> Option<&'static str> {
+        match self {
+            Self::Named(_) => None,
+            Self::Unreadable => Some("unreadable"),
+            Self::CreatesUnread => Some("creates_unread"),
+            Self::NoCommonScript => Some("no_common_script"),
+            Self::NoMatchingList { .. } => Some("no_matching_list"),
+            Self::Ambiguous { .. } => Some("ambiguous"),
+        }
+    }
+}
+
 /// How fast the backfill may read.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ShSpendBackfillThrottle {
@@ -497,9 +530,42 @@ impl Query {
     /// list is compared by its first page, so `listed` may be the whole list
     /// or only its start. `None` when no single script matches.
     pub fn sh_of_listed_creates(&self, listed: &[Fk]) -> Result<Option<[u8; 32]>, QueryError> {
-        let head = &listed[..listed.len().min(SH_OF_LIST_CREATES)];
+        let named = self.sh_name_listed(listed, &mut || Some(listed.to_vec()))?;
+        Ok(match named {
+            ShListedName::Named(v) if v.len() == 1 => Some(v[0]),
+            _ => None,
+        })
+    }
+
+    /// The scripts of a key the census listed, or why there are none.
+    pub fn sh_name_large_key(&self, key: &LargeKey) -> Result<ShListedName, QueryError> {
+        match key.first_create_fks() {
+            Some(first) => self.sh_name_listed(&first, &mut || key.create_fks()),
+            None => Ok(ShListedName::Unreadable),
+        }
+    }
+
+    /// [`Self::sh_name_large_key`] from `first`, the oldest fks of the key's
+    /// list. Candidates are the scripts every one of the first
+    /// [`SH_OF_LIST_CREATES`] creates pays, kept when their list starts like
+    /// `first`. With more than one, `whole` gives the key's whole list and
+    /// a candidate is kept when its list starts with all of it.
+    ///
+    /// Every script kept then holds at least the key's creates, so each is
+    /// above the threshold the key was listed at and belongs in the tracked
+    /// set: two scripts paid by the same transactions have the same list,
+    /// and both are tracked rather than neither. A list that only grew
+    /// since the census still starts with the key's, as creates are
+    /// appended in fk order.
+    #[doc(hidden)]
+    pub fn sh_name_listed(
+        &self,
+        first: &[Fk],
+        whole: &mut dyn FnMut() -> Option<Vec<Fk>>,
+    ) -> Result<ShListedName, QueryError> {
+        let head = &first[..first.len().min(SH_OF_LIST_CREATES)];
         if head.is_empty() {
-            return Ok(None);
+            return Ok(ShListedName::Unreadable);
         }
         let loaded = load_creates_once(&self.store, head, IdxBodyMode::Outs)?;
         let mut common: Option<BTreeSet<[u8; 32]>> = None;
@@ -513,18 +579,44 @@ impl Query {
                 Some(c) => c.intersection(&mine).copied().collect(),
             });
         }
-        let mut found = None;
-        for sh in common.unwrap_or_default() {
-            let first = self.store.scripthash.first_create_fks(&sh)?;
-            let n = first.len().min(listed.len());
-            if n > 0 && first[..n] == listed[..n] {
-                if found.is_some() {
-                    return Ok(None);
-                }
-                found = Some(sh);
+        let Some(common) = common else {
+            return Ok(ShListedName::CreatesUnread);
+        };
+        if common.is_empty() {
+            return Ok(ShListedName::NoCommonScript);
+        }
+        let mut matched = Vec::new();
+        for sh in &common {
+            let list = self.store.scripthash.first_create_fks(sh)?;
+            let n = list.len().min(first.len());
+            if n > 0 && list[..n] == first[..n] {
+                matched.push(*sh);
             }
         }
-        Ok(found)
+        let candidates = u32::try_from(matched.len()).unwrap_or(u32::MAX);
+        match matched.len() {
+            0 => {
+                return Ok(ShListedName::NoMatchingList {
+                    candidates: u32::try_from(common.len()).unwrap_or(u32::MAX),
+                })
+            }
+            1 => return Ok(ShListedName::Named(matched)),
+            _ => {}
+        }
+        let Some(all) = whole() else {
+            return Ok(ShListedName::Ambiguous { candidates });
+        };
+        let mut kept = Vec::new();
+        for sh in matched {
+            let list = self.store.scripthash.create_fks_from(&sh, 0, all.len())?;
+            if list.len() >= all.len() && list[..all.len()] == all[..] {
+                kept.push(sh);
+            }
+        }
+        if kept.is_empty() {
+            return Ok(ShListedName::Ambiguous { candidates });
+        }
+        Ok(ShListedName::Named(kept))
     }
 
     /// The dry run of one probe: one backfill pass per window of

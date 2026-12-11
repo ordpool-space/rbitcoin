@@ -1550,8 +1550,33 @@ async fn internal_sh_spend_index_shows_the_spend_index_state() {
     let (st, body) = http_get_unix(&sock, "/internal/sh-spend-index").await;
     assert_eq!(st, 200, "{body}");
     let got: Value = serde_json::from_str(&body).unwrap();
-    assert_eq!(got, sh_spend_status_json(Some(status)));
+    assert_eq!(got, sh_spend_index_json(Some(status)));
     assert_eq!(got["scan_done"], true, "{got}");
+    assert_eq!(got["unresolved_total"], 0, "{got}");
+    assert_eq!(got["unresolved"], serde_json::json!([]), "{got}");
+    // The unresolved keys file, served line by line and counted by reason.
+    let lines = [
+        "unreadable candidates=0 creates=11 list=slab:b:3:0 word=w@0",
+        "no_matching_list candidates=2 creates=12 list=slab:b:3:128 word=w@8",
+        "unreadable candidates=0 creates=13 list=slab:b:3:256 word=w@16",
+    ];
+    std::fs::write(
+        q.store
+            .path()
+            .join(rbitcoin_query::sh_spend_index::SH_SPEND_UNRESOLVED_NAME),
+        lines.join("\n") + "\n",
+    )
+    .unwrap();
+    let (st, body) = http_get_unix(&sock, "/internal/sh-spend-index").await;
+    assert_eq!(st, 200, "{body}");
+    let got: Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(got["unresolved"], serde_json::json!(lines), "{got}");
+    assert_eq!(got["unresolved_total"], 3, "{got}");
+    assert_eq!(
+        got["unresolved_reasons"],
+        serde_json::json!({ "no_matching_list": 1, "unreadable": 2 }),
+        "{got}"
+    );
     let tcp_cfg =
         EsploraConfig::with_network("127.0.0.1:0".parse().unwrap(), bitcoin::Network::Regtest);
     let tcp = run_esplora(tcp_cfg, Arc::clone(q), None).await.unwrap();

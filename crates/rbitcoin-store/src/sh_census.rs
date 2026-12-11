@@ -133,9 +133,26 @@ pub struct LargeKey {
     pub edges_upper: Option<u64>,
     pub spend_txs_upper: Option<u64>,
     list: ListAt,
+    /// The head file and byte offset of the key's head word.
+    word: (PathBuf, u64),
 }
 
 impl LargeKey {
+    /// Where the census found the key: its list and its head word, as
+    /// `list=slab:<body>:<class>:<off>` or `list=extent:<body>:<last_page>`,
+    /// then `word=<head file>@<offset>`. Paths are as the census opened them.
+    pub fn describe(&self) -> String {
+        let list = match &self.list {
+            ListAt::Slab { body, class, off } => {
+                format!("slab:{}:{class}:{off}", body.display())
+            }
+            ListAt::Extent { body, last_page } => {
+                format!("extent:{}:{last_page}", body.display())
+            }
+        };
+        format!("list={list} word={}@{}", self.word.0.display(), self.word.1)
+    }
+
     /// The key's create fks, oldest first, read from its list as the census
     /// found it. `None` when the list does not read.
     pub fn create_fks(&self) -> Option<Vec<rbitcoin_primitives::Fk>> {
@@ -297,6 +314,7 @@ fn word_at(buf: &[u8], i: usize) -> u64 {
 /// Where a head word lives, so it can be read again after its page.
 #[derive(Clone, Copy)]
 struct WordAt<'a> {
+    path: &'a Path,
     file: &'a File,
     off: u64,
 }
@@ -353,13 +371,14 @@ impl<'a> Census<'a> {
         (self.progress)(&line);
     }
 
-    fn note_large(&mut self, creates: u32, list: impl FnOnce(PathBuf) -> ListAt) {
+    fn note_large(&mut self, creates: u32, at: &WordAt<'_>, list: impl FnOnce(PathBuf) -> ListAt) {
         if self.collect_large && creates > self.min_creates {
             self.out.large_keys.push(LargeKey {
                 creates,
                 edges_upper: None,
                 spend_txs_upper: None,
                 list: list(self.cur_body.clone()),
+                word: (at.path.to_path_buf(), at.off),
             });
         }
     }
@@ -389,7 +408,11 @@ impl<'a> Census<'a> {
             ShHeadValue::Slab { used, class, off } => {
                 self.out.keys_slab += 1;
                 self.count_key(u32::from(used));
-                self.note_large(u32::from(used), |body| ListAt::Slab { body, class, off });
+                self.note_large(u32::from(used), &at, |body| ListAt::Slab {
+                    body,
+                    class,
+                    off,
+                });
             }
             ShHeadValue::Extent { last_page } => {
                 let mut page = [0u8; SH_PAGE_SIZE];
@@ -419,7 +442,10 @@ impl<'a> Census<'a> {
                             self.out.walked_pages += pages;
                             let creates = u32::try_from(creates).unwrap_or(u32::MAX);
                             self.count_key(creates);
-                            self.note_large(creates, |body| ListAt::Extent { body, last_page });
+                            self.note_large(creates, &at, |body| ListAt::Extent {
+                                body,
+                                last_page,
+                            });
                             if self.out.keys_extent_walked.is_multiple_of(WALK_NOTE_EVERY) {
                                 let what = format!(
                                     "walked {} unstamped extents, {} pages",
@@ -435,7 +461,7 @@ impl<'a> Census<'a> {
                 } else {
                     self.out.keys_extent += 1;
                     self.count_key(n);
-                    self.note_large(n, |body| ListAt::Extent { body, last_page });
+                    self.note_large(n, &at, |body| ListAt::Extent { body, last_page });
                 }
             }
         }
@@ -478,6 +504,7 @@ impl<'a> Census<'a> {
                     continue;
                 }
                 let at = WordAt {
+                    path,
                     file: f,
                     off: off + (rec + word_off) as u64,
                 };

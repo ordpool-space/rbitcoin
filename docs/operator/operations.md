@@ -655,11 +655,28 @@ Spends at or below it are the script's history.
   names a shard sealed again since starts the scan over. The overflow
   layers (`store/scripthash.ovf`) change with every block and are read
   whole at the end; then the scan logs
-  `sh-spend-index: scan done keys_above=… threshold=… unresolved=… added=… live_from=… read_bytes=… charged_bytes=… slept_ms=… elapsed_ms=…`
+  `sh-spend-index: scan done keys_above=… threshold=… unresolved=… unreadable=… creates_unread=… no_common_script=… no_matching_list=… ambiguous=… shared_lists=… unresolved_file=… added=… live_from=… read_bytes=… charged_bytes=… slept_ms=… elapsed_ms=…`
   (counts of this run: `read_bytes` the bytes asked of the files,
   `charged_bytes` the disk reads the budget held, `slept_ms` the time slept
   for it) and removes the position file. A script it cannot
   name (`unresolved`) is tracked when a later block pays it.
+  The scan names a key by the scripts every one of its first creates pays
+  whose create list starts like the key's. `unresolved` splits into
+  `unreadable` (the key's list did not read where the census found it, as
+  when the key's list moved or grew a page before it was named),
+  `creates_unread` (none of the first creates decoded), `no_common_script`
+  (they pay no script in common), `no_matching_list` (no script in common
+  has a list that starts like the key's) and `ambiguous` (several such
+  scripts, none whose list starts with the key's whole list).
+  `shared_lists` counts keys named with several scripts whose lists start
+  with the key's whole list, which happens when the same transactions pay
+  them; all of them are tracked. Each unresolved key is a line of
+  `store/scripthash_spend.unresolved`:
+  `<reason> candidates=… creates=… list=slab:<body>:<class>:<offset>|extent:<body>:<last page> word=<head file>@<offset>`,
+  the place the census found the key. The file is written before the scan
+  position that follows its keys, holds every run of one scan
+  (`unresolved_file` its lines), and starts empty with a scan from the
+  start.
 - **Per block:** after the write-behind appends a block's creates, every
   script the block paid that is not tracked and now has more creates than
   the threshold is tracked from that block (`sh-spend-index: script … crossed
@@ -1168,8 +1185,11 @@ Every body also carries `sh_spend_index`: `null` without `--sh-spend-index` or
 before the chain is open, else the spend index's state, the same object the
 unix-socket Esplora route `GET /internal/sh-spend-index` answers, with the
 fields `ready`, `phase`, `scan_done`, `tracked`, `history_done`,
-`history_pending`, `done`, `total`, `percent`, `eta_secs` and
-`disabled_reason`.
+`history_pending`, `done`, `total`, `percent`, `eta_secs`,
+`disabled_reason`, `unresolved_total` (lines of
+`store/scripthash_spend.unresolved`) and `unresolved_reasons` (those lines
+by reason). `GET /internal/sh-spend-index` adds `unresolved`, the first 64
+lines of that file.
 
 `ready` turns true once the scan is done and every tracked script's history
 is complete; from then on no read above `--max-sh-creates` answers
