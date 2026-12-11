@@ -10683,6 +10683,93 @@ fn dropped_lone_parent_call_releases_its_hold() {
     assert_eq!(hub.orphan_count(), 0);
 }
 
+/// A capped broadcast dropped after its lifted parent entered, while the
+/// child is judged: the hold is released and the parent's orphans are
+/// promoted without a further call, so the peer's parked copy enters.
+#[test]
+fn dropped_call_after_the_lone_parent_promotes_the_parked_copy() {
+    let (_store, q, cbs) = pad_cbs(1);
+    let hub = MempoolHub::open(tmp(), Arc::clone(&q)).unwrap();
+    hub.set_relay_enabled(true);
+    hub.lock_write().note_evicted_feerate(5_000);
+
+    // Over the broadcast's cap, so only the peer's copy can enter.
+    let (parent, child) = cpfp_pair(cbs[0], 100, 1_000_000, false);
+    let pid = parent.compute_txid();
+    let err = from_peer(&hub, &child, 8, false).expect_err("orphan");
+    assert!(matches!(err, AcceptError::Orphaned { .. }), "{err:?}");
+    let err = hub.admit(&parent).expect_err("parent alone");
+    assert!(
+        matches!(err, AcceptError::Policy("mempool min fee")),
+        "{err:?}"
+    );
+    hub.prioritise_tx(pid, 50_000);
+    let ran = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let ran_hook = Arc::clone(&ran);
+    hub.set_after_lone_parent(move || ran_hook.store(true, Ordering::Release));
+
+    let mut send = Box::pin(hub.broadcast_client_async(child.clone()));
+    block_on(async {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            let ready = std::future::poll_fn(|cx| {
+                std::task::Poll::Ready(std::future::Future::poll(send.as_mut(), cx).is_ready())
+            })
+            .await;
+            assert!(!ready, "the broadcast finished before it was dropped");
+            if ran.load(Ordering::Acquire) {
+                break;
+            }
+            assert!(Instant::now() < deadline, "the parent did not enter");
+            tokio::task::yield_now().await;
+        }
+    });
+    assert!(hub.contains(&pid));
+    drop(send);
+
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while !hub.contains(&child.compute_txid()) {
+        assert!(
+            Instant::now() < deadline,
+            "the parked copy was not promoted"
+        );
+        std::thread::yield_now();
+    }
+    assert_eq!(hub.orphan_count(), 0);
+}
+
+/// The same for a sync admit that unwinds after its lifted parent entered:
+/// the hold is released and the parked copy promoted before the unwind
+/// goes on.
+#[test]
+fn unwinding_call_after_the_lone_parent_promotes_the_parked_copy() {
+    let (_store, q, cbs) = pad_cbs(1);
+    let hub = MempoolHub::open(tmp(), Arc::clone(&q)).unwrap();
+    hub.set_relay_enabled(true);
+    hub.lock_write().note_evicted_feerate(5_000);
+
+    let (parent, child) = cpfp_pair(cbs[0], 100, 50_000, false);
+    let pid = parent.compute_txid();
+    let err = from_peer(&hub, &child, 8, false).expect_err("orphan");
+    assert!(matches!(err, AcceptError::Orphaned { .. }), "{err:?}");
+    let err = hub.admit(&parent).expect_err("parent alone");
+    assert!(
+        matches!(err, AcceptError::Policy("mempool min fee")),
+        "{err:?}"
+    );
+    hub.prioritise_tx(pid, 50_000);
+    hub.set_after_lone_parent(|| panic!("unwind after the lone parent"));
+
+    let unwound = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| hub.admit(&child)));
+    assert!(unwound.is_err(), "the admit unwinds");
+    assert!(hub.contains(&pid));
+    assert!(
+        hub.contains(&child.compute_txid()),
+        "the parked copy is promoted"
+    );
+    assert_eq!(hub.orphan_count(), 0);
+}
+
 /// A lifted parent that fails its lone admit leaves the child's parked copy
 /// as it was: the original announcer still owns it, so that peer's
 /// disconnect drops it.
