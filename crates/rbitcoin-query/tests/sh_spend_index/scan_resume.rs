@@ -57,7 +57,7 @@ fn scan(q: &Query, cut_at: Option<usize>) -> Option<ShSpendScan> {
 }
 
 /// The uninterrupted scan: its tracked set and how many keys it listed.
-fn reference() -> (BTreeMap<[u8; 32], u32>, u64) {
+pub(super) fn reference() -> (BTreeMap<[u8; 32], u32>, u64) {
     let (_dir, q) = sealed_store("shsi-scan-ref");
     let done = scan(&q, None).expect("scan ran");
     let keys = tracked(&q);
@@ -72,7 +72,7 @@ fn reference() -> (BTreeMap<[u8; 32], u32>, u64) {
 
 /// The first checkpoint after which some but not all scripts are tracked:
 /// a cut there leaves a position with tracked keys before it.
-fn cut_point(want: usize) -> usize {
+pub(super) fn cut_point(want: usize) -> usize {
     let (_dir, q) = sealed_store("shsi-scan-probe");
     let stop = AtomicBool::new(false);
     let (mut seen, mut cut) = (0usize, None);
@@ -96,7 +96,10 @@ fn cut_point(want: usize) -> usize {
 
 /// Cut a scan at checkpoint `cut`, drop the query as a crash would leave
 /// it, and return the store with the position it wrote.
-fn cut_store(label: &str, cut: usize) -> (TempDir, ShSpendScanAt, BTreeMap<[u8; 32], u32>) {
+pub(super) fn cut_store(
+    label: &str,
+    cut: usize,
+) -> (TempDir, ShSpendScanAt, BTreeMap<[u8; 32], u32>) {
     let (dir, q) = sealed_store(label);
     assert_eq!(scan(&q, Some(cut)), None, "stopped");
     let keys = q.sh_spend.snapshot().unwrap();

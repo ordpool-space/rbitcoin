@@ -2,10 +2,13 @@
 //! counted bytes add each census read once, and its progress line names
 //! the position, the remaining time and the reads behind the budget.
 
-use super::scan_resume::{sealed_store, EVERY};
+use super::scan_resume::{cut_point, cut_store, reference, sealed_store, EVERY};
 use super::*;
 use rbitcoin_query::sh_spend_backfill::ShSpendScanMeter;
-use rbitcoin_query::sh_spend_index::{sh_spend_scan_eta, ShSpendScan, ShSpendScanCharge};
+use rbitcoin_query::sh_spend_index::{
+    sh_spend_scan_eta, ShSpendScan, ShSpendScanAt, ShSpendScanCharge, SH_SPEND_PROGRESS_EVERY,
+    SH_SPEND_SCAN_ETA_AFTER,
+};
 use rbitcoin_store::sh_census::{
     sh_census_main_resumable, sh_census_overflow_paced, ShCensusCheckpoints, ShCensusOpts,
     DEFAULT_GROUP_CREATES,
@@ -241,4 +244,82 @@ fn eta_is_the_rest_at_the_rate_so_far() {
     assert_eq!(sh_spend_scan_eta(0, 30, s(5)), None);
     assert_eq!(sh_spend_scan_eta(10, 30, Duration::ZERO), None);
     assert_eq!(sh_spend_scan_eta(10, 0, s(5)), Some(Duration::ZERO));
+}
+
+/// The value of `key=` in a log line.
+fn field<'a>(line: &'a str, key: &str) -> &'a str {
+    line.split(' ')
+        .find_map(|w| w.strip_prefix(&format!("{key}=")[..]))
+        .unwrap_or_else(|| panic!("{key} in {line}"))
+}
+
+/// A scan resumed after a cut logs its position at once, without a
+/// remaining time while the run is younger than
+/// [`SH_SPEND_SCAN_ETA_AFTER`], and its next line once
+/// [`SH_SPEND_PROGRESS_EVERY`] passed on the meter's clock, with a remaining
+/// time. Its slots are the resumed `at_bytes` in 8-byte words.
+#[test]
+fn a_resumed_scan_logs_at_once_without_an_eta_and_again_after_the_interval() {
+    let (want, _) = reference();
+    let cut = cut_point(want.len());
+    let (dir, at, _) = cut_store("shsi-budget-resume", cut);
+    let ShSpendScanAt::Main { pos, .. } = &at else {
+        panic!("cut in the main shard, got {at:?}");
+    };
+    let q = reopen(dir.path());
+    // Half a second has passed at the first chunk; every sample of the
+    // thread counter adds 1 MiB of disk reads, so at 1 KiB/s each chunk
+    // sleeps far longer than the interval.
+    let mut m = Meter {
+        thread_step: Some(1 << 20),
+        process_step: Some(0),
+        clock: Duration::from_millis(500),
+        ..Meter::default()
+    };
+    let throttle = ShSpendBackfillThrottle {
+        read_kib_s: 1,
+        ..ShSpendBackfillThrottle::default()
+    };
+    let stop = AtomicBool::new(false);
+    rbitcoin_log::capture_logs(true);
+    q.sh_spend_scan_metered(throttle, &stop, EVERY, &mut || {}, &mut || {}, &mut m)
+        .unwrap()
+        .expect("scan ran");
+    let logs = rbitcoin_log::take_logs();
+    rbitcoin_log::capture_logs(false);
+    let lines: Vec<&str> = logs.iter().map(|(_, l)| l.as_str()).collect();
+    let resumed = lines
+        .iter()
+        .find(|l| l.contains("scan resumes at=shard"))
+        .unwrap_or_else(|| panic!("{lines:?}"));
+    assert!(
+        resumed.contains(&format!("slot {} ", pos.slot)),
+        "{resumed}"
+    );
+    let at_bytes: u64 = field(resumed, "at_bytes").parse().expect(resumed);
+    assert_eq!(at_bytes, pos.slot * 8, "{resumed}");
+    let total: u64 = resumed
+        .rsplit(' ')
+        .next()
+        .and_then(|t| t.parse().ok())
+        .expect(resumed);
+    let scan_lines: Vec<&&str> = lines
+        .iter()
+        .filter(|l| l.contains("progress phase=scan"))
+        .collect();
+    assert!(scan_lines.len() >= 2, "{scan_lines:?}");
+    let first = scan_lines[0];
+    assert_eq!(field(first, "run_s"), "0", "{first}");
+    assert_eq!(field(first, "eta_s"), "unknown", "{first}");
+    let slots: u64 = field(first, "slots").parse().expect(first);
+    assert!(slots > at_bytes / 8, "past the resumed position: {first}");
+    assert!(
+        first.contains(&format!("slots={slots} of {} (", total / 8)),
+        "{first}"
+    );
+    let second = scan_lines[1];
+    let run: u64 = field(second, "run_s").parse().expect(second);
+    assert!(run >= SH_SPEND_PROGRESS_EVERY.as_secs(), "{second}");
+    assert!(run >= SH_SPEND_SCAN_ETA_AFTER.as_secs(), "{second}");
+    field(second, "eta_s").parse::<u64>().expect(second);
 }

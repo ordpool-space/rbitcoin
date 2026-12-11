@@ -392,6 +392,11 @@ impl ShSpendScanCharge {
     }
 }
 
+/// Run time before the scan's progress line names a remaining time. The
+/// first chunks of a run come from the page cache before the read budget
+/// sleeps, so a rate taken over less than this does not hold for the rest.
+pub const SH_SPEND_SCAN_ETA_AFTER: Duration = Duration::from_secs(60);
+
 /// Time still to go when `done` head-word bytes took `run` and `left` remain;
 /// `None` before any progress.
 pub fn sh_spend_scan_eta(done: u64, left: u64, run: Duration) -> Option<Duration> {
@@ -417,6 +422,11 @@ struct ShSpendScanRun<'s, 'b> {
     slept: Duration,
     /// Head-word bytes before the position where this run started.
     start_at: u64,
+    /// The progress clock at the start of the run, and the meter's
+    /// [`ShSpendScanMeter::elapsed`] then: progress lines are timed by the
+    /// meter.
+    clock0: Instant,
+    elapsed0: Duration,
     /// Head-word bytes before the census position.
     at: u64,
     /// Head-word bytes of the main shards.
@@ -452,11 +462,15 @@ impl ShSpendScanRun<'_, '_> {
     /// Where the run is, for the progress line.
     fn position(&mut self, thread: Option<ProcIo>, charged: u64) -> ShSpendScanPosition {
         let run = self.meter.elapsed();
-        let eta = sh_spend_scan_eta(
-            self.at.saturating_sub(self.start_at),
-            self.total.saturating_sub(self.at),
-            run,
-        );
+        let eta = if run < SH_SPEND_SCAN_ETA_AFTER {
+            None
+        } else {
+            sh_spend_scan_eta(
+                self.at.saturating_sub(self.start_at),
+                self.total.saturating_sub(self.at),
+                run,
+            )
+        };
         ShSpendScanPosition {
             slots: self.at / 8,
             slots_total: self.total / 8,
@@ -479,6 +493,7 @@ impl ShSpendScanRun<'_, '_> {
         let charged = self.charge.charged(thread, self.counted());
         let scan = self.position(thread, charged);
         let read_bytes = self.meter.process().map(|io| io.read_bytes);
+        let now = self.clock0 + scan.run.saturating_sub(self.elapsed0);
         q.sh_spend_progress(
             ShSpendPosition {
                 phase: ShSpendPhase::Scan,
@@ -486,7 +501,7 @@ impl ShSpendScanRun<'_, '_> {
                 read_bytes,
                 scan: Some(scan),
             },
-            Instant::now(),
+            now,
         );
         let wait = throttle_wait(charged, self.meter.elapsed(), self.throttle.read_kib_s);
         if !wait.is_zero() {
@@ -583,7 +598,8 @@ pub struct ShSpendScanPosition {
     pub slots_total: u64,
     /// Time since this run started.
     pub run: Duration,
-    /// The rest at the slot rate of this run; `None` before it passed one.
+    /// The rest at the slot rate of this run; `None` before the run is
+    /// [`SH_SPEND_SCAN_ETA_AFTER`] old or has passed a slot.
     pub eta: Option<Duration>,
     /// Time slept for the read budget.
     pub slept: Duration,
@@ -1349,6 +1365,7 @@ impl Query {
             ),
         }
         let t0 = Instant::now();
+        let elapsed0 = meter.elapsed();
         let thread0 = meter.thread();
         let opts = ShCensusOpts {
             min_creates: keys.threshold,
@@ -1370,6 +1387,8 @@ impl Query {
             },
             slept: Duration::ZERO,
             start_at: at,
+            clock0: t0,
+            elapsed0,
             at,
             main_total,
             total,

@@ -707,12 +707,17 @@ Spends at or below it are the script's history.
   is missing.
 - **Scan progress:** in the scan the `at_bytes` field is replaced by
   `slots=… of … (…%) run_s=… eta_s=… slept_ms=… counted_bytes=… charged_bytes=… thread_read_bytes=… thread_rchar=…`.
-  `slots` counts 8-byte head words before the census position, updated
-  after every 1 MiB chunk: the `.val` slots of the main shards, then the
-  overflow head files in 8-byte steps. A restart counts from the last
-  written position. `run_s` is the time since this run started and `eta_s`
-  the seconds still to go at this run's slot rate (`unknown` before the
-  first chunk). `slept_ms` is the time slept for the read budget,
+  `slots` counts 8-byte head words before the census position (the
+  `scan resumes` line's `at_bytes` divided by 8 at a restart): the `.val`
+  slots of the main shards, then the overflow head files in 8-byte steps.
+  The position moves after every 1 MiB chunk of head words, but the line
+  is logged at the first chunk of a run and then at the first chunk after
+  each 10 minutes, so it comes later by up to the time one chunk spends
+  under the read budget (its slot values are read too). A restart counts
+  from the last written position. `run_s` is the time since this run
+  started and `eta_s` the seconds still to go at this run's slot rate,
+  `unknown` for the first 60 seconds of a run: its first chunks come from
+  the page cache before the budget sleeps. `slept_ms` is the time slept for the read budget,
   `counted_bytes` the bytes the scan asked of the files (each chunk of head
   words twice, page cache hits included), `charged_bytes` the bytes the
   budget holds, and `thread_read_bytes` / `thread_rchar` the scan thread's
