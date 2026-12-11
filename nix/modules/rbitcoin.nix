@@ -513,6 +513,8 @@ let
   ++ optional (cfg.milestone != null) (toString cfg.milestone)
   ++ optional (cfg.heavyShCreates != null) "--heavy-sh-creates"
   ++ optional (cfg.heavyShCreates != null) (toString cfg.heavyShCreates)
+  ++ optional (cfg.utxosLimit != null) "--utxos-limit"
+  ++ optional (cfg.utxosLimit != null) (toString cfg.utxosLimit)
   ++ optional (cfg.storeReadBudget != null) "--store-read-budget"
   ++ optional (cfg.storeReadBudget != null) (toString cfg.storeReadBudget)
   ++ optional (cfg.trustPeer != null) "--trust-peer"
@@ -652,6 +654,18 @@ in
         join with more than N creates waits until no other such join is running
         on the node. Null omits the flag and leaves the node default (10000).
         0 turns the wait off. It matters once `--max-sh-creates` is raised past it.
+      '';
+    };
+
+    utxosLimit = mkOption {
+      type = types.nullOr (types.ints.between 0 4294967295);
+      default = null;
+      example = 1000;
+      description = ''
+        Pass `--utxos-limit N`. An Esplora `/utxo` answered from the spend index
+        (a script above `--max-sh-creates`) with more than N unspent outputs,
+        before or after the mempool overlay, answers 400 `Too many unspent outputs`.
+        Null omits the flag and leaves the node default (500).
       '';
     };
 

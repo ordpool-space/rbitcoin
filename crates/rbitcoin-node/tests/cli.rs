@@ -2635,3 +2635,24 @@ fn utxos_limit_cli() {
         8
     );
 }
+
+/// Startup hands `--heavy-sh-creates` and `--utxos-limit` to the query,
+/// each as given and each to its own setting.
+#[test]
+fn startup_hands_heavy_sh_creates_and_utxos_limit_to_the_query() {
+    let (_dir, q) = rbitcoin_query::testutil::tiny_query_labeled("node-sh-limits");
+    q.set_heavy_sh_creates(1);
+    q.set_utxos_limit(2);
+    let cfg = ready_config([
+        "rbitcoin-node",
+        "--network",
+        "regtest",
+        "--heavy-sh-creates",
+        "4321",
+        "--utxos-limit",
+        "765",
+    ]);
+    rbitcoin_node::run::apply_startup_index_mode(&q, &cfg, 0).unwrap();
+    assert_eq!(q.heavy_sh_creates(), 4321);
+    assert_eq!(q.utxos_limit(), 765);
+}
