@@ -38,7 +38,7 @@ On/off costs and start/IBD/tip behavior: [`docs/operator/storage.md`](./docs/ope
 wait on SH materialize.
 
 **Scripthash index availability.** Address and scripthash reads can be refused with two more 503 bodies.
-Both mean "ask again".
+Both mean "ask again". The spend index's own refusals follow them.
 
 ### scripthash index rebuilding
 
@@ -69,6 +69,20 @@ A request already running when the rewrite starts is refused after it finishes r
 Retry at once, or after a short pause.
 
 Neither body means the data is wrong, and neither is a reason to rescan the wallet.
+
+### scripthash spend index
+
+With `--sh-spend-index`, an Esplora read of a script above `--max-sh-creates` that the spend index cannot answer is **503** `text/plain` with one of three fixed bodies. Each starts with `scripthash spend index: `, so a client detects the class from that prefix and the cause from the rest. The bodies are a contract: they change only with a new release note.
+
+| Body | Cause | `Retry-After` |
+|---|---|---|
+| `scripthash spend index: building` | the script is not tracked yet or its spend history is not complete: the activation scan, the per-script backfill or the sequential pass is still running, or the index has no applied height yet | `60` |
+| `scripthash spend index: page read budget exceeded` | the script has more creates plus spending transactions than the reader serves for one page (see the flag) | none: asking again gives the same answer |
+| `scripthash spend index: view too far ahead` | the page's view is more than 8 blocks above the index's applied height, so the gap would be read from too many blocks | `10` |
+
+They are answered on the paged routes in both orders, on `/utxo` and on the stats, on the address and the scripthash routes alike. A cursor that is not the script's history is **422** `after_txid not found` before any of them. Without `--sh-spend-index`, on Electrum and on the `/internal` routes the cap answers as before (`scripthash join exceeds --max-sh-creates`). `scripthash index rebuilding` and `scripthash index updating` above stay separate bodies.
+
+Whether the index is ready is visible from outside: health `GET /progress` carries `sh_spend_index`, and the unix-socket Esplora route `GET /internal/sh-spend-index` answers the same object. It is `null` without `--sh-spend-index`, else `{"ready", "phase", "scan_done", "tracked", "history_done", "history_pending", "done", "total", "percent", "eta_secs", "disabled_reason"}`. `ready` is true once the scan is done and every tracked script's history is complete; from then on no read answers `building`. `phase` is `wait`, `scan`, `script`, `pass` or `merge` (`null` before the thread's first report). `done` and `total` are the scan's 8-byte head words or the pass read's bytes, `null` in the other phases; `eta_secs` is the rest of that phase at its rate since the phase started, `null` before it moved.
 
 ### Query surface intent: wallet clients, plus 0.8 electrs drop-in
 
@@ -103,12 +117,13 @@ joins with more than N creates. Esplora answers HTTP **503**. Electrum answers t
 
 `--sh-spend-index` (default **off**) keeps the spending transactions of every script above the cap.
 Once a script's history in it is complete, the Esplora `/address/:address` and `/scripthash/:hash`
-pages (`/txs`, `/txs/chain`, `/txs/summary`, every cursor) answer above the cap with the body the
-uncapped join gives. The index must hold every block up to at most 8 blocks below the page's view;
-those are read from the blocks. Otherwise, and on Electrum, the cap stays. The index serves a script
+pages (`/txs`, `/txs/chain`, `/txs/summary`, every cursor, both orders) answer above the cap with the
+body the uncapped join gives; until then they answer one of the bodies under
+[scripthash spend index](#scripthash-spend-index). The index must hold every block up to at most 8 blocks below the page's view;
+those are read from the blocks. Otherwise the page is `view too far ahead`; on Electrum the cap stays. The index serves a script
 with at most `N * 3 * 10 / 13` creates plus spending transactions (23076 at the default cap): a page
 reads at most 1.3 store pages per entry, so a larger script could read more than a join of N creates
-at 3 pages each; above that the cap answers. Above `--heavy-sh-creates` creates plus spending
+at 3 pages each; above that the page is `page read budget exceeded`. Above `--heavy-sh-creates` creates plus spending
 transactions the page takes the heavy turn.
 The same script answers Esplora `/utxo` and the `/address/:address` and `/scripthash/:hash` stats
 above the cap from the index, with the body the uncapped join gives: each output's spender comes from
@@ -755,7 +770,9 @@ This row covers stats + `/utxo` + `/txs` + `/txs/mempool` + `/txs/chain[/:last_s
 `/utxo` matches Electrum listunspent (mempool funding + drop mempool-spent confirmed).
 `/txs` and `/txs/mempool` use full Esplora tx JSON for mempool-only rows (wire from the hub).
 `?after_txid=` on `/txs` and `/txs/summary` skips through that tx (mempool then chain).
-Unknown or unparseable → **422** `after_txid not found`.
+Unknown or unparseable → **422** `after_txid not found`, and so is a path cursor (`/txs/chain/:last_seen_txid`, `/txs/summary/:last_seen_txid`) that is not 64 hex digits. Blockstream and mempool/electrs drop such a path cursor and answer the first page (`src/rest.rs`, `Txid::from_str(txid).ok()`), which a client cannot tell from a real first page.
+`?after_txid=` on `/txs/chain[/:last_seen_txid]` is **400** `after_txid is not a parameter of /txs/chain; use /txs/chain/:last_seen_txid`. Blockstream and mempool/electrs ignore it there and answer the first page.
+A cursor above `--max-sh-creates` that neither pays the script nor spends one of its outputs is **422** before the cap or the spend index answers.
 `?limit=N` and `?order=asc|desc` (an extension; not in Esplora) on `/txs`, `/txs/chain[/:last_seen_txid]` and `/txs/summary[/:last_seen_txid]` of `/address/:address` and `/scripthash/:hash` set the confirmed page's length and direction.
 `limit` is 1 to **1000** on `/txs` and `/txs/chain` (mempool/electrs `--rest-max-mempool-page-size`, its largest full-transaction page) and 1 to **5000** on `/txs/summary` (mempool/electrs `--rest-default-max-address-summary-txs`); `order=desc` is newest first, the default.
 Anything else is **400** `limit must be an integer from 1 to <max>` or `order must be asc or desc`.
@@ -790,8 +807,8 @@ The path cursor is `/:last_seen_txid`, and mempool.space `?after_txid=` works (u
 `time` is the confirming header timestamp (`0` if the header is missing).
 `tx_position` is that tx's index in the block.
 Mempool rows stay on `/txs` and `/txs/mempool`.
-A newest page of a script with no more creates than the page limit is served above `--max-sh-creates`.
-A longer list, at any cursor, takes the cap from its create count before the list is read.
+A page of a script with no more creates than the page limit is served above `--max-sh-creates`, in either order.
+A longer list, at any cursor and in either order, takes the cap from its create count before the list is read.
 With `--sh-spend-index`, a script whose spend history is complete is served above the cap from that index, with the body the uncapped join gives (see the flag).
 Unpaged stats and `/utxo` answer from the same index for such a script (see the flag); otherwise they **503** (stats unless `--sh-totals`).
 
@@ -876,6 +893,7 @@ It takes at most 1,000 txids, else 400 `Too many txids requested`.
 Output counts summed over the txids are at most 250,000, else 400 `Too many outputs requested`.
 `POST /internal/txs/outspends/by-outpoint` takes `txid:vout`.
 Malformed → `{"spent":false}`.
+`GET /internal/sh-spend-index` returns the spend index's state (see [scripthash spend index](#scripthash-spend-index)).
 `GET /internal/address/:address` and `GET /internal/scripthash/:hash` return the public stats body, `?asof=`, and chain-tip headers, not refused by `--max-sh-creates`.
 The public routes on the socket keep the cap.
 An unused scripthash such as 64 zeros is 200 with zero counters, so a client can probe for the route.

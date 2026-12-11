@@ -527,6 +527,8 @@ pub struct ShSpendIndex {
     pub(crate) pass_spill: AtomicU64,
     pub work: ShSpendWork,
     progress: Mutex<Option<ShSpendProgressMark>>,
+    /// The position of the phase under way, for [`Query::sh_spend_status`].
+    live: Mutex<Option<ShSpendLive>>,
     /// The height through which the lists hold every best-chain spend of
     /// the tracked scripts; `None` until a start, a scan or a block sets
     /// it, and after an applied height that skips a block.
@@ -609,6 +611,40 @@ pub struct ShSpendScanPosition {
     pub charged_bytes: u64,
     /// The scan thread's read counters since the run started.
     pub thread: Option<ProcIo>,
+}
+
+/// The phase under way, its position and where it started.
+#[derive(Clone, Copy, Debug)]
+struct ShSpendLive {
+    phase: ShSpendPhase,
+    at: Option<(u64, u64)>,
+    started: Instant,
+    at_start: u64,
+}
+
+/// What the spend index is doing and whether it can answer, for the health
+/// `/progress` route and the Esplora `/internal/sh-spend-index` route.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ShSpendStatus {
+    /// Every script above the threshold is tracked and its history is
+    /// complete: reads above `--max-sh-creates` no longer answer
+    /// `scripthash spend index: building`.
+    pub ready: bool,
+    /// The phase of the background thread; `None` before its first report.
+    pub phase: Option<&'static str>,
+    pub scan_done: bool,
+    pub tracked: u64,
+    pub history_done: u64,
+    pub history_pending: u64,
+    /// Position and end of the phase: 8-byte head words in the scan, bytes
+    /// of `txout.body` plus `spent.body` in the pass read; `None` elsewhere.
+    pub done: Option<u64>,
+    pub total: Option<u64>,
+    /// The rest of the phase at its rate since it started; `None` before it
+    /// moved.
+    pub eta: Option<Duration>,
+    /// Why the index is off for the rest of the run.
+    pub disabled_reason: Option<String>,
 }
 
 /// The last progress line: its phase, time and read counter.
@@ -1687,6 +1723,7 @@ impl Query {
     /// rate since the last line of the same phase. Returns the line it
     /// logged. Without `--sh-spend-index` it logs nothing.
     pub fn sh_spend_progress(&self, pos: ShSpendPosition, now: Instant) -> Option<String> {
+        self.note_sh_spend_live(&pos, now);
         let mut mark = self
             .sh_spend
             .progress
@@ -1780,6 +1817,84 @@ pub enum ShSpendHistoryPath {
     /// One sequential pass over every output of the chain
     /// ([`Query::sh_spend_history_pass`]).
     Sequential,
+}
+
+impl Query {
+    /// Keep the position of `pos` for [`Self::sh_spend_status`]; a new
+    /// phase starts its rate over.
+    fn note_sh_spend_live(&self, pos: &ShSpendPosition, now: Instant) {
+        let at = match (pos.scan, pos.at_bytes) {
+            (Some(scan), _) => Some((scan.slots, scan.slots_total)),
+            (None, at) => at,
+        };
+        let mut live = self.sh_spend.live.lock().unwrap_or_else(|e| e.into_inner());
+        let restart = match *live {
+            Some(l) => l.phase != pos.phase || (l.at.is_none() && at.is_some()),
+            None => true,
+        };
+        if restart {
+            *live = Some(ShSpendLive {
+                phase: pos.phase,
+                at,
+                started: now,
+                at_start: at.map_or(0, |(a, _)| a),
+            });
+        } else if let Some(l) = live.as_mut() {
+            l.at = at;
+        }
+    }
+
+    /// The spend index's state; `None` without `--sh-spend-index`. Reads
+    /// memory only, no file.
+    pub fn sh_spend_status(&self) -> Option<ShSpendStatus> {
+        self.sh_spend_status_at(Instant::now())
+    }
+
+    /// [`Self::sh_spend_status`] with the time the rate is taken at.
+    #[doc(hidden)]
+    pub fn sh_spend_status_at(&self, now: Instant) -> Option<ShSpendStatus> {
+        if !self.sh_spend.wanted.load(AtomicOrdering::SeqCst) {
+            return None;
+        }
+        let disabled_reason = self
+            .sh_spend
+            .disabled
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        let keys = self.sh_spend.snapshot();
+        let scan_done = keys.as_ref().is_some_and(|k| k.scan_done);
+        let tracked = keys.as_ref().map_or(0, |k| k.keys.len() as u64);
+        let history_done = keys.as_ref().map_or(0, |k| {
+            k.history_done
+                .iter()
+                .filter(|sh| k.keys.contains_key(*sh))
+                .count() as u64
+        });
+        let history_pending = tracked - history_done;
+        let live = *self.sh_spend.live.lock().unwrap_or_else(|e| e.into_inner());
+        let at = live.and_then(|l| l.at);
+        let eta = live.and_then(|l| {
+            let (at, total) = l.at?;
+            sh_spend_scan_eta(
+                at.saturating_sub(l.at_start),
+                total.saturating_sub(at),
+                now.saturating_duration_since(l.started),
+            )
+        });
+        Some(ShSpendStatus {
+            ready: scan_done && history_pending == 0 && disabled_reason.is_none(),
+            phase: live.map(|l| l.phase.as_str()),
+            scan_done,
+            tracked,
+            history_done,
+            history_pending,
+            done: at.map(|(a, _)| a),
+            total: at.map(|(_, t)| t),
+            eta,
+            disabled_reason,
+        })
+    }
 }
 
 /// The `at_bytes` field of a progress line outside the scan.

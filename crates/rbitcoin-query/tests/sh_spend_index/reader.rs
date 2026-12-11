@@ -10,7 +10,7 @@ use rbitcoin_query::sh_spend_reader::{
     allow_sh_spend_reader, set_sh_spend_reader_max_entries, sh_spend_reader_max_entries,
     SH_SPEND_READER_MAX_GAP,
 };
-use rbitcoin_store::error::StoreError as QueryError;
+use rbitcoin_store::error::{ShSpendRefusal, StoreError as QueryError};
 
 fn filter(after: Option<[u8; 32]>, k: usize) -> HistoryFilter {
     HistoryFilter {
@@ -125,6 +125,10 @@ fn capped(r: Result<Vec<ScriptHashTxSummary>, QueryError>) -> bool {
     matches!(r, Err(QueryError::ShCreatesCap { .. }))
 }
 
+fn refused_as(r: Result<Vec<ScriptHashTxSummary>, QueryError>, why: ShSpendRefusal) -> bool {
+    matches!(r, Err(QueryError::ShSpendUnavailable(w)) if w == why)
+}
+
 /// Every page, from the history (at or below `live_from`) through the
 /// live list, equals the joined page, across a live spend a disconnect
 /// took out and replaced, a live tx spending several outputs, and a create
@@ -224,7 +228,10 @@ fn without_the_guard_or_a_done_history_the_cap_refuses() {
         .expect("scan ran");
     g.pay_each(&q, D, 1);
     assert!(!history(&q, A).unwrap().2);
-    assert!(capped(reader_page(&q, A, None, 3)), "history not done");
+    assert!(
+        refused_as(reader_page(&q, A, None, 3), ShSpendRefusal::Building),
+        "history not done"
+    );
     round(&q);
     assert!(history(&q, A).unwrap().2);
     assert_eq!(
@@ -271,7 +278,10 @@ fn view_ahead_of_the_lists_reads_the_gap_from_the_blocks() {
     );
     assert_walk_is_join(&q, A, 4);
     g.spend(&q, &[], 1);
-    assert!(capped(reader_page(&q, A, None, 4)), "a gap above the limit");
+    assert!(
+        refused_as(reader_page(&q, A, None, 4), ShSpendRefusal::ViewAhead),
+        "a gap above the limit"
+    );
     q.apply_sh_pending().unwrap();
     assert_eq!(
         q.sh_spend.applied_height(),
@@ -303,9 +313,9 @@ fn disconnects_after_done_keep_pages_on_the_join() {
     assert_eq!(q.sh_spend.applied_height(), Some(l + 1));
     assert_walk_is_join(&q, A, 3);
 
-    // A view a disconnect and a replacement block took out: the reader does
-    // not answer for it, though the replacement is applied and its height
-    // has a header.
+    // A view a disconnect and a replacement block took out: the reader
+    // answers `chain view moved` for it, though the replacement is applied
+    // and its height has a header.
     let stale = q.pin_sh_chain_view().unwrap().unwrap();
     g.disconnect(&q);
     g.spend(&q, &[a[23]], 1);
@@ -313,10 +323,10 @@ fn disconnects_after_done_keep_pages_on_the_join() {
     let _allow = allow_sh_spend_reader();
     let _max = set_sh_spend_reader_max_entries(u64::MAX);
     let creates = q.scripthash_create_count(&script_hash(A)).unwrap();
-    assert!(q
-        .sh_spend_reader(&script_hash(A), creates, &stale)
-        .unwrap()
-        .is_none());
+    assert!(matches!(
+        q.sh_spend_reader(&script_hash(A), creates, &stale),
+        Err(QueryError::Stale("chain view moved"))
+    ));
     let live_view = q.pin_sh_chain_view().unwrap().unwrap();
     assert!(q
         .sh_spend_reader(&script_hash(A), creates, &live_view)
@@ -395,7 +405,7 @@ fn the_reader_serves_up_to_its_entry_bound_counting_spenders() {
             assert_eq!(r.unwrap(), joined_page(&q, A, None, 3), "21 + 2 entries");
             assert!(logs.iter().any(|l| l.1.contains("reader page")), "{logs:?}");
         } else {
-            assert!(capped(r), "21 + 3 entries");
+            assert!(refused_as(r, ShSpendRefusal::PageBudget), "21 + 3 entries");
         }
     }
 }
@@ -583,6 +593,12 @@ fn all_capped(u: &Unpaged) -> bool {
     cap(u.0.as_ref().err()) && cap(u.1.as_ref().err()) && cap(u.2.as_ref().err())
 }
 
+fn all_refused_as(u: &Unpaged, why: ShSpendRefusal) -> bool {
+    let is =
+        |e: Option<&QueryError>| matches!(e, Some(QueryError::ShSpendUnavailable(w)) if *w == why);
+    is(u.0.as_ref().err()) && is(u.1.as_ref().err()) && is(u.2.as_ref().err())
+}
+
 /// One joined output: create, vout, spent, and each spender's fk, txid
 /// and height.
 type JoinedRow = (Fk, u32, bool, Vec<(Fk, [u8; 32], u32)>);
@@ -714,7 +730,10 @@ fn unpaged_joins_keep_the_cap_without_the_guard_a_done_history_or_room_in_the_bo
         .unwrap()
         .expect("scan ran");
     assert!(!history(&q, A).unwrap().2);
-    assert!(all_capped(&unpaged_reader(&q, A)), "history not done");
+    assert!(
+        all_refused_as(&unpaged_reader(&q, A), ShSpendRefusal::Building),
+        "history not done"
+    );
     assert!(!round(&q).stopped);
     assert!(history(&q, A).unwrap().2);
     assert!(all_capped(&unpaged(&q, A)), "no guard, no reader");
@@ -733,7 +752,10 @@ fn unpaged_joins_keep_the_cap_without_the_guard_a_done_history_or_room_in_the_bo
         let _allow = allow_sh_spend_reader();
         unpaged(&q, A)
     };
-    assert!(all_capped(&refused), "21 + 3 entries");
+    assert!(
+        all_refused_as(&refused, ShSpendRefusal::PageBudget),
+        "21 + 3 entries"
+    );
 }
 
 /// `--utxos-limit` refuses a list longer than the limit only for a script

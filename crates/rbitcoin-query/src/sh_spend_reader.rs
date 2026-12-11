@@ -121,7 +121,49 @@ pub struct ShSpendReader {
     _admit: crate::scripthash::JoinAdmit,
 }
 
+/// Why [`Query::sh_spend_reader_or_miss`] has no reader.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ShSpendMiss {
+    /// This thread does not hold [`ShSpendReaderAllowed`], or the index is
+    /// off: the cap answers.
+    Unused,
+    /// The index cannot answer now ([`StoreError::ShSpendUnavailable`]).
+    Refused(rbitcoin_store::error::ShSpendRefusal),
+}
+
 impl Query {
+    /// [`Self::sh_spend_reader_or_miss`] without the reason.
+    pub fn sh_spend_reader(
+        &self,
+        scripthash: &[u8; 32],
+        creates: u32,
+        view: &ChainView,
+    ) -> Result<Option<ShSpendReader>, QueryError> {
+        Ok(self
+            .sh_spend_reader_or_miss(scripthash, creates, view)?
+            .ok())
+    }
+
+    /// The reader for a read the cap would refuse, or the error that read
+    /// answers: [`StoreError::ShSpendUnavailable`] with the reason when the
+    /// index is on and allowed on this thread, else
+    /// [`StoreError::ShCreatesCap`].
+    pub fn sh_spend_reader_or_refusal(
+        &self,
+        scripthash: &[u8; 32],
+        creates: u32,
+        view: &ChainView,
+    ) -> Result<ShSpendReader, QueryError> {
+        match self.sh_spend_reader_or_miss(scripthash, creates, view)? {
+            Ok(reader) => Ok(reader),
+            Err(ShSpendMiss::Refused(r)) => Err(StoreError::ShSpendUnavailable(r)),
+            Err(ShSpendMiss::Unused) => Err(StoreError::ShCreatesCap {
+                creates,
+                cap: self.max_sh_creates(),
+            }),
+        }
+    }
+
     /// The reader of `scripthash` at `view`, when this thread holds
     /// [`ShSpendReaderAllowed`], the index is on, the script is tracked
     /// with a complete history, the applied height is known, the view is
@@ -129,14 +171,18 @@ impl Query {
     /// `creates` plus list entries are at most
     /// [`sh_spend_reader_max_entries`]. Above `--heavy-sh-creates` entries
     /// it takes the heavy turn before it reads the lists.
-    pub fn sh_spend_reader(
+    /// Otherwise the reason ([`ShSpendMiss`]). A view a disconnect took out
+    /// while the lists were read is [`StoreError::Stale`].
+    pub fn sh_spend_reader_or_miss(
         &self,
         scripthash: &[u8; 32],
         creates: u32,
         view: &ChainView,
-    ) -> Result<Option<ShSpendReader>, QueryError> {
+    ) -> Result<Result<ShSpendReader, ShSpendMiss>, QueryError> {
+        use rbitcoin_store::error::ShSpendRefusal;
+        let refused = |r| Ok(Err(ShSpendMiss::Refused(r)));
         if !SH_SPEND_READER_ALLOWED.with(std::cell::Cell::get) || !self.sh_spend_index_enabled() {
-            return Ok(None);
+            return Ok(Err(ShSpendMiss::Unused));
         }
         // The applied height is read before the lists. A block applied in
         // between adds spenders above it, which the view check drops. A
@@ -147,23 +193,23 @@ impl Query {
                 .get(scripthash)
                 .map(|l| (*l, k.history_done.contains(scripthash)))
         }) else {
-            return Ok(None);
+            return refused(ShSpendRefusal::Building);
         };
         if !done {
-            return Ok(None);
+            return refused(ShSpendRefusal::Building);
         }
         let Some(applied) = self.sh_spend.applied_height() else {
-            return Ok(None);
+            return refused(ShSpendRefusal::Building);
         };
         if view.height.0 > applied.saturating_add(SH_SPEND_READER_MAX_GAP) {
-            return Ok(None);
+            return refused(ShSpendRefusal::ViewAhead);
         }
         let history_key = sh_spend_history_key(scripthash);
         let live_key = sh_spend_live_key(scripthash);
         let entries = {
             let guard = self.sh_spend.table_read();
             let Some(table) = guard.as_ref() else {
-                return Ok(None);
+                return Ok(Err(ShSpendMiss::Unused));
             };
             u64::from(creates)
                 + u64::from(table.create_count(&history_key)?)
@@ -177,13 +223,13 @@ impl Query {
                 Query,
                 "sh-spend-index: reader not used entries={entries} bound={bound}"
             );
-            return Ok(None);
+            return refused(ShSpendRefusal::PageBudget);
         }
         let admit = self.heavy_turn(u32::try_from(entries).unwrap_or(u32::MAX))?;
         let (history, live) = {
             let guard = self.sh_spend.table_read();
             let Some(table) = guard.as_ref() else {
-                return Ok(None);
+                return Ok(Err(ShSpendMiss::Unused));
             };
             (
                 table.create_fks(&history_key)?,
@@ -194,10 +240,10 @@ impl Query {
         spenders.extend(live);
         for h in applied.saturating_add(1)..=view.height.0 {
             let Some((header_fk, _)) = self.header_at_height(Height(h))? else {
-                return Ok(None);
+                return refused(ShSpendRefusal::ViewAhead);
             };
             let Some(fks) = self.header_tx_fks(header_fk, None)? else {
-                return Ok(None);
+                return refused(ShSpendRefusal::ViewAhead);
             };
             if let Some(rows) = self
                 .sh_block_rows(&fks, |k| k == scripthash)?
@@ -209,11 +255,11 @@ impl Query {
         // A view a reorg took out matches neither the lists nor the blocks
         // read for the gap.
         if !view.still_live(self)? {
-            return Ok(None);
+            return Err(StoreError::Stale("chain view moved"));
         }
         spenders.sort_unstable_by_key(|f| f.0);
         spenders.dedup();
-        Ok(Some(ShSpendReader {
+        Ok(Ok(ShSpendReader {
             live_from,
             spenders,
             applied,

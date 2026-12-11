@@ -78,6 +78,57 @@ fn sh_page(
         .collect())
 }
 
+/// Without the spend index an ascending page above the cap is refused like
+/// a newest one: the paged join reads the height of every create before it
+/// orders them, so each page costs the whole list. With the index and a
+/// complete history the reader serves these pages
+/// (`sh_spend_index::reader::oldest_first_reader_pages_are_the_joined_pages_reversed`).
+/// With the cap lifted the same pages are served.
+fn ascending_pages_obey_create_cap(
+    q: &Query,
+    sh: &[u8; 32],
+    probe_sh: &[u8; 32],
+    cb_txids: &[[u8; 32]],
+) {
+    use rbitcoin_query::scripthash::HistoryOrder::HeightAsc;
+    for after in [None, Some(cb_txids[0])] {
+        let err = sh_page(q, sh, HeightAsc, after).unwrap_err();
+        assert!(
+            err.to_string() == "scripthash join exceeds --max-sh-creates (7 creates, cap 2)",
+            "an ascending page over the cap must refuse without the index: {err}"
+        );
+    }
+    {
+        let _lift = rbitcoin_query::scripthash::lift_max_sh_creates();
+        assert_eq!(
+            sh_page(q, sh, HeightAsc, None).unwrap(),
+            [cb_txids[0]],
+            "the oldest page with the cap lifted"
+        );
+        assert_eq!(
+            sh_page(q, sh, HeightAsc, Some(cb_txids[0])).unwrap(),
+            [cb_txids[1]],
+            "the page past the cursor with the cap lifted"
+        );
+    }
+
+    // A cursor deeper than the cap: the same height read of every create.
+    let err = sh_page(q, probe_sh, HeightAsc, Some(cb_txids[3])).unwrap_err();
+    assert!(
+        err.to_string() == "scripthash join exceeds --max-sh-creates (6 creates, cap 2)",
+        "a deep ascending cursor over the cap must refuse without the index: {err}"
+    );
+    {
+        let _lift = rbitcoin_query::scripthash::lift_max_sh_creates();
+        assert_eq!(
+            sh_page(q, probe_sh, HeightAsc, Some(cb_txids[3])).unwrap(),
+            [cb_txids[4]],
+            "a cursor deeper than the cap returns its next row with the cap lifted"
+        );
+    }
+
+}
+
 fn height_window_obeys_create_cap(
     q: &Query,
     sh: &[u8; 32],
@@ -219,7 +270,7 @@ fn height_window_reads_spend_slots_not_blocks() {
 /// index yet.
 #[test]
 fn sh_history_caps() {
-    use rbitcoin_query::scripthash::HistoryOrder::{HeightAsc, NewestFirst};
+    use rbitcoin_query::scripthash::HistoryOrder::NewestFirst;
 
     let (dir, q) = temp_query("sh-history-caps");
     let sh = script_hash(&[0x51]);
@@ -305,22 +356,7 @@ fn sh_history_caps() {
         q.scripthash_chain_stats(&sh).is_err(),
         "the cap is back once the guard drops"
     );
-    assert_eq!(
-        sh_page(&q, &sh, HeightAsc, None).unwrap(),
-        [cb_txids[0]],
-        "an ascending page that closes before the cap is served"
-    );
-    assert_eq!(
-        sh_page(&q, &sh, HeightAsc, Some(cb_txids[0])).unwrap(),
-        [cb_txids[1]],
-        "a full page past the cursor closes too"
-    );
-
-    assert_eq!(
-        sh_page(&q, &probe_sh, HeightAsc, Some(cb_txids[3])).unwrap(),
-        [cb_txids[4]],
-        "a cursor deeper than the cap still returns its next row"
-    );
+    ascending_pages_obey_create_cap(&q, &sh, &probe_sh, &cb_txids);
 
     height_window_obeys_create_cap(&q, &sh, tip_cb_txid, spend_txid);
 

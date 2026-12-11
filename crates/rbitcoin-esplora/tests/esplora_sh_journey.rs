@@ -1402,3 +1402,205 @@ async fn esplora_sh_join_and_template() {
     template_build_is_shared_and_keeps_through_pool_churn().await;
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// One GET's status, `Content-Type`, `Retry-After` and body.
+async fn refusal_get(addr: SocketAddr, path: &str) -> (u16, Option<String>, Option<String>, String) {
+    let (st, text, body) = http_get_raw(addr, path).await;
+    (
+        st,
+        header_value(&text, "content-type"),
+        header_value(&text, "retry-after"),
+        body,
+    )
+}
+
+/// Above `--max-sh-creates`, a read the spend index cannot answer yet is
+/// 503 `text/plain` with `scripthash spend index: building` and
+/// `Retry-After: 60`, on the paged routes in both orders and on the
+/// unpaged ones. A cursor that is not this address's history is 422 before
+/// that, in both orders and on every cursor route. Once the history is
+/// filled the same reads are 200.
+#[tokio::test]
+async fn reads_above_the_cap_while_the_index_builds_are_503_building() {
+    let (addr, spk) = regtest_p2wpkh();
+    let sh = hex_encode(script_hash(spk.as_bytes()));
+    let (dir, q) = temp_query("esplora-sh-spend-building");
+    let (h0, cb0) = coinbase(0, Fk::NULL, None);
+    let mut prev = q.connect_block(Height(0), &h0, &[cb0]).unwrap();
+    let mut parent = h0.hash;
+    let mut foreign = None;
+    // 30 creates: above the cap of 14 and longer than a page of 25.
+    for h in 1u32..=30 {
+        let (header, cb) = coinbase(h, prev, Some(parent));
+        foreign.get_or_insert(cb.tx.txid);
+        let pay = pay_height(h, spk.clone());
+        prev = q.connect_block(Height(h), &header, &[cb, pay]).unwrap();
+        parent = header.hash;
+    }
+    let foreign = block_hash_hex(&foreign.expect("a coinbase"));
+    let own = block_hash_hex(&pay_height(10, spk.clone()).tx.txid);
+    q.set_max_sh_creates(14);
+    q.set_sh_spend_index(true).unwrap();
+    let stop = std::sync::atomic::AtomicBool::new(false);
+    q.sh_spend_activate(rbitcoin_query::sh_spend_backfill::ShSpendBackfillThrottle::default(), &stop)
+        .unwrap()
+        .expect("scan ran");
+    assert!(
+        !q.sh_spend_history(&script_hash(spk.as_bytes())).unwrap().unwrap().2,
+        "history pending"
+    );
+    let q = Arc::new(q);
+    let cfg = EsploraConfig::with_network("127.0.0.1:0".parse().unwrap(), Network::Regtest);
+    let handle = run_esplora(cfg, Arc::clone(&q), None).await.expect("listen");
+    let reads = [
+        format!("/address/{addr}/txs"),
+        format!("/address/{addr}/txs?order=asc"),
+        format!("/address/{addr}/txs/chain"),
+        format!("/address/{addr}/txs/chain/{own}"),
+        format!("/address/{addr}/txs/chain/{own}?order=asc"),
+        format!("/address/{addr}/txs/summary"),
+        format!("/scripthash/{sh}/txs/summary?order=asc"),
+        format!("/scripthash/{sh}/txs?after_txid={own}"),
+        format!("/address/{addr}/utxo"),
+        format!("/address/{addr}"),
+    ];
+    for r in &reads {
+        let (st, ct, retry, body) = refusal_get(handle.local_addr, r).await;
+        assert_eq!(
+            (st, body.as_str(), retry.as_deref()),
+            (503, "scripthash spend index: building", Some("60")),
+            "{r}"
+        );
+        assert!(ct.as_deref().is_some_and(|c| c.starts_with("text/plain")), "{r}: {ct:?}");
+    }
+    let foreign_cursors = [
+        format!("/address/{addr}/txs/chain/{foreign}"),
+        format!("/address/{addr}/txs/chain/{foreign}?order=asc"),
+        format!("/address/{addr}/txs?after_txid={foreign}"),
+        format!("/address/{addr}/txs?after_txid={foreign}&order=asc"),
+        format!("/scripthash/{sh}/txs/summary/{foreign}"),
+        format!("/scripthash/{sh}/txs/summary?after_txid={foreign}&order=asc"),
+    ];
+    for r in &foreign_cursors {
+        let (st, body) = http_get(handle.local_addr, r).await;
+        assert_eq!((st, body.as_str()), (422, "after_txid not found"), "{r}");
+    }
+    let mut pacer = || -> Box<dyn rbitcoin_query::sh_spend_backfill::ShSpendPacer + '_> {
+        Box::new(rbitcoin_query::sh_spend_backfill::ProcPacer::new(&stop))
+    };
+    q.sh_spend_backfill_round(Default::default(), &mut pacer);
+    for r in &reads {
+        let (st, body) = http_get(handle.local_addr, r).await;
+        assert_eq!(st, 200, "{r}: {body}");
+    }
+    handle.shutdown().await;
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A script above the reader's entry bound is 503 `scripthash spend index:
+/// page read budget exceeded` without `Retry-After`, in both orders; the
+/// same page with the cap lifted is 200.
+#[tokio::test]
+async fn reads_above_the_entry_bound_are_503_page_read_budget_exceeded() {
+    let (addr, spk) = regtest_p2wpkh();
+    // 31 creates and 2 spenders: one entry above the bound of 32 for 14.
+    let Tracked { dir, q, .. } = tracked_address("esplora-sh-spend-budget", &spk, 31, 14);
+    let q = Arc::new(q);
+    let cfg = EsploraConfig::with_network("127.0.0.1:0".parse().unwrap(), Network::Regtest);
+    let handle = run_esplora(cfg, Arc::clone(&q), None).await.expect("listen");
+    for r in [
+        format!("/address/{addr}/txs"),
+        format!("/address/{addr}/txs/chain?order=asc"),
+        format!("/address/{addr}/utxo"),
+    ] {
+        let (st, ct, retry, body) = refusal_get(handle.local_addr, &r).await;
+        assert_eq!(
+            (st, body.as_str(), retry),
+            (503, "scripthash spend index: page read budget exceeded", None),
+            "{r}"
+        );
+        assert!(ct.as_deref().is_some_and(|c| c.starts_with("text/plain")), "{r}: {ct:?}");
+        q.set_max_sh_creates(0);
+        let (st, body) = http_get(handle.local_addr, &r).await;
+        assert_eq!(st, 200, "{r} uncapped: {body}");
+        q.set_max_sh_creates(14);
+    }
+    handle.shutdown().await;
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Every refusal's HTTP form: 503, its text, and `Retry-After` where asking
+/// again can succeed.
+#[tokio::test]
+async fn each_spend_index_refusal_has_its_text_and_retry_after() {
+    use rbitcoin_store::error::ShSpendRefusal;
+    for (r, text, retry) in [
+        (ShSpendRefusal::Building, "scripthash spend index: building", Some("60")),
+        (
+            ShSpendRefusal::PageBudget,
+            "scripthash spend index: page read budget exceeded",
+            None,
+        ),
+        (ShSpendRefusal::ViewAhead, "scripthash spend index: view too far ahead", Some("10")),
+    ] {
+        let resp = store_err(rbitcoin_store::StoreError::ShSpendUnavailable(r));
+        assert_eq!(resp.status(), StatusCode::SERVICE_UNAVAILABLE, "{r:?}");
+        let got_retry = resp
+            .headers()
+            .get(axum::http::header::RETRY_AFTER)
+            .map(|v| v.to_str().unwrap().to_string());
+        assert_eq!(got_retry.as_deref(), retry, "{r:?}");
+        let ct = resp
+            .headers()
+            .get(axum::http::header::CONTENT_TYPE)
+            .map(|v| v.to_str().unwrap().to_string());
+        assert!(ct.as_deref().is_some_and(|c| c.starts_with("text/plain")), "{r:?}: {ct:?}");
+        let body = axum::body::to_bytes(resp.into_body(), 1024).await.unwrap();
+        assert_eq!(&body[..], text.as_bytes(), "{r:?}");
+    }
+}
+
+/// A path cursor that is not 64 hex digits is 422 like `?after_txid=`, and
+/// `?after_txid=` on `/txs/chain` is 400: that route takes its cursor in the
+/// path.
+#[tokio::test]
+async fn bad_path_cursors_are_422_and_after_txid_on_txs_chain_is_400() {
+    let (addr, spk) = regtest_p2wpkh();
+    let sh = hex_encode(script_hash(spk.as_bytes()));
+    let Tracked { dir, q, .. } = tracked_address("esplora-cursor-shape", &spk, 20, 14);
+    let q = Arc::new(q);
+    let cfg = EsploraConfig::with_network("127.0.0.1:0".parse().unwrap(), Network::Regtest);
+    let handle = run_esplora(cfg, Arc::clone(&q), None).await.expect("listen");
+    let own = block_hash_hex(&pay_height(3, spk.clone()).tx.txid);
+    for bad in ["zz", "00", &"g".repeat(64)] {
+        for r in [
+            format!("/address/{addr}/txs/chain/{bad}"),
+            format!("/scripthash/{sh}/txs/chain/{bad}"),
+            format!("/address/{addr}/txs/summary/{bad}"),
+            format!("/scripthash/{sh}/txs/summary/{bad}"),
+        ] {
+            let (st, body) = http_get(handle.local_addr, &r).await;
+            assert_eq!((st, body.as_str()), (422, "after_txid not found"), "{r}");
+        }
+    }
+    for r in [
+        format!("/address/{addr}/txs/chain?after_txid={own}"),
+        format!("/scripthash/{sh}/txs/chain?after_txid={own}"),
+        format!("/address/{addr}/txs/chain/{own}?after_txid={own}"),
+        format!("/scripthash/{sh}/txs/chain/{own}?after_txid={own}"),
+    ] {
+        let (st, body) = http_get(handle.local_addr, &r).await;
+        assert_eq!(
+            (st, body.as_str()),
+            (
+                400,
+                "after_txid is not a parameter of /txs/chain; use /txs/chain/:last_seen_txid"
+            ),
+            "{r}"
+        );
+    }
+    let (st, body) = http_get(handle.local_addr, &format!("/address/{addr}/txs/chain/{own}")).await;
+    assert_eq!(st, 200, "{body}");
+    handle.shutdown().await;
+    let _ = std::fs::remove_dir_all(&dir);
+}

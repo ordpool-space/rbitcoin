@@ -245,7 +245,7 @@ fn store_error(e: QueryError) -> Response {
         StoreError::NotFound => error(StatusCode::NOT_FOUND, "not found"),
         StoreError::Pruned { .. } => error(StatusCode::NOT_FOUND, "pruned"),
         StoreError::Stale(m) | StoreError::Rejected(m) => error(StatusCode::SERVICE_UNAVAILABLE, m),
-        e @ StoreError::ShCreatesCap { .. } => {
+        e @ (StoreError::ShCreatesCap { .. } | StoreError::ShSpendUnavailable(_)) => {
             error(StatusCode::SERVICE_UNAVAILABLE, &e.to_string())
         }
         e => error(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string()),

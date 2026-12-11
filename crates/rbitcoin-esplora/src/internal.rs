@@ -746,3 +746,41 @@ pub fn set_outspends_pin_hook_for_test(
 fn outspends_pinned(query: &rbitcoin_query::Query) {
     OUTSPENDS_PIN_HOOKS.fire(query);
 }
+
+/// The spend index's state as JSON: `null` without `--sh-spend-index`, else
+/// `ready`, `phase`, `scan_done`, `tracked`, `history_done`,
+/// `history_pending`, `done`, `total`, `percent`, `eta_secs` and
+/// `disabled_reason`. The health `/progress` route carries the same object.
+pub fn sh_spend_status_json(
+    status: Option<rbitcoin_query::sh_spend_index::ShSpendStatus>,
+) -> serde_json::Value {
+    let Some(s) = status else {
+        return serde_json::Value::Null;
+    };
+    // Rounded down to hundredths, as the health stage's `percent`.
+    let percent = match (s.done, s.total) {
+        (Some(d), Some(t)) if t > 0 => {
+            Some((u128::from(d) * 10_000 / u128::from(t)) as f64 / 100.0)
+        }
+        _ => None,
+    };
+    serde_json::json!({
+        "ready": s.ready,
+        "phase": s.phase,
+        "scan_done": s.scan_done,
+        "tracked": s.tracked,
+        "history_done": s.history_done,
+        "history_pending": s.history_pending,
+        "done": s.done,
+        "total": s.total,
+        "percent": percent,
+        "eta_secs": s.eta.map(|d| d.as_secs()),
+        "disabled_reason": s.disabled_reason,
+    })
+}
+
+/// `GET /internal/sh-spend-index`: [`sh_spend_status_json`].
+#[cfg(unix)]
+pub async fn get_internal_sh_spend_index(State(st): State<AppState>) -> Response {
+    spawn_join(move || json_reply_here(sh_spend_status_json(st.query.sh_spend_status()))).await
+}

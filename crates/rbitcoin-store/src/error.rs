@@ -46,6 +46,46 @@ pub enum StoreError {
         utxos: usize,
         limit: u32,
     },
+    /// A read above `--max-sh-creates` the spend index cannot answer now.
+    ShSpendUnavailable(ShSpendRefusal),
+}
+
+/// Why the spend index cannot answer a read above `--max-sh-creates`. The
+/// display of each starts with [`SH_SPEND_REFUSAL_PREFIX`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ShSpendRefusal {
+    /// The script is not tracked yet, or its history is not complete: the
+    /// scan or the backfill is still running.
+    Building,
+    /// The page would read more than the per-page read budget.
+    PageBudget,
+    /// The view is farther above the index's applied height than the blocks
+    /// a read fills in.
+    ViewAhead,
+}
+
+/// The start of every [`ShSpendRefusal`] text.
+pub const SH_SPEND_REFUSAL_PREFIX: &str = "scripthash spend index: ";
+
+impl ShSpendRefusal {
+    /// The cause after [`SH_SPEND_REFUSAL_PREFIX`].
+    pub fn cause(self) -> &'static str {
+        match self {
+            Self::Building => "building",
+            Self::PageBudget => "page read budget exceeded",
+            Self::ViewAhead => "view too far ahead",
+        }
+    }
+
+    /// Seconds after which the same read can succeed; `None` where asking
+    /// again gives the same answer.
+    pub fn retry_after_secs(self) -> Option<u32> {
+        match self {
+            Self::Building => Some(60),
+            Self::PageBudget => None,
+            Self::ViewAhead => Some(10),
+        }
+    }
 }
 
 impl StoreError {
@@ -112,6 +152,9 @@ impl fmt::Display for StoreError {
             ),
             StoreError::Pruned { height } => write!(f, "pruned data at height {height}"),
             StoreError::TooManyUtxos { .. } => f.write_str("Too many unspent outputs"),
+            StoreError::ShSpendUnavailable(r) => {
+                write!(f, "{SH_SPEND_REFUSAL_PREFIX}{}", r.cause())
+            }
         }
     }
 }

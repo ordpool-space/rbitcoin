@@ -1527,3 +1527,36 @@ async fn bulk_routes_answer_503_for_an_unlisted_row_while_a_reorg_holds_the_pool
     handle.shutdown().await;
     let _ = pad.dir;
 }
+
+/// `GET /internal/sh-spend-index` on the unix socket: `null` without the
+/// spend index, the index's state with it; TCP has no such route.
+#[tokio::test]
+async fn internal_sh_spend_index_shows_the_spend_index_state() {
+    let pad = pad_hub("unix-sh-spend-status", 2);
+    let q = &pad.q;
+    let sock_dir = rbitcoin_query::testutil::TempDir::for_socket().expect("temp dir");
+    let (handle, sock) = run_unix(sock_dir.path(), Arc::clone(q), Some(Arc::clone(&pad.hub))).await;
+    let (st, head, body) = http_get_unix_head(&sock, "/internal/sh-spend-index", None).await;
+    assert_eq!((st, body.as_str()), (200, "null"));
+    assert!(head.contains("content-type: application/json"), "{head}");
+    q.set_sh_spend_index(true).unwrap();
+    let stop = std::sync::atomic::AtomicBool::new(false);
+    q.sh_spend_activate(
+        rbitcoin_query::sh_spend_backfill::ShSpendBackfillThrottle::default(),
+        &stop,
+    )
+    .unwrap();
+    let status = q.sh_spend_status().expect("index on");
+    let (st, body) = http_get_unix(&sock, "/internal/sh-spend-index").await;
+    assert_eq!(st, 200, "{body}");
+    let got: Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(got, sh_spend_status_json(Some(status)));
+    assert_eq!(got["scan_done"], true, "{got}");
+    let tcp_cfg =
+        EsploraConfig::with_network("127.0.0.1:0".parse().unwrap(), bitcoin::Network::Regtest);
+    let tcp = run_esplora(tcp_cfg, Arc::clone(q), None).await.unwrap();
+    let (st, body) = http_get_tcp(tcp.local_addr, "/internal/sh-spend-index").await;
+    assert_eq!((st, body.as_str()), (404, "Not Found"));
+    tcp.shutdown().await;
+    handle.shutdown().await;
+}

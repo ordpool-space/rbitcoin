@@ -1655,8 +1655,12 @@ pub async fn scripthash_txs_chain(
     Path(sh_hex): Path<String>,
     AsOf(asof): AsOf,
     AxumQuery(pq): AxumQuery<PageParams>,
+    AxumQuery(q): AxumQuery<AfterTxidQuery>,
     JoinClient(client): JoinClient,
 ) -> Response {
+    if q.after_txid.is_some() {
+        return after_txid_not_on_chain_route();
+    }
     let spec = match parse_page_params(&pq, HISTORY_TXS_MAX_LIMIT) {
         Ok(v) => v,
         Err(r) => return r,
@@ -1669,14 +1673,18 @@ pub async fn scripthash_txs_chain_cursor(
     Path((sh_hex, last)): Path<(String, String)>,
     AsOf(asof): AsOf,
     AxumQuery(pq): AxumQuery<PageParams>,
+    AxumQuery(q): AxumQuery<AfterTxidQuery>,
     JoinClient(client): JoinClient,
 ) -> Response {
+    if q.after_txid.is_some() {
+        return after_txid_not_on_chain_route();
+    }
     let spec = match parse_page_params(&pq, HISTORY_TXS_MAX_LIMIT) {
         Ok(v) => v,
         Err(r) => return r,
     };
     let Ok(after) = parse_hash32(&last) else {
-        return not_found();
+        return after_txid_not_found();
     };
     spawn_join(move || chain_page(&st, &sh_hex, Some(after), spec, asof, client.as_deref())).await
 }
@@ -1686,8 +1694,12 @@ pub async fn address_txs_chain(
     Path(addr_s): Path<String>,
     AsOf(asof): AsOf,
     AxumQuery(pq): AxumQuery<PageParams>,
+    AxumQuery(q): AxumQuery<AfterTxidQuery>,
     JoinClient(client): JoinClient,
 ) -> Response {
+    if q.after_txid.is_some() {
+        return after_txid_not_on_chain_route();
+    }
     let spec = match parse_page_params(&pq, HISTORY_TXS_MAX_LIMIT) {
         Ok(v) => v,
         Err(r) => return r,
@@ -1705,14 +1717,18 @@ pub async fn address_txs_chain_cursor(
     Path((addr_s, last)): Path<(String, String)>,
     AsOf(asof): AsOf,
     AxumQuery(pq): AxumQuery<PageParams>,
+    AxumQuery(q): AxumQuery<AfterTxidQuery>,
     JoinClient(client): JoinClient,
 ) -> Response {
+    if q.after_txid.is_some() {
+        return after_txid_not_on_chain_route();
+    }
     let spec = match parse_page_params(&pq, HISTORY_TXS_MAX_LIMIT) {
         Ok(v) => v,
         Err(r) => return r,
     };
     let Ok(after) = parse_hash32(&last) else {
-        return not_found();
+        return after_txid_not_found();
     };
     match resolve_address_sh(&addr_s, st.network) {
         Ok(sh) => {
@@ -1816,7 +1832,7 @@ pub async fn scripthash_txs_summary_cursor(
         Err(r) => return r,
     };
     let Ok(after) = parse_hash32(&last) else {
-        return not_found();
+        return after_txid_not_found();
     };
     spawn_join(move || summary_page(&st, &sh_hex, Some(after), spec, asof, client.as_deref())).await
 }
@@ -1858,7 +1874,7 @@ pub async fn address_txs_summary_cursor(
         Err(r) => return r,
     };
     let Ok(after) = parse_hash32(&last) else {
-        return not_found();
+        return after_txid_not_found();
     };
     match resolve_address_sh(&addr_s, st.network) {
         Ok(sh) => {
@@ -3176,6 +3192,17 @@ pub fn parse_page_params(q: &PageParams, max: usize) -> Result<PageSpec, Respons
 #[derive(Deserialize, Default, Clone)]
 pub struct AfterTxidQuery {
     pub after_txid: Option<String>,
+}
+
+/// 400 for `?after_txid=` on `/txs/chain`: that route takes its cursor in
+/// the path.
+#[doc(hidden)]
+pub fn after_txid_not_on_chain_route() -> Response {
+    (
+        StatusCode::BAD_REQUEST,
+        "after_txid is not a parameter of /txs/chain; use /txs/chain/:last_seen_txid",
+    )
+        .into_response()
 }
 
 #[doc(hidden)]

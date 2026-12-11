@@ -1,0 +1,314 @@
+//! Why a read above `--max-sh-creates` is refused, the order of the cursor
+//! check and the cap, and the state the health and `/internal` routes show.
+
+use super::*;
+use rbitcoin_query::scripthash::{HistoryFilter, HistoryOrder, ScriptHashTxSummary};
+use rbitcoin_query::sh_spend_index::ShSpendStatus;
+use rbitcoin_query::sh_spend_reader::{
+    allow_sh_spend_reader, set_sh_spend_reader_max_entries, SH_SPEND_READER_MAX_GAP,
+};
+use rbitcoin_store::error::{ShSpendRefusal, StoreError as QueryError, SH_SPEND_REFUSAL_PREFIX};
+use std::time::Duration;
+
+fn page(after: Option<[u8; 32]>, order: HistoryOrder) -> HistoryFilter {
+    HistoryFilter {
+        limit: Some(3),
+        order,
+        ..HistoryFilter::esplora_chain_page(after)
+    }
+}
+
+/// A page as Esplora asks for it: the reader allowed, the cap in force.
+fn guarded(q: &Query, f: &HistoryFilter) -> Result<(bool, Vec<ScriptHashTxSummary>), QueryError> {
+    let view = q.pin_sh_chain_view().unwrap().expect("sh view");
+    let _allow = allow_sh_spend_reader();
+    q.scripthash_history_summary_filtered_in(&script_hash(A), f, &view)
+        .map(|p| (p.cursor_missing, p.rows))
+}
+
+/// The unpaged join as Esplora asks for it.
+fn guarded_unpaged(q: &Query) -> Result<usize, QueryError> {
+    let view = q.pin_sh_chain_view().unwrap().expect("sh view");
+    let _allow = allow_sh_spend_reader();
+    q.scripthash_history_filtered_in(&script_hash(A), &HistoryFilter::open(), &view)
+        .map(|p| p.rows.len())
+}
+
+fn refused<T: std::fmt::Debug>(r: Result<T, QueryError>) -> ShSpendRefusal {
+    match r {
+        Err(QueryError::ShSpendUnavailable(why)) => why,
+        other => panic!("not a spend index refusal: {other:?}"),
+    }
+}
+
+const ORDERS: [HistoryOrder; 2] = [HistoryOrder::NewestFirst, HistoryOrder::HeightAsc];
+
+/// Each refusal reads `scripthash spend index: <cause>`, and only the page
+/// budget has no time after which asking again helps.
+#[test]
+fn each_refusal_has_the_prefix_its_cause_and_a_retry_time() {
+    for (r, cause, retry) in [
+        (ShSpendRefusal::Building, "building", Some(60)),
+        (
+            ShSpendRefusal::PageBudget,
+            "page read budget exceeded",
+            None,
+        ),
+        (ShSpendRefusal::ViewAhead, "view too far ahead", Some(10)),
+    ] {
+        assert_eq!(
+            QueryError::ShSpendUnavailable(r).to_string(),
+            format!("{SH_SPEND_REFUSAL_PREFIX}{cause}")
+        );
+        assert_eq!(r.cause(), cause);
+        assert_eq!(r.retry_after_secs(), retry, "{r:?}");
+    }
+    assert_eq!(SH_SPEND_REFUSAL_PREFIX, "scripthash spend index: ");
+}
+
+/// While the history is pending every read above the cap, in both orders
+/// and unpaged, is refused as building; once it is done they are served. A
+/// gap above the limit is refused as the view too far ahead, a script above
+/// the entry bound as over the page budget, in both orders.
+#[test]
+fn reads_above_the_cap_are_refused_with_their_cause_in_both_orders() {
+    let (_dir, q) = new_query("shsr-refusal-cause");
+    let mut g = Gen::default();
+    g.first(&q);
+    let a = g.pay_each(&q, A, 20);
+    q.set_sh_spend_index(true).unwrap();
+    let stop = AtomicBool::new(false);
+    q.sh_spend_activate(ShSpendBackfillThrottle::default(), &stop)
+        .unwrap()
+        .expect("scan ran");
+    assert!(!history(&q, A).unwrap().2, "history pending");
+    for order in ORDERS {
+        assert_eq!(
+            refused(guarded(&q, &page(None, order))),
+            ShSpendRefusal::Building,
+            "{order:?}"
+        );
+    }
+    assert_eq!(refused(guarded_unpaged(&q)), ShSpendRefusal::Building);
+    assert!(!round(&q).stopped);
+    assert!(history(&q, A).unwrap().2, "history done");
+    let _max = set_sh_spend_reader_max_entries(u64::MAX);
+    for order in ORDERS {
+        assert_eq!(
+            guarded(&q, &page(None, order)).unwrap().1.len(),
+            3,
+            "{order:?}"
+        );
+    }
+    assert_eq!(guarded_unpaged(&q).unwrap(), 20);
+
+    g.no_apply = true;
+    for _ in 0..=SH_SPEND_READER_MAX_GAP {
+        g.spend(&q, &[], 1);
+    }
+    for order in ORDERS {
+        assert_eq!(
+            refused(guarded(&q, &page(None, order))),
+            ShSpendRefusal::ViewAhead,
+            "{order:?}"
+        );
+    }
+    assert_eq!(refused(guarded_unpaged(&q)), ShSpendRefusal::ViewAhead);
+    q.apply_sh_pending().unwrap();
+    g.no_apply = false;
+    assert_eq!(
+        guarded(&q, &page(None, HistoryOrder::NewestFirst))
+            .unwrap()
+            .1
+            .len(),
+        3
+    );
+
+    let _max = set_sh_spend_reader_max_entries(20);
+    assert!(
+        guarded(&q, &page(None, HistoryOrder::NewestFirst)).is_ok(),
+        "20 creates at 20"
+    );
+    g.spend(&q, &a[..1], 1);
+    for order in ORDERS {
+        assert_eq!(
+            refused(guarded(&q, &page(None, order))),
+            ShSpendRefusal::PageBudget,
+            "{order:?}"
+        );
+    }
+    assert_eq!(refused(guarded_unpaged(&q)), ShSpendRefusal::PageBudget);
+}
+
+/// A cursor that neither pays the script nor spends one of its outputs is
+/// missing before the cap or the index answers, in both orders: with the
+/// index off, and while it builds. A cursor spending only another output
+/// of a tx that paid the script is not its history either. A cursor paying
+/// the script, or spending its output, reaches the cap.
+#[test]
+fn a_foreign_cursor_is_missing_before_the_cap_answers() {
+    let (_dir, q) = new_query("shsr-refusal-cursor");
+    let mut g = Gen::default();
+    g.first(&q);
+    let a = g.pay_each(&q, A, 20);
+    let foreign = g.tx(&[], &[(50, C)]);
+    let foreign_id = foreign.tx.txid;
+    let other_out = g.tx(&[(a[1], 1)], &[(900, C)]);
+    let other_out_id = other_out.tx.txid;
+    let spender = g.tx(&[(a[0], 0)], &[(900, C)]);
+    let spender_id = spender.tx.txid;
+    g.block(&q, &[foreign, other_out, spender]);
+    let capped = |r: Result<(bool, Vec<ScriptHashTxSummary>), QueryError>| {
+        matches!(
+            r,
+            Err(QueryError::ShCreatesCap {
+                creates: 20,
+                cap: T
+            })
+        )
+    };
+    for order in ORDERS {
+        for cursor in [foreign_id, other_out_id] {
+            assert_eq!(
+                guarded(&q, &page(Some(cursor), order)).unwrap(),
+                (true, Vec::new()),
+                "index off, {order:?}"
+            );
+        }
+        for cursor in [a[5], spender_id] {
+            assert!(capped(guarded(&q, &page(Some(cursor), order))), "{order:?}");
+        }
+    }
+    q.set_sh_spend_index(true).unwrap();
+    let stop = AtomicBool::new(false);
+    q.sh_spend_activate(ShSpendBackfillThrottle::default(), &stop)
+        .unwrap()
+        .expect("scan ran");
+    for order in ORDERS {
+        assert_eq!(
+            guarded(&q, &page(Some(foreign_id), order)).unwrap(),
+            (true, Vec::new()),
+            "building, {order:?}"
+        );
+        for cursor in [a[5], spender_id] {
+            assert_eq!(
+                refused(guarded(&q, &page(Some(cursor), order))),
+                ShSpendRefusal::Building,
+                "{order:?}"
+            );
+        }
+    }
+}
+
+/// An oldest-first page with a height window above the cap is refused; at
+/// the cap the paged join serves it.
+#[test]
+fn an_oldest_first_window_above_the_cap_is_refused() {
+    let (_dir, q) = new_query("shsr-refusal-window");
+    let mut g = Gen::default();
+    g.first(&q);
+    g.pay_each(&q, A, T + 1);
+    let windowed = HistoryFilter {
+        to_height: Some(5),
+        ..page(None, HistoryOrder::HeightAsc)
+    };
+    assert!(matches!(
+        guarded(&q, &windowed),
+        Err(QueryError::ShCreatesCap {
+            creates: 11,
+            cap: T
+        })
+    ));
+    q.set_max_sh_creates(T + 1);
+    assert_eq!(guarded(&q, &windowed).unwrap().1.len(), 3);
+}
+
+/// The state `/progress` and `/internal/sh-spend-index` show: `None`
+/// without the index; not ready while the history is pending; the pass
+/// position with the rest at its rate since the phase started; ready once
+/// every history is done.
+#[test]
+fn the_status_shows_readiness_phase_position_and_eta() {
+    let (_dir, q) = new_query("shsr-refusal-status");
+    let mut g = Gen::default();
+    // A and C (paid by every funding output) are above T.
+    g.first(&q);
+    g.pay_each(&q, A, 20);
+    assert_eq!(q.sh_spend_status(), None);
+    q.set_sh_spend_index(true).unwrap();
+    let stop = AtomicBool::new(false);
+    q.sh_spend_activate(ShSpendBackfillThrottle::default(), &stop)
+        .unwrap()
+        .expect("scan ran");
+    let t = std::time::Instant::now();
+    let pass = |at: u64| ShSpendPosition {
+        phase: ShSpendPhase::Pass,
+        at_bytes: Some((at, 1000)),
+        read_bytes: None,
+        scan: None,
+    };
+    q.sh_spend_progress(pass(100), t);
+    q.sh_spend_progress(pass(300), t + Duration::from_secs(10));
+    assert_eq!(
+        q.sh_spend_status_at(t + Duration::from_secs(10)),
+        Some(ShSpendStatus {
+            ready: false,
+            phase: Some("pass"),
+            scan_done: true,
+            tracked: 2,
+            history_done: 0,
+            history_pending: 2,
+            done: Some(300),
+            total: Some(1000),
+            eta: Some(Duration::from_secs(35)),
+            disabled_reason: None,
+        })
+    );
+    q.sh_spend_progress(
+        ShSpendPosition {
+            phase: ShSpendPhase::Merge,
+            at_bytes: None,
+            read_bytes: None,
+            scan: None,
+        },
+        t + Duration::from_secs(11),
+    );
+    let merge = q.sh_spend_status_at(t + Duration::from_secs(12)).unwrap();
+    assert_eq!(
+        (merge.phase, merge.done, merge.total, merge.eta),
+        (Some("merge"), None, None, None)
+    );
+    assert!(!round(&q).stopped);
+    let done = q.sh_spend_status().unwrap();
+    assert!(done.ready, "{done:?}");
+    assert_eq!((done.history_done, done.history_pending), (2, 0));
+}
+
+/// A multi-script page keeps the rows older than a cursor another script
+/// holds: above the cap the reader serves them, with the cursor reported
+/// missing for this script.
+#[test]
+fn a_multi_script_page_keeps_rows_older_than_a_foreign_cursor() {
+    let (_dir, q) = new_query("shsr-refusal-multi");
+    let mut g = Gen::default();
+    g.first(&q);
+    g.pay_each(&q, A, 20);
+    let other = g.pay_each(&q, B, 1);
+    g.pay_each(&q, A, 5);
+    q.set_sh_spend_index(true).unwrap();
+    let stop = AtomicBool::new(false);
+    q.sh_spend_activate(ShSpendBackfillThrottle::default(), &stop)
+        .unwrap()
+        .expect("scan ran");
+    assert!(!round(&q).stopped);
+    let keep = HistoryFilter {
+        after_absent_keeps_older: true,
+        ..page(Some(other[0]), HistoryOrder::NewestFirst)
+    };
+    let _max = set_sh_spend_reader_max_entries(u64::MAX);
+    let (missing, rows) = guarded(&q, &keep).unwrap();
+    assert!(missing);
+    assert_eq!(rows.len(), 3, "three of the 20 older creates");
+    let older = q.tip_height().unwrap().0 - 2;
+    assert!(rows.iter().all(|r| r.height == older as i64), "{rows:?}");
+}

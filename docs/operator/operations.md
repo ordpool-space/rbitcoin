@@ -103,7 +103,7 @@ Clean smoke:
 | `--electrum-max-subs N` | `electrum_max_subs=` | **10000** — `blockchain.scripthash.subscribe` per Electrum connection (>= 1). Wallets subscribe every receive/change address up to their gap limit. |
 | `--electrum-idle-timeout SECS` | `electrum_idle_timeout=` | **600** — an Electrum connection that sends no request for SECS is closed (1 to 86400). Pushes to it do not count, so a wallet that subscribes and waits must ping within SECS. Writes to a client that stops reading still stall out at 120 s. NixOS `services.rbitcoin.electrum.idleTimeout` (null omits the flag) |
 | `--electrum-max-sp-subs N` | `electrum_max_sp_subs=` | **16** — `blockchain.silentpayments.subscribe` addresses per Electrum connection (>= 1). One address is one Silent Payments wallet. Each scans every new block, and each subscribe may scan the chain from its start. |
-| `--max-sh-creates N` | `max_sh_creates=` | **10000**: unpaged SH join above N is refused (503 / JSON-RPC error). **0** is unlimited. A newest-first page of a script with no more creates than the page limit still returns. Any other newest-first page, including the first page of a script above the cap, and a `from_height` window, take the cap and, above it, are refused. |
+| `--max-sh-creates N` | `max_sh_creates=` | **10000**: unpaged SH join above N is refused (503 / JSON-RPC error). **0** is unlimited. A page of a script with no more creates than the page limit still returns, in either order. Any other page, including the first page of a script above the cap, and a height window, take the cap and, above it, are refused (with `--sh-spend-index`, answered from the index or refused with its cause). |
 | `--heavy-sh-creates N` | `heavy_sh_creates=` | **10000**: an unpaged SH join above N waits until no other such join runs, across every Electrum and Esplora client. **0** turns the wait off. Matters once `--max-sh-creates` is raised above it. NixOS `services.rbitcoin.heavyShCreates` (null omits the flag) |
 | `--utxos-limit N` | `utxos_limit=` | **500** (Blockstream electrs' default): an Esplora `/utxo` answered from the spend index (a script above `--max-sh-creates`) with more than N unspent outputs, before or after the mempool overlay, is 400 `Too many unspent outputs`. NixOS `services.rbitcoin.utxosLimit` (null omits the flag) |
 | `--sh-totals` | `sh_totals=` | **off**: keep the chain stats of scripts above `--max-sh-creates` in `store/scripthash.totals`, so Esplora `/address` and `/scripthash` stats answer instead of 503. A script is seeded once from the full join (under `--heavy-sh-creates`) when first asked for, then moved per block. At most 4096 scripts. Needs `--sh-index` |
@@ -729,15 +729,22 @@ Spends at or below it are the script's history.
   the newest creates and the newest spenders, not every output's spend
   slot. The lists must hold every block up to at most 8 blocks below the
   page's view (the write-behind lag, a short `?asof=`); those blocks are
-  read from the block. A farther view, a script whose history is not
-  complete, and every Electrum call keep the cap. So does a script with
-  more than `--max-sh-creates × 3 × 10 / 13` creates plus spending
-  transactions (23076 at the default): a page reads at most 1.3 store
-  pages per entry, when every entry sits at one height, and above that
-  bound it could read more than a join at the cap (3 pages per create).
+  read from the block. Every Electrum call keeps the cap. A read the lists
+  cannot answer is 503 `text/plain` with a fixed body (the contract is in
+  `COMPAT.md`, section "scripthash spend index"):
+  `scripthash spend index: building` with `Retry-After: 60` for a script
+  not tracked yet or whose history is not complete,
+  `scripthash spend index: view too far ahead` with `Retry-After: 10` for
+  a farther view, and `scripthash spend index: page read budget exceeded`
+  without `Retry-After` for a script with more than
+  `--max-sh-creates × 3 × 10 / 13` creates plus spending transactions
+  (23076 at the default): a page reads at most 1.3 store pages per entry,
+  when every entry sits at one height, and above that bound it could read
+  more than a join at the cap (3 pages per create). A cursor that is not
+  the script's history is 422 `after_txid not found` first.
   Above `--heavy-sh-creates` creates plus spending transactions a page
   takes the heavy turn. Pages with `?order=asc` (oldest first) are read
-  the same way from the oldest end. Each such page logs
+  the same way from the oldest end, and refused the same way. Each such page logs
   `sh-spend-index: reader page creates=… spenders=… rows=… reads=… read_bytes=… pages=… elapsed_ms=… order=asc|desc`:
   the reads the request handed the kernel on its thread (`pages` are the
   4 KiB pages they touch, from the page cache or the disk). The same page
@@ -746,7 +753,7 @@ Spends at or below it are the script's history.
   `sh-page: join page creates=… rows=… reads=… read_bytes=… pages=… elapsed_ms=…`.
 - **`/utxo` and stats above the cap:** the same script answers Esplora
   `/utxo` and the `/address` and `/scripthash` stats from its lists, under
-  the same gap, entry bound and heavy turn: each output's spender is taken
+  the same gap, entry bound and heavy turn, and with the same 503 bodies: each output's spender is taken
   from the script's spending transactions, not from its spend slot. Each
   such read logs
   `sh-spend-index: reader join outs=… spenders=… reads=… read_bytes=… pages=… elapsed_ms=…`.
@@ -1142,6 +1149,20 @@ ended. `done` short of `total` means it stopped on an error or cancel. `done`
 equal to `total` does not prove success, since a stage can still fail while it
 flushes or installs, so check the log for an ERROR. With no stage running, the
 body is the phase, `"stage":null`, and `finished`.
+
+Every body also carries `sh_spend_index`: `null` without `--sh-spend-index` or
+before the chain is open, else the spend index's state, the same object the
+unix-socket Esplora route `GET /internal/sh-spend-index` answers, with the
+fields `ready`, `phase`, `scan_done`, `tracked`, `history_done`,
+`history_pending`, `done`, `total`, `percent`, `eta_secs` and
+`disabled_reason`.
+
+`ready` turns true once the scan is done and every tracked script's history
+is complete; from then on no read above `--max-sh-creates` answers
+`scripthash spend index: building`. `phase` is `wait`, `scan`, `script`,
+`pass` or `merge`. `done` and `total` are the scan's 8-byte head words or the
+pass read's bytes, `null` in the other phases, and `eta_secs` is the rest of
+that phase at its rate since it started.
 
 | `stage` | `phase` | Unit of `done` / `total` | Matching INFO line |
 |---------|---------|--------------------------|-------------------------------|

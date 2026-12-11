@@ -23,6 +23,7 @@ use std::sync::atomic::AtomicBool;
 
 mod catch_up;
 mod reader;
+mod refusal;
 mod scan_budget;
 mod scan_resume;
 

@@ -429,11 +429,30 @@ pub async fn readyz(State(health): State<Health>) -> (StatusCode, String) {
 /// few atomics, so it needs no gate.
 pub async fn progress_json(State(health): State<Health>) -> axum::Json<serde_json::Value> {
     let (running, finished) = progress::view();
-    axum::Json(progress_body(
-        health.status.phase(),
-        running.as_ref(),
-        finished.as_ref(),
-    ))
+    let mut body = progress_body(health.status.phase(), running.as_ref(), finished.as_ref());
+    let sh_spend = health
+        .status
+        .chain
+        .get()
+        .and_then(|hub| hub.query.sh_spend_status());
+    with_sh_spend_index(&mut body, sh_spend);
+    axum::Json(body)
+}
+
+/// Add `sh_spend_index` to a `/progress` body: the object of the Esplora
+/// `/internal/sh-spend-index` route, `null` without `--sh-spend-index` or
+/// before the chain is open.
+#[doc(hidden)]
+pub fn with_sh_spend_index(
+    body: &mut serde_json::Value,
+    status: Option<rbitcoin_query::sh_spend_index::ShSpendStatus>,
+) {
+    if let Some(map) = body.as_object_mut() {
+        map.insert(
+            "sh_spend_index".into(),
+            rbitcoin_esplora::internal::sh_spend_status_json(status),
+        );
+    }
 }
 
 #[doc(hidden)]

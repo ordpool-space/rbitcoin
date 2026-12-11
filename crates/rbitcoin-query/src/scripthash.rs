@@ -919,7 +919,13 @@ impl Query {
         if !self.sh_creates_over_cap(creates) {
             return Ok(None);
         }
-        self.sh_spend_reader(scripthash, creates, view)
+        match self.sh_spend_reader_or_miss(scripthash, creates, view)? {
+            Ok(reader) => Ok(Some(reader)),
+            Err(crate::sh_spend_reader::ShSpendMiss::Unused) => Ok(None),
+            Err(crate::sh_spend_reader::ShSpendMiss::Refused(r)) => {
+                Err(StoreError::ShSpendUnavailable(r))
+            }
+        }
     }
 
     /// The outputs of `creates` with their best-chain spenders at `view`,
@@ -1570,9 +1576,13 @@ impl Query {
     }
 
     /// An oldest-first page of a script above `--max-sh-creates` from the
-    /// spend index when the script's history is complete. `None` leaves the
-    /// page to the paged join, which serves an ascending page above the cap
-    /// as it always does.
+    /// spend index when the script's history is complete, else the refusal a
+    /// newest-first page answers ([`Self::sh_spend_reader_or_refusal`]),
+    /// after a cursor that is not this script's history is reported missing.
+    /// A page with a height window above the cap is refused with
+    /// [`StoreError::ShCreatesCap`]; no Esplora route builds one. `None`
+    /// leaves a page whose script is at or below the cap, or no longer than
+    /// the page, to the paged join.
     fn oldest_limited_summaries(
         &self,
         scripthash: &[u8; 32],
@@ -1586,23 +1596,68 @@ impl Query {
             return Ok(None);
         }
         let creates = self.scripthash_create_count(scripthash)?;
-        if !self.sh_creates_over_cap(creates) {
+        if !self.sh_creates_over_cap(creates) || usize::try_from(creates).is_ok_and(|n| n <= k) {
             return Ok(None);
         }
         if filter.from_height > 0 || filter.to_height.is_some() || filter.after_absent_keeps_older {
-            return Ok(None);
+            return Err(StoreError::ShCreatesCap {
+                creates,
+                cap: self.max_sh_creates(),
+            });
         }
-        let Some(reader) = self.sh_spend_reader(scripthash, creates, view)? else {
-            return Ok(None);
-        };
         let Some(scan) = self.newest_page_scan(filter, view)? else {
             return Ok(Some(FilteredHistory {
                 rows: Vec::new(),
                 cursor_missing: true,
             }));
         };
+        if !self.cursor_in_script(scripthash, filter)? {
+            return Ok(Some(FilteredHistory {
+                rows: Vec::new(),
+                cursor_missing: true,
+            }));
+        }
+        let reader = self.sh_spend_reader_or_refusal(scripthash, creates, view)?;
         self.reader_page(scripthash, filter, view, &scan, k, &reader)
             .map(Some)
+    }
+
+    /// The page's cursor pays the script or spends one of its outputs; true
+    /// without a cursor. A page that keeps rows older than an absent cursor
+    /// (`after_absent_keeps_older`) does not ask. Checked from the cursor's own outputs and inputs,
+    /// so it answers before the script's lists are read.
+    fn cursor_in_script(
+        &self,
+        scripthash: &[u8; 32],
+        filter: &HistoryFilter,
+    ) -> Result<bool, QueryError> {
+        let Some(txid) = filter.after_txid else {
+            return Ok(true);
+        };
+        let Some((fk, _)) = self.store.get_fk_by_txid_tip_height(&txid)? else {
+            return Ok(false);
+        };
+        if self
+            .sh_matched_outs(scripthash, &[fk])?
+            .get(&fk)
+            .is_some_and(|outs| !outs.is_empty())
+        {
+            return Ok(true);
+        }
+        let prevouts = self.tx_prevouts_for_fk(fk)?;
+        let mut parents: Vec<Fk> = prevouts
+            .iter()
+            .map(|(p, _)| *p)
+            .filter(|p| !p.is_null())
+            .collect();
+        parents.sort_unstable_by_key(|f| f.0);
+        parents.dedup();
+        let matched = self.sh_matched_outs(scripthash, &parents)?;
+        Ok(prevouts.iter().any(|(p, vout)| {
+            matched
+                .get(p)
+                .is_some_and(|outs| outs.iter().any(|(v, _)| v == vout))
+        }))
     }
 
     #[doc(hidden)]
@@ -2059,10 +2114,15 @@ impl Query {
         // posting list is loaded.
         let over = |n: usize| n > k;
         let creates = self.scripthash_create_count(scripthash)?;
-        if self.sh_creates_over_cap(creates) {
-            if let Some(reader) = self.sh_spend_reader(scripthash, creates, view)? {
-                return self.reader_page(scripthash, filter, view, &scan, k, &reader);
+        if self.sh_creates_over_cap(creates) && usize::try_from(creates).map_or(true, over) {
+            if !filter.after_absent_keeps_older && !self.cursor_in_script(scripthash, filter)? {
+                return Ok(FilteredHistory {
+                    rows: Vec::new(),
+                    cursor_missing: true,
+                });
             }
+            let reader = self.sh_spend_reader_or_refusal(scripthash, creates, view)?;
+            return self.reader_page(scripthash, filter, view, &scan, k, &reader);
         }
         let t0 = std::time::Instant::now();
         let r0 = rbitcoin_store::read_count::now();
