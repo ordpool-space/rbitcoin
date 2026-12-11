@@ -306,7 +306,28 @@ struct Census<'a> {
     pace: &'a mut dyn FnMut(u64) -> bool,
 }
 
-impl Census<'_> {
+impl<'a> Census<'a> {
+    fn new(
+        opts: ShCensusOpts,
+        progress: &'a mut dyn FnMut(&str),
+        pace: &'a mut dyn FnMut(u64) -> bool,
+    ) -> Self {
+        Census {
+            out: ShCensus {
+                hist: vec![0; 33],
+                ..ShCensus::default()
+            },
+            min_creates: opts.min_creates,
+            walk_unstamped: opts.walk_unstamped,
+            collect_large: opts.large_key_spends || opts.list_large_keys,
+            cur_body: PathBuf::new(),
+            progress,
+            started: Instant::now(),
+            read_bytes: 0,
+            pace,
+        }
+    }
+
     fn note(&mut self, what: &str) {
         let line = format!(
             "sh-census: {what} keys={} creates={} above={} unknown={} elapsed={:.0?}",
@@ -467,6 +488,45 @@ impl Census<'_> {
         self.records(path, &f, (0, n), (8, 0), body)
     }
 
+    /// [`Self::val_file`] from slot `start`, in runs of `cp.every_slots`
+    /// slots. After each run, and once at the end of the shard, the large
+    /// keys found since the last checkpoint go to `cp.at` with the slot to
+    /// read next; `false` from it ends the census with `Cancelled`.
+    fn val_file_checkpointed(
+        &mut self,
+        path: &Path,
+        body: Option<&File>,
+        shard: &str,
+        start: u64,
+        cp: &mut ShCensusCheckpoints<'_>,
+    ) -> Result<(), StoreError> {
+        let Some(f) = open_ro(path)? else {
+            self.out.vanished += 1;
+            return Ok(());
+        };
+        let n = file_len(&f, path)? / 8;
+        let every = cp.every_slots.max(1);
+        let mut at = start.min(n);
+        loop {
+            let take = every.min(n - at);
+            if take > 0 {
+                self.records(path, &f, (at * 8, take), (8, 0), body)?;
+            }
+            at += take;
+            let found = std::mem::take(&mut self.out.large_keys);
+            let pos = ShCensusPos {
+                shard: shard.to_owned(),
+                slot: at,
+            };
+            if !(cp.at)(&pos, found)? {
+                return Err(StoreError::Cancelled("sh-census"));
+            }
+            if at >= n {
+                return Ok(());
+            }
+        }
+    }
+
     /// The ingest OA: `(key16 ‖ pack8)` slots after the file header.
     fn ingest_file(&mut self, path: &Path, body: Option<&File>) -> Result<(), StoreError> {
         let Some(f) = open_ro(path)? else {
@@ -598,7 +658,9 @@ fn sh_files(store: &Path) -> Result<Vec<(String, u64)>, StoreError> {
     Ok(out)
 }
 
-fn main_heads(c: &mut Census<'_>, store: &Path) -> Result<(), StoreError> {
+/// The main shards of the create index in reading order: the shard's base
+/// path (`scripthash.head/NN`), its body file, and its name.
+fn main_shard_paths(store: &Path) -> Result<Vec<(PathBuf, PathBuf, String)>, StoreError> {
     let head = ShFiles::CREATES.head(store);
     let body = ShFiles::CREATES.body_dir(store);
     let mut shards: Vec<(PathBuf, PathBuf, String)> = Vec::new();
@@ -617,22 +679,47 @@ fn main_heads(c: &mut Census<'_>, store: &Path) -> Result<(), StoreError> {
     } else {
         shards.push((head.clone(), body.clone(), "0".to_owned()));
     }
-    for (base, body_path, nn) in shards {
-        let sidecar = |s: &str| {
-            let mut o = base.as_os_str().to_os_string();
-            o.push(s);
-            PathBuf::from(o)
-        };
-        if !sidecar(".val").is_file() {
+    Ok(shards)
+}
+
+fn sidecar(base: &Path, s: &str) -> PathBuf {
+    let mut o = base.as_os_str().to_os_string();
+    o.push(s);
+    PathBuf::from(o)
+}
+
+fn main_heads(c: &mut Census<'_>, store: &Path) -> Result<(), StoreError> {
+    main_heads_from(c, store, None)
+}
+
+/// [`main_heads`] from `cp.from` on, handing the large keys to `cp.at`
+/// after each `cp.every_slots` slots and at the end of each shard.
+fn main_heads_from(
+    c: &mut Census<'_>,
+    store: &Path,
+    mut cp: Option<&mut ShCensusCheckpoints<'_>>,
+) -> Result<(), StoreError> {
+    let from = cp.as_ref().and_then(|cp| cp.from.clone());
+    for (base, body_path, nn) in main_shard_paths(store)? {
+        if !sidecar(&base, ".val").is_file() {
             continue;
         }
-        if !sidecar(".packed").is_file() {
+        if !sidecar(&base, ".packed").is_file() {
             c.out.unsealed_shards += 1;
             continue;
         }
+        let start = match &from {
+            Some(p) if nn < p.shard => continue,
+            Some(p) if nn == p.shard => p.slot,
+            _ => 0,
+        };
         let f = open_ro(&body_path)?;
         c.cur_body = body_path.clone();
-        c.val_file(&sidecar(".val"), f.as_ref())?;
+        let val = sidecar(&base, ".val");
+        match cp.as_deref_mut() {
+            None => c.val_file(&val, f.as_ref())?,
+            Some(cp) => c.val_file_checkpointed(&val, f.as_ref(), &nn, start, cp)?,
+        }
         c.note(&format!("main shard {nn}"));
     }
     Ok(())
@@ -766,20 +853,7 @@ pub fn sh_census_paced(
     progress: &mut dyn FnMut(&str),
     pace: &mut dyn FnMut(u64) -> bool,
 ) -> Result<ShCensus, StoreError> {
-    let mut c = Census {
-        out: ShCensus {
-            hist: vec![0; 33],
-            ..ShCensus::default()
-        },
-        min_creates: opts.min_creates,
-        walk_unstamped: opts.walk_unstamped,
-        collect_large: opts.large_key_spends || opts.list_large_keys,
-        cur_body: PathBuf::new(),
-        progress,
-        started: Instant::now(),
-        read_bytes: 0,
-        pace,
-    };
+    let mut c = Census::new(opts, progress, pace);
     main_heads(&mut c, store)?;
     overflow_heads(&mut c, store)?;
     if opts.walk_unstamped {
@@ -803,6 +877,110 @@ pub fn sh_census_paced(
         )?;
     }
     Ok(c.out)
+}
+
+/// A sealed main shard of the create index (`.val` and `.packed` present),
+/// as the resumable census reads them.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ShCensusShard {
+    /// `NN` below `scripthash.head`, or `0` for a single head.
+    pub name: String,
+    /// Bytes of the `.val` file: 8 per slot.
+    pub val_bytes: u64,
+    /// Modification time of the `.packed` mark in nanoseconds since the
+    /// epoch, 0 when the filesystem gives none. A seal writes the mark
+    /// once, so the same name with another time is another shard.
+    pub packed_ns: u64,
+}
+
+/// The sealed main shards in reading order.
+pub fn sh_census_main_shards(store: &Path) -> Result<Vec<ShCensusShard>, StoreError> {
+    let mut out = Vec::new();
+    for (base, _, name) in main_shard_paths(store)? {
+        let val = sidecar(&base, ".val");
+        let packed = sidecar(&base, ".packed");
+        let (Ok(v), Ok(p)) = (std::fs::metadata(&val), std::fs::metadata(&packed)) else {
+            continue;
+        };
+        let packed_ns = p
+            .modified()
+            .ok()
+            .and_then(|t| t.duration_since(SystemTime::UNIX_EPOCH).ok())
+            .map_or(0, |d| u64::try_from(d.as_nanos()).unwrap_or(u64::MAX));
+        out.push(ShCensusShard {
+            name,
+            val_bytes: v.len(),
+            packed_ns,
+        });
+    }
+    Ok(out)
+}
+
+/// Where a resumable census of the main shards stands: the shard and the
+/// slot it reads next. A slot at the shard's end means the shard is read.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ShCensusPos {
+    pub shard: String,
+    pub slot: u64,
+}
+
+/// Checkpoints of [`sh_census_main_resumable`].
+pub struct ShCensusCheckpoints<'a> {
+    /// Start here; `None` starts at the first shard.
+    pub from: Option<ShCensusPos>,
+    /// Slots read between two checkpoints.
+    pub every_slots: u64,
+    /// Gets the position and the keys above `min_creates` found since the
+    /// last checkpoint. `false` ends the census with `Cancelled`.
+    pub at: &'a mut ShCensusCheckpointFn<'a>,
+}
+
+/// The callback of [`ShCensusCheckpoints::at`].
+pub type ShCensusCheckpointFn<'a> =
+    dyn FnMut(&ShCensusPos, Vec<LargeKey>) -> Result<bool, StoreError> + 'a;
+
+/// The main shards only, from `cp.from` on, with the large keys handed to
+/// `cp.at` at each checkpoint instead of collected in the result. `pace`
+/// as in [`sh_census_paced`]. Needs `list_large_keys`.
+pub fn sh_census_main_resumable(
+    store: &Path,
+    opts: ShCensusOpts,
+    cp: &mut ShCensusCheckpoints<'_>,
+    progress: &mut dyn FnMut(&str),
+    pace: &mut dyn FnMut(u64) -> bool,
+) -> Result<ShCensus, StoreError> {
+    let mut c = Census::new(opts, progress, pace);
+    main_heads_from(&mut c, store, Some(cp))?;
+    Ok(c.out)
+}
+
+/// The overflow layers only (ingest, L0 segments, L1), as
+/// [`sh_census_paced`] reads them after the main shards.
+pub fn sh_census_overflow_paced(
+    store: &Path,
+    opts: ShCensusOpts,
+    progress: &mut dyn FnMut(&str),
+    pace: &mut dyn FnMut(u64) -> bool,
+) -> Result<ShCensus, StoreError> {
+    let mut c = Census::new(opts, progress, pace);
+    overflow_heads(&mut c, store)?;
+    c.out.large_keys.sort_by_key(|k| k.creates);
+    Ok(c.out)
+}
+
+/// Bytes of the overflow head files the census reads.
+pub fn sh_census_overflow_bytes(store: &Path) -> Result<u64, StoreError> {
+    let dir = ShFiles::CREATES.ovf_dir(store);
+    let mut total = 0u64;
+    for (name, _) in ovf_listing(&dir)? {
+        if name.ends_with(".mphf") {
+            continue;
+        }
+        if let Ok(m) = std::fs::metadata(dir.join(&name)) {
+            total = total.saturating_add(m.len());
+        }
+    }
+    Ok(total)
 }
 
 /// A sequential reader of `[off, end)` of a file, in [`CENSUS_BUF`] reads.

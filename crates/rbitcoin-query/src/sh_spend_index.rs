@@ -39,7 +39,11 @@
 use super::*;
 use crate::sh_spend_backfill::{throttle_wait, ShSpendBackfillThrottle, ShSpendPacer};
 use rbitcoin_store::scripthash::{ScriptHashTable, ShFiles};
-use rbitcoin_store::sh_census::{sh_census_paced, ShCensusOpts, DEFAULT_GROUP_CREATES};
+use rbitcoin_store::sh_census::{
+    sh_census_main_resumable, sh_census_main_shards, sh_census_overflow_bytes,
+    sh_census_overflow_paced, LargeKey, ShCensusCheckpoints, ShCensusOpts, ShCensusPos,
+    ShCensusShard, DEFAULT_GROUP_CREATES,
+};
 use rbitcoin_store::{script_hash, ScriptHashRecord};
 use std::sync::atomic::AtomicU64;
 use std::sync::{Mutex, RwLock};
@@ -54,6 +58,16 @@ pub const SH_SPEND_KEYS_NAME: &str = "scripthash_spend.keys";
 /// through that height. A run with the index off does not write it, so the
 /// blocks of that run show up as a gap the next run does not cover.
 pub const SH_SPEND_APPLIED_NAME: &str = "scripthash_spend.applied";
+/// How far the scan got ([`ShSpendScanAt`]), written after the keys file
+/// whenever that is written, from the same state. Absent once the scan is
+/// done.
+pub const SH_SPEND_SCAN_NAME: &str = "scripthash_spend.scan";
+const SH_SPEND_SCAN_MAGIC: &[u8; 8] = b"SHSPSCN1";
+
+/// Slots of a main shard the scan reads between two checkpoints: 8 MiB of
+/// head words.
+pub const SH_SPEND_SCAN_CHECKPOINT_SLOTS: u64 = 1 << 20;
+
 /// Records without a history mark.
 const SH_SPEND_KEYS_MAGIC_V1: &[u8; 8] = b"SHSPKEY1";
 const SH_SPEND_KEYS_MAGIC: &[u8; 8] = b"SHSPKEY2";
@@ -100,6 +114,90 @@ pub struct ShSpendKeys {
     pub keys: HashMap<[u8; 32], u32>,
     /// Tracked scripts whose history list is complete.
     pub history_done: HashSet<[u8; 32]>,
+    /// How far a scan that has not ended got. Kept in
+    /// [`SH_SPEND_SCAN_NAME`], not in the keys file.
+    pub scan: Option<ShSpendScanAt>,
+}
+
+/// The position of a scan that has not ended. Every script above the
+/// threshold in the head words before it is tracked.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ShSpendScanAt {
+    /// The slot of a main shard read next, and that shard as it was. A
+    /// shard that differs on resume (another seal) starts the scan over.
+    Main {
+        pos: ShCensusPos,
+        shard: ShCensusShard,
+    },
+    /// Every main shard is read; the overflow layers are next, read whole.
+    Overflow,
+}
+
+impl ShSpendScanAt {
+    /// The scan file of a scan at `self` with `threshold`: magic,
+    /// threshold, kind, for `Main` the shard name (length byte), slot,
+    /// `.val` bytes and `.packed` time, then the SHA256 of all of it.
+    #[doc(hidden)]
+    pub fn encode(&self, threshold: u32) -> Vec<u8> {
+        let mut buf = Vec::new();
+        buf.extend_from_slice(SH_SPEND_SCAN_MAGIC);
+        buf.extend_from_slice(&threshold.to_le_bytes());
+        match self {
+            ShSpendScanAt::Overflow => buf.push(1),
+            ShSpendScanAt::Main { pos, shard } => {
+                buf.push(0);
+                let name = pos.shard.as_bytes();
+                buf.push(u8::try_from(name.len()).unwrap_or(u8::MAX));
+                buf.extend_from_slice(&name[..name.len().min(usize::from(u8::MAX))]);
+                buf.extend_from_slice(&pos.slot.to_le_bytes());
+                buf.extend_from_slice(&shard.val_bytes.to_le_bytes());
+                buf.extend_from_slice(&shard.packed_ns.to_le_bytes());
+            }
+        }
+        let sum = script_hash(&buf);
+        buf.extend_from_slice(&sum);
+        buf
+    }
+
+    /// The position in a scan file written for `threshold`; `None` for
+    /// any other file: another threshold, a wrong sum or length.
+    #[doc(hidden)]
+    pub fn decode(buf: &[u8], threshold: u32) -> Option<Self> {
+        let (body, sum) = buf.split_at(buf.len().checked_sub(32)?);
+        if script_hash(body) != *sum || body.get(..8)? != SH_SPEND_SCAN_MAGIC {
+            return None;
+        }
+        let u64_at = |at: usize| -> Option<u64> {
+            Some(u64::from_le_bytes(body.get(at..at + 8)?.try_into().ok()?))
+        };
+        let t = u32::from_le_bytes(body.get(8..12)?.try_into().ok()?);
+        if t != threshold {
+            return None;
+        }
+        match *body.get(12)? {
+            1 if body.len() == 13 => Some(ShSpendScanAt::Overflow),
+            0 => {
+                let n = usize::from(*body.get(13)?);
+                let name = std::str::from_utf8(body.get(14..14 + n)?).ok()?.to_owned();
+                let at = 14 + n;
+                if body.len() != at + 24 {
+                    return None;
+                }
+                Some(ShSpendScanAt::Main {
+                    pos: ShCensusPos {
+                        shard: name.clone(),
+                        slot: u64_at(at)?,
+                    },
+                    shard: ShCensusShard {
+                        name,
+                        val_bytes: u64_at(at + 8)?,
+                        packed_ns: u64_at(at + 16)?,
+                    },
+                })
+            }
+            _ => None,
+        }
+    }
 }
 
 impl ShSpendKeys {
@@ -159,6 +257,7 @@ impl ShSpendKeys {
             scan_done: head[12] == 1,
             keys,
             history_done,
+            scan: None,
         })
     }
 }
@@ -236,6 +335,44 @@ pub struct ShSpendScan {
     pub live_from: u32,
     pub read_bytes: u64,
     pub elapsed: Duration,
+}
+
+/// One run of the scan: pacing, position, and what it found.
+struct ShSpendScanRun<'s, 'b> {
+    throttle: ShSpendBackfillThrottle,
+    stop: &'s AtomicBool,
+    t0: Instant,
+    /// Bytes read by finished census calls and by naming.
+    done_reads: u64,
+    /// Bytes read by the census call in progress.
+    census_reads: u64,
+    /// Head-word bytes before the position of the last checkpoint.
+    at: u64,
+    /// Head-word bytes of the main shards plus the overflow head files.
+    total: u64,
+    listed: u64,
+    unresolved: u64,
+    added: u64,
+    /// The `live_from` of the last insert.
+    live_from: u32,
+    between: Option<&'b mut dyn FnMut()>,
+    checkpoint: &'b mut dyn FnMut(),
+}
+
+impl ShSpendScanRun<'_, '_> {
+    /// Report progress and wait for the read budget. `ovf_bytes` is how far
+    /// the overflow census read; 0 in the main shards. `false` once `stop`
+    /// is set.
+    fn pace(&mut self, q: &Query, ovf_bytes: u64) -> bool {
+        let read = self.done_reads.saturating_add(self.census_reads);
+        let at = self.at.saturating_add(ovf_bytes).min(self.total);
+        q.sh_spend_progress_now(ShSpendPhase::Scan, Some((at, self.total)));
+        let wait = throttle_wait(read, self.t0.elapsed(), self.throttle.read_kib_s);
+        if !wait.is_zero() {
+            std::thread::sleep(wait);
+        }
+        !self.stop.load(AtomicOrdering::SeqCst)
+    }
 }
 
 /// The spend index of one node.
@@ -397,6 +534,26 @@ impl Query {
         self.store.path().join(SH_SPEND_KEYS_NAME)
     }
 
+    fn sh_spend_scan_path(&self) -> std::path::PathBuf {
+        self.store.path().join(SH_SPEND_SCAN_NAME)
+    }
+
+    /// The scan position on disk. A missing file is a scan from the start;
+    /// an unreadable one is too, and says so.
+    fn read_sh_spend_scan(&self, threshold: u32) -> Option<ShSpendScanAt> {
+        let buf = match std::fs::read(self.sh_spend_scan_path()) {
+            Ok(b) => b,
+            Err(_) => return None,
+        };
+        let at = ShSpendScanAt::decode(&buf, threshold);
+        if at.is_none() {
+            rbitcoin_log::warn!(
+                "sh-spend-index: {SH_SPEND_SCAN_NAME} does not read; the scan starts over"
+            );
+        }
+        at
+    }
+
     /// Turn the index on (`--sh-spend-index`). Opens the spend table and the
     /// tracked set. Without a readable keys file, or when the table does not
     /// open, every file of the index is removed and it starts empty, with
@@ -433,7 +590,10 @@ impl Query {
             _ => None,
         };
         let (table, keys, on_disk) = match (opened, loaded) {
-            (Some(t), Some(k)) => {
+            (Some(t), Some(mut k)) => {
+                if !k.scan_done {
+                    k.scan = self.read_sh_spend_scan(k.threshold);
+                }
                 let on_disk = std::fs::read(self.sh_spend_applied_path())
                     .ok()
                     .and_then(|b| <[u8; 4]>::try_from(b.as_slice()).ok())
@@ -835,14 +995,32 @@ impl Query {
         let Some(keys) = self.sh_spend.snapshot() else {
             return Ok(());
         };
-        if let Err(e) = rbitcoin_store::file::write_synced_tmp_rename(
+        // The scan position names keys the keys file holds, so it is
+        // written after it, from the same snapshot.
+        let written = rbitcoin_store::file::write_synced_tmp_rename(
             &self.sh_spend_keys_path(),
             &keys.encode(),
-        ) {
+        )
+        .and_then(|()| self.write_sh_spend_scan(&keys));
+        if let Err(e) = written {
             self.sh_spend.dirty.store(true, AtomicOrdering::SeqCst);
             return Err(e);
         }
         Ok(())
+    }
+
+    /// [`SH_SPEND_SCAN_NAME`] for `keys.scan`; removed when there is none.
+    fn write_sh_spend_scan(&self, keys: &ShSpendKeys) -> Result<(), QueryError> {
+        let path = self.sh_spend_scan_path();
+        match &keys.scan {
+            Some(at) => {
+                rbitcoin_store::file::write_synced_tmp_rename(&path, &at.encode(keys.threshold))
+            }
+            None => match std::fs::remove_file(&path) {
+                Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(StoreError::io(&path, e)),
+                _ => Ok(()),
+            },
+        }
     }
 
     /// Write [`SH_SPEND_APPLIED_NAME`] when `applied` is not the value on
@@ -897,8 +1075,14 @@ impl Query {
     /// Find the scripts above the threshold in the create index and track
     /// them from the scripthash watermark. Reads at most
     /// `throttle.read_kib_s` on average and stops early when `stop` is set.
-    /// Runs beside block connects; only the final insert takes the appender
-    /// lock. Does nothing once a scan has ended.
+    /// Runs beside block connects; only the inserts take the appender lock.
+    /// Does nothing once a scan has ended.
+    ///
+    /// The main shards are read in runs of [`SH_SPEND_SCAN_CHECKPOINT_SLOTS`]
+    /// slots. After each run the scripts found in it are tracked and the
+    /// position after it is kept with them ([`ShSpendKeys::scan`]), so a
+    /// scan stopped or cut by a crash continues there. The overflow layers
+    /// change with every block and are read whole at the end.
     pub fn sh_spend_activate(
         &self,
         throttle: ShSpendBackfillThrottle,
@@ -907,8 +1091,8 @@ impl Query {
         self.sh_spend_activate_with(throttle, stop, &mut || {})
     }
 
-    /// [`Self::sh_spend_activate`] with `between` run after the create index
-    /// is listed and before the listed keys are named and tracked.
+    /// [`Self::sh_spend_activate`] with `between` run once, after the first
+    /// listing that found keys and before they are named and tracked.
     #[doc(hidden)]
     pub fn sh_spend_activate_with(
         &self,
@@ -916,23 +1100,88 @@ impl Query {
         stop: &AtomicBool,
         between: &mut dyn FnMut(),
     ) -> Result<Option<ShSpendScan>, QueryError> {
+        self.sh_spend_scan_with(
+            throttle,
+            stop,
+            SH_SPEND_SCAN_CHECKPOINT_SLOTS,
+            between,
+            &mut || {},
+        )
+    }
+
+    /// [`Self::sh_spend_activate_with`] with checkpoints every
+    /// `every_slots` slots and `checkpoint` run after each checkpoint in
+    /// the main shards is written.
+    #[doc(hidden)]
+    pub fn sh_spend_scan_with(
+        &self,
+        throttle: ShSpendBackfillThrottle,
+        stop: &AtomicBool,
+        every_slots: u64,
+        between: &mut dyn FnMut(),
+        checkpoint: &mut dyn FnMut(),
+    ) -> Result<Option<ShSpendScan>, QueryError> {
         let Some(keys) = self.sh_spend.snapshot() else {
             return Ok(None);
         };
         if keys.scan_done || !self.sh_spend_index_enabled() {
             return Ok(None);
         }
-        let t0 = Instant::now();
-        let mut read = 0u64;
-        let pace = |bytes: u64, read: &mut u64| -> bool {
-            *read = bytes;
-            self.sh_spend_progress_now(ShSpendPhase::Scan, None);
-            let wait = throttle_wait(bytes, t0.elapsed(), throttle.read_kib_s);
-            if !wait.is_zero() {
-                std::thread::sleep(wait);
-            }
-            !stop.load(AtomicOrdering::SeqCst)
+        let store = self.store.path();
+        let shards = sh_census_main_shards(store)?;
+        let main_total: u64 = shards.iter().map(|s| s.val_bytes).sum();
+        let total = main_total.saturating_add(sh_census_overflow_bytes(store)?);
+        // Bytes of head words before each shard.
+        let before = |name: &str| -> u64 {
+            shards
+                .iter()
+                .take_while(|s| s.name != name)
+                .map(|s| s.val_bytes)
+                .sum()
         };
+        let from = match &keys.scan {
+            None => None,
+            Some(ShSpendScanAt::Overflow) => Some(ShSpendScanAt::Overflow),
+            Some(ShSpendScanAt::Main { pos, shard }) => {
+                if shards.contains(shard) {
+                    Some(ShSpendScanAt::Main {
+                        pos: pos.clone(),
+                        shard: shard.clone(),
+                    })
+                } else {
+                    rbitcoin_log::warn!(
+                        "sh-spend-index: main shard {} changed since the scan stopped; \
+                         the scan starts over",
+                        shard.name
+                    );
+                    None
+                }
+            }
+        };
+        let at = match &from {
+            None => 0,
+            Some(ShSpendScanAt::Overflow) => main_total,
+            Some(ShSpendScanAt::Main { pos, .. }) => {
+                before(&pos.shard).saturating_add(pos.slot.saturating_mul(8))
+            }
+        };
+        match &from {
+            None => rbitcoin_log::info!(
+                "sh-spend-index: scan starts shards={} at_bytes=0 of {total}",
+                shards.len()
+            ),
+            Some(ShSpendScanAt::Overflow) => rbitcoin_log::info!(
+                "sh-spend-index: scan resumes at=overflow shards={} at_bytes={at} of {total}",
+                shards.len()
+            ),
+            Some(ShSpendScanAt::Main { pos, .. }) => rbitcoin_log::info!(
+                "sh-spend-index: scan resumes at=shard {} slot {} shards={} at_bytes={at} of {total}",
+                pos.shard,
+                pos.slot,
+                shards.len()
+            ),
+        }
+        let t0 = Instant::now();
         let opts = ShCensusOpts {
             min_creates: keys.threshold,
             count_spends: false,
@@ -941,66 +1190,123 @@ impl Query {
             list_large_keys: true,
             group_creates: DEFAULT_GROUP_CREATES,
         };
-        let census = match sh_census_paced(
-            self.store.path(),
-            None,
+        let mut run = ShSpendScanRun {
+            throttle,
+            stop,
+            t0,
+            done_reads: 0,
+            census_reads: 0,
+            at,
+            total,
+            listed: 0,
+            unresolved: 0,
+            added: 0,
+            live_from: 0,
+            between: Some(between),
+            checkpoint,
+        };
+        if !matches!(from, Some(ShSpendScanAt::Overflow)) {
+            let resume = match from {
+                Some(ShSpendScanAt::Main { pos, .. }) => Some(pos),
+                _ => None,
+            };
+            let mut failed: Option<QueryError> = None;
+            let census = {
+                let run = std::cell::RefCell::new(&mut run);
+                let mut on_checkpoint = |pos: &ShCensusPos, found: Vec<LargeKey>| {
+                    let mut r = run.borrow_mut();
+                    let next = match shards.iter().find(|s| s.name == pos.shard) {
+                        Some(shard) if pos.slot < shard.val_bytes / 8 => ShSpendScanAt::Main {
+                            pos: pos.clone(),
+                            shard: shard.clone(),
+                        },
+                        _ => match shards.iter().skip_while(|s| s.name != pos.shard).nth(1) {
+                            Some(next) => ShSpendScanAt::Main {
+                                pos: ShCensusPos {
+                                    shard: next.name.clone(),
+                                    slot: 0,
+                                },
+                                shard: next.clone(),
+                            },
+                            None => ShSpendScanAt::Overflow,
+                        },
+                    };
+                    let reached = match &next {
+                        ShSpendScanAt::Overflow => main_total,
+                        ShSpendScanAt::Main { pos, .. } => {
+                            before(&pos.shard).saturating_add(pos.slot.saturating_mul(8))
+                        }
+                    };
+                    match self.sh_spend_scan_checkpoint(&mut r, &found, Some(next)) {
+                        Ok(true) => {
+                            r.at = reached;
+                            r.done_reads = r.done_reads.saturating_add(r.census_reads);
+                            r.census_reads = 0;
+                            (r.checkpoint)();
+                            Ok(r.pace(self, 0))
+                        }
+                        Ok(false) => Ok(false),
+                        Err(e) => {
+                            failed = Some(e);
+                            Ok(false)
+                        }
+                    }
+                };
+                let mut cp = ShCensusCheckpoints {
+                    from: resume,
+                    every_slots,
+                    at: &mut on_checkpoint,
+                };
+                sh_census_main_resumable(
+                    store,
+                    opts,
+                    &mut cp,
+                    &mut |line| rbitcoin_log::debug!(Query, "{line}"),
+                    &mut |bytes| {
+                        let mut r = run.borrow_mut();
+                        r.census_reads = bytes;
+                        r.pace(self, 0)
+                    },
+                )
+            };
+            if let Some(e) = failed {
+                return Err(e);
+            }
+            match census {
+                Ok(_) => {}
+                Err(StoreError::Cancelled(_)) => return Ok(None),
+                Err(e) => return Err(e),
+            }
+            run.done_reads = run.done_reads.saturating_add(run.census_reads);
+            run.census_reads = 0;
+        }
+        let ovf = match sh_census_overflow_paced(
+            store,
             opts,
             &mut |line| rbitcoin_log::debug!(Query, "{line}"),
-            &mut |bytes| pace(bytes, &mut read),
+            &mut |bytes| {
+                run.census_reads = bytes;
+                // The census reads each chunk of head words twice, and the
+                // extent pages it follows count too: half its reads runs
+                // ahead of the position and is capped at the total.
+                run.pace(self, bytes / 2)
+            },
         ) {
             Ok(c) => c,
             Err(StoreError::Cancelled(_)) => return Ok(None),
             Err(e) => return Err(e),
         };
-        let head_bytes = read;
-        between();
-        let mut found = Vec::with_capacity(census.large_keys.len());
-        let mut unresolved = 0u64;
-        for (i, key) in census.large_keys.iter().enumerate() {
-            let sh = match key.first_create_fks() {
-                Some(first) => self.sh_of_listed_creates(&first)?,
-                None => None,
-            };
-            match sh {
-                Some(sh) => found.push(sh),
-                None => unresolved += 1,
-            }
-            // One body read per resolved create and one head page per candidate.
-            let bytes = head_bytes + (i as u64 + 1) * 17 * 4096;
-            if !pace(bytes, &mut read) {
-                return Ok(None);
-            }
+        run.done_reads = run.done_reads.saturating_add(run.census_reads);
+        run.census_reads = 0;
+        if !self.sh_spend_scan_checkpoint(&mut run, &ovf.large_keys, None)? {
+            return Ok(None);
         }
-        let _appender = self.sh.appender.lock().unwrap();
-        let Some(live_from) = self.sh_indexed_through_height() else {
-            return Ok(None);
-        };
-        let table_guard = self.sh_spend.table_read();
-        let Some(table) = table_guard.as_ref() else {
-            return Ok(None);
-        };
-        let tracked = self.sh_spend.snapshot().unwrap_or_default();
-        found.sort_unstable();
-        found.dedup();
-        found.retain(|sh| !tracked.keys.contains_key(sh));
-        self.clear_sh_spend_live(table, &found)?;
-        let mut g = self.sh_spend.keys_write();
-        let Some(k) = g.as_mut() else {
-            return Ok(None);
-        };
-        for sh in &found {
-            k.keys.insert(*sh, live_from);
-        }
-        k.scan_done = true;
-        drop(g);
-        self.sh_spend.set_applied(|_| Some(live_from));
-        self.sh_spend.dirty.store(true, AtomicOrdering::SeqCst);
         let scan = ShSpendScan {
-            listed: census.large_keys.len() as u64,
-            unresolved,
-            added: found.len() as u64,
-            live_from,
-            read_bytes: read,
+            listed: run.listed,
+            unresolved: run.unresolved,
+            added: run.added,
+            live_from: run.live_from,
+            read_bytes: run.done_reads,
             elapsed: t0.elapsed(),
         };
         rbitcoin_log::info!(
@@ -1015,6 +1321,88 @@ impl Query {
             scan.elapsed.as_millis()
         );
         Ok(Some(scan))
+    }
+
+    /// Name the scripts of `found`, track the untracked ones from the
+    /// scripthash watermark, and keep `next` as the scan position with
+    /// them; `None` ends the scan. Both land in the keys in one step and
+    /// are written under the appender lock before it returns, the keys file
+    /// first, so the scan file on disk never names a position past a script
+    /// the keys file lacks. `false` when the scan stopped or the index went
+    /// away.
+    fn sh_spend_scan_checkpoint(
+        &self,
+        run: &mut ShSpendScanRun<'_, '_>,
+        found: &[LargeKey],
+        next: Option<ShSpendScanAt>,
+    ) -> Result<bool, QueryError> {
+        if !found.is_empty() {
+            if let Some(between) = run.between.take() {
+                between();
+            }
+        }
+        let mut named = Vec::with_capacity(found.len());
+        for key in found {
+            let sh = match key.first_create_fks() {
+                Some(first) => self.sh_of_listed_creates(&first)?,
+                None => None,
+            };
+            match sh {
+                Some(sh) => named.push(sh),
+                None => run.unresolved += 1,
+            }
+            // One body read per resolved create and one head page per candidate.
+            run.done_reads = run.done_reads.saturating_add(17 * 4096);
+            if !run.pace(self, 0) {
+                return Ok(false);
+            }
+        }
+        run.listed += found.len() as u64;
+        let done = next.is_none();
+        let _appender = self.sh.appender.lock().unwrap();
+        if !self.sh_spend_index_enabled() {
+            return Ok(false);
+        }
+        if named.is_empty() && !done {
+            let mut g = self.sh_spend.keys_write();
+            let Some(k) = g.as_mut() else {
+                return Ok(false);
+            };
+            k.scan = next;
+            drop(g);
+            self.sh_spend.dirty.store(true, AtomicOrdering::SeqCst);
+            self.persist_sh_spend_inner()?;
+            return Ok(true);
+        }
+        let Some(live_from) = self.sh_indexed_through_height() else {
+            return Ok(false);
+        };
+        let table_guard = self.sh_spend.table_read();
+        let Some(table) = table_guard.as_ref() else {
+            return Ok(false);
+        };
+        let tracked = self.sh_spend.snapshot().unwrap_or_default();
+        named.sort_unstable();
+        named.dedup();
+        named.retain(|sh| !tracked.keys.contains_key(sh));
+        self.clear_sh_spend_live(table, &named)?;
+        let mut g = self.sh_spend.keys_write();
+        let Some(k) = g.as_mut() else {
+            return Ok(false);
+        };
+        for sh in &named {
+            k.keys.insert(*sh, live_from);
+        }
+        k.scan = next;
+        k.scan_done = done;
+        drop(g);
+        run.added += named.len() as u64;
+        run.live_from = live_from;
+        self.sh_spend.set_applied(|_| Some(live_from));
+        self.sh_spend.dirty.store(true, AtomicOrdering::SeqCst);
+        drop(table_guard);
+        self.persist_sh_spend_inner()?;
+        Ok(true)
     }
 
     /// The index as `getindexinfo` reports it. `None` without
@@ -1554,6 +1942,7 @@ fn sh_spend_disk_bytes(dir: &std::path::Path, keys: &std::path::Path) -> u64 {
         + dir_bytes(&f.ovf_dir(dir))
         + dir_bytes(&f.dirty(dir))
         + dir_bytes(keys)
+        + dir_bytes(&keys.with_file_name(SH_SPEND_SCAN_NAME))
         + dir_bytes(&dir.join(crate::sh_spend_history::SH_SPEND_PASS_DIR))
 }
 
@@ -1577,7 +1966,8 @@ fn remove_sh_spend_files(dir: &std::path::Path, keys: &std::path::Path) -> Resul
         }
     }
     let applied = keys.with_file_name(SH_SPEND_APPLIED_NAME);
-    for p in [f.dirty(dir), keys.to_path_buf(), applied] {
+    let scan = keys.with_file_name(SH_SPEND_SCAN_NAME);
+    for p in [f.dirty(dir), keys.to_path_buf(), applied, scan] {
         match std::fs::remove_file(&p) {
             Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
                 return Err(StoreError::io(&p, e))

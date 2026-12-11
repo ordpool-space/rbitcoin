@@ -23,6 +23,7 @@ use std::sync::atomic::AtomicBool;
 
 mod catch_up;
 mod reader;
+mod scan_resume;
 
 /// Paid 30 times: above the threshold.
 const A: &[u8] = &[0x52];
@@ -1086,20 +1087,28 @@ fn progress_line_names_the_pass_position_every_ten_minutes_and_at_phase_changes(
             .filter(|l| l.starts_with("sh-spend-index: progress "))
             .collect()
     };
-    // The first scan logs one line as it begins: nothing is tracked yet.
+    // The first scan logs one line as it begins: nothing is tracked yet,
+    // and the position is in the overflow head files, all the store has.
     rbitcoin_log::capture_logs(true);
     let (a, _) = pass_chain(&q, &mut g);
     let logs = rbitcoin_log::take_logs();
     rbitcoin_log::capture_logs(false);
-    assert_eq!(
-        progress(&logs),
-        vec![
+    let total = rbitcoin_store::sh_census::sh_census_overflow_bytes(dir.path()).unwrap();
+    let lines = progress(&logs);
+    assert_eq!(lines.len(), 1, "{logs:?}");
+    let rest = lines[0]
+        .strip_prefix(
             "sh-spend-index: progress phase=scan scan_done=false tracked=0 history_done=0 \
-             history_pending=0 pass=none at_bytes=none read_kib_s=unknown"
-                .to_string()
-        ],
-        "{logs:?}"
-    );
+             history_pending=0 pass=none at_bytes=",
+        )
+        .and_then(|l| l.strip_suffix(" read_kib_s=unknown"))
+        .unwrap_or_else(|| panic!("{}", lines[0]));
+    let (at, of) = rest
+        .split_once(&format!(" of {total} ("))
+        .unwrap_or_else(|| panic!("{rest}"));
+    let at: u64 = at.parse().unwrap();
+    assert!(at > 0 && at <= total, "{rest}");
+    assert!(of.ends_with("%)"), "{rest}");
     g.spend(&q, &a[10..12], 1);
     q.set_sh_spend_index(false).unwrap();
     std::fs::remove_file(dir.path().join(SH_SPEND_KEYS_NAME)).unwrap();

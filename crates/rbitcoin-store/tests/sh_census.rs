@@ -5,7 +5,10 @@ use crate::scripthash::{four_shard_dir_table, push_chain, seal_session, sh_prefi
 use crate::testutil::tmp;
 use rbitcoin_primitives::Fk;
 use rbitcoin_store::scripthash::{script_hash, ScriptHashRecord, ScriptHashTable};
-use rbitcoin_store::sh_census::{sh_census, ShCensus, ShCensusOpts, DEFAULT_GROUP_CREATES};
+use rbitcoin_store::sh_census::{
+    sh_census, sh_census_main_resumable, sh_census_main_shards, sh_census_overflow_paced, ShCensus,
+    ShCensusCheckpoints, ShCensusOpts, ShCensusPos, DEFAULT_GROUP_CREATES,
+};
 use rbitcoin_store::store::Store;
 use rbitcoin_store::tx_table::{InputRecord, OutputRecord, TxRecord};
 use rbitcoin_store::InputParent;
@@ -368,6 +371,117 @@ fn census_counts_packed_main_shards_and_skips_unpacked_ones() {
     let c = census(&dir, 256, false);
     assert_eq!(c.unsealed_shards, 1);
     assert_eq!(c.creates, 8 + 600 + 1, "an unpacked shard is not counted");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+fn listing(min_creates: u32) -> ShCensusOpts {
+    ShCensusOpts {
+        min_creates,
+        count_spends: false,
+        walk_unstamped: true,
+        large_key_spends: false,
+        list_large_keys: true,
+        group_creates: DEFAULT_GROUP_CREATES,
+    }
+}
+
+/// The resumable census of the main shards, cut after two checkpoints and
+/// started again from the last position it reported, hands out every
+/// large key of the main shards once, as the full census lists them, and
+/// the overflow census lists the rest. Positions run in shard order and
+/// end each shard at its last slot.
+#[test]
+fn resumable_main_census_cut_and_resumed_lists_each_large_key_once() {
+    let dir = tmp("sh-census-resume");
+    let t = four_shard_dir_table(&dir);
+    for (shard, sizes) in [
+        (0u8, &[300u64, 8, 301][..]),
+        (1, &[302, 303]),
+        (3, &[9, 304]),
+    ] {
+        let mut s = t.pack_shard_session(usize::from(shard)).unwrap();
+        for (i, n) in sizes.iter().enumerate() {
+            let fks: Vec<Fk> = (1..=*n).map(Fk).collect();
+            push_chain(&mut s, sh_prefix_key(shard, i as u8), &fks);
+        }
+        seal_session(&t, usize::from(shard), s);
+    }
+    let fks: Vec<Fk> = (1..=305).map(Fk).collect();
+    let recs: Vec<ScriptHashRecord> = fks
+        .iter()
+        .map(|fk| ScriptHashRecord::from_fk(sh_prefix_key(2, 7), *fk))
+        .collect();
+    t.put_create_batch_append(&recs).unwrap();
+    t.flush().unwrap();
+    drop(t);
+    let full = sh_census(&dir, None, listing(256), &mut |_| {}).unwrap();
+    let mut want: Vec<u32> = full.large_keys.iter().map(|k| k.creates).collect();
+    want.sort_unstable();
+    assert_eq!(want, [300, 301, 302, 303, 304, 305]);
+    let shards = sh_census_main_shards(&dir).unwrap();
+    let names: Vec<&str> = shards.iter().map(|s| s.name.as_str()).collect();
+    assert_eq!(names, ["00", "01", "03"], "sealed shards only, in order");
+    let slots = shards[0].val_bytes / 8;
+    assert!(slots > 2, "{slots}");
+
+    let mut got: Vec<u32> = Vec::new();
+    let mut positions: Vec<ShCensusPos> = Vec::new();
+    let mut at = |pos: &ShCensusPos, keys: Vec<rbitcoin_store::sh_census::LargeKey>| {
+        got.extend(keys.iter().map(|k| k.creates));
+        positions.push(pos.clone());
+        Ok(!(pos.shard == "01" && pos.slot == 1))
+    };
+    let mut cp = ShCensusCheckpoints {
+        from: None,
+        every_slots: 1,
+        at: &mut at,
+    };
+    let cut = sh_census_main_resumable(&dir, listing(256), &mut cp, &mut |_| {}, &mut |_| true);
+    assert!(
+        cut.is_err(),
+        "cancelled at the first checkpoint of shard 01"
+    );
+    let mut want_pos: Vec<ShCensusPos> = (1..=slots)
+        .map(|slot| ShCensusPos {
+            shard: "00".into(),
+            slot,
+        })
+        .collect();
+    want_pos.push(ShCensusPos {
+        shard: "01".into(),
+        slot: 1,
+    });
+    assert_eq!(positions, want_pos);
+    let from = positions.last().cloned();
+    let mut ends: Vec<ShCensusPos> = Vec::new();
+    let mut at = |pos: &ShCensusPos, keys: Vec<rbitcoin_store::sh_census::LargeKey>| {
+        got.extend(keys.iter().map(|k| k.creates));
+        ends.push(pos.clone());
+        Ok(true)
+    };
+    let mut cp = ShCensusCheckpoints {
+        from,
+        every_slots: 3,
+        at: &mut at,
+    };
+    sh_census_main_resumable(&dir, listing(256), &mut cp, &mut |_| {}, &mut |_| true).unwrap();
+    for s in &shards {
+        let last = ShCensusPos {
+            shard: s.name.clone(),
+            slot: s.val_bytes / 8,
+        };
+        assert!(
+            ends.contains(&last) || positions.contains(&last),
+            "{last:?} in {positions:?} {ends:?}"
+        );
+    }
+    assert!(ends
+        .windows(2)
+        .all(|w| (&w[0].shard, w[0].slot) < (&w[1].shard, w[1].slot)));
+    let ovf = sh_census_overflow_paced(&dir, listing(256), &mut |_| {}, &mut |_| true).unwrap();
+    got.extend(ovf.large_keys.iter().map(|k| k.creates));
+    got.sort_unstable();
+    assert_eq!(got, want, "every large key once");
     let _ = std::fs::remove_dir_all(&dir);
 }
 

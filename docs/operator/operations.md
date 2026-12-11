@@ -632,11 +632,24 @@ Spends at or below it are the script's history.
   normally. After `node: catch-up complete` a thread of its own scans the
   scripthash heads for scripts above the threshold, at
   `--sh-spend-backfill-read-kib-s` (default 1024) of reads averaged from its
-  start, and names each one's script. Blocks keep connecting meanwhile. When
-  the scan ends, the scripts it found are tracked from the scripthash
-  watermark of that moment, and it logs
-  `sh-spend-index: scan done keys_above=… threshold=… unresolved=… added=… live_from=… read_bytes=… elapsed_ms=…`.
-  A script it cannot name (`unresolved`) is tracked when a later block pays it.
+  start, and names each one's script. Blocks keep connecting meanwhile.
+  The scan reads the sealed main shards (`store/scripthash.head/NN.val`)
+  in runs of 8 MiB of head words. After each run the scripts found in it
+  are tracked from the scripthash watermark of that moment, and the
+  position after the run is written with them: the keys file first, then
+  `store/scripthash_spend.scan`, both synced. A restart continues at that
+  position and logs
+  `sh-spend-index: scan resumes at=shard NN slot S shards=… at_bytes=… of …`
+  (`at=overflow` once the main shards are read); a scan without a readable
+  position file logs `sh-spend-index: scan starts shards=… at_bytes=0 of …`
+  and reads from the first shard, keeping the scripts already tracked. A
+  position file that does not read, was written for another threshold, or
+  names a shard sealed again since starts the scan over. The overflow
+  layers (`store/scripthash.ovf`) change with every block and are read
+  whole at the end; then the scan logs
+  `sh-spend-index: scan done keys_above=… threshold=… unresolved=… added=… live_from=… read_bytes=… elapsed_ms=…`
+  (counts of this run) and removes the position file. A script it cannot
+  name (`unresolved`) is tracked when a later block pays it.
 - **Per block:** after the write-behind appends a block's creates, every
   script the block paid that is not tracked and now has more creates than
   the threshold is tracked from that block (`sh-spend-index: script … crossed
@@ -675,9 +688,13 @@ Spends at or below it are the script's history.
   when its phase changes (`scan`, `script`, `pass`, `merge`, `wait` between
   rounds) and every 10 minutes within a phase. The history fields are the
   `getindexinfo` ones; `pass=none` stands for the four pass fields when no
-  pass is under way. `at_bytes` is the pass read's position: the bytes of
-  `txout.body` plus `spent.body` up to the end of the last create read, of
-  those up to its last create (`none` outside the pass read). `read_kib_s`
+  pass is under way. In the scan, `at_bytes` is the scan's position in the
+  head words: the main shards' `.val` bytes before the last written
+  position, of all `.val` bytes plus the overflow head files; in the
+  overflow it moves with half the census reads (each chunk is read twice),
+  capped at the total. In the pass read it is the bytes of `txout.body`
+  plus `spent.body` up to the end of the last create read, of those up to
+  its last create. Elsewhere it is `none`. `read_kib_s`
   is the process's read rate from `/proc/self/io` since the last line of
   the same phase, the counter the read budget holds; `unknown` on a phase's
   first line and where the counter is missing.
