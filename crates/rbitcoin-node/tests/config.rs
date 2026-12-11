@@ -1460,3 +1460,13 @@ fn sh_spend_index_needs_the_scripthash_index_and_a_cap() {
     c.apply_kv("sh_spend_index", "0").unwrap();
     c.validate().expect("off");
 }
+
+/// `utxos_limit=` in the conf file sets `--utxos-limit`.
+#[test]
+fn utxos_limit_apply_kv() {
+    let mut c = NodeConfig::default();
+    assert_eq!(c.apply_kv("utxos_limit", "9").unwrap(), ConfApply::Applied);
+    assert_eq!(c.utxos_limit, 9);
+    let bad = c.apply_kv("utxos_limit", "-1").unwrap_err();
+    assert!(format!("{bad}").contains("utxos_limit"), "{bad}");
+}

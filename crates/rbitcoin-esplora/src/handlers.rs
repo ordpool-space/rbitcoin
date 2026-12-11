@@ -1540,9 +1540,13 @@ pub fn utxo_response(
         st,
         sh,
         asof,
-        |q, view| q.scripthash_listunspent_in(sh, view),
+        |q, view| {
+            let list = q.scripthash_listunspent_in(sh, view)?;
+            q.sh_utxos_limit(sh, list.len())?;
+            Ok(list)
+        },
         |q, slot, view| {
-            rbitcoin_electrum::scripthash_utxos_with_mempool_slot_in(
+            rbitcoin_electrum::scripthash_utxos_limited_slot_in(
                 q,
                 st.mempool.as_deref(),
                 sh,
@@ -1610,6 +1614,9 @@ pub fn sh_stats_json(
     let mempool_stats = if asof.is_some() {
         zeros
     } else if let Some(mp) = st.mempool.as_ref() {
+        // The confirmed coins a pooled tx spends: from the spend index above
+        // the cap, as the chain stats.
+        let _reader = rbitcoin_query::sh_spend_reader::allow_sh_spend_reader();
         st.with_sh_join(client, sh, |slot| {
             rbitcoin_electrum::scripthash_mempool_stats_slot(&st.query, mp, sh, slot).map(|s| {
                 json!({

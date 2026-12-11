@@ -1415,3 +1415,72 @@ fn heavy_turn_wait_holds_no_thread_or_permit() {
         handle.shutdown().await;
     });
 }
+
+/// Electrum keeps `--max-sh-creates` for a script whose spend history is
+/// complete: balance, listunspent and history are refused, while the
+/// same unspent list on a thread holding the Esplora guard answers from
+/// the spend index.
+#[test]
+fn a_done_script_stays_capped_on_electrum() {
+    use rbitcoin_query::testutil::{fixture_header, fixture_pay};
+    let (_dir, q) = tmp_store();
+    let script = [0x51, 0x60];
+    let (mut prev, mut parent) = (Fk::NULL, None);
+    for h in 0u32..=12 {
+        let txs = vec![fixture_pay(1000 + h, &script)];
+        let hdr = fixture_header(h, 0, prev, parent, &txs);
+        prev = q.connect_block(Height(h), &hdr, &txs).unwrap();
+        parent = Some(hdr.hash);
+    }
+    q.set_max_sh_creates(10);
+    q.set_sh_spend_index(true).unwrap();
+    let stop = std::sync::atomic::AtomicBool::new(false);
+    q.sh_spend_activate(
+        rbitcoin_query::sh_spend_backfill::ShSpendBackfillThrottle::default(),
+        &stop,
+    )
+    .unwrap()
+    .expect("scan ran");
+    let mut pacer = || -> Box<dyn rbitcoin_query::sh_spend_backfill::ShSpendPacer + '_> {
+        Box::new(rbitcoin_query::sh_spend_backfill::ProcPacer::new(&stop))
+    };
+    q.sh_spend_backfill_round(Default::default(), &mut pacer);
+    let sh = rbitcoin_store::script_hash(&script);
+    assert!(q.sh_spend_history(&sh).unwrap().unwrap().2, "history done");
+    let view = q.pin_sh_chain_view().unwrap().unwrap();
+    let served = {
+        let _allow = rbitcoin_query::sh_spend_reader::allow_sh_spend_reader();
+        q.scripthash_listunspent_in(&sh, &view).unwrap()
+    };
+    assert_eq!(served.len(), 13, "the Esplora guard reads the spend index");
+
+    let params = ChainParams::regtest();
+    let cfg = ElectrumConfig::for_params("127.0.0.1:0".parse().unwrap(), &params);
+    let hex = electrum_scripthash_hex(&script);
+    for method in [
+        "blockchain.scripthash.get_balance",
+        "blockchain.scripthash.listunspent",
+        "blockchain.scripthash.get_history",
+    ] {
+        let mut conn = ElectrumConn::new();
+        let err = dispatch_with_join(method, &json!([hex]), &q, &cfg, &params, None, &mut conn)
+            .unwrap_err();
+        assert!(
+            err.contains("scripthash join exceeds --max-sh-creates (13 creates, cap 10)"),
+            "{method}: {err}"
+        );
+    }
+    q.set_max_sh_creates(0);
+    let mut conn = ElectrumConn::new();
+    let list = dispatch_with_join(
+        "blockchain.scripthash.listunspent",
+        &json!([hex]),
+        &q,
+        &cfg,
+        &params,
+        None,
+        &mut conn,
+    )
+    .unwrap();
+    assert_eq!(list.as_array().map(Vec::len), Some(13), "{list}");
+}

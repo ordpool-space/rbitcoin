@@ -2619,3 +2619,19 @@ fn sh_census_subcommand_reads_without_writing() {
     assert!(stderr.contains("sh-census: overflow ingest"), "{stderr}");
     let _ = std::fs::remove_dir_all(&datadir);
 }
+
+/// `--utxos-limit` defaults to Blockstream electrs' 500 and takes a value.
+#[test]
+fn utxos_limit_cli() {
+    let omitted = ready_config(["rbitcoin-node"]);
+    assert_eq!(omitted.utxos_limit, rbitcoin_query::DEFAULT_UTXOS_LIMIT);
+    assert_eq!(omitted.utxos_limit, 500);
+    assert_eq!(
+        ready_config(["rbitcoin-node", "--utxos-limit", "7"]).utxos_limit,
+        7
+    );
+    assert_eq!(
+        ready_config(["rbitcoin-node", "--utxos-limit=8"]).utxos_limit,
+        8
+    );
+}

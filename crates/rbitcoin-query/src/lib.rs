@@ -283,6 +283,11 @@ pub use sh_degraded::{
 /// Default unpaged scripthash join cap. `0` stays unlimited.
 pub const DEFAULT_MAX_SH_CREATES: u32 = 10_000;
 
+/// Default `--utxos-limit`: the most unspent outputs a `/utxo` answered
+/// from the spend index returns. Blockstream electrs' `--utxos-limit`
+/// default (`src/config.rs`, `default_value("500")`).
+pub const DEFAULT_UTXOS_LIMIT: u32 = 500;
+
 /// Default create count above which an unpaged scripthash join waits for
 /// every other such join. It matters once `--max-sh-creates` is raised past
 /// it. `0` turns the wait off.
@@ -789,6 +794,9 @@ pub struct Query {
     /// 0 = off. An unpaged SH join above this create count holds
     /// [`Self::heavy_sh_join`] for its whole walk.
     pub heavy_sh_creates: AtomicU32,
+    /// `--utxos-limit`: the most unspent outputs a `/utxo` above
+    /// `--max-sh-creates` returns.
+    pub utxos_limit: AtomicU32,
     /// Shared API store-read slots ([`ApiReadBudget`]). Tests leave this at
     /// `tokio::sync::Semaphore::MAX_PERMITS`. The node replaces it once
     /// before listen from `--store-read-budget` and the surfaces it serves.
@@ -1227,6 +1235,7 @@ impl Query {
             genesis_coinbase_txid: std::sync::OnceLock::new(),
             genesis_coinbase_fk: std::sync::OnceLock::new(),
             max_sh_creates: AtomicU32::new(DEFAULT_MAX_SH_CREATES),
+            utxos_limit: AtomicU32::new(DEFAULT_UTXOS_LIMIT),
             heavy_sh_creates: AtomicU32::new(DEFAULT_HEAVY_SH_CREATES),
             api_read_budget: std::sync::Mutex::new(ApiReadBudget::new(
                 tokio::sync::Semaphore::MAX_PERMITS,
@@ -3320,6 +3329,14 @@ impl Query {
 
     pub fn heavy_sh_creates(&self) -> u32 {
         self.heavy_sh_creates.load(AtomicOrdering::Relaxed)
+    }
+
+    pub fn set_utxos_limit(&self, n: u32) {
+        self.utxos_limit.store(n, AtomicOrdering::Relaxed);
+    }
+
+    pub fn utxos_limit(&self) -> u32 {
+        self.utxos_limit.load(AtomicOrdering::Relaxed)
     }
 
     /// The process API store-read budget. Callers take a permit on the

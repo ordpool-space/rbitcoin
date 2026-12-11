@@ -507,6 +507,9 @@ pub struct NodeConfig {
     /// 0 = off. Unpaged SH joins above this create count run one at a time
     /// across the node.
     pub heavy_sh_creates: u32,
+    /// The most unspent outputs an Esplora `/utxo` answered from the spend
+    /// index returns; more is 400 `Too many unspent outputs`.
+    pub utxos_limit: u32,
     /// Keep the chain stats of scripts above `max_sh_creates` so Esplora
     /// answers their stats. Default **off**.
     pub sh_totals: bool,
@@ -712,6 +715,7 @@ impl Default for NodeConfig {
             sptweaks_dust: rbitcoin_electrum::DEFAULT_TWEAKS_MIN_DUST,
             max_sh_creates: rbitcoin_query::DEFAULT_MAX_SH_CREATES,
             heavy_sh_creates: rbitcoin_query::DEFAULT_HEAVY_SH_CREATES,
+            utxos_limit: rbitcoin_query::DEFAULT_UTXOS_LIMIT,
             sh_totals: false,
             sh_spend_index: false,
             sh_spend_backfill_probes: Vec::new(),
@@ -1836,6 +1840,11 @@ impl NodeConfig {
                 self.heavy_sh_creates = val
                     .parse()
                     .map_err(|e| NodeError::Config(format!("conf heavy_sh_creates: {e}")))?;
+            }
+            "utxos_limit" => {
+                self.utxos_limit = val
+                    .parse()
+                    .map_err(|e| NodeError::Config(format!("conf utxos_limit: {e}")))?;
             }
             "electrum_max_subs" => {
                 let n: usize = val

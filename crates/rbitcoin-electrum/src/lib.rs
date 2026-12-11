@@ -33,5 +33,6 @@ pub use server::{
 };
 pub use tweaks::DEFAULT_TWEAKS_MIN_DUST;
 pub use unspent::{
-    scripthash_mempool_stats_slot, scripthash_utxos_with_mempool_slot_in, MempoolShStats,
+    scripthash_mempool_stats_slot, scripthash_utxos_limited_slot_in,
+    scripthash_utxos_with_mempool_slot_in, MempoolShStats,
 };

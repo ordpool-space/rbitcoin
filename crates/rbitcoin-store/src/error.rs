@@ -40,6 +40,12 @@ pub enum StoreError {
     Pruned {
         height: u32,
     },
+    /// More unspent outputs than `--utxos-limit` in a `/utxo` answered from
+    /// the spend index. The text is Blockstream electrs' `TooManyUtxos`.
+    TooManyUtxos {
+        utxos: usize,
+        limit: u32,
+    },
 }
 
 impl StoreError {
@@ -105,6 +111,7 @@ impl fmt::Display for StoreError {
                 "scripthash join exceeds --max-sh-creates ({creates} creates, cap {cap})"
             ),
             StoreError::Pruned { height } => write!(f, "pruned data at height {height}"),
+            StoreError::TooManyUtxos { .. } => f.write_str("Too many unspent outputs"),
         }
     }
 }

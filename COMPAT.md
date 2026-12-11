@@ -110,6 +110,20 @@ with at most `N * 3 * 10 / 13` creates plus spending transactions (23076 at the 
 reads at most 1.3 store pages per entry, so a larger script could read more than a join of N creates
 at 3 pages each; above that the cap answers. Above `--heavy-sh-creates` creates plus spending
 transactions the page takes the heavy turn.
+The same script answers Esplora `/utxo` and the `/address/:address` and `/scripthash/:hash` stats
+above the cap from the index, with the body the uncapped join gives: each output's spender comes from
+the script's spending transactions instead of its spend slot, under the same 8-block gap, entry
+bound and heavy turn.
+
+`--utxos-limit N` (default **500**) refuses such a `/utxo` with more than N unspent outputs, before
+or after the mempool is laid over it: **400** `Too many unspent outputs`. Flag, default, text and
+status are Blockstream electrs' (`Blockstream/electrs@a5e1bd6`, branch `new-index`):
+`src/config.rs:335-338` (`--utxos-limit`, `default_value("500")`), `src/new_index/schema.rs:1116-1117`
+(`newutxos.len() > limit` bails `TooManyUtxos` on the confirmed set), `src/new_index/query.rs:180-189`
+(the same check after the mempool overlay), `src/errors.rs:31-34` (display
+`Too many unspent outputs`), and `src/rest.rs:2201-2233` with `2172-2175` (that error becomes
+`HttpError::from(e.to_string())`, status 400). Blockstream checks every script; here a script at or
+below `--max-sh-creates` is bounded by the cap and answers whatever its count.
 
 `--sh-totals` (default **off**) keeps the chain stats of scripts above the cap, so Esplora
 `/address/:address` and `/scripthash/:hash` answer them (same body as an uncapped join) instead of
@@ -117,8 +131,8 @@ transactions the page takes the heavy turn.
 for, then moved per connected and disconnected block. A read at most 8 blocks from the kept height
 (write-behind lag, a short `?asof=`) adds or subtracts those blocks; a farther view takes the join.
 Its `mempool_stats` count the confirmed coins a pooled tx spends from that tx's prevouts. At most
-4096 scripts are kept; beyond that the stats are refused as before. `/utxo` and Electrum stay
-capped.
+4096 scripts are kept; beyond that the stats are refused as before. Electrum stays capped; `/utxo`
+answers above the cap only from the spend index (see `--sh-spend-index`).
 
 `--heavy-sh-creates N` (default **10000**; **0** = off) runs unpaged joins with
 more than N creates one at a time across the node; lighter joins stay parallel.
@@ -779,7 +793,7 @@ Mempool rows stay on `/txs` and `/txs/mempool`.
 A newest page of a script with no more creates than the page limit is served above `--max-sh-creates`.
 A longer list, at any cursor, takes the cap from its create count before the list is read.
 With `--sh-spend-index`, a script whose spend history is complete is served above the cap from that index, with the body the uncapped join gives (see the flag).
-Unpaged stats (unless `--sh-totals`) and `/utxo` still **503**.
+Unpaged stats and `/utxo` answer from the same index for such a script (see the flag); otherwise they **503** (stats unless `--sh-totals`).
 
 ### `/block/:hash/txs/summary`
 

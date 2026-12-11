@@ -1148,6 +1148,135 @@ async fn oldest_first_txs_leaves_the_mempool_rows_to_txs_mempool() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// Above `--max-sh-creates` with a complete spend history, `/utxo` and the
+/// stats of the address and the scripthash answer from the spend index
+/// with the body the uncapped node gives. `--utxos-limit` refuses a longer
+/// unspent list with 400 `Too many unspent outputs`, before and after the
+/// mempool is laid over it, and only above the cap.
+#[tokio::test]
+async fn utxo_and_stats_above_the_cap_answer_from_the_spend_index() {
+    use bitcoin::consensus::encode::serialize_hex;
+    use bitcoin::hashes::Hash;
+    let (addr, spk) = regtest_p2wpkh();
+    let sh = hex_encode(script_hash(spk.as_bytes()));
+    let Tracked {
+        dir,
+        q,
+        tip: (mut prev, mut parent, tip),
+    } = tracked_address("esplora-utxo-reader", &spk, 28, 14);
+    // Coinbase maturity for the pooled spend of block 1's coinbase below.
+    for h in tip + 1..=tip + 100 {
+        let (header, cb) = coinbase(h, prev, Some(parent));
+        prev = q.connect_block(Height(h), &header, &[cb]).unwrap();
+        parent = header.hash;
+    }
+    let q = Arc::new(q);
+    let mp_dir = dir.join("mp");
+    std::fs::create_dir_all(&mp_dir).unwrap();
+    let hub = rbitcoin_net::MempoolHub::open(&mp_dir, Arc::clone(&q)).unwrap();
+    hub.set_relay_enabled(true);
+    let cfg = EsploraConfig::with_network("127.0.0.1:0".parse().unwrap(), Network::Regtest);
+    let handle = run_esplora(cfg, Arc::clone(&q), Some(Arc::clone(&hub)))
+        .await
+        .expect("listen");
+    let at = handle.local_addr;
+    let utxo_routes = [format!("/address/{addr}/utxo"), format!("/scripthash/{sh}/utxo")];
+    let routes: Vec<String> = utxo_routes
+        .iter()
+        .cloned()
+        .chain([format!("/address/{addr}"), format!("/scripthash/{sh}")])
+        .collect();
+    let get_all = |cap: u32| {
+        let q = Arc::clone(&q);
+        let routes = routes.clone();
+        async move {
+            q.set_max_sh_creates(cap);
+            let mut out = Vec::new();
+            for p in routes {
+                out.push(http_get(at, &p).await);
+            }
+            q.set_max_sh_creates(14);
+            out
+        }
+    };
+    let read = get_all(14).await;
+    let joined = get_all(0).await;
+    for ((p, (st, body)), (jst, jbody)) in routes.iter().zip(&read).zip(&joined) {
+        assert_eq!(*st, 200, "{p}: {body}");
+        assert_eq!(*jst, 200, "{p}: {jbody}");
+        assert_eq!(body, jbody, "{p}");
+    }
+    let utxos: Vec<Value> = serde_json::from_str(&read[0].1).unwrap();
+    assert_eq!(utxos.len(), 28 - 3, "three of the 28 coins are spent");
+    let stats: Value = serde_json::from_str(&read[2].1).unwrap();
+    assert_eq!(stats["chain_stats"]["spent_txo_count"], 3, "{stats}");
+    assert_eq!(stats["chain_stats"]["tx_count"], 28 + 2, "{stats}");
+
+    let refused = |want: &'static str| {
+        let routes = utxo_routes.clone();
+        async move {
+            for p in routes {
+                let (st, body) = http_get(at, &p).await;
+                assert_eq!((st, body.as_str()), (400, "Too many unspent outputs"), "{p} {want}");
+            }
+        }
+    };
+    q.set_utxos_limit(24);
+    refused("25 confirmed coins, limit 24").await;
+    let asof = block_hash_hex(&parent);
+    for p in &utxo_routes {
+        let (st, body) = http_get(at, &format!("{p}?asof={asof}")).await;
+        assert_eq!((st, body.as_str()), (400, "Too many unspent outputs"), "{p} asof");
+    }
+    let (st, body) = http_get(at, &format!("/address/{addr}")).await;
+    assert_eq!(st, 200, "the stats take no limit: {body}");
+    q.set_max_sh_creates(0);
+    let (st, body) = http_get(at, &utxo_routes[0]).await;
+    assert_eq!(st, 200, "below the cap the limit does not apply: {body}");
+    q.set_max_sh_creates(14);
+    q.set_utxos_limit(25);
+    let (st, body) = http_get(at, &utxo_routes[0]).await;
+    assert_eq!(st, 200, "at the limit: {body}");
+
+    let mut cb1 = [0u8; 32];
+    cb1[0..4].copy_from_slice(&1u32.to_le_bytes());
+    cb1[31] = 0xcb;
+    let pay = bitcoin::Transaction {
+        version: bitcoin::transaction::Version::TWO,
+        lock_time: bitcoin::absolute::LockTime::ZERO,
+        input: vec![bitcoin::TxIn {
+            previous_output: bitcoin::OutPoint {
+                txid: bitcoin::Txid::from_byte_array(cb1),
+                vout: 0,
+            },
+            script_sig: bitcoin::ScriptBuf::new(),
+            sequence: bitcoin::Sequence::ENABLE_RBF_NO_LOCKTIME,
+            witness: bitcoin::Witness::new(),
+        }],
+        output: vec![bitcoin::TxOut {
+            value: bitcoin::Amount::from_sat(50_0000_0000 - 1_000),
+            script_pubkey: spk.clone(),
+        }],
+    };
+    let (st, body) = http_post(at, "/tx", serialize_hex(&pay).as_bytes()).await;
+    assert_eq!(st, 200, "POST /tx: {body}");
+    refused("25 confirmed coins and one pooled, limit 25").await;
+    q.set_utxos_limit(26);
+    let (st, body) = http_get(at, &utxo_routes[1]).await;
+    assert_eq!(st, 200, "{body}");
+    let utxos: Vec<Value> = serde_json::from_str(&body).unwrap();
+    assert_eq!(utxos.len(), 26, "the pooled coin counts");
+    let read = get_all(14).await;
+    let joined = get_all(0).await;
+    for ((p, (st, body)), (jst, jbody)) in routes.iter().zip(&read).zip(&joined) {
+        assert_eq!((*st, body), (*jst, jbody), "{p} with a pooled pay");
+    }
+    let stats: Value = serde_json::from_str(&read[2].1).unwrap();
+    assert_eq!(stats["mempool_stats"]["funded_txo_count"], 1, "{stats}");
+    handle.shutdown().await;
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// A read that finds a torn extent key answers 503 `scripthash index
 /// rebuilding` (not a 500 from the corrupt record), latches the degraded state,
 /// and every other script answers 503 too until the rebuild publishes a head.

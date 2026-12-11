@@ -820,7 +820,12 @@ impl Query {
         page: Option<&HistoryFilter>,
     ) -> Result<Vec<ShJoinedOut>, QueryError> {
         let paging = page.is_some_and(|f| f.limit.is_some());
-        let admit = if paging {
+        let reader = if paging {
+            None
+        } else {
+            self.unpaged_join_reader(scripthash, view)?
+        };
+        let admit = if paging || reader.is_some() {
             None
         } else {
             Some(self.unpaged_join_admit(scripthash)?)
@@ -870,7 +875,10 @@ impl Query {
             // The whole unpaged join is this one spend-slot batch. A
             // height-ascending page flushes one peek group at a time in
             // `join_page_waves`.
-            let joined = self.join_spends_wave(&creates, need, view)?;
+            let joined = match &reader {
+                Some(reader) => self.join_from_reader(&creates, need, view, reader)?,
+                None => self.join_spends_wave(&creates, need, view)?,
+            };
             let spends_us = t_s.elapsed().as_micros();
             (joined, class_a_us, spends_us)
         };
@@ -892,6 +900,70 @@ impl Query {
         // Debug drops `_probe` before `admit`. Releasing the heavy lock first
         // lets the next heavy join enter the probe while this one is still counted.
         Ok(out)
+    }
+
+    /// The spend-index reader for an unpaged join the cap would refuse:
+    /// this thread holds [`crate::sh_spend_reader::ShSpendReaderAllowed`],
+    /// the spend slots are kept, and the reader takes the script
+    /// ([`Self::sh_spend_reader`], which holds the heavy turn). `None`
+    /// leaves the join to [`Self::unpaged_join_admit`].
+    fn unpaged_join_reader(
+        &self,
+        scripthash: &[u8; 32],
+        view: &ChainView,
+    ) -> Result<Option<crate::sh_spend_reader::ShSpendReader>, QueryError> {
+        if !self.spend_index_enabled() {
+            return Ok(None);
+        }
+        let creates = self.scripthash_create_count(scripthash)?;
+        if !self.sh_creates_over_cap(creates) {
+            return Ok(None);
+        }
+        self.sh_spend_reader(scripthash, creates, view)
+    }
+
+    /// The outputs of `creates` with their best-chain spenders at `view`,
+    /// taken from the reader's spending transactions instead of each
+    /// output's spend slot: a spender confirmed-strong at the view spends
+    /// every output its inputs name. The same result as
+    /// [`Self::join_spends_wave`]. Logs the reads at INFO.
+    fn join_from_reader(
+        &self,
+        creates: &[ScriptHashOutpoint],
+        need: ShJoinNeed,
+        view: &ChainView,
+        reader: &crate::sh_spend_reader::ShSpendReader,
+    ) -> Result<Vec<ShJoinedOut>, QueryError> {
+        let t0 = std::time::Instant::now();
+        let r0 = rbitcoin_store::read_count::now();
+        let mut at: HashMap<(Fk, u32), usize> = HashMap::with_capacity(creates.len());
+        for (i, c) in creates.iter().enumerate() {
+            at.insert((c.create_tx_fk, c.vout), i);
+        }
+        let mut per_out: Vec<Vec<Fk>> = vec![Vec::new(); creates.len()];
+        for &spender in &reader.spenders {
+            if !self.confirmed_strong_in(spender, view)? {
+                continue;
+            }
+            for (parent, vout) in self.tx_prevouts_for_fk(spender)? {
+                if let Some(&i) = at.get(&(parent, vout)) {
+                    per_out[i].push(spender);
+                }
+            }
+        }
+        let joined = self.joined_from_spenders(creates, per_out, need)?;
+        let reads = rbitcoin_store::read_count::now().since(r0);
+        rbitcoin_log::info!(
+            "sh-spend-index: reader join outs={} spenders={} reads={} read_bytes={} pages={} \
+             elapsed_ms={}",
+            creates.len(),
+            reader.spenders.len(),
+            reads.reads,
+            reads.bytes,
+            reads.pages,
+            t0.elapsed().as_millis()
+        );
+        Ok(joined)
     }
 
     /// Refuse an unpaged join above `--max-sh-creates` unless this thread
@@ -1371,6 +1443,17 @@ impl Query {
         }
         let metas = self.store.get_spender_meta_at_abs_batch(&abs_offs)?;
         let per_out = self.join_spends_wave_fks(creates, &abs_at, &metas, view)?;
+        self.joined_from_spenders(creates, per_out, need)
+    }
+
+    /// `creates` with `per_out[i]` as the best-chain spenders of output
+    /// `i`, and their identity when `need` asks for it.
+    fn joined_from_spenders(
+        &self,
+        creates: &[ScriptHashOutpoint],
+        per_out: Vec<Vec<Fk>>,
+        need: ShJoinNeed,
+    ) -> Result<Vec<ShJoinedOut>, QueryError> {
         let mut spender_fks = Vec::new();
         for fks in &per_out {
             spender_fks.extend_from_slice(fks);
@@ -2720,6 +2803,23 @@ impl Query {
         };
         self.fill_create_txids(&mut Arc::make_mut(slot_arc).joined, true)?;
         self.listunspent_from_joined(&slot_arc.joined)
+    }
+
+    /// A `/utxo` list of `n` outputs that `--utxos-limit` refuses: more
+    /// than the limit, for a script above `--max-sh-creates`, so answered
+    /// from the spend index. Blockstream electrs refuses with
+    /// `TooManyUtxos` both on the confirmed list and after the mempool is
+    /// laid over it (`src/new_index/schema.rs` `ChainQuery::utxo`,
+    /// `src/new_index/query.rs` `Query::utxo`).
+    pub fn sh_utxos_limit(&self, scripthash: &[u8; 32], n: usize) -> Result<(), QueryError> {
+        let limit = self.utxos_limit();
+        if n <= limit as usize {
+            return Ok(());
+        }
+        if !self.sh_creates_over_cap(self.scripthash_create_count(scripthash)?) {
+            return Ok(());
+        }
+        Err(StoreError::TooManyUtxos { utxos: n, limit })
     }
 
     /// Durable SH create count plus pending write-behind for this key.

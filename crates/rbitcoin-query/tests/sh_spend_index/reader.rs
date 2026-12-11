@@ -545,3 +545,223 @@ fn measure_reader_pages_per_entry() {
         );
     }
 }
+
+/// The unpaged answers Esplora `/utxo` and the stats build: the unspent
+/// outputs, the chain stats and the balance at one view.
+type Unpaged = (
+    Result<Vec<rbitcoin_query::ScriptHashUtxo>, QueryError>,
+    Result<rbitcoin_query::ScriptHashChainStats, QueryError>,
+    Result<rbitcoin_query::ScriptHashBalance, QueryError>,
+);
+
+fn unpaged(q: &Query, script: &[u8]) -> Unpaged {
+    let view = q.pin_sh_chain_view().unwrap().expect("sh view");
+    let sh = script_hash(script);
+    let mut slot = None;
+    (
+        q.scripthash_listunspent_in(&sh, &view),
+        q.scripthash_chain_stats_in(&sh, &view),
+        q.scripthash_balance_slot_in(&sh, &mut slot, &view),
+    )
+}
+
+/// [`unpaged`] with the reader allowed, its entry bound lifted.
+fn unpaged_reader(q: &Query, script: &[u8]) -> Unpaged {
+    let _allow = allow_sh_spend_reader();
+    let _bound = set_sh_spend_reader_max_entries(u64::MAX);
+    unpaged(q, script)
+}
+
+/// [`unpaged`] with the cap lifted: the full join.
+fn unpaged_joined(q: &Query, script: &[u8]) -> Unpaged {
+    let _lift = lift_max_sh_creates();
+    unpaged(q, script)
+}
+
+fn all_capped(u: &Unpaged) -> bool {
+    let cap = |e: Option<&QueryError>| matches!(e, Some(QueryError::ShCreatesCap { .. }));
+    cap(u.0.as_ref().err()) && cap(u.1.as_ref().err()) && cap(u.2.as_ref().err())
+}
+
+/// One joined output: create, vout, spent, and each spender's fk, txid
+/// and height.
+type JoinedRow = (Fk, u32, bool, Vec<(Fk, [u8; 32], u32)>);
+
+/// The unpaged join with spender identity, as rows.
+fn history_join(q: &Query, script: &[u8]) -> Vec<JoinedRow> {
+    let view = q.pin_sh_chain_view().unwrap().expect("sh view");
+    q.sh_join(&script_hash(script), ShJoinNeed::HISTORY, None, &view)
+        .unwrap()
+        .into_iter()
+        .map(|r| {
+            let spenders = r
+                .spenders
+                .iter()
+                .map(|s| (s.fk, s.txid, s.height))
+                .collect();
+            (r.out.create_tx_fk, r.out.vout, r.spent, spenders)
+        })
+        .collect()
+}
+
+fn assert_unpaged_is_join(q: &Query, script: &[u8]) {
+    let (u, s, b) = unpaged_reader(q, script);
+    let (ju, js, jb) = unpaged_joined(q, script);
+    assert_eq!(u.unwrap(), ju.unwrap(), "utxos");
+    assert_eq!(s.unwrap(), js.unwrap(), "chain stats");
+    assert_eq!(b.unwrap(), jb.unwrap(), "balance");
+    let read = {
+        let _allow = allow_sh_spend_reader();
+        let _bound = set_sh_spend_reader_max_entries(u64::MAX);
+        history_join(q, script)
+    };
+    let joined = {
+        let _lift = lift_max_sh_creates();
+        history_join(q, script)
+    };
+    assert_eq!(read, joined, "join with spender identity");
+    assert!(read.iter().any(|r| !r.3.is_empty()), "some output is spent");
+}
+
+/// Above the cap, the unspent outputs, the chain stats and the balance of
+/// a script with a complete spend history come from the reader and equal
+/// the full join: across the history and the live list, a spend a
+/// disconnect replaced, a tx spending several outputs, a create spent in
+/// its own block, and blocks the view holds before the lists do. The
+/// reader logs its reads at INFO.
+#[test]
+fn unpaged_joins_above_the_cap_answer_from_the_reader() {
+    let (_dir, q) = new_query("shsr-unpaged");
+    let mut g = Gen::default();
+    let (a, _) = done_chain(&q, &mut g);
+    g.spend(&q, &[a[8]], 1);
+    g.disconnect(&q);
+    g.spend(&q, &[a[8], a[9]], 1);
+    g.spend(&q, &a[10..13], 3);
+    // A create paying A at outputs 1 and 2, and a spend of output 2 only.
+    let cb = g.tx(&[], &[(10_000, C)]);
+    let pay = g.tx(&[(cb.tx.txid, 0)], &[(500, C), (1_000, A), (700, A)]);
+    let pay_id = pay.tx.txid;
+    g.block(&q, &[cb, pay]);
+    let spend = g.tx(&[(pay_id, 2)], &[(600, C)]);
+    let cb = g.tx(&[], &[(10_000, C)]);
+    g.block(&q, &[cb, spend]);
+    assert_unpaged_is_join(&q, A);
+    let (u, s, _) = unpaged_joined(&q, A);
+    let (u, s) = (u.unwrap(), s.unwrap());
+    assert_eq!(u.len(), 30 - 13 + 1, "the coins nobody spent and output 1");
+    assert_eq!(
+        s.spent_txo_count,
+        13 + 1 + 1,
+        "a0..a12, the self-spent create, output 2"
+    );
+    assert_eq!(
+        s.funded_txo_count,
+        30 + 1 + 2,
+        "30 pays, the last block's create, two outputs"
+    );
+
+    rbitcoin_log::capture_logs(true);
+    let (r, _, _) = unpaged_reader(&q, A);
+    let logs = rbitcoin_log::take_logs();
+    rbitcoin_log::capture_logs(false);
+    assert_eq!(r.unwrap(), u);
+    let line = logs
+        .iter()
+        .find(|l| l.1.contains("sh-spend-index: reader join"))
+        .unwrap_or_else(|| panic!("{logs:?}"));
+    assert_eq!(line.0, Level::Info);
+    assert!(
+        line.1.starts_with(&format!(
+            "sh-spend-index: reader join outs={} spenders=",
+            33
+        )),
+        "{}",
+        line.1
+    );
+
+    let applied = q.sh_spend.applied_height().unwrap();
+    g.no_apply = true;
+    g.spend(&q, &[a[13], a[14]], 1);
+    g.pay_each(&q, A, 2);
+    assert_eq!(
+        q.sh_spend.applied_height(),
+        Some(applied),
+        "nothing applied"
+    );
+    assert_unpaged_is_join(&q, A);
+    let (u, _, _) = unpaged_reader(&q, A);
+    assert_eq!(
+        u.unwrap().len(),
+        30 - 15 + 1 + 2,
+        "the gap's spend and pays count"
+    );
+}
+
+/// Electrum does not take the reader: without the Esplora guard every
+/// unpaged answer above the cap is refused. With the guard, a script whose
+/// history is not done and a script above the reader's entry bound are
+/// refused too.
+#[test]
+fn unpaged_joins_keep_the_cap_without_the_guard_a_done_history_or_room_in_the_bound() {
+    let (_dir, q) = new_query("shsr-unpaged-cap");
+    let mut g = Gen::default();
+    g.first(&q);
+    let a = g.pay_each(&q, A, 21);
+    q.set_sh_spend_index(true).unwrap();
+    let stop = AtomicBool::new(false);
+    q.sh_spend_activate(ShSpendBackfillThrottle::default(), &stop)
+        .unwrap()
+        .expect("scan ran");
+    assert!(!history(&q, A).unwrap().2);
+    assert!(all_capped(&unpaged_reader(&q, A)), "history not done");
+    assert!(!round(&q).stopped);
+    assert!(history(&q, A).unwrap().2);
+    assert!(all_capped(&unpaged(&q, A)), "no guard, no reader");
+    g.spend(&q, &a[..2], 1);
+    let served = {
+        let _allow = allow_sh_spend_reader();
+        unpaged(&q, A)
+    };
+    assert_eq!(
+        served.0.unwrap(),
+        unpaged_joined(&q, A).0.unwrap(),
+        "21 + 2 entries"
+    );
+    g.spend(&q, &a[2..3], 1);
+    let refused = {
+        let _allow = allow_sh_spend_reader();
+        unpaged(&q, A)
+    };
+    assert!(all_capped(&refused), "21 + 3 entries");
+}
+
+/// `--utxos-limit` refuses a list longer than the limit only for a script
+/// above the cap, the one the reader answers.
+#[test]
+fn the_utxos_limit_refuses_only_above_the_cap() {
+    let (_dir, q) = new_query("shsr-utxos-limit");
+    let mut g = Gen::default();
+    g.first(&q);
+    g.pay_each(&q, A, T + 1);
+    g.pay_each(&q, B, T);
+    assert_eq!(q.utxos_limit(), rbitcoin_query::DEFAULT_UTXOS_LIMIT);
+    q.set_utxos_limit(3);
+    let (a, b) = (script_hash(A), script_hash(B));
+    assert!(q.sh_utxos_limit(&a, 3).is_ok(), "at the limit");
+    match q.sh_utxos_limit(&a, 4) {
+        Err(e @ QueryError::TooManyUtxos { utxos: 4, limit: 3 }) => {
+            assert_eq!(e.to_string(), "Too many unspent outputs")
+        }
+        other => panic!("{other:?}"),
+    }
+    assert!(
+        q.sh_utxos_limit(&b, 4).is_ok(),
+        "B is at the cap, not above"
+    );
+    let _lift = lift_max_sh_creates();
+    assert!(
+        q.sh_utxos_limit(&a, 4).is_ok(),
+        "a lifted cap reads every create"
+    );
+}
