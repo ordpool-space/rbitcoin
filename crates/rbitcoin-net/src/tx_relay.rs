@@ -1241,10 +1241,19 @@ pub struct AdmitSpec {
 /// The hold an async lone-parent call keeps on its child.
 ///
 /// [`Self::finish`] releases it and promotes the parent's orphans. Dropped
-/// unfinished (the call's future was dropped, or it unwound), it releases
-/// the hold and queues that promotion on `rbtc-off-pool`, because a drop
-/// cannot await: a parked copy of the child then still enters once its
-/// parent is in the pool.
+/// unfinished (the call's future was dropped, its runtime shut down, or it
+/// unwound), it releases the hold and runs that promotion on a thread of
+/// its own, because a drop cannot await: a parked copy of the child then
+/// still enters once its parent is in the pool.
+///
+/// The thread runs [`MempoolHub::promote_orphans_async`] on a one-task
+/// runtime, so scripts verify on the script pool as on the normal path,
+/// never on `rbtc-off-pool`, the thread every commit waits on. The node
+/// keeps no runtime handle to spawn on, and the runtime current at the drop
+/// may be the one shutting down (a cancelled task drops its future during
+/// shutdown), where a spawned task never runs. A drop here is rare, so a
+/// short-lived thread costs little. A panic in the promotion is caught and
+/// logged at WARN.
 struct LoneParentHold {
     hub: Arc<MempoolHub>,
     parent: Txid,
@@ -1266,11 +1275,47 @@ impl Drop for LoneParentHold {
         drop(hold);
         let hub = Arc::clone(&self.hub);
         let parent = self.parent;
-        crate::reactor::queue_off_pool(move || {
-            if hub.contains(&parent) {
-                hub.promote_orphans_staged(parent, &hub.utxo_provider());
-            }
-        });
+        let spawned = std::thread::Builder::new()
+            .name("rbtc-orphan-promote".into())
+            .spawn(move || {
+                let runtime = match tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()
+                {
+                    Ok(runtime) => runtime,
+                    Err(e) => {
+                        rbitcoin_log::warn!(
+                            "mempool: no runtime for orphan promotion (parent {parent}): {e}"
+                        );
+                        return;
+                    }
+                };
+                let run = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    runtime.block_on(promote_if_pooled(Arc::clone(&hub), parent))
+                }));
+                if run.is_err() {
+                    rbitcoin_log::warn!(
+                        "mempool: orphan promotion after a dropped admit panicked (parent {parent})"
+                    );
+                    #[cfg(debug_assertions)]
+                    hub.orphan_promote_panics.fetch_add(1, Ordering::Release);
+                }
+            });
+        if let Err(e) = spawned {
+            rbitcoin_log::warn!("mempool: no thread for orphan promotion (parent {parent}): {e}");
+        }
+    }
+}
+
+/// Promote `parent`'s orphans if `parent` is in the pool.
+///
+/// The pool check is a job on `rbtc-off-pool`, queued after any commit the
+/// dropped call had queued there, so a parent committed before the drop is
+/// seen. Scripts verify on the script pool.
+async fn promote_if_pooled(hub: Arc<MempoolHub>, parent: Txid) {
+    let probe = Arc::clone(&hub);
+    if crate::reactor::off_pool(move || probe.contains(&parent)).await {
+        hub.promote_orphans_async(parent).await;
     }
 }
 
@@ -1597,6 +1642,11 @@ pub struct MempoolHub {
     /// empty.
     #[cfg(debug_assertions)]
     after_lone_parent: Mutex<Option<crate::chain::TestHook>>,
+    /// Test hook. Runs once on the thread that verifies the scripts of the
+    /// txid it names, right before that check, sync or async
+    /// ([`Self::set_before_scripts`]). Production leaves it empty.
+    #[cfg(debug_assertions)]
+    before_scripts: Mutex<Option<(Txid, crate::chain::TestHook)>>,
     /// Core `m_lazy_recent_rejects` (wtxid). Forcerelay second-send skips ATMP.
     pub recent_rejects: Mutex<RecentRejects>,
     /// Lane for this node's own API clients' admits and tests (Esplora,
@@ -1668,6 +1718,26 @@ pub struct MempoolHub {
     #[cfg(debug_assertions)]
     #[doc(hidden)]
     pub tentative_commit_parked: AtomicBool,
+    /// Test latch. An async lone-parent call parks before it admits the
+    /// parent while this is set.
+    #[cfg(debug_assertions)]
+    #[doc(hidden)]
+    pub pause_before_lone_parent: AtomicBool,
+    /// Test latch. An async lone-parent call parks after its parent entered,
+    /// before the child is judged, while this is set.
+    #[cfg(debug_assertions)]
+    #[doc(hidden)]
+    pub pause_after_lone_parent: AtomicBool,
+    /// Set while a call is parked on [`Self::pause_before_lone_parent`] or
+    /// [`Self::pause_after_lone_parent`].
+    #[cfg(debug_assertions)]
+    #[doc(hidden)]
+    pub lone_parent_parked: AtomicBool,
+    /// Panics caught in the promotion a dropped lone-parent call leaves
+    /// behind, each also logged at WARN.
+    #[cfg(debug_assertions)]
+    #[doc(hidden)]
+    pub orphan_promote_panics: AtomicU64,
     /// Test latch. A local broadcast parks after its admit and before it
     /// checks whether the admit's mark still holds the tx.
     #[cfg(debug_assertions)]
@@ -2211,6 +2281,8 @@ impl MempoolHub {
             before_lone_parent: Mutex::new(None),
             #[cfg(debug_assertions)]
             after_lone_parent: Mutex::new(None),
+            #[cfg(debug_assertions)]
+            before_scripts: Mutex::new(None),
             recent_rejects: Mutex::new(RecentRejects::default()),
             api_script_lane: Arc::new(tokio::sync::Semaphore::new(api_script_lane_permits())),
             confirm_feerate_memory: Mutex::new(std::collections::VecDeque::with_capacity(64)),
@@ -2257,6 +2329,14 @@ impl MempoolHub {
             pause_after_tentative_commit: AtomicBool::new(false),
             #[cfg(debug_assertions)]
             tentative_commit_parked: AtomicBool::new(false),
+            #[cfg(debug_assertions)]
+            pause_before_lone_parent: AtomicBool::new(false),
+            #[cfg(debug_assertions)]
+            pause_after_lone_parent: AtomicBool::new(false),
+            #[cfg(debug_assertions)]
+            lone_parent_parked: AtomicBool::new(false),
+            #[cfg(debug_assertions)]
+            orphan_promote_panics: AtomicU64::new(0),
             #[cfg(debug_assertions)]
             pause_after_broadcast_admit: AtomicBool::new(false),
             #[cfg(debug_assertions)]
@@ -3556,6 +3636,42 @@ impl MempoolHub {
             .unwrap_or_else(|e| e.into_inner()) = Some(Box::new(hook));
     }
 
+    /// Run `hook` once on the thread that next verifies `txid`'s scripts,
+    /// right before that check.
+    #[cfg(debug_assertions)]
+    #[doc(hidden)]
+    pub fn set_before_scripts(&self, txid: Txid, hook: impl FnOnce() + Send + 'static) {
+        *self
+            .before_scripts
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = Some((txid, Box::new(hook)));
+    }
+
+    /// Runs the hook [`Self::set_before_scripts`] installed for `txid`, once.
+    fn run_before_scripts(&self, txid: &Txid) {
+        #[cfg(debug_assertions)]
+        {
+            let hook = {
+                let mut slot = self
+                    .before_scripts
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
+                match slot.take() {
+                    Some((id, hook)) if id == *txid => Some(hook),
+                    other => {
+                        *slot = other;
+                        None
+                    }
+                }
+            };
+            if let Some(hook) = hook {
+                hook();
+            }
+        }
+        #[cfg(not(debug_assertions))]
+        let _ = txid;
+    }
+
     /// Runs the hook [`Self::set_after_lone_parent`] installed, once.
     fn run_after_lone_parent(&self) {
         #[cfg(debug_assertions)]
@@ -3934,6 +4050,7 @@ impl MempoolHub {
         lock_us: &mut u64,
     ) -> Result<rbitcoin_mempool::PreparedAdmit, AcceptError> {
         let prep = self.prepare_admit_only(tx, utxo, spec, tested, stages, lock_us)?;
+        self.run_before_scripts(&prep.txid);
         let t_script = Instant::now();
         let verified =
             rbitcoin_consensus::verify_tx_scripts_unconfirmed(prep.prevouts.clone(), tx.clone());
@@ -5507,6 +5624,7 @@ impl MempoolHub {
         *stages = stages_out;
         *lock_us = lock_out;
         let prep = prepared?;
+        self.run_before_scripts(&prep.txid);
         let t_script = Instant::now();
         let verified = rbitcoin_consensus::verify_tx_scripts_unconfirmed_cpu(
             prep.prevouts.clone(),
@@ -5604,6 +5722,7 @@ impl MempoolHub {
                     let pid = parent.compute_txid();
                     let hold = self.hold_lone_parent_child(tx.compute_wtxid(), pid).await;
                     self.run_before_lone_parent();
+                    self.park_lone_parent(false).await;
                     let alone = Box::pin(self.accept_with_utxo_async(
                         parent,
                         origin.pair_parent(),
@@ -5614,6 +5733,7 @@ impl MempoolHub {
                     .await;
                     if alone.is_ok() {
                         self.run_after_lone_parent();
+                        self.park_lone_parent(true).await;
                         let hub = Arc::clone(self);
                         crate::reactor::off_pool(move || hub.meter_accept_stages(lock_us, stages))
                             .await;
@@ -7640,6 +7760,29 @@ impl MempoolHub {
             }
             self.tentative_commit_parked.store(false, Ordering::Release);
         }
+    }
+
+    /// [`Self::pause_before_lone_parent`] (`after` false) or
+    /// [`Self::pause_after_lone_parent`]. Returns at once unless a test armed
+    /// it.
+    async fn park_lone_parent(&self, after: bool) {
+        #[cfg(debug_assertions)]
+        {
+            let latch = if after {
+                &self.pause_after_lone_parent
+            } else {
+                &self.pause_before_lone_parent
+            };
+            if latch.load(Ordering::Acquire) {
+                self.lone_parent_parked.store(true, Ordering::Release);
+                while latch.load(Ordering::Acquire) {
+                    tokio::task::yield_now().await;
+                }
+                self.lone_parent_parked.store(false, Ordering::Release);
+            }
+        }
+        #[cfg(not(debug_assertions))]
+        let _ = after;
     }
 
     /// [`Self::pause_after_broadcast_admit`]. Returns at once unless a test

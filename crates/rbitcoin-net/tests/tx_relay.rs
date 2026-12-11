@@ -10641,12 +10641,11 @@ fn dropped_lone_parent_call_releases_its_hold() {
         "{err:?}"
     );
     hub.prioritise_tx(pid, 50_000);
-    let ran = Arc::new(std::sync::atomic::AtomicBool::new(false));
-    let ran_hook = Arc::clone(&ran);
-    hub.set_before_lone_parent(move || ran_hook.store(true, Ordering::Release));
+    // Parked before the parent admit and never let go: the drop below
+    // always finds the call pending there.
+    hub.pause_before_lone_parent.store(true, Ordering::Release);
 
-    // Poll the broadcast until it has passed the hook and is pending, then
-    // drop it there.
+    // Poll the broadcast until it is parked on the latch, then drop it.
     let mut send = Box::pin(hub.broadcast_client_async(child.clone()));
     block_on(async {
         let deadline = Instant::now() + Duration::from_secs(10);
@@ -10656,13 +10655,10 @@ fn dropped_lone_parent_call_releases_its_hold() {
             })
             .await;
             assert!(!ready, "the broadcast finished before it was dropped");
-            if ran.load(Ordering::Acquire) {
+            if hub.lone_parent_parked.load(Ordering::Acquire) {
                 break;
             }
-            assert!(
-                Instant::now() < deadline,
-                "the broadcast did not reach the hook"
-            );
+            assert!(Instant::now() < deadline, "the broadcast did not park");
             tokio::task::yield_now().await;
         }
     });
@@ -10704,9 +10700,9 @@ fn dropped_call_after_the_lone_parent_promotes_the_parked_copy() {
         "{err:?}"
     );
     hub.prioritise_tx(pid, 50_000);
-    let ran = Arc::new(std::sync::atomic::AtomicBool::new(false));
-    let ran_hook = Arc::clone(&ran);
-    hub.set_after_lone_parent(move || ran_hook.store(true, Ordering::Release));
+    // Parked after the parent entered and never let go: the drop below
+    // always finds the call pending there.
+    hub.pause_after_lone_parent.store(true, Ordering::Release);
 
     let mut send = Box::pin(hub.broadcast_client_async(child.clone()));
     block_on(async {
@@ -10717,7 +10713,7 @@ fn dropped_call_after_the_lone_parent_promotes_the_parked_copy() {
             })
             .await;
             assert!(!ready, "the broadcast finished before it was dropped");
-            if ran.load(Ordering::Acquire) {
+            if hub.lone_parent_parked.load(Ordering::Acquire) {
                 break;
             }
             assert!(Instant::now() < deadline, "the parent did not enter");
@@ -10736,6 +10732,170 @@ fn dropped_call_after_the_lone_parent_promotes_the_parked_copy() {
         std::thread::yield_now();
     }
     assert_eq!(hub.orphan_count(), 0);
+}
+
+/// A broadcast future, polled by hand.
+type SendFuture =
+    std::pin::Pin<Box<dyn std::future::Future<Output = Result<LocalBroadcast, BroadcastReject>>>>;
+
+/// A capped broadcast of an over-cap child, set to park after its lifted
+/// parent entered, with a peer's copy of the child parked.
+struct ParkedBroadcast {
+    hub: Arc<MempoolHub>,
+    parent: Transaction,
+    child: Transaction,
+    /// A coin no other tx spends.
+    spare: Txid,
+    send: SendFuture,
+    _store: (std::path::PathBuf, Arc<Query>),
+}
+
+fn parked_lone_parent_broadcast() -> ParkedBroadcast {
+    let (store, q, cbs) = pad_cbs(2);
+    let hub = MempoolHub::open(tmp(), Arc::clone(&q)).unwrap();
+    hub.set_relay_enabled(true);
+    hub.lock_write().note_evicted_feerate(5_000);
+    let (parent, child) = cpfp_pair(cbs[0], 100, 1_000_000, false);
+    let pid = parent.compute_txid();
+    let err = from_peer(&hub, &child, 8, false).expect_err("orphan");
+    assert!(matches!(err, AcceptError::Orphaned { .. }), "{err:?}");
+    let err = hub.admit(&parent).expect_err("parent alone");
+    assert!(
+        matches!(err, AcceptError::Policy("mempool min fee")),
+        "{err:?}"
+    );
+    hub.prioritise_tx(pid, 50_000);
+    hub.pause_after_lone_parent.store(true, Ordering::Release);
+    let send = Box::pin({
+        let hub = Arc::clone(&hub);
+        let child = child.clone();
+        async move { hub.broadcast_client_async(child).await }
+    });
+    ParkedBroadcast {
+        hub,
+        parent,
+        child,
+        spare: cbs[1],
+        send,
+        _store: (store, q),
+    }
+}
+
+/// Polls `send` until it parks on the lone-parent latch.
+async fn poll_until_lone_parent_parks(hub: &MempoolHub, send: &mut SendFuture) {
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        let ready = std::future::poll_fn(|cx| {
+            std::task::Poll::Ready(std::future::Future::poll(send.as_mut(), cx).is_ready())
+        })
+        .await;
+        assert!(!ready, "the broadcast finished before it was dropped");
+        if hub.lone_parent_parked.load(Ordering::Acquire) {
+            return;
+        }
+        assert!(Instant::now() < deadline, "the broadcast did not park");
+        tokio::task::yield_now().await;
+    }
+}
+
+/// The promotion a dropped call leaves behind verifies the child's scripts
+/// off the node's one off-pool worker. A second admit, which needs that
+/// worker, goes through while the child's check is held.
+#[test]
+fn promotion_after_a_dropped_call_does_not_hold_up_commits() {
+    let ParkedBroadcast {
+        hub,
+        parent,
+        child,
+        spare,
+        mut send,
+        _store,
+    } = parked_lone_parent_broadcast();
+    let other = spend_true(spare, 10_000, ScriptBuf::from_bytes(vec![0x51]));
+    let parked = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let release = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    {
+        let (parked, release) = (Arc::clone(&parked), Arc::clone(&release));
+        hub.set_before_scripts(child.compute_txid(), move || {
+            parked.store(true, Ordering::Release);
+            while !release.load(Ordering::Acquire) {
+                std::thread::yield_now();
+            }
+        });
+    }
+    // The second admit runs on its own thread once the child's check is
+    // held, and always lets that check go.
+    let second = {
+        let (hub, parked, release) = (Arc::clone(&hub), Arc::clone(&parked), Arc::clone(&release));
+        let other = other.clone();
+        std::thread::spawn(move || {
+            let deadline = Instant::now() + Duration::from_secs(20);
+            while !parked.load(Ordering::Acquire) {
+                if Instant::now() > deadline {
+                    release.store(true, Ordering::Release);
+                    return Err("the promotion never reached the child's scripts".to_string());
+                }
+                std::thread::yield_now();
+            }
+            let admitted = block_on(async {
+                tokio::time::timeout(Duration::from_secs(10), hub.accept_tx_async(other)).await
+            });
+            release.store(true, Ordering::Release);
+            match admitted {
+                Ok(Ok(_)) => Ok(()),
+                Ok(Err(e)) => Err(format!("second admit: {e:?}")),
+                Err(_) => Err("second admit waited on the promotion".to_string()),
+            }
+        })
+    };
+
+    // The admit runs as a task of this runtime: leaving `block_on` shuts the
+    // runtime down and drops the parked call.
+    block_on(poll_until_lone_parent_parks(&hub, &mut send));
+    assert!(hub.contains(&parent.compute_txid()));
+    drop(send);
+    second.join().unwrap().unwrap();
+    let deadline = Instant::now() + Duration::from_secs(20);
+    while !hub.contains(&child.compute_txid()) {
+        assert!(
+            Instant::now() < deadline,
+            "the parked copy was not promoted"
+        );
+        std::thread::yield_now();
+    }
+    assert!(hub.contains(&other.compute_txid()));
+}
+
+/// A panic in the promotion a dropped call leaves behind is caught (and
+/// logged at WARN), and later admits still go through.
+#[test]
+fn panicking_promotion_after_a_dropped_call_is_caught() {
+    let ParkedBroadcast {
+        hub,
+        parent,
+        child,
+        spare,
+        mut send,
+        _store,
+    } = parked_lone_parent_broadcast();
+    hub.set_before_scripts(child.compute_txid(), || panic!("promotion panics"));
+    block_on(poll_until_lone_parent_parks(&hub, &mut send));
+    assert!(hub.contains(&parent.compute_txid()));
+    drop(send);
+    let deadline = Instant::now() + Duration::from_secs(20);
+    while hub.orphan_promote_panics.load(Ordering::Acquire) == 0 {
+        assert!(Instant::now() < deadline, "the panic was not caught");
+        std::thread::yield_now();
+    }
+    assert!(!hub.contains(&child.compute_txid()));
+
+    let other = spend_true(spare, 10_000, ScriptBuf::from_bytes(vec![0x51]));
+    block_on(async {
+        tokio::time::timeout(Duration::from_secs(10), hub.accept_tx_async(other.clone())).await
+    })
+    .expect("a later admit waited on a dead worker")
+    .expect("a later admit goes through");
+    assert!(hub.contains(&other.compute_txid()));
 }
 
 /// The same for a sync admit that unwinds after its lifted parent entered:
