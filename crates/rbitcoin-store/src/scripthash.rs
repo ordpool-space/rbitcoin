@@ -2099,6 +2099,15 @@ impl ScriptHashTable {
         Ok(u32::try_from(fks.len()).unwrap_or(u32::MAX))
     }
 
+    /// The newest durable create of a scripthash: the last entry of its
+    /// list, read from the last page only.
+    pub fn last_create_fk(&self, scripthash: &[u8; 32]) -> Result<Option<Fk>, StoreError> {
+        let Some((val, home)) = self.locate_head(scripthash)? else {
+            return Ok(None);
+        };
+        self.last_create_fk_on(self.body_for(scripthash, KeyHome::from(home)), &val)
+    }
+
     /// Live create_tx_fks for a scripthash (oldest → newest).
     pub fn create_fks(&self, scripthash: &[u8; 32]) -> Result<Vec<Fk>, StoreError> {
         let Some((val, home)) = self.locate_head(scripthash)? else {

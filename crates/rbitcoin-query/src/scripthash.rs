@@ -8,6 +8,26 @@ use super::*;
 use rbitcoin_store::{output_flags, script_hash, spent_abs, IdxBodyMode, SpendSlotRun};
 use std::sync::Arc;
 
+/// Whether electrs, run without `--index-unspendables`, leaves an output
+/// paying `script` out of every scripthash view: its first opcode is of
+/// class `ReturnOp` or `IllegalOp` in the legacy context (electrs
+/// `is_spendable`, `src/util/transaction.rs`, through
+/// `is_provably_unspendable_`, `src/util/script.rs`; applied in
+/// `add_transaction`, `src/new_index/schema.rs:1578`, and to the mempool
+/// in `src/new_index/mempool.rs:563`). That is `OP_RETURN`, `OP_RESERVED`,
+/// `OP_VER`, `OP_VERIF`, `OP_VERNOTIF`, `OP_RESERVED1`, `OP_RESERVED2`,
+/// the opcodes disabled in legacy script, and `0xba` to `0xff`. An empty
+/// script is indexed.
+pub fn electrs_skips_script(script: &[u8]) -> bool {
+    use bitcoin::opcodes::{Class, ClassifyContext, Opcode};
+    script.first().is_some_and(|b| {
+        matches!(
+            Opcode::from(*b).classify(ClassifyContext::Legacy),
+            Class::ReturnOp | Class::IllegalOp
+        )
+    })
+}
+
 thread_local! {
     static MAX_SH_CREATES_LIFTED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     /// The [`heavy_turn_job`] on this thread holds the heavy turn.
@@ -1559,16 +1579,39 @@ impl Query {
             == seq1
     }
 
-    /// Durable creates and pending RAM creates from one even `publish_seq`.
+    /// Durable creates and pending RAM creates from one even `publish_seq`;
+    /// none for a script electrs does not index ([`electrs_skips_script`]).
     fn stable_sh_postings(&self, scripthash: &[u8; 32]) -> Result<(Vec<Fk>, Vec<Fk>), QueryError> {
         #[cfg(debug_assertions)]
         self.sh_posting_loads
             .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        self.read_stable_sh_publish(|query| {
+        let (durable, pending) = self.read_stable_sh_publish(|query| {
             let durable = query.sh_create_fks(scripthash)?;
             note_sh_posting_gap(query)?;
             Ok((durable, query.pending_sh_create_fks(scripthash)))
-        })
+        })?;
+        if let Some(&fk) = durable.first().or(pending.first()) {
+            if self.sh_script_skipped(scripthash, fk)? {
+                return Ok((Vec::new(), Vec::new()));
+            }
+        }
+        Ok((durable, pending))
+    }
+
+    /// Whether the outputs paying `scripthash` have a script electrs does
+    /// not index ([`electrs_skips_script`]), read from `fk`, one of its
+    /// creates. Every output of a scripthash has the same script.
+    fn sh_script_skipped(&self, scripthash: &[u8; 32], fk: Fk) -> Result<bool, QueryError> {
+        let loaded = super::load_creates_once(&self.store, &[fk], IdxBodyMode::Outs)?;
+        let Some((_tx, outs, _rels)) = loaded.first().and_then(|c| c.decoded_outs.as_ref()) else {
+            return Err(StoreError::Corrupt(
+                "invariant: SH create body missing after load",
+            ));
+        };
+        Ok(outs
+            .iter()
+            .find(|o| script_hash(&o.script) == *scripthash)
+            .is_some_and(|o| electrs_skips_script(&o.script)))
     }
 
     /// Best-chain creates of `scripthash` at `view`, oldest fk first,
@@ -2486,13 +2529,25 @@ impl Query {
         self.listunspent_from_joined(&slot_arc.joined)
     }
 
-    /// Durable SH create count plus pending write-behind for this key.
+    /// Durable SH create count plus pending write-behind for this key; 0
+    /// for a script electrs does not index ([`electrs_skips_script`]).
     pub fn scripthash_create_count(&self, scripthash: &[u8; 32]) -> Result<u32, QueryError> {
-        self.read_stable_sh_publish(|query| {
+        let (count, any) = self.read_stable_sh_publish(|query| {
             let durable = query.sh_create_count(scripthash)?;
-            let pending = query.pending_sh_create_fks(scripthash).len() as u32;
-            Ok(durable.saturating_add(pending))
-        })
+            let pending = query.pending_sh_create_fks(scripthash);
+            let any = match pending.first() {
+                Some(&fk) => Some(fk),
+                None if durable > 0 => query.sh_last_create_fk(scripthash)?,
+                None => None,
+            };
+            Ok((durable.saturating_add(pending.len() as u32), any))
+        })?;
+        if let Some(fk) = any {
+            if self.sh_script_skipped(scripthash, fk)? {
+                return Ok(0);
+            }
+        }
+        Ok(count)
     }
 
     /// Confirmed chain_stats for Esplora address/scripthash routes.

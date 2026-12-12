@@ -117,7 +117,17 @@ and the `/txs/summary` `value` skip an output Core never adds to the coins view.
 
 That output is a script that starts with
 `OP_RETURN` (the witness commitment too), or one longer than 10,000 bytes.
-The transaction that paid it stays in that script's history and `tx_count`.
+
+**Outputs electrs does not index.** Every scripthash view, confirmed and
+mempool, Esplora and Electrum, leaves out an output whose script starts
+with an opcode of class `ReturnOp` or `IllegalOp` in legacy script
+(`OP_RETURN`, `OP_RESERVED`, `OP_VER`, `OP_VERIF`, `OP_VERNOTIF`,
+`OP_RESERVED1`, `OP_RESERVED2`, the disabled opcodes, `0xba` to `0xff`), as
+electrs run without `--index-unspendables` does (`is_spendable`). Such a
+scripthash has no history, `tx_count` 0, and zero stats. A script longer
+than 10,000 bytes that starts otherwise is indexed by electrs: the
+transaction that paid it stays in its history and `tx_count`, and it funds
+no coin.
 
 The genesis coinbase is in no scripthash view: no history row, balance, or
 UTXO. It cannot be spent, and Electrum height `0` means mempool.

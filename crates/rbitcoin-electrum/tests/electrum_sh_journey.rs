@@ -1237,9 +1237,11 @@ async fn unconfirmed_until_sh_visible() {
     handle.shutdown().await;
 }
 
-/// A pooled `OP_RETURN` output is never a coin. listunspent, the
-/// unconfirmed balance, and the mempool funded stats leave it out. The tx
-/// still counts once in that script's mempool stats.
+/// A pooled `OP_RETURN` output is in no view of its script, as in electrs
+/// run without `--index-unspendables`: electrs indexes a mempool output
+/// only when `is_spendable` holds (`src/new_index/mempool.rs:563`).
+/// listunspent, the balance, the mempool history and the mempool stats of
+/// that script are empty.
 #[tokio::test]
 async fn pooled_unspendable_output_is_not_unspent() {
     const BURN: u64 = 10_000;
@@ -1282,17 +1284,13 @@ async fn pooled_unspendable_output_is_not_unspent() {
         json!({"confirmed": 0, "unconfirmed": 0})
     );
     assert_eq!(
-        call("blockchain.scripthash.get_mempool")
-            .await
-            .as_array()
-            .unwrap()
-            .len(),
-        1,
-        "the burn tx stays in that script's mempool history"
+        call("blockchain.scripthash.get_mempool").await,
+        json!([]),
+        "electrs indexes no row for it"
     );
     let sh = rbitcoin_store::script_hash(&burn_script);
     let stats = rbitcoin_electrum::scripthash_mempool_stats_slot(&q, &hub, &sh, &mut None).unwrap();
-    assert_eq!(stats.tx_count, 1);
+    assert_eq!(stats.tx_count, 0);
     assert_eq!((stats.funded_txo_count, stats.funded_txo_sum), (0, 0));
     handle.shutdown().await;
 }

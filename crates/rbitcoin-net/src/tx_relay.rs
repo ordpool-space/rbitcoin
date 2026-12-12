@@ -2278,6 +2278,8 @@ impl MempoolHub {
     }
 
     /// Output + spent-input Electrum scripthashes for a live (or just-accepted) tx.
+    /// An output electrs does not index
+    /// ([`rbitcoin_query::scripthash::electrs_skips_script`]) adds none.
     #[doc(hidden)]
     pub fn collect_tx_scripthashes(
         &self,
@@ -2289,7 +2291,10 @@ impl MempoolHub {
         use rbitcoin_store::script_hash;
         let mut out = Vec::with_capacity(tx.output.len() + tx.input.len());
         for o in &tx.output {
-            out.push(script_hash(o.script_pubkey.as_bytes()));
+            let script = o.script_pubkey.as_bytes();
+            if !rbitcoin_query::scripthash::electrs_skips_script(script) {
+                out.push(script_hash(script));
+            }
         }
         let aux = mp.vin_aux(txid);
         for (i, inp) in tx.input.iter().enumerate() {
@@ -2383,12 +2388,17 @@ impl MempoolHub {
         out
     }
 
+    /// Index `txid` under the scripthashes of its outputs and `prevouts`,
+    /// as [`Self::collect_tx_scripthashes`] collects them.
     #[doc(hidden)]
     pub fn index_txid(&self, txid: Txid, tx: &Transaction, prevouts: &[TxOut]) {
         use rbitcoin_store::script_hash;
         let mut shs = Vec::with_capacity(tx.output.len() + prevouts.len());
         for o in &tx.output {
-            shs.push(script_hash(o.script_pubkey.as_bytes()));
+            let script = o.script_pubkey.as_bytes();
+            if !rbitcoin_query::scripthash::electrs_skips_script(script) {
+                shs.push(script_hash(script));
+            }
         }
         for o in prevouts {
             shs.push(script_hash(o.script_pubkey.as_bytes()));

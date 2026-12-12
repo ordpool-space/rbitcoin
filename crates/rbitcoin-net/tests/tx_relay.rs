@@ -10322,3 +10322,52 @@ fn expiry_tick_writes_a_due_orphan_eviction_summary_once() {
     );
     assert_eq!(info(&again), Vec::<String>::new());
 }
+
+/// The mempool scripthash index follows electrs run without
+/// `--index-unspendables` (electrs `src/new_index/mempool.rs:563`,
+/// `is_spendable`): an output whose script starts with an opcode of class
+/// `ReturnOp` or `IllegalOp` puts its transaction in no scripthash view;
+/// the transaction's other outputs keep it in theirs, also after the hub
+/// opens again over the saved pool.
+#[test]
+fn mempool_scripthash_views_skip_outputs_electrs_does_not_index() {
+    use rbitcoin_store::script_hash;
+    let (_store, q, cbs) = pad_cbs(4);
+    let mp = tmp();
+    let hub = MempoolHub::open(&mp, Arc::clone(&q)).unwrap();
+    hub.set_relay_enabled(true);
+    let spk = ScriptBuf::from_bytes(vec![0x51]);
+    let op_return = ScriptBuf::from_bytes(vec![0x6a, 0x02, 0xab, 0xcd]);
+    let mut tx = spend_true(cbs[3], 2_000, spk.clone());
+    tx.output.push(TxOut {
+        value: Amount::ZERO,
+        script_pubkey: op_return.clone(),
+    });
+    hub.admit(&tx).expect("accept");
+    let txid = tx.compute_txid().to_byte_array();
+    let rows = |s: &ScriptBuf| -> Vec<[u8; 32]> {
+        hub.scripthash_mempool(&script_hash(s.as_bytes()))
+            .iter()
+            .map(|r| r.txid)
+            .collect()
+    };
+    assert_eq!(rows(&spk), vec![txid]);
+    assert!(rows(&op_return).is_empty(), "electrs indexes no row for it");
+    assert!(hub
+        .scripthash_mempool_fees(&script_hash(op_return.as_bytes()))
+        .is_empty());
+    // A hub opened over the saved pool builds the index again from every
+    // live transaction.
+    hub.flush().expect("shutdown flush");
+    drop(hub);
+    let hub = MempoolHub::open(&mp, Arc::clone(&q)).unwrap();
+    let rows = |s: &ScriptBuf| -> Vec<[u8; 32]> {
+        hub.scripthash_mempool(&script_hash(s.as_bytes()))
+            .iter()
+            .map(|r| r.txid)
+            .collect()
+    };
+    assert_eq!(rows(&spk), vec![txid], "the pool came back");
+    assert!(rows(&op_return).is_empty(), "rebuilt without it");
+    let _ = std::fs::remove_dir_all(&mp);
+}
