@@ -1215,7 +1215,9 @@ unix-socket Esplora route `GET /internal/sh-spend-index` answers, with the
 fields `ready`, `phase`, `scan_done`, `tracked`, `history_done`,
 `history_pending`, `done`, `total`, `percent`, `eta_secs`,
 `disabled_reason`, `unresolved_total` (lines of
-`store/scripthash_spend.unresolved`) and `unresolved_reasons` (those lines
+`store/scripthash_spend.unresolved`; `null` when that file is missing or
+does not read, so how many keys the scan left unnamed is unknown rather
+than zero) and `unresolved_reasons` (those lines
 by reason). `GET /internal/sh-spend-index` adds `unresolved`, the first 64
 lines of that file.
 

@@ -1577,6 +1577,21 @@ async fn internal_sh_spend_index_shows_the_spend_index_state() {
         serde_json::json!({ "no_matching_list": 1, "unreadable": 2 }),
         "{got}"
     );
+    // Without the file the count is unknown, not zero: a scan that kept no
+    // file can have left keys unnamed.
+    std::fs::remove_file(
+        q.store
+            .path()
+            .join(rbitcoin_query::sh_spend_index::SH_SPEND_UNRESOLVED_NAME),
+    )
+    .unwrap();
+    let (st, body) = http_get_unix(&sock, "/internal/sh-spend-index").await;
+    assert_eq!(st, 200, "{body}");
+    let got: Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(got["scan_done"], true, "{got}");
+    assert_eq!(got["unresolved_total"], Value::Null, "{got}");
+    assert_eq!(got["unresolved"], serde_json::json!([]), "{got}");
+    assert_eq!(got["unresolved_reasons"], serde_json::json!({}), "{got}");
     let tcp_cfg =
         EsploraConfig::with_network("127.0.0.1:0".parse().unwrap(), bitcoin::Network::Regtest);
     let tcp = run_esplora(tcp_cfg, Arc::clone(q), None).await.unwrap();

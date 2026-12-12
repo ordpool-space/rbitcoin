@@ -717,7 +717,9 @@ pub struct ShSpendStatus {
     pub disabled_reason: Option<String>,
     /// Lines of [`SH_SPEND_UNRESOLVED_NAME`], and of those the first
     /// [`SH_SPEND_UNRESOLVED_SHOWN`] and the count per reason.
-    pub unresolved_total: u64,
+    /// `unresolved_total` is `None` when the file is missing or does not
+    /// read: how many keys the scan left unnamed is then unknown, not zero.
+    pub unresolved_total: Option<u64>,
     pub unresolved: Vec<String>,
     pub unresolved_reasons: std::collections::BTreeMap<String, u64>,
 }
@@ -817,9 +819,15 @@ impl Query {
     /// The lines of [`SH_SPEND_UNRESOLVED_NAME`]; none when it is missing
     /// or does not read.
     fn read_sh_spend_unresolved(&self) -> Vec<String> {
+        self.read_sh_spend_unresolved_known().unwrap_or_default()
+    }
+
+    /// The lines of [`SH_SPEND_UNRESOLVED_NAME`]; `None` when it is missing
+    /// or does not read, so that the keys left unnamed are unknown.
+    fn read_sh_spend_unresolved_known(&self) -> Option<Vec<String>> {
         std::fs::read_to_string(self.sh_spend_unresolved_path())
+            .ok()
             .map(|t| t.lines().map(str::to_string).collect())
-            .unwrap_or_default()
     }
 
     fn write_sh_spend_unresolved(&self, lines: &[String]) -> Result<(), QueryError> {
@@ -1632,7 +1640,13 @@ impl Query {
         if !keys.scan_done || !self.sh_spend_index_enabled() {
             return Ok(None);
         }
-        let lines = self.read_sh_spend_unresolved();
+        let Some(lines) = self.read_sh_spend_unresolved_known() else {
+            rbitcoin_log::warn!(
+                "sh-spend-index: {SH_SPEND_UNRESOLVED_NAME} is missing or does not read; \
+                 the keys the scan left unnamed are unknown"
+            );
+            return Ok(None);
+        };
         if lines.is_empty() {
             return Ok(None);
         }
@@ -2139,14 +2153,16 @@ impl Query {
         let live = *self.sh_spend.live.lock().unwrap_or_else(|e| e.into_inner());
         let at = live.and_then(|l| l.at);
         let eta = live.and_then(|l| l.eta(now));
-        let lines = self.read_sh_spend_unresolved();
+        let known = self.read_sh_spend_unresolved_known();
+        let unresolved_total = known.as_ref().map(|l| l.len() as u64);
+        let lines = known.unwrap_or_default();
         let mut unresolved_reasons = std::collections::BTreeMap::new();
         for l in &lines {
             let reason = l.split(' ').next().unwrap_or_default().to_string();
             *unresolved_reasons.entry(reason).or_insert(0u64) += 1;
         }
         Some(ShSpendStatus {
-            unresolved_total: lines.len() as u64,
+            unresolved_total,
             unresolved: lines.into_iter().take(SH_SPEND_UNRESOLVED_SHOWN).collect(),
             unresolved_reasons,
             ready: scan_done && history_pending == 0 && disabled_reason.is_none(),

@@ -54,7 +54,7 @@ fn a_slab_moved_before_naming_is_named_from_its_new_slab() {
     assert_ne!(before, after, "A's list moved");
     assert_eq!((scan.listed, scan.unresolved), (2, 0));
     assert!(live(&q, A).is_some(), "A tracked");
-    assert_eq!(q.sh_spend_status().unwrap().unresolved_total, 0);
+    assert_eq!(q.sh_spend_status().unwrap().unresolved_total, Some(0));
 }
 
 /// A key whose slab list grows into a larger class and whose head word
@@ -87,7 +87,7 @@ fn a_slab_moved_and_sealed_before_naming_is_unreadable_and_in_the_file() {
         }
     );
     let st = q.sh_spend_status().unwrap();
-    assert_eq!(st.unresolved_total, 1);
+    assert_eq!(st.unresolved_total, Some(1));
     assert_eq!(
         st.unresolved_reasons,
         [("unreadable".to_string(), 1)].into()
@@ -276,7 +276,7 @@ fn the_scan_tracks_every_script_of_a_shared_list() {
     assert!(live(&q, X).is_some());
     assert!(live(&q, Y).is_some());
     let st = q.sh_spend_status().unwrap();
-    assert_eq!((st.unresolved_total, st.unresolved.len()), (0, 0));
+    assert_eq!((st.unresolved_total, st.unresolved.len()), (Some(0), 0));
     let file = std::fs::read_to_string(q.store.path().join(SH_SPEND_UNRESOLVED_NAME)).unwrap();
     assert_eq!(file, "");
 }
@@ -325,7 +325,7 @@ fn the_follow_up_names_a_main_shard_key_the_scan_could_not_read() {
     assert_eq!(Some(live_from), q.sh_indexed_through_height());
     assert_eq!(q.sh_spend.snapshot().unwrap().keys.len(), tracked + 1);
     assert_eq!(unresolved_file(&q), "");
-    assert_eq!(q.sh_spend_status().unwrap().unresolved_total, 0);
+    assert_eq!(q.sh_spend_status().unwrap().unresolved_total, Some(0));
     assert!(follow_up(&q).is_none(), "nothing left to read again");
 }
 
@@ -387,7 +387,7 @@ fn the_follow_up_keeps_what_it_cannot_parse_or_name() {
     assert_eq!(done.reasons.unreadable, 1);
     assert_eq!(unresolved_file(&q), lines);
     assert_eq!(q.sh_spend.snapshot().unwrap().keys.len(), tracked);
-    assert_eq!(q.sh_spend_status().unwrap().unresolved_total, 2);
+    assert_eq!(q.sh_spend_status().unwrap().unresolved_total, Some(2));
 }
 
 /// Before the scan has ended there is no follow-up, and the file stays.
@@ -402,4 +402,23 @@ fn there_is_no_follow_up_before_the_scan_ends() {
     std::fs::write(&path, "not a line\n").unwrap();
     assert!(follow_up(&q).is_none());
     assert_eq!(std::fs::read_to_string(&path).unwrap(), "not a line\n");
+}
+
+/// After the scan, a missing unresolved file is an unknown count, not zero,
+/// and the follow-up has nothing to read again.
+#[test]
+fn a_missing_unresolved_file_is_an_unknown_count() {
+    let (_dir, q) = new_query("shsn-follow-missing");
+    let mut g = Gen::default();
+    g.first(&q);
+    g.pay_each(&q, A, 30);
+    q.set_sh_spend_index(true).unwrap();
+    scan_with(&q, &mut || {});
+    assert_eq!(q.sh_spend_status().unwrap().unresolved_total, Some(0));
+    std::fs::remove_file(q.store.path().join(SH_SPEND_UNRESOLVED_NAME)).unwrap();
+    let st = q.sh_spend_status().unwrap();
+    assert!(st.scan_done);
+    assert_eq!(st.unresolved_total, None);
+    assert!(st.unresolved.is_empty() && st.unresolved_reasons.is_empty());
+    assert!(follow_up(&q).is_none());
 }
