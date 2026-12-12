@@ -10323,8 +10323,8 @@ fn expiry_tick_writes_a_due_orphan_eviction_summary_once() {
     assert_eq!(info(&again), Vec::<String>::new());
 }
 
-/// The mempool scripthash index follows electrs run without
-/// `--index-unspendables` (electrs `src/new_index/mempool.rs:563`,
+/// The mempool scripthash index follows mempool/electrs run without
+/// `--index-unspendables` (`src/new_index/mempool.rs:563` at `e55bd2a4`,
 /// `is_spendable`): an output whose script starts with an opcode of class
 /// `ReturnOp` or `IllegalOp` puts its transaction in no scripthash view;
 /// the transaction's other outputs keep it in theirs, also after the hub

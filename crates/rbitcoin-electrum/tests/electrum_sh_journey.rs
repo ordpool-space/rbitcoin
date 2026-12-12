@@ -1237,9 +1237,10 @@ async fn unconfirmed_until_sh_visible() {
     handle.shutdown().await;
 }
 
-/// A pooled `OP_RETURN` output is in no view of its script, as in electrs
-/// run without `--index-unspendables`: electrs indexes a mempool output
-/// only when `is_spendable` holds (`src/new_index/mempool.rs:563`).
+/// A pooled `OP_RETURN` output is in no view of its script, as in
+/// mempool/electrs run without `--index-unspendables`: it indexes a mempool
+/// output only when `is_spendable` holds (`src/new_index/mempool.rs:563` at
+/// `e55bd2a4`).
 /// listunspent, the balance, the mempool history and the mempool stats of
 /// that script are empty.
 #[tokio::test]
