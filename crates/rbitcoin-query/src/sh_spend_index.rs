@@ -86,9 +86,13 @@ const SH_SPEND_KEYS_MAGIC_V1: &[u8; 8] = b"SHSPKEY1";
 const SH_SPEND_KEYS_MAGIC_V2: &[u8; 8] = b"SHSPKEY2";
 /// Records with a history mark, tracked by a scan that names every key it
 /// lists by its head word ([`Query::sh_name_large_key`]).
-const SH_SPEND_KEYS_MAGIC: &[u8; 8] = b"SHSPKEY3";
-/// Header: magic, threshold, scan done, record count.
+const SH_SPEND_KEYS_MAGIC_V3: &[u8; 8] = b"SHSPKEY3";
+/// `SHSPKEY3` with the sibling sweep ([`ShSpendSweepAt`]) after the head.
+const SH_SPEND_KEYS_MAGIC: &[u8; 8] = b"SHSPKEY4";
+/// Header up to `SHSPKEY3`: magic, threshold, scan done, record count.
 const SH_SPEND_KEYS_HEAD_LEN: usize = 8 + 4 + 1 + 4;
+/// The sibling sweep in `SHSPKEY4`: pending (0 or 1), next fk, last fk.
+const SH_SPEND_KEYS_SWEEP_LEN: usize = 1 + 8 + 8;
 /// Record of `SHSPKEY1`: scripthash, `live_from`.
 const SH_SPEND_KEYS_RECORD_LEN_V1: usize = 32 + 4;
 /// Record: scripthash, `live_from`, history done (0 or 1).
@@ -133,6 +137,25 @@ pub struct ShSpendKeys {
     /// How far a scan that has not ended got. Kept in
     /// [`SH_SPEND_SCAN_NAME`], not in the keys file.
     pub scan: Option<ShSpendScanAt>,
+    /// The sibling sweep, while it has not ended
+    /// ([`Query::sh_spend_sibling_sweep`]).
+    pub sibling_sweep: Option<ShSpendSweepAt>,
+}
+
+/// The one-time sweep for scripts that share a tracked script's head word
+/// and are not tracked: one read of every output of the chain in fk order,
+/// as the history pass reads them. A keys file older than `SHSPKEY4` has
+/// scripts whose history was filled without tracking such scripts, so it
+/// reads with the sweep pending from the start.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ShSpendSweepAt {
+    /// The first fk the sweep has not read.
+    pub next_fk: u64,
+    /// The last fk the sweep reads: the highest connected fk when it
+    /// started, 0 before that. Creates above it reach the scripthash
+    /// table through the live path, which tracks a script that crosses
+    /// the threshold.
+    pub last_fk: u64,
 }
 
 /// The position of a scan that has not ended. Every script above the
@@ -227,6 +250,10 @@ impl ShSpendKeys {
         buf.extend_from_slice(&self.threshold.to_le_bytes());
         buf.push(u8::from(self.scan_done));
         buf.extend_from_slice(&(keys.len() as u32).to_le_bytes());
+        let sweep = self.sibling_sweep.unwrap_or_default();
+        buf.push(u8::from(self.sibling_sweep.is_some()));
+        buf.extend_from_slice(&sweep.next_fk.to_le_bytes());
+        buf.extend_from_slice(&sweep.last_fk.to_le_bytes());
         for (key, live_from) in keys {
             buf.extend_from_slice(key);
             buf.extend_from_slice(&live_from.to_le_bytes());
@@ -235,18 +262,23 @@ impl ShSpendKeys {
         buf
     }
 
-    /// Decode `SHSPKEY3`, `SHSPKEY2`, or `SHSPKEY1`, whose scripts have no
-    /// history yet. A scan recorded as done in `SHSPKEY2` or `SHSPKEY1` may
-    /// have left keys above the threshold untracked, so it decodes as not
-    /// done: the scan runs again from the start, and keeps the tracked
-    /// scripts and their histories.
+    /// Decode `SHSPKEY4`, `SHSPKEY3`, `SHSPKEY2`, or `SHSPKEY1`, whose
+    /// scripts have no history yet. A scan recorded as done in `SHSPKEY2`
+    /// or `SHSPKEY1` may have left keys above the threshold untracked, so
+    /// it decodes as not done: the scan runs again from the start, and
+    /// keeps the tracked scripts and their histories. Before `SHSPKEY4`, a
+    /// file with a complete history decodes with the sibling sweep pending
+    /// from the start.
     #[doc(hidden)]
     pub fn decode(buf: &[u8]) -> Option<Self> {
         let head = buf.get(..SH_SPEND_KEYS_HEAD_LEN)?;
-        let (rec_len, named_by_word) = match &head[..8] {
-            m if m == SH_SPEND_KEYS_MAGIC => (SH_SPEND_KEYS_RECORD_LEN, true),
-            m if m == SH_SPEND_KEYS_MAGIC_V2 => (SH_SPEND_KEYS_RECORD_LEN, false),
-            m if m == SH_SPEND_KEYS_MAGIC_V1 => (SH_SPEND_KEYS_RECORD_LEN_V1, false),
+        let (rec_len, named_by_word, sweep_len) = match &head[..8] {
+            m if m == SH_SPEND_KEYS_MAGIC => {
+                (SH_SPEND_KEYS_RECORD_LEN, true, SH_SPEND_KEYS_SWEEP_LEN)
+            }
+            m if m == SH_SPEND_KEYS_MAGIC_V3 => (SH_SPEND_KEYS_RECORD_LEN, true, 0),
+            m if m == SH_SPEND_KEYS_MAGIC_V2 => (SH_SPEND_KEYS_RECORD_LEN, false, 0),
+            m if m == SH_SPEND_KEYS_MAGIC_V1 => (SH_SPEND_KEYS_RECORD_LEN_V1, false, 0),
             _ => return None,
         };
         if head[12] > 1 {
@@ -255,7 +287,8 @@ impl ShSpendKeys {
         let u32_at =
             |b: &[u8], at: usize| u32::from_le_bytes([b[at], b[at + 1], b[at + 2], b[at + 3]]);
         let n = u32_at(head, 13) as usize;
-        let body = &buf[SH_SPEND_KEYS_HEAD_LEN..];
+        let sweep = buf.get(SH_SPEND_KEYS_HEAD_LEN..SH_SPEND_KEYS_HEAD_LEN + sweep_len)?;
+        let body = &buf[SH_SPEND_KEYS_HEAD_LEN + sweep_len..];
         if body.len() != n.checked_mul(rec_len)? {
             return None;
         }
@@ -273,12 +306,28 @@ impl ShSpendKeys {
                 Some(_) => return None,
             }
         }
+        let sibling_sweep = match sweep.first() {
+            None if history_done.is_empty() => None,
+            None => Some(ShSpendSweepAt::default()),
+            Some(0) => None,
+            Some(1) => {
+                let u64_at = |at: usize| -> Option<u64> {
+                    Some(u64::from_le_bytes(sweep.get(at..at + 8)?.try_into().ok()?))
+                };
+                Some(ShSpendSweepAt {
+                    next_fk: u64_at(1)?,
+                    last_fk: u64_at(9)?,
+                })
+            }
+            Some(_) => return None,
+        };
         Some(Self {
             threshold: u32_at(head, 8),
             scan_done: head[12] == 1 && named_by_word,
             keys,
             history_done,
             scan: None,
+            sibling_sweep,
         })
     }
 }
@@ -569,7 +618,7 @@ pub struct ShSpendIndex {
     wanted: AtomicBool,
     table: RwLock<Option<ScriptHashTable>>,
     keys: RwLock<Option<ShSpendKeys>>,
-    dirty: AtomicBool,
+    pub(crate) dirty: AtomicBool,
     disabled: Mutex<Option<String>>,
     /// Creates per chunk and edges per run of the sequential pass; 0 is
     /// the default.
@@ -613,6 +662,8 @@ pub enum ShSpendPhase {
     Pass,
     /// The merge of the sequential pass.
     Merge,
+    /// The sibling sweep ([`Query::sh_spend_sibling_sweep`]).
+    Sweep,
 }
 
 impl ShSpendPhase {
@@ -623,6 +674,7 @@ impl ShSpendPhase {
             Self::Script => "script",
             Self::Pass => "pass",
             Self::Merge => "merge",
+            Self::Sweep => "sweep",
         }
     }
 }
@@ -632,7 +684,8 @@ impl ShSpendPhase {
 pub struct ShSpendPosition {
     pub phase: ShSpendPhase,
     /// The pass read's position and end, as bytes of `txout.body` plus
-    /// `spent.body` before them; `None` outside the pass read.
+    /// `spent.body` before them, and the sweep's as the bytes it reads
+    /// ([`Query::sh_spend_sweep_bytes`]); `None` elsewhere.
     pub at_bytes: Option<(u64, u64)>,
     /// The process's read counter (`/proc/self/io` `read_bytes`); `None`
     /// where there is none.
@@ -699,7 +752,8 @@ impl ShSpendLive {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ShSpendStatus {
     /// Every script above the threshold is tracked and its history is
-    /// complete: reads above `--max-sh-creates` no longer answer
+    /// complete, and the sibling sweep ended: reads above
+    /// `--max-sh-creates` no longer answer
     /// `scripthash spend index: building`.
     pub ready: bool,
     /// The phase of the background thread; `None` before its first report.
@@ -709,7 +763,8 @@ pub struct ShSpendStatus {
     pub history_done: u64,
     pub history_pending: u64,
     /// Position and end of the phase: 8-byte head words in the scan, bytes
-    /// of `txout.body` plus `spent.body` in the pass read; `None` elsewhere.
+    /// of `txout.body` plus `spent.body` in the pass read, the bytes the
+    /// sweep reads in the sweep; `None` elsewhere.
     pub done: Option<u64>,
     pub total: Option<u64>,
     /// The rest of the phase at its rate since it started; `None` before it
@@ -732,7 +787,7 @@ impl ShSpendIndex {
         self.keys.read().unwrap_or_else(|e| e.into_inner())
     }
 
-    fn keys_write(&self) -> std::sync::RwLockWriteGuard<'_, Option<ShSpendKeys>> {
+    pub(crate) fn keys_write(&self) -> std::sync::RwLockWriteGuard<'_, Option<ShSpendKeys>> {
         self.keys.write().unwrap_or_else(|e| e.into_inner())
     }
 
@@ -836,10 +891,9 @@ impl Query {
         let dir = self.store.path().to_path_buf();
         let raw = std::fs::read(self.sh_spend_keys_path()).ok();
         let loaded = raw.as_deref().and_then(ShSpendKeys::decode);
-        if raw
-            .as_deref()
-            .is_some_and(|b| !b.starts_with(SH_SPEND_KEYS_MAGIC))
-        {
+        if raw.as_deref().is_some_and(|b| {
+            !b.starts_with(SH_SPEND_KEYS_MAGIC) && !b.starts_with(SH_SPEND_KEYS_MAGIC_V3)
+        }) {
             // A scan position or a file of unnamed keys of that build
             // describes its own scan, not the one that runs now.
             for p in [self.sh_spend_scan_path(), dir.join(SH_SPEND_UNNAMED_NAME)] {
@@ -2008,11 +2062,12 @@ impl Query {
                 .count() as u64
         });
         let history_pending = tracked - history_done;
+        let swept = keys.as_ref().is_some_and(|k| k.sibling_sweep.is_none());
         let live = *self.sh_spend.live.lock().unwrap_or_else(|e| e.into_inner());
         let at = live.and_then(|l| l.at);
         let eta = live.and_then(|l| l.eta(now));
         Some(ShSpendStatus {
-            ready: scan_done && history_pending == 0 && disabled_reason.is_none(),
+            ready: scan_done && history_pending == 0 && swept && disabled_reason.is_none(),
             phase: live.map(|l| l.phase.as_str()),
             scan_done,
             tracked,
@@ -2145,6 +2200,8 @@ pub struct ShSpendHistoryRound {
     pub runs: Vec<ShSpendHistoryRun>,
     /// What the sequential pass did in this round.
     pub pass: Option<crate::sh_spend_history::ShSpendPassRun>,
+    /// What the sibling sweep did in this round.
+    pub sweep: Option<crate::sh_spend_history::ShSpendSweepRun>,
     /// Stopped before every pending script was done.
     pub stopped: bool,
 }
@@ -2195,7 +2252,9 @@ impl Query {
             .store(spill, AtomicOrdering::Relaxed);
     }
 
-    /// One backfill round. A sequential pass that is under way goes on.
+    /// One backfill round. A pending sibling sweep
+    /// ([`Self::sh_spend_sibling_sweep`]) runs first; the round stops when
+    /// it stops. A sequential pass that is under way goes on.
     /// Otherwise the tracked scripts without a complete history go by the
     /// path [`sh_spend_history_path_for`] picks for their creates and
     /// [`Self::sh_spend_pass_bytes`]: per script fewest creates first, each
@@ -2237,6 +2296,20 @@ impl Query {
         force: Option<ShSpendHistoryPath>,
     ) -> Result<ShSpendHistoryRound, QueryError> {
         let mut round = ShSpendHistoryRound::default();
+        if self
+            .sh_spend
+            .snapshot()
+            .is_some_and(|k| k.sibling_sweep.is_some())
+        {
+            let mut p = pacer();
+            let run = self.sh_spend_sibling_sweep(throttle, &mut *p)?;
+            let done = run.done;
+            round.sweep = Some(run);
+            if !done {
+                round.stopped = true;
+                return Ok(round);
+            }
+        }
         if self.sh_spend_pass_pending()? {
             let mut p = pacer();
             let run = self.sh_spend_history_pass(throttle, &mut *p)?;

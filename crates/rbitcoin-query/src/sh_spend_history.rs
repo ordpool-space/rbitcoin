@@ -41,7 +41,7 @@
 
 use super::*;
 use crate::sh_spend_backfill::{throttle_wait, ShSpendBackfillThrottle, ShSpendPacer};
-use crate::sh_spend_index::ShSpendPhase;
+use crate::sh_spend_index::{ShSpendPhase, ShSpendSweepAt};
 use rbitcoin_store::durability::Durable as _;
 use rbitcoin_store::{output_flags, spent_abs};
 use std::collections::BinaryHeap;
@@ -632,6 +632,245 @@ impl Query {
             }
         }
         Ok(false)
+    }
+}
+
+/// Chunks of the sibling sweep between two writes of the keys file.
+pub const SH_SPEND_SWEEP_PERSIST_CHUNKS: u64 = 64;
+
+/// What one call of [`Query::sh_spend_sibling_sweep`] did.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ShSpendSweepRun {
+    /// Creates read.
+    pub creates: u64,
+    /// Scripts the sweep tracked.
+    pub tracked: u64,
+    pub read_bytes: u64,
+    pub slept: Duration,
+    pub elapsed: Duration,
+    /// The sweep ended, or none was pending.
+    pub done: bool,
+}
+
+impl Query {
+    /// The bytes the sibling sweep reads for creates `1..=last_fk`:
+    /// `txout.body` through the end of create `last_fk`, and
+    /// [`rbitcoin_store::create_loc::SLOT`] bytes of `create.loc` per
+    /// create. `None` when `create.loc` has no `last_fk`.
+    pub fn sh_spend_sweep_bytes(&self, last_fk: u64) -> Result<Option<u64>, QueryError> {
+        if last_fk == 0 {
+            return Ok(Some(0));
+        }
+        let pairs = self.store.txs.create_loc.range_batch(&[Fk(last_fk)])?;
+        Ok(pairs.first().copied().flatten().map(|p| {
+            (p.txout.0 + p.txout.1)
+                .saturating_add(last_fk.saturating_mul(rbitcoin_store::create_loc::SLOT))
+        }))
+    }
+
+    /// Run the sibling sweep ([`ShSpendSweepAt`]) until it ends or `pacer`
+    /// is cancelled. Its first call fixes the last fk and logs the bytes
+    /// the sweep reads and their time at the read budget. Per chunk of
+    /// [`SH_SPEND_PASS_CHUNK`] creates it hashes every output script, as
+    /// the history pass does, and tracks each output script that is not
+    /// tracked and has a tracked script's head word
+    /// ([`Query::sh_same_head_word`]); its position goes to the keys file
+    /// every [`SH_SPEND_SWEEP_PERSIST_CHUNKS`] chunks, so a restart reads
+    /// again from there. Paced as the pass is. Does nothing without a
+    /// pending sweep.
+    pub fn sh_spend_sibling_sweep(
+        &self,
+        throttle: ShSpendBackfillThrottle,
+        pacer: &mut dyn ShSpendPacer,
+    ) -> Result<ShSpendSweepRun, QueryError> {
+        use rbitcoin_store::scripthash_layout::head_key_from_full;
+        use rbitcoin_store::scripthash_mphf::mix_key16;
+        let t0 = Instant::now();
+        let mut run = ShSpendSweepRun::default();
+        let Some(keys) = self.sh_spend.snapshot() else {
+            return Ok(run);
+        };
+        let Some(mut at) = keys.sibling_sweep else {
+            run.done = true;
+            return Ok(run);
+        };
+        if at.last_fk == 0 {
+            at = ShSpendSweepAt {
+                next_fk: 1,
+                last_fk: self.store.fence_max_connected_fk(),
+            };
+            if !self.sh_spend_sweep_note(Some(at), true)? {
+                return Ok(run);
+            }
+        }
+        let bytes = self.sh_spend_sweep_bytes(at.last_fk)?;
+        let at_bytes = self.sh_spend_sweep_bytes(at.next_fk.saturating_sub(1))?;
+        let eta = match (bytes, at_bytes, throttle.read_kib_s) {
+            (Some(b), Some(a), kib_s) if kib_s > 0 => {
+                format!("{}", b.saturating_sub(a) / (kib_s * 1024))
+            }
+            _ => "unknown".to_string(),
+        };
+        rbitcoin_log::info!(
+            "sh-spend-index: sibling sweep scripts={} next_fk={} last_fk={} bytes={} \
+             read_kib_s={} eta_s={eta}",
+            keys.keys.len(),
+            at.next_fk,
+            at.last_fk,
+            bytes.map_or("unknown".to_string(), |b| b.to_string()),
+            throttle.read_kib_s
+        );
+        let mut tags: HashMap<u64, Vec<[u8; 32]>> = HashMap::new();
+        for sh in keys.keys.keys() {
+            tags.entry(mix_key16(&head_key_from_full(sh)))
+                .or_default()
+                .push(*sh);
+        }
+        let chunk = match self.sh_spend.pass_chunk.load(AtomicOrdering::Relaxed) {
+            0 => SH_SPEND_PASS_CHUNK,
+            n => n,
+        };
+        let start = pacer.io();
+        let mut since_persist = 0u64;
+        let mut cancelled = false;
+        while at.next_fk <= at.last_fk {
+            if pacer.cancelled() || !self.sh_spend_index_enabled() {
+                cancelled = true;
+                break;
+            }
+            let first = at.next_fk.max(1);
+            let last = (first + chunk - 1).min(at.last_fk);
+            let siblings = self.sh_spend_sweep_chunk(&tags, first, last)?;
+            let before = self.sh_spend.snapshot().map_or(0, |k| k.keys.len());
+            self.sh_spend_track_siblings(&siblings)?;
+            let after = self.sh_spend.snapshot().map_or(0, |k| k.keys.len());
+            run.tracked += after.saturating_sub(before) as u64;
+            run.creates += last - first + 1;
+            at.next_fk = last + 1;
+            since_persist += 1;
+            let persist = since_persist >= SH_SPEND_SWEEP_PERSIST_CHUNKS;
+            if !self.sh_spend_sweep_note(Some(at), persist)? {
+                cancelled = true;
+                break;
+            }
+            if persist {
+                since_persist = 0;
+            }
+            self.sh_spend_progress_now(
+                ShSpendPhase::Sweep,
+                self.sh_spend_sweep_bytes(last)?.zip(bytes),
+            );
+            let read = match (start, pacer.io()) {
+                (Some(a), Some(b)) => b.since(a).read_bytes,
+                _ => 0,
+            };
+            let wait = throttle_wait(read, pacer.elapsed(), throttle.read_kib_s) + throttle.pause;
+            if !wait.is_zero() {
+                pacer.sleep(wait);
+                run.slept += wait;
+            }
+        }
+        if cancelled {
+            self.sh_spend_sweep_note(Some(at), true)?;
+        } else if self.sh_spend_sweep_note(None, true)? {
+            run.done = true;
+        }
+        run.elapsed = t0.elapsed();
+        run.read_bytes = match (start, pacer.io()) {
+            (Some(a), Some(b)) => b.since(a).read_bytes,
+            _ => 0,
+        };
+        rbitcoin_log::info!(
+            "sh-spend-index: sibling sweep {} creates={} tracked={} next_fk={} last_fk={} \
+             read_bytes={} slept_ms={} elapsed_ms={}",
+            if run.done { "done" } else { "stopped" },
+            run.creates,
+            run.tracked,
+            at.next_fk,
+            at.last_fk,
+            run.read_bytes,
+            run.slept.as_millis(),
+            run.elapsed.as_millis()
+        );
+        Ok(run)
+    }
+
+    /// The output scripts of creates `first..=last` that are not tracked
+    /// and have the head word of a script in `tags` (tracked scripts by
+    /// their `mix_key16`). Every create's outputs are read, or it is an
+    /// error.
+    fn sh_spend_sweep_chunk(
+        &self,
+        tags: &HashMap<u64, Vec<[u8; 32]>>,
+        first: u64,
+        last: u64,
+    ) -> Result<Vec<[u8; 32]>, QueryError> {
+        use rbitcoin_store::scripthash_layout::head_key_from_full;
+        use rbitcoin_store::scripthash_mphf::mix_key16;
+        let fks: Vec<Fk> = (first..=last).map(Fk).collect();
+        let mut outs = 0u64;
+        for pair in self.store.txs.create_loc.range_batch(&fks)? {
+            outs += u64::from(
+                pair.ok_or(StoreError::Corrupt(
+                    "invariant: create.loc missing in sh-spend sweep",
+                ))?
+                .n_out,
+            );
+        }
+        let mut near: Vec<([u8; 32], u64)> = Vec::new();
+        let mut seen = 0u64;
+        self.store
+            .txs
+            .for_each_script_hashes_in_fk_span(first, last, |_fk, sh| {
+                seen += 1;
+                let tag = mix_key16(&head_key_from_full(&sh));
+                if tags.get(&tag).is_some_and(|g| !g.contains(&sh))
+                    && !near.iter().any(|(n, _)| *n == sh)
+                {
+                    near.push((sh, tag));
+                }
+                Ok(())
+            })?;
+        if seen != outs {
+            return Err(StoreError::Corrupt(
+                "invariant: sh-spend sweep output count",
+            ));
+        }
+        let mut siblings = Vec::new();
+        for (sh, tag) in &near {
+            for s in tags.get(tag).into_iter().flatten() {
+                if self.sh_same_head_word(s, sh)? {
+                    siblings.push(*sh);
+                    break;
+                }
+            }
+        }
+        Ok(siblings)
+    }
+
+    /// Set the sibling sweep in the keys, under the appender lock, and
+    /// write the keys file when `persist`. `false` when the index is off.
+    fn sh_spend_sweep_note(
+        &self,
+        at: Option<ShSpendSweepAt>,
+        persist: bool,
+    ) -> Result<bool, QueryError> {
+        let _appender = self.sh.appender.lock().unwrap();
+        if !self.sh_spend_index_enabled() {
+            return Ok(false);
+        }
+        {
+            let mut g = self.sh_spend.keys_write();
+            let Some(k) = g.as_mut() else {
+                return Ok(false);
+            };
+            k.sibling_sweep = at;
+        }
+        self.sh_spend.dirty.store(true, AtomicOrdering::SeqCst);
+        if persist {
+            self.persist_sh_spend_inner()?;
+        }
+        Ok(true)
     }
 }
 

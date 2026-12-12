@@ -688,7 +688,26 @@ Spends at or below it are the script's history.
   and the scan runs again from the first shard, keeping every tracked
   script, its `live_from` and its history; tracked scripts with a complete
   history are read from the index throughout. The keys file is written as
-  `SHSPKEY3` at the scan's first checkpoint.
+  `SHSPKEY4` at the scan's first checkpoint.
+- **Sibling sweep:** a keys file older than `SHSPKEY4` with a complete
+  history has scripts whose history was filled without tracking the
+  scripts that share their head word. Such a file reads with the sibling
+  sweep pending, and the first backfill round after the scan runs it
+  before any history: one read of every output of the chain in fk order,
+  as the history pass reads `txout.body`, through the highest connected
+  fk when it started, at `--sh-spend-backfill-read-kib-s`. Each output
+  script that is not tracked and reads a tracked script's head word is
+  tracked from the scripthash watermark, and its history is filled by the
+  next round. It reads `txout.body` up to the end of that fk and 2 bytes
+  of `create.loc` per create; its first line names that sum and its time
+  at the read budget:
+  `sh-spend-index: sibling sweep scripts=… next_fk=… last_fk=… bytes=… read_kib_s=… eta_s=…`,
+  its last
+  `sh-spend-index: sibling sweep done creates=… tracked=… next_fk=… last_fk=… read_bytes=… slept_ms=… elapsed_ms=…`
+  (`stopped` for a shutdown). The position goes to the keys file every 64
+  chunks of 65,536 creates and at a stop, and the next start goes on from
+  there. `ready` stays false until the sweep ends; tracked scripts keep
+  being served throughout, and the progress phase is `sweep`.
 - **Per block:** after the write-behind appends a block's creates, every
   script the block paid that is not tracked and now has more creates than
   the threshold is tracked from that block (`sh-spend-index: script … crossed
@@ -726,12 +745,13 @@ Spends at or below it are the script's history.
   `sh-spend-index: history pass done creates=… outs=… edges=… runs=… run_bytes=… scripts_done=… spenders=… read_bytes=… slept_ms=… elapsed_ms=…`.
 - **Progress without RPC:** the background thread logs
   `sh-spend-index: progress phase=… scan_done=… tracked=… history_done=… history_pending=… pass_next_fk=… pass_last_fk=… pass_runs=… pass_merging=… at_bytes=… of … (…%) proc_read_kib_s=…`
-  when its phase changes (`scan`, `script`, `pass`, `merge`, `wait` between
+  when its phase changes (`scan`, `sweep`, `script`, `pass`, `merge`, `wait` between
   rounds) and every 10 minutes within a phase. The history fields are the
   `getindexinfo` ones; `pass=none` stands for the four pass fields when no
   pass is under way. In the pass read `at_bytes` is the bytes of
   `txout.body` plus `spent.body` up to the end of the last create read, of
-  those up to its last create. In the merge `at_bytes` gives way to
+  those up to its last create; in the sweep, the bytes it reads up to the
+  end of the last create read, of those up to its last fk. In the merge `at_bytes` gives way to
   `scripts_done=… of … (…%) eta_s=…`: the tracked scripts with a complete
   history of all tracked, and the remaining time at the merge's rate since
   it began (`unknown` before it is 60 s old). Outside the pass, the merge

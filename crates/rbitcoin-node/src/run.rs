@@ -3114,7 +3114,8 @@ pub fn spawn_sh_spend_probes(
 /// history backfill. It waits until the scripthash index has a watermark,
 /// since the scan tracks from there. When the scan ended at an earlier
 /// start, the backfill starts right away. The backfill runs rounds while
-/// the index is on: one right after the scan, then one every
+/// the index is on, a pending sibling sweep first in its round: one right
+/// after the scan, then one every
 /// [`SH_SPEND_BACKFILL_EVERY`] for scripts tracked since. A round stopped
 /// by the shutdown resumes at the next start. No thread
 /// without the flag. An error turns the index off.

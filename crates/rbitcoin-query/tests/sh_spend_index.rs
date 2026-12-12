@@ -13,7 +13,8 @@ use rbitcoin_query::sh_spend_history::{
 };
 use rbitcoin_query::sh_spend_index::{
     sh_spend_live_key, ShSpendHistoryPath, ShSpendHistoryRound, ShSpendKeys, ShSpendPhase,
-    ShSpendPosition, SH_SPEND_KEYS_NAME, SH_SPEND_PROGRESS_EVERY, SH_SPEND_RANDOM_PAGES_PER_CREATE,
+    ShSpendPosition, ShSpendSweepAt, SH_SPEND_KEYS_NAME, SH_SPEND_PROGRESS_EVERY,
+    SH_SPEND_RANDOM_PAGES_PER_CREATE,
 };
 use rbitcoin_query::testutil::{fixture_header, tiny_query_labeled, FixtureChain, TempDir};
 use rbitcoin_query::{Query, TxApply};

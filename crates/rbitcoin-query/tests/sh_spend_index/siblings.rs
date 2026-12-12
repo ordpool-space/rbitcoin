@@ -95,3 +95,101 @@ fn the_sequential_pass_tracks_a_script_with_the_same_head_word() {
     assert!(keys.history_done.contains(&script_hash(Q)));
     assert_eq!(history(&q, Q).unwrap().1.len(), 1, "Q's one spend");
 }
+
+/// A store whose keys file is `SHSPKEY2` with P tracked and its history
+/// complete and Q, which shares P's head word, not tracked: the state a
+/// build that filled histories without tracking such scripts left. P's
+/// backfill tracked Q here; the file is written again without it.
+fn v2_without_sibling(label: &str) -> TempDir {
+    let (dir, q, _g) = shared_slot(label);
+    assert!(!round(&q).stopped);
+    assert!(live(&q, Q).is_some());
+    drop(q);
+    let path = dir.path().join(SH_SPEND_KEYS_NAME);
+    let mut keys = ShSpendKeys::decode(&std::fs::read(&path).unwrap()).unwrap();
+    assert!(keys.history_done.contains(&script_hash(P)));
+    keys.keys.remove(&script_hash(Q));
+    keys.history_done.remove(&script_hash(Q));
+    let v4 = keys.encode();
+    assert_eq!(&v4[..8], b"SHSPKEY4");
+    // `SHSPKEY2` is `SHSPKEY4` without the 17 bytes of the sweep after the
+    // 17-byte head.
+    let mut v2 = b"SHSPKEY2".to_vec();
+    v2.extend_from_slice(&v4[8..17]);
+    v2.extend_from_slice(&v4[34..]);
+    std::fs::write(&path, &v2).unwrap();
+    dir
+}
+
+/// The start of a build that tracks such scripts finds the sweep pending
+/// in a `SHSPKEY2` file with a complete history. The scan, which names P's
+/// list from its first create, leaves Q untracked; the sweep after it reads
+/// every output, tracks Q, and ends; the next round fills Q's history and
+/// only then is the index ready.
+#[test]
+fn the_sibling_sweep_tracks_a_sibling_of_a_script_done_before_it() {
+    let dir = v2_without_sibling("shsb-sweep");
+    let q = reopen(dir.path());
+    let keys = q.sh_spend.snapshot().unwrap();
+    assert_eq!(keys.sibling_sweep, Some(ShSpendSweepAt::default()));
+    let stop = AtomicBool::new(false);
+    q.sh_spend_activate(ShSpendBackfillThrottle::default(), &stop)
+        .unwrap()
+        .expect("scan ran");
+    assert!(live(&q, Q).is_none(), "the scan does not name Q");
+    assert!(!q.sh_spend_status().unwrap().ready, "sweep pending");
+
+    let r = round(&q);
+    let sweep = r.sweep.expect("the sweep ran");
+    assert!(sweep.done && !r.stopped);
+    assert_eq!(sweep.tracked, 1);
+    assert!(live(&q, Q).is_some(), "Q tracked by the sweep");
+    assert_eq!(q.sh_spend.snapshot().unwrap().sibling_sweep, None);
+    let r = round(&q);
+    assert!(r.sweep.is_none() && !r.stopped);
+    assert_eq!(history(&q, Q).unwrap().1.len(), 1, "Q's one spend");
+    assert!(q.sh_spend_status().unwrap().ready);
+    drop(q);
+    let on_disk = std::fs::read(dir.path().join(SH_SPEND_KEYS_NAME)).unwrap();
+    assert_eq!(&on_disk[..8], b"SHSPKEY4");
+    assert_eq!(ShSpendKeys::decode(&on_disk).unwrap().sibling_sweep, None);
+}
+
+/// A sweep stopped after its first chunk writes its position to the keys
+/// file; the next start goes on from there and reads only the rest.
+#[test]
+fn a_stopped_sibling_sweep_goes_on_where_it_stopped() {
+    let dir = v2_without_sibling("shsb-sweep-resume");
+    let q = reopen(dir.path());
+    let stop = AtomicBool::new(false);
+    q.sh_spend_activate(ShSpendBackfillThrottle::default(), &stop)
+        .unwrap()
+        .expect("scan ran");
+    q.set_sh_spend_pass_sizes(4, 0);
+    let r = q.sh_spend_backfill_round_on(
+        ShSpendBackfillThrottle::default(),
+        &mut || Box::new(stop_after(2)),
+        Some(ShSpendHistoryPath::PerScript),
+    );
+    assert!(r.stopped);
+    let sweep = r.sweep.expect("the sweep ran");
+    assert_eq!((sweep.creates, sweep.done), (4, false));
+    assert!(live(&q, Q).is_none(), "Q pays no create in the first chunk");
+    drop(q);
+    let on_disk = std::fs::read(dir.path().join(SH_SPEND_KEYS_NAME)).unwrap();
+    let at = ShSpendKeys::decode(&on_disk)
+        .unwrap()
+        .sibling_sweep
+        .unwrap();
+    assert_eq!(at.next_fk, 5);
+    assert!(at.last_fk > 5);
+
+    let q = reopen(dir.path());
+    q.sh_spend_activate(ShSpendBackfillThrottle::default(), &stop)
+        .unwrap();
+    let r = round(&q);
+    let sweep = r.sweep.expect("the sweep ran");
+    assert!(sweep.done);
+    assert_eq!(sweep.creates, at.last_fk - 4, "only the rest is read");
+    assert!(live(&q, Q).is_some(), "Q tracked by the sweep");
+}

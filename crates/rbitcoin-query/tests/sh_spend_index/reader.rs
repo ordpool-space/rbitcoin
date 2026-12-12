@@ -1427,7 +1427,8 @@ fn a_deep_page_reads_about_the_pages_of_the_first_page() {
 /// untracked (C), its scan file and its file of unnamed keys. A start
 /// removes both files and reads the scan as not done; A stays tracked
 /// with its history and its pages keep being served from the index. The
-/// scan then runs from the start, tracks C, and writes `SHSPKEY3`.
+/// scan then runs from the start, tracks C, and writes `SHSPKEY4` with the
+/// sibling sweep pending, since A's history is complete.
 #[test]
 fn a_keys_file_of_an_earlier_scan_runs_the_scan_again_and_keeps_what_it_tracked() {
     let (dir, q) = new_query("shsr-keys-v2");
@@ -1443,8 +1444,12 @@ fn a_keys_file_of_an_earlier_scan_runs_the_scan_again_and_keeps_what_it_tracked(
     assert!(keys.scan_done && keys.keys.contains_key(&c));
     keys.keys.remove(&c);
     keys.history_done.remove(&c);
-    let mut v2 = keys.encode();
-    v2[..8].copy_from_slice(b"SHSPKEY2");
+    // `SHSPKEY2` is `SHSPKEY4` without the 17 bytes of the sweep after the
+    // 17-byte head.
+    let v4 = keys.encode();
+    let mut v2 = b"SHSPKEY2".to_vec();
+    v2.extend_from_slice(&v4[8..17]);
+    v2.extend_from_slice(&v4[34..]);
     std::fs::write(&keys_path, &v2).unwrap();
     let scan_path = dir.path().join(SH_SPEND_SCAN_NAME);
     std::fs::write(&scan_path, ShSpendScanAt::Overflow.encode(T)).unwrap();
@@ -1473,6 +1478,8 @@ fn a_keys_file_of_an_earlier_scan_runs_the_scan_again_and_keeps_what_it_tracked(
     assert!(q.sh_spend_status().unwrap().scan_done);
     drop(q);
     let on_disk = std::fs::read(&keys_path).unwrap();
-    assert_eq!(&on_disk[..8], b"SHSPKEY3");
-    assert!(ShSpendKeys::decode(&on_disk).unwrap().scan_done);
+    assert_eq!(&on_disk[..8], b"SHSPKEY4");
+    let k = ShSpendKeys::decode(&on_disk).unwrap();
+    assert!(k.scan_done);
+    assert!(k.sibling_sweep.is_some());
 }
