@@ -41,7 +41,8 @@ pub enum StoreError {
         height: u32,
     },
     /// More unspent outputs than `--utxos-limit` in a `/utxo` answered from
-    /// the spend index. The text is Blockstream electrs' `TooManyUtxos`.
+    /// the spend index. The text is the display of ordpool-electrs'
+    /// `TooManyUtxos` (`src/errors.rs`).
     TooManyUtxos {
         utxos: usize,
         limit: u32,
@@ -151,7 +152,10 @@ impl fmt::Display for StoreError {
                 "scripthash join exceeds --max-sh-creates ({creates} creates, cap {cap})"
             ),
             StoreError::Pruned { height } => write!(f, "pruned data at height {height}"),
-            StoreError::TooManyUtxos { .. } => f.write_str("Too many unspent outputs"),
+            StoreError::TooManyUtxos { limit, .. } => write!(
+                f,
+                "Too many unspent transaction outputs (>{limit}). Contact support to raise limits."
+            ),
             StoreError::ShSpendUnavailable(r) => {
                 write!(f, "{SH_SPEND_REFUSAL_PREFIX}{}", r.cause())
             }

@@ -884,7 +884,10 @@ fn the_utxos_limit_refuses_only_above_the_cap() {
     assert!(q.sh_utxos_limit(&a, 3).is_ok(), "at the limit");
     match q.sh_utxos_limit(&a, 4) {
         Err(e @ QueryError::TooManyUtxos { utxos: 4, limit: 3 }) => {
-            assert_eq!(e.to_string(), "Too many unspent outputs")
+            assert_eq!(
+                e.to_string(),
+                "Too many unspent transaction outputs (>3). Contact support to raise limits."
+            )
         }
         other => panic!("{other:?}"),
     }

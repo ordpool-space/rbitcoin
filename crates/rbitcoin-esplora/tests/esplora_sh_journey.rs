@@ -1151,8 +1151,8 @@ async fn oldest_first_txs_leaves_the_mempool_rows_to_txs_mempool() {
 /// Above `--max-sh-creates` with a complete spend history, `/utxo` and the
 /// stats of the address and the scripthash answer from the spend index
 /// with the body the uncapped node gives. `--utxos-limit` refuses a longer
-/// unspent list with 400 `Too many unspent outputs`, before and after the
-/// mempool is laid over it, and only above the cap.
+/// unspent list with 400 and electrs' `TooManyUtxos` text, before and
+/// after the mempool is laid over it, and only above the cap.
 #[tokio::test]
 async fn utxo_and_stats_above_the_cap_answer_from_the_spend_index() {
     use bitcoin::consensus::encode::serialize_hex;
@@ -1212,21 +1212,24 @@ async fn utxo_and_stats_above_the_cap_answer_from_the_spend_index() {
     assert_eq!(stats["chain_stats"]["spent_txo_count"], 3, "{stats}");
     assert_eq!(stats["chain_stats"]["tx_count"], 28 + 2, "{stats}");
 
-    let refused = |want: &'static str| {
+    let too_many = |limit: u32| {
+        format!("Too many unspent transaction outputs (>{limit}). Contact support to raise limits.")
+    };
+    let refused = |limit: u32, want: &'static str| {
         let routes = utxo_routes.clone();
         async move {
             for p in routes {
                 let (st, body) = http_get(at, &p).await;
-                assert_eq!((st, body.as_str()), (400, "Too many unspent outputs"), "{p} {want}");
+                assert_eq!((st, body), (400, too_many(limit)), "{p} {want}");
             }
         }
     };
     q.set_utxos_limit(24);
-    refused("25 confirmed coins, limit 24").await;
+    refused(24, "25 confirmed coins, limit 24").await;
     let asof = block_hash_hex(&parent);
     for p in &utxo_routes {
         let (st, body) = http_get(at, &format!("{p}?asof={asof}")).await;
-        assert_eq!((st, body.as_str()), (400, "Too many unspent outputs"), "{p} asof");
+        assert_eq!((st, body), (400, too_many(24)), "{p} asof");
     }
     let (st, body) = http_get(at, &format!("/address/{addr}")).await;
     assert_eq!(st, 200, "the stats take no limit: {body}");
@@ -1260,7 +1263,7 @@ async fn utxo_and_stats_above_the_cap_answer_from_the_spend_index() {
     };
     let (st, body) = http_post(at, "/tx", serialize_hex(&pay).as_bytes()).await;
     assert_eq!(st, 200, "POST /tx: {body}");
-    refused("25 confirmed coins and one pooled, limit 25").await;
+    refused(25, "25 confirmed coins and one pooled, limit 25").await;
     q.set_utxos_limit(26);
     let (st, body) = http_get(at, &utxo_routes[1]).await;
     assert_eq!(st, 200, "{body}");
@@ -1498,7 +1501,8 @@ async fn reads_above_the_cap_while_the_index_builds_are_503_building() {
 }
 
 /// `/utxo` of a script above the reader's entry bound is 503 `scripthash
-/// spend index: page read budget exceeded` without `Retry-After`; the
+/// spend index: page read budget exceeded` without `Retry-After`, unless
+/// kept totals show more unspent outputs than `--utxos-limit`; the
 /// history pages of the same script read fewer pages than the budget of the
 /// cap and are 200 in both orders, the body the uncapped join gives. At a
 /// cap of 1 (a budget of 3 pages, fewer than the spend lists alone) the
@@ -1522,6 +1526,37 @@ async fn reads_above_the_entry_bound_are_503_page_read_budget_exceeded() {
     let utxo = format!("/address/{addr}/utxo");
     let (st, ct, retry, body) = refusal_get(handle.local_addr, &utxo).await;
     refused(&utxo, st, ct, retry, body);
+    // With kept totals the unspent count is known before the lists are
+    // read: above `--utxos-limit` the answer is electrs' 400, which no
+    // retry changes, on the live tip and on `asof`; at the limit the read
+    // budget still decides.
+    q.set_sh_totals(true);
+    let (st, body) = http_get(handle.local_addr, &format!("/address/{addr}")).await;
+    assert_eq!(st, 200, "{body}");
+    let stats: Value = serde_json::from_str(&body).unwrap();
+    let unspent = stats["chain_stats"]["funded_txo_count"].as_u64().unwrap()
+        - stats["chain_stats"]["spent_txo_count"].as_u64().unwrap();
+    assert_eq!(unspent, 28, "31 coins, 3 spent by 2 spenders: {stats}");
+    q.set_utxos_limit(27);
+    let tip_hash = {
+        let tip = q.tip_height().unwrap();
+        block_hash_hex(&q.header_at_height(tip).unwrap().unwrap().1.hash)
+    };
+    for r in [utxo.clone(), format!("{utxo}?asof={tip_hash}")] {
+        let (st, body) = http_get(handle.local_addr, &r).await;
+        assert_eq!(
+            (st, body.as_str()),
+            (
+                400,
+                "Too many unspent transaction outputs (>27). Contact support to raise limits."
+            ),
+            "{r}"
+        );
+    }
+    q.set_utxos_limit(28);
+    let (st, ct, retry, body) = refusal_get(handle.local_addr, &utxo).await;
+    refused(&utxo, st, ct, retry, body);
+    q.set_sh_totals(false);
     q.set_max_sh_creates(0);
     let (st, body) = http_get(handle.local_addr, &utxo).await;
     assert_eq!(st, 200, "{utxo} uncapped: {body}");

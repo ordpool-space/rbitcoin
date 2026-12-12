@@ -3086,6 +3086,33 @@ impl Query {
         Err(StoreError::TooManyUtxos { utxos: n, limit })
     }
 
+    /// [`Self::sh_utxos_limit`] before the list is read, from the kept
+    /// totals ([`Self::sh_totals_stats`], which seeds them once): a script
+    /// above `--max-sh-creates` whose confirmed unspent outputs at `view`,
+    /// funded less spent, are more than the limit. electrs refuses on the
+    /// confirmed set before it lays the mempool over it
+    /// (`src/new_index/schema.rs` `utxo_delta`), so no overlay changes this
+    /// answer, and it comes before the read budget of a list that would
+    /// never be served. Without kept totals the list decides.
+    pub fn sh_utxos_limit_from_totals(
+        &self,
+        scripthash: &[u8; 32],
+        view: &ChainView,
+    ) -> Result<(), QueryError> {
+        let limit = self.utxos_limit();
+        if !self.sh_creates_over_cap(self.scripthash_create_count(scripthash)?) {
+            return Ok(());
+        }
+        let Some(stats) = self.sh_totals_stats(scripthash, view)? else {
+            return Ok(());
+        };
+        let n = stats.funded_txo_count.saturating_sub(stats.spent_txo_count) as usize;
+        if n > limit as usize {
+            return Err(StoreError::TooManyUtxos { utxos: n, limit });
+        }
+        Ok(())
+    }
+
     /// Durable SH create count plus pending write-behind for this key.
     pub fn scripthash_create_count(&self, scripthash: &[u8; 32]) -> Result<u32, QueryError> {
         self.read_stable_sh_publish(|query| {

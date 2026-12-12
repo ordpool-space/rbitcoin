@@ -1541,11 +1541,13 @@ pub fn utxo_response(
         sh,
         asof,
         |q, view| {
+            q.sh_utxos_limit_from_totals(sh, view)?;
             let list = q.scripthash_listunspent_in(sh, view)?;
             q.sh_utxos_limit(sh, list.len())?;
             Ok(list)
         },
         |q, slot, view| {
+            q.sh_utxos_limit_from_totals(sh, view)?;
             rbitcoin_electrum::scripthash_utxos_limited_slot_in(
                 q,
                 st.mempool.as_deref(),

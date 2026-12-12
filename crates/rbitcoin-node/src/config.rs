@@ -508,7 +508,7 @@ pub struct NodeConfig {
     /// across the node.
     pub heavy_sh_creates: u32,
     /// The most unspent outputs an Esplora `/utxo` answered from the spend
-    /// index returns; more is 400 `Too many unspent outputs`.
+    /// index returns; more is 400 with electrs' `TooManyUtxos` text.
     pub utxos_limit: u32,
     /// Keep the chain stats of scripts above `max_sh_creates` so Esplora
     /// answers their stats. Default **off**.

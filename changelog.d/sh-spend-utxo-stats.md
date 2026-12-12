@@ -7,5 +7,6 @@ Changed
   uncapped join gives, instead of 503. Electrum keeps the cap.
 - **`--utxos-limit N`** (conf `utxos_limit=`, default 500): such a `/utxo`
   with more than N unspent outputs, before or after the mempool overlay,
-  is 400 `Too many unspent outputs`. Flag, default, text and status follow
-  Blockstream electrs.
+  is 400 `Too many unspent transaction outputs (>N). Contact support to
+  raise limits.` Flag, default and status follow Blockstream electrs, the
+  text ordpool-electrs.

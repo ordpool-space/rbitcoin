@@ -134,14 +134,18 @@ their bound is on entries, not pages: at most `N * 3 * 10 / 13` creates plus spe
 before the lists are read.
 
 `--utxos-limit N` (default **500**) refuses such a `/utxo` with more than N unspent outputs, before
-or after the mempool is laid over it: **400** `Too many unspent outputs`. Flag, default, text and
-status are Blockstream electrs' (`Blockstream/electrs@a5e1bd6`, branch `new-index`):
+or after the mempool is laid over it: **400**
+`Too many unspent transaction outputs (>N). Contact support to raise limits.` With `--sh-totals`
+holding the script, the confirmed unspent count (funded less spent) is checked before the lists are
+read, so a script that will never be served gets that 400, not the 503 of the read budget. Flag,
+default and status are Blockstream electrs' (`Blockstream/electrs@a5e1bd6`, branch `new-index`):
 `src/config.rs:335-338` (`--utxos-limit`, `default_value("500")`), `src/new_index/schema.rs:1116-1117`
 (`newutxos.len() > limit` bails `TooManyUtxos` on the confirmed set), `src/new_index/query.rs:180-189`
-(the same check after the mempool overlay), `src/errors.rs:31-34` (display
-`Too many unspent outputs`), and `src/rest.rs:2201-2233` with `2172-2175` (that error becomes
-`HttpError::from(e.to_string())`, status 400). Blockstream checks every script; here a script at or
-below `--max-sh-creates` is bounded by the cap and answers whatever its count.
+(the same check after the mempool overlay), and `src/rest.rs:2201-2233` with `2172-2175` (that error
+becomes `HttpError::from(e.to_string())`, status 400). The text is ordpool-electrs' display of
+`TooManyUtxos` (`ordpool-space/ordpool-electrs@28118ac`, `src/errors.rs:18-20`), the node ordpool's
+clients read. Blockstream checks every script; here a script at or below `--max-sh-creates` is
+bounded by the cap and answers whatever its count.
 
 `--sh-totals` (default **off**) keeps the chain stats of scripts above the cap, so Esplora
 `/address/:address` and `/scripthash/:hash` answer them (same body as an uncapped join) instead of
