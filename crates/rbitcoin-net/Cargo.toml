@@ -61,5 +61,9 @@ path = "tests/finish_join.rs"
 name = "listener_fd"
 path = "tests/listener_fd.rs"
 
+[[test]]
+name = "sh_rebuild_read_errors"
+path = "tests/sh_rebuild_read_errors.rs"
+
 [lints]
 workspace = true
