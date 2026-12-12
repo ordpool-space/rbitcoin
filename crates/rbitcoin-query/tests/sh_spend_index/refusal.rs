@@ -56,6 +56,7 @@ fn each_refusal_has_the_prefix_its_cause_and_a_retry_time() {
             None,
         ),
         (ShSpendRefusal::ViewAhead, "view too far ahead", Some(10)),
+        (ShSpendRefusal::NotTracked, "script not tracked", None),
     ] {
         assert_eq!(
             QueryError::ShSpendUnavailable(r).to_string(),
@@ -65,6 +66,81 @@ fn each_refusal_has_the_prefix_its_cause_and_a_retry_time() {
         assert_eq!(r.retry_after_secs(), retry, "{r:?}");
     }
     assert_eq!(SH_SPEND_REFUSAL_PREFIX, "scripthash spend index: ");
+}
+
+/// The listunspent as Esplora's `/utxo` asks for it.
+fn guarded_utxos(q: &Query) -> Result<usize, QueryError> {
+    let view = q.pin_sh_chain_view().unwrap().expect("sh view");
+    let _allow = allow_sh_spend_reader();
+    q.scripthash_listunspent_in(&script_hash(A), &view)
+        .map(|l| l.len())
+}
+
+/// Every read of A above the cap: a page in both orders, a page at an
+/// offset, the unpaged join and the listunspent.
+fn refusals_of_a(q: &Query) -> Vec<ShSpendRefusal> {
+    let mut out = Vec::new();
+    for order in ORDERS {
+        out.push(refused(guarded(q, &page(None, order))));
+        let at = HistoryFilter {
+            offset: 2,
+            ..page(None, order)
+        };
+        out.push(refused(guarded(q, &at)));
+    }
+    out.push(refused(guarded_unpaged(q)));
+    out.push(refused(guarded_utxos(q)));
+    out
+}
+
+/// A script above the cap that is not tracked is building while the scan
+/// can still name it: before the scan ends, and after it while a recovery
+/// is due (no unresolved file). Once the scan has ended with its
+/// unresolved keys on record, waiting does not track it, and every read
+/// answers that it is not tracked.
+#[test]
+fn an_untracked_script_is_building_until_the_scan_has_ended() {
+    let (_dir, q) = new_query("shsr-not-tracked");
+    let mut g = Gen::default();
+    g.first(&q);
+    g.pay_each(&q, A, 20);
+    q.set_sh_spend_index(true).unwrap();
+    assert_eq!(
+        refusals_of_a(&q),
+        [ShSpendRefusal::Building; 6],
+        "scan pending"
+    );
+    let sh = script_hash(A);
+    let t = &q.store.scripthash;
+    let Some(rbitcoin_store::ShHeadValue::Slab { class, off, .. }) = t.head_value(&sh).unwrap()
+    else {
+        panic!("a slab key");
+    };
+    let body = t.body_for(&sh, t.key_home(&sh).unwrap());
+    let mut saved = vec![0u8; rbitcoin_store::scripthash_layout::slab_bytes(class) as usize];
+    body.read_at(off, &mut saved).unwrap();
+    let stop = AtomicBool::new(false);
+    let mut during = Vec::new();
+    q.sh_spend_activate_with(ShSpendBackfillThrottle::default(), &stop, &mut || {
+        during = refusals_of_a(&q);
+        body.write_at(off, &vec![0u8; saved.len()]).unwrap();
+    })
+    .unwrap()
+    .expect("scan ran");
+    body.write_at(off, &saved).unwrap();
+    assert_eq!(during, [ShSpendRefusal::Building; 6], "scan running");
+    assert!(live(&q, A).is_none(), "the scan could not name A");
+    assert_eq!(refusals_of_a(&q), [ShSpendRefusal::NotTracked; 6]);
+    let file = q
+        .store
+        .path()
+        .join(rbitcoin_query::sh_spend_index::SH_SPEND_UNRESOLVED_NAME);
+    std::fs::remove_file(&file).unwrap();
+    assert_eq!(
+        refusals_of_a(&q),
+        [ShSpendRefusal::Building; 6],
+        "recovery due"
+    );
 }
 
 /// While the history is pending every read above the cap, in both orders

@@ -318,12 +318,22 @@ impl Query {
         // between adds spenders above it, which the view check drops. A
         // block undone in between takes out spenders of a block the view
         // holds only if the view is no longer live, which ends the read.
-        let Some((live_from, done)) = self.sh_spend.snapshot().and_then(|k| {
-            k.keys
-                .get(scripthash)
-                .map(|l| (*l, k.history_done.contains(scripthash)))
-        }) else {
+        let Some(keys) = self.sh_spend.snapshot() else {
             return refused(ShSpendRefusal::Building);
+        };
+        let Some((live_from, done)) = keys
+            .keys
+            .get(scripthash)
+            .map(|l| (*l, keys.history_done.contains(scripthash)))
+        else {
+            // After the scan, with its unresolved keys on record, waiting
+            // does not track the script; before, or while a recovery is
+            // due, the scan can still name it.
+            return refused(if keys.scan_done && self.sh_spend_unresolved_on_record() {
+                ShSpendRefusal::NotTracked
+            } else {
+                ShSpendRefusal::Building
+            });
         };
         if !done {
             return refused(ShSpendRefusal::Building);

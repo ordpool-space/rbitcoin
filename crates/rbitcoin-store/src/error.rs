@@ -63,6 +63,10 @@ pub enum ShSpendRefusal {
     /// The view is farther above the index's applied height than the blocks
     /// a read fills in.
     ViewAhead,
+    /// The scan has ended, its unresolved keys are on record, and the
+    /// script is not tracked: the scan could not name it. It is tracked
+    /// once a block pays it or a later start names it, not by waiting.
+    NotTracked,
 }
 
 /// The start of every [`ShSpendRefusal`] text.
@@ -75,6 +79,7 @@ impl ShSpendRefusal {
             Self::Building => "building",
             Self::PageBudget => "page read budget exceeded",
             Self::ViewAhead => "view too far ahead",
+            Self::NotTracked => "script not tracked",
         }
     }
 
@@ -85,6 +90,7 @@ impl ShSpendRefusal {
             Self::Building => Some(60),
             Self::PageBudget => None,
             Self::ViewAhead => Some(10),
+            Self::NotTracked => None,
         }
     }
 }

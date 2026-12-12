@@ -77,6 +77,7 @@ With `--sh-spend-index`, an Esplora read of a script above `--max-sh-creates` th
 | Body | Cause | `Retry-After` |
 |---|---|---|
 | `scripthash spend index: building` | the script is not tracked yet or its spend history is not complete: the activation scan, the per-script backfill or the sequential pass is still running, or the index has no applied height yet | `60` |
+| `scripthash spend index: script not tracked` | the activation scan has ended, its unresolved keys are on record (`store/scripthash_spend.unresolved`), and the script is not tracked: the scan could not name it. It is tracked when a block pays it or a later start names it | none: waiting does not change it |
 | `scripthash spend index: page read budget exceeded` | a page read more than `--max-sh-creates × 3` store pages, or `/utxo` and the stats have more than `--max-sh-creates × 3 × 10 / 13` creates plus spending transactions | none: asking again gives the same answer |
 | `scripthash spend index: view too far ahead` | the page's view is more than 8 blocks above the index's applied height, so the gap would be read from too many blocks | `10` |
 
