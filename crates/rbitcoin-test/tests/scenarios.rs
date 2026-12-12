@@ -843,7 +843,7 @@ fn pin_disconnect_to_genesis_reconnect_and_tip_shrink(
         "poison at n-3 shrinks to last good n-4"
     );
     pin_megakey_block_disconnect(&q, tip, hashes[tip.0 as usize]);
-    let sh = rbitcoin_store::script_hash(&[0x99]);
+    let sh = rbitcoin_store::script_hash(&[0x93]);
     let store = td.store_path();
     let expect_tip = q.tip_height();
     q.flush().unwrap();
@@ -966,7 +966,7 @@ fn pin_megakey_block_disconnect(q: &Query, tip: Height, tip_hash: [u8; 32]) {
         .collect();
     q.put_sp_tweaks_blocks(&catch_up).unwrap();
     assert_eq!(q.sptweaks_next_height(), Some(Height(h)));
-    let hot = vec![0x99u8];
+    let hot = vec![0x93u8];
     let txs: Vec<TxApply> = (0..257u32)
         .map(|i| {
             let mut txid = [0x3c; 32];
