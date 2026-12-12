@@ -694,6 +694,19 @@ Spends at or below it are the script's history.
   and `sh-spend-index: follow-up done …` with the fields of `scan done`.
   Overflow lines stay in the file until the overflow is read again, so a
   stop or a crash loses none.
+  When the file is missing or does not read after the scan ended, the keys
+  the scan left unnamed are unknown, and that start runs the recovery
+  instead: it looks up the list place of every tracked script in the head,
+  reads every head word again at the read budget as the scan does
+  (`sh-spend-index: recovery starts tracked=… shards=… slots=0 of …`, then
+  the scan's progress line), and looks the tracked scripts up again. A key
+  whose list a tracked script named at both lookups is skipped; every other
+  key is named and tracked, and a tracked key whose list moved in between
+  is named again, which tracks nothing new. It ends with
+  `sh-spend-index: recovery done census_keys=… tracked=… already_tracked=… named=… added=… unresolved=… unreadable=… creates_unread=… no_common_script=… no_matching_list=… ambiguous=… read_bytes=… charged_bytes=… slept_ms=… elapsed_ms=…`
+  and writes the file with the keys still unnamed, once, at the end; a stop
+  or a crash before that leaves it missing and the next start recovers
+  again.
 - **Per block:** after the write-behind appends a block's creates, every
   script the block paid that is not tracked and now has more creates than
   the threshold is tracked from that block (`sh-spend-index: script … crossed

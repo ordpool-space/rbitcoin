@@ -3114,7 +3114,9 @@ pub fn spawn_sh_spend_probes(
 /// history backfill. It waits until the scripthash index has a watermark,
 /// since the scan tracks from there. When the scan ended at an earlier
 /// start, the follow-up over the keys it could not name runs instead
-/// ([`rbitcoin_query::Query::sh_spend_follow_up`]). The backfill runs rounds while the
+/// ([`rbitcoin_query::Query::sh_spend_follow_up`]); when that file is
+/// missing, the recovery that names the keys nobody tracks and writes it
+/// runs in its place ([`rbitcoin_query::Query::sh_spend_recover`]). The backfill runs rounds while the
 /// index is on: one right after the scan, then one every
 /// [`SH_SPEND_BACKFILL_EVERY`] for scripts tracked since. A round stopped
 /// by the shutdown resumes at the next start. No thread
@@ -3147,7 +3149,13 @@ pub fn spawn_sh_spend_scan(
                     query.sh_spend_scan_failed(&e);
                     return;
                 }
-            } else if let Err(e) = query.sh_spend_follow_up(throttle, &stop) {
+            } else if let Err(e) = query
+                .sh_spend_recover(throttle, &stop)
+                .and_then(|recovered| match recovered {
+                    Some(_) => Ok(None),
+                    None => query.sh_spend_follow_up(throttle, &stop),
+                })
+            {
                 query.sh_spend_scan_failed(&e);
                 return;
             }

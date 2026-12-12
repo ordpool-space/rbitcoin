@@ -4835,6 +4835,20 @@ fn sh_spend_thread_scans_once_then_backfills_until_stopped() {
         gone.join("body").display(),
         gone.join("head").display()
     );
+    // A start after a scan whose file is missing runs the recovery, which
+    // writes the file at its end.
+    std::fs::remove_file(&unresolved).unwrap();
+    stop.store(false, std::sync::atomic::Ordering::SeqCst);
+    let recovering = spawn_sh_spend_scan(&q, &config, &stop)
+        .expect("after the scan the flag starts the backfill thread");
+    let t0 = std::time::Instant::now();
+    while !unresolved.exists() {
+        assert!(t0.elapsed() < Duration::from_secs(30), "the recovery ran");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    stop.store(true, std::sync::atomic::Ordering::SeqCst);
+    recovering.join().unwrap();
+    assert_eq!(std::fs::read_to_string(&unresolved).unwrap(), "");
     std::fs::write(&unresolved, format!("ambiguous candidates=2 {tail}\n")).unwrap();
     stop.store(false, std::sync::atomic::Ordering::SeqCst);
     let again = spawn_sh_spend_scan(&q, &config, &stop)

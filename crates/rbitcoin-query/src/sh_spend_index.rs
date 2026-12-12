@@ -44,7 +44,7 @@ use crate::sh_spend_backfill::{
 use rbitcoin_store::scripthash::{ScriptHashTable, ShFiles};
 use rbitcoin_store::sh_census::{
     sh_census_main_resumable, sh_census_main_shards, sh_census_overflow_bytes,
-    sh_census_overflow_paced, LargeKey, ShCensusCheckpoints, ShCensusOpts, ShCensusPos,
+    sh_census_overflow_paced, LargeKey, ListPlace, ShCensusCheckpoints, ShCensusOpts, ShCensusPos,
     ShCensusShard, DEFAULT_GROUP_CREATES,
 };
 use rbitcoin_store::{script_hash, ScriptHashRecord};
@@ -358,6 +358,19 @@ pub struct ShSpendScan {
     pub elapsed: Duration,
 }
 
+/// What [`Query::sh_spend_recover`] did: the keys above the threshold the
+/// census listed, those a tracked script's head named throughout, and the
+/// naming of the rest.
+#[derive(Clone, Debug)]
+pub struct ShSpendRecovery {
+    pub census_keys: u64,
+    pub already_tracked: u64,
+    pub scan: ShSpendScan,
+}
+
+/// Tracked scripts looked up between two progress reports of the recovery.
+const SH_SPEND_PLACE_PACE: usize = 256;
+
 /// Keys the scan could not name, by reason.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct ShSpendUnresolved {
@@ -490,6 +503,9 @@ struct ShSpendScanRun<'s, 'b> {
     added: u64,
     /// The `live_from` of the last insert.
     live_from: u32,
+    /// Whether a checkpoint writes [`SH_SPEND_UNRESOLVED_NAME`] when its
+    /// lines changed; the recovery writes it once at its end.
+    write_lines: bool,
     between: Option<&'b mut dyn FnMut()>,
     checkpoint: &'b mut dyn FnMut(),
 }
@@ -1487,6 +1503,7 @@ impl Query {
             reasons: ShSpendUnresolved::default(),
             shared_lists: 0,
             unresolved_lines,
+            write_lines: true,
             added: 0,
             live_from: 0,
             between: Some(between),
@@ -1699,6 +1716,7 @@ impl Query {
             reasons: ShSpendUnresolved::default(),
             shared_lists: 0,
             unresolved_lines: kept,
+            write_lines: true,
             added: 0,
             live_from: 0,
             between: None,
@@ -1863,7 +1881,7 @@ impl Query {
             }
         }
         run.listed += found.len() as u64;
-        if run.unresolved_lines.len() != lines_before {
+        if run.write_lines && run.unresolved_lines.len() != lines_before {
             self.write_sh_spend_unresolved(&run.unresolved_lines)?;
         }
         let done = next.is_none();
@@ -1877,6 +1895,231 @@ impl Query {
                 Ok(true)
             }
         }
+    }
+
+    /// The recovery of an ended scan whose [`SH_SPEND_UNRESOLVED_NAME`] is
+    /// missing or does not read, as after a scan by a build that kept no
+    /// such file: the keys it left unnamed are then known nowhere. The
+    /// census reads every head word again at the read budget and lists the
+    /// keys above the threshold. A key is skipped when a tracked script's
+    /// head names its list both before and after the census (lists only
+    /// grow and move to new places, so that script owned the place
+    /// throughout). Every other key is named and its scripts tracked from
+    /// the scripthash watermark; a tracked key whose list moved is named
+    /// again, which tracks nothing new. Keys still unnamed are written to
+    /// the file at the end, in one atomic write, so a stop or a crash
+    /// before it leaves the file missing and the next start recovers
+    /// again. `None` when the scan has not ended, the file reads, the index
+    /// went away or `stop` is set.
+    pub fn sh_spend_recover(
+        &self,
+        throttle: ShSpendBackfillThrottle,
+        stop: &AtomicBool,
+    ) -> Result<Option<ShSpendRecovery>, QueryError> {
+        self.sh_spend_recover_with(throttle, stop, &mut || {})
+    }
+
+    /// [`Self::sh_spend_recover`] with `between` run after the census and
+    /// before the second head lookup of the tracked scripts.
+    #[doc(hidden)]
+    pub fn sh_spend_recover_with(
+        &self,
+        throttle: ShSpendBackfillThrottle,
+        stop: &AtomicBool,
+        between: &mut dyn FnMut(),
+    ) -> Result<Option<ShSpendRecovery>, QueryError> {
+        let meter: &mut dyn ShSpendScanMeter = &mut ProcScanMeter::new();
+        let Some(keys) = self.sh_spend.snapshot() else {
+            return Ok(None);
+        };
+        if !keys.scan_done
+            || !self.sh_spend_index_enabled()
+            || self.read_sh_spend_unresolved_known().is_some()
+        {
+            return Ok(None);
+        }
+        let store = self.store.path();
+        let shards = sh_census_main_shards(store)?;
+        let main_total: u64 = shards.iter().map(|s| s.val_bytes).sum();
+        let total = main_total.saturating_add(sh_census_overflow_bytes(store)?);
+        let tracked: Vec<[u8; 32]> = keys.keys.keys().copied().collect();
+        rbitcoin_log::info!(
+            "sh-spend-index: recovery starts tracked={} shards={} slots=0 of {}",
+            tracked.len(),
+            shards.len(),
+            total / 8
+        );
+        let t0 = Instant::now();
+        let elapsed0 = meter.elapsed();
+        let thread0 = meter.thread();
+        let mut checkpoint = || {};
+        let mut run = ShSpendScanRun {
+            throttle,
+            stop,
+            meter,
+            done_reads: 0,
+            census_reads: 0,
+            charge: ShSpendScanCharge {
+                thread0,
+                ..ShSpendScanCharge::default()
+            },
+            slept: Duration::ZERO,
+            start_at: 0,
+            clock0: t0,
+            elapsed0,
+            at: 0,
+            main_total,
+            total,
+            listed: 0,
+            unresolved: 0,
+            reasons: ShSpendUnresolved::default(),
+            shared_lists: 0,
+            unresolved_lines: Vec::new(),
+            write_lines: false,
+            added: 0,
+            live_from: 0,
+            between: None,
+            checkpoint: &mut checkpoint,
+        };
+        let Some(before) = self.sh_spend_tracked_places(&mut run, &tracked)? else {
+            return Ok(None);
+        };
+        let opts = sh_spend_scan_opts(keys.threshold);
+        let mut found: Vec<LargeKey> = Vec::new();
+        let census = {
+            let run = std::cell::RefCell::new(&mut run);
+            let mut on_checkpoint = |_: &ShCensusPos, keys: Vec<LargeKey>| {
+                found.extend(keys);
+                Ok(run.borrow_mut().pace(self))
+            };
+            let mut cp = ShCensusCheckpoints {
+                from: None,
+                every_slots: SH_SPEND_SCAN_CHECKPOINT_SLOTS,
+                at: &mut on_checkpoint,
+            };
+            sh_census_main_resumable(
+                store,
+                opts,
+                &mut cp,
+                &mut |line| rbitcoin_log::debug!(Query, "{line}"),
+                &mut |read| {
+                    let mut r = run.borrow_mut();
+                    r.census_reads = read.read_bytes;
+                    r.at = read.head_bytes.min(r.main_total);
+                    r.pace(self)
+                },
+            )
+        };
+        match census {
+            Ok(_) => {}
+            Err(StoreError::Cancelled(_)) => return Ok(None),
+            Err(e) => return Err(e),
+        }
+        run.done_reads = run.done_reads.saturating_add(run.census_reads);
+        run.census_reads = 0;
+        let ovf = match sh_census_overflow_paced(
+            store,
+            opts,
+            &mut |line| rbitcoin_log::debug!(Query, "{line}"),
+            &mut |read| {
+                run.census_reads = read.read_bytes;
+                run.at = run
+                    .main_total
+                    .saturating_add(read.head_bytes)
+                    .min(run.total);
+                run.pace(self)
+            },
+        ) {
+            Ok(c) => c,
+            Err(StoreError::Cancelled(_)) => return Ok(None),
+            Err(e) => return Err(e),
+        };
+        run.done_reads = run.done_reads.saturating_add(run.census_reads);
+        run.census_reads = 0;
+        run.at = run.total;
+        found.extend(ovf.large_keys);
+        between();
+        let Some(after) = self.sh_spend_tracked_places(&mut run, &tracked)? else {
+            return Ok(None);
+        };
+        let owned: std::collections::HashSet<ListPlace> = before
+            .into_iter()
+            .filter(|(sh, place)| after.get(sh) == Some(place))
+            .map(|(_, place)| place)
+            .collect();
+        let census_keys = found.len() as u64;
+        let open: Vec<LargeKey> = found
+            .into_iter()
+            .filter(|k| !owned.contains(&k.place()))
+            .collect();
+        let skipped = census_keys - open.len() as u64;
+        if !self.sh_spend_scan_checkpoint(&mut run, &open, None)? {
+            return Ok(None);
+        }
+        self.write_sh_spend_unresolved(&run.unresolved_lines)?;
+        let thread_now = run.meter.thread();
+        let scan = ShSpendScan {
+            listed: run.listed,
+            unresolved: run.unresolved,
+            reasons: run.reasons,
+            shared_lists: run.shared_lists,
+            added: run.added,
+            live_from: run.live_from,
+            read_bytes: run.done_reads,
+            charged_bytes: run.charge.charged(thread_now, run.counted()),
+            slept: run.slept,
+            elapsed: t0.elapsed(),
+        };
+        rbitcoin_log::info!(
+            "sh-spend-index: recovery done census_keys={census_keys} tracked={} \
+             already_tracked={skipped} named={} added={} unresolved={} unreadable={} \
+             creates_unread={} no_common_script={} no_matching_list={} ambiguous={} \
+             read_bytes={} charged_bytes={} slept_ms={} elapsed_ms={}",
+            tracked.len(),
+            scan.listed - scan.unresolved,
+            scan.added,
+            scan.unresolved,
+            scan.reasons.unreadable,
+            scan.reasons.creates_unread,
+            scan.reasons.no_common_script,
+            scan.reasons.no_matching_list,
+            scan.reasons.ambiguous,
+            scan.read_bytes,
+            scan.charged_bytes,
+            scan.slept.as_millis(),
+            scan.elapsed.as_millis()
+        );
+        Ok(Some(ShSpendRecovery {
+            census_keys,
+            already_tracked: skipped,
+            scan,
+        }))
+    }
+
+    /// The list place each of `tracked` has in the head now: one head
+    /// lookup per script, charged as an index page and a head page
+    /// ([`ScriptHashTable::locate_head`]). A script without a list (inline
+    /// or absent) has none. `None` once `stop` is set.
+    fn sh_spend_tracked_places(
+        &self,
+        run: &mut ShSpendScanRun<'_, '_>,
+        tracked: &[[u8; 32]],
+    ) -> Result<Option<HashMap<[u8; 32], ListPlace>>, QueryError> {
+        let t = &self.store.scripthash;
+        let mut out = HashMap::with_capacity(tracked.len());
+        for (i, sh) in tracked.iter().enumerate() {
+            let got = run.window(2 * 4096, || t.locate_head(sh))?;
+            if let Some((value, home)) = got {
+                let body = t.body_for(sh, home.into()).path();
+                if let Some(place) = ListPlace::of(body, &value) {
+                    out.insert(*sh, place);
+                }
+            }
+            if i % SH_SPEND_PLACE_PACE == 0 && !run.pace(self) {
+                return Ok(None);
+            }
+        }
+        Ok(Some(out))
     }
 
     /// The tracking step of [`Self::sh_spend_scan_checkpoint`]: `named`

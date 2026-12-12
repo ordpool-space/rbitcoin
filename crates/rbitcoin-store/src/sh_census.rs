@@ -120,6 +120,38 @@ enum ListAt {
     Extent { body: PathBuf, last_page: u64 },
 }
 
+/// Where a key's list lies: the body file's name, and the slab's class and
+/// offset or an extent's last page. Two keys never share one; a key whose
+/// list moved has another. Comparable across a census ([`LargeKey::place`])
+/// and a head lookup ([`ListPlace::of`]).
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub struct ListPlace {
+    body: std::ffi::OsString,
+    slab_class: Option<u8>,
+    off: u64,
+}
+
+impl ListPlace {
+    /// The place a head value names in `body`; `None` for an inline or
+    /// empty value, which has no list.
+    pub fn of(body: &Path, value: &ShHeadValue) -> Option<ListPlace> {
+        let body = body.file_name()?.to_os_string();
+        match *value {
+            ShHeadValue::Slab { class, off, .. } => Some(ListPlace {
+                body,
+                slab_class: Some(class),
+                off,
+            }),
+            ShHeadValue::Extent { last_page } => Some(ListPlace {
+                body,
+                slab_class: None,
+                off: last_page,
+            }),
+            _ => None,
+        }
+    }
+}
+
 /// One key above `min_creates` and the upper bound of its spend postings.
 ///
 /// `edges_upper` counts the inputs of strong transactions whose parent is
@@ -154,6 +186,19 @@ impl LargeKey {
             }
         };
         format!("list={list} word={}@{}", self.word.0.display(), self.word.1)
+    }
+
+    /// Where the census found the key's list.
+    pub fn place(&self) -> ListPlace {
+        let (body, slab_class, off) = match &self.list {
+            ListAt::Slab { body, class, off } => (body, Some(*class), *off),
+            ListAt::Extent { body, last_page } => (body, None, *last_page),
+        };
+        ListPlace {
+            body: body.file_name().unwrap_or_default().to_os_string(),
+            slab_class,
+            off,
+        }
     }
 
     /// The key of a line that ends in `creates=<n>` and the fields of
