@@ -233,11 +233,20 @@ mempool, Esplora and Electrum, leaves out an output whose script starts
 with an opcode of class `ReturnOp` or `IllegalOp` in legacy script
 (`OP_RETURN`, `OP_RESERVED`, `OP_VER`, `OP_VERIF`, `OP_VERNOTIF`,
 `OP_RESERVED1`, `OP_RESERVED2`, the disabled opcodes, `0xba` to `0xff`), as
-electrs run without `--index-unspendables` does (`is_spendable`). Such a
-scripthash has no history, `tx_count` 0, and zero stats. A script longer
-than 10,000 bytes that starts otherwise is indexed by electrs: the
-transaction that paid it stays in its history and `tx_count`, and it funds
-no coin.
+mempool/electrs run without `--index-unspendables` does (`is_spendable`
+through `is_provably_unspendable_`). Such a scripthash has no history,
+`tx_count` 0, and zero stats. Blockstream/electrs `new-index` skips only a
+script that starts with `OP_RETURN` (`is_spendable` through
+`is_op_return`), so there a script starting with another of those opcodes
+keeps its history.
+
+**Deviation from electrs: scripts longer than 10,000 bytes.** electrs'
+`is_spendable` has no size rule, so it counts such an output as funded and
+unspent. Here the transaction that paid it stays in that script's history
+and `tx_count`, as in electrs, but it funds no coin: no balance, no UTXO,
+no funded count or sum, summary `value` 0. Consensus never lets it be
+spent (Core's `IsUnspendable`, `MAX_SCRIPT_SIZE`), so a balance for it
+would be value nobody can move.
 
 mempool/electrs answers such a script differently, and how depends on
 `--index-unspendables` (default off). It indexes an output only if

@@ -8,12 +8,12 @@ use super::*;
 use rbitcoin_store::{output_flags, script_hash, spent_abs, IdxBodyMode, SpendSlotRun};
 use std::sync::Arc;
 
-/// Whether electrs, run without `--index-unspendables`, leaves an output
-/// paying `script` out of every scripthash view: its first opcode is of
-/// class `ReturnOp` or `IllegalOp` in the legacy context (electrs
-/// `is_spendable`, `src/util/transaction.rs`, through
-/// `is_provably_unspendable_`, `src/util/script.rs`; applied in
-/// `add_transaction`, `src/new_index/schema.rs:1578`, and to the mempool
+/// Whether mempool/electrs, run without `--index-unspendables`, leaves an
+/// output paying `script` out of every scripthash view: its first opcode is
+/// of class `ReturnOp` or `IllegalOp` in the legacy context (mempool/electrs
+/// `e55bd2a4`: `is_spendable`, `src/util/transaction.rs:72`, through
+/// `is_provably_unspendable_`, `src/util/script.rs:20`; applied in
+/// `add_transaction`, `src/new_index/schema.rs:1547`, and to the mempool
 /// in `src/new_index/mempool.rs:563`). That is `OP_RETURN`, `OP_RESERVED`,
 /// `OP_VER`, `OP_VERIF`, `OP_VERNOTIF`, `OP_RESERVED1`, `OP_RESERVED2`,
 /// the opcodes disabled in legacy script, and `0xba` to `0xff`. An empty
