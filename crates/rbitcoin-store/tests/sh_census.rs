@@ -1149,11 +1149,10 @@ fn an_overflow_word_behind_another_record_is_not_the_key() {
     let (path, off) = word_of(&k);
     let mut word = [0u8; 8];
     {
-        use std::os::unix::fs::FileExt;
-        std::fs::File::open(&path)
-            .unwrap()
-            .read_exact_at(&mut word, off)
-            .unwrap();
+        use std::io::{Read, Seek, SeekFrom};
+        let mut f = std::fs::File::open(&path).unwrap();
+        f.seek(SeekFrom::Start(off)).unwrap();
+        f.read_exact(&mut word).unwrap();
     }
     assert!(k.current().is_some());
     t.seal_ingest().unwrap();
