@@ -537,8 +537,15 @@ impl Query {
         })
     }
 
-    /// The scripts of a key the census listed, or why there are none.
+    /// The scripts of a key the census listed, or why there are none. The
+    /// key is named from where its head word names it now
+    /// ([`LargeKey::current`]): a list that moved since the census (a slab
+    /// that grew into another class, an extent that grew a page) is read
+    /// at its new place. A word that no longer names the key leaves the
+    /// census's location.
     pub fn sh_name_large_key(&self, key: &LargeKey) -> Result<ShListedName, QueryError> {
+        let now = key.current();
+        let key = now.as_ref().unwrap_or(key);
         match key.first_create_fks() {
             Some(first) => self.sh_name_listed(&first, &mut || key.create_fks()),
             None => Ok(ShListedName::Unreadable),

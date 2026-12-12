@@ -37,12 +37,35 @@ fn pay_together(g: &mut Gen, q: &Query, to: &[&[u8]], n: u32) {
 }
 
 /// A key whose slab list grows into a larger class between the census and
-/// its naming leaves a freed slab where the census found it. That slab no
-/// longer decodes: the key is unresolved as `unreadable`, counted in the
-/// scan and written with its reason, creates and location to the file,
-/// which the status serves.
+/// its naming is named from the slab its head word names now: tracked,
+/// nothing unresolved.
 #[test]
-fn a_slab_moved_before_naming_is_unreadable_and_in_the_file() {
+fn a_slab_moved_before_naming_is_named_from_its_new_slab() {
+    let (_dir, q) = new_query("shsn-slab-named");
+    let mut g = Gen::default();
+    g.first(&q);
+    g.pay_each(&q, A, 30);
+    q.set_sh_spend_index(true).unwrap();
+    let before = q.store.scripthash.head_value(&script_hash(A)).unwrap();
+    let scan = scan_with(&q, &mut || {
+        g.pay_each(&q, A, 5);
+    });
+    let after = q.store.scripthash.head_value(&script_hash(A)).unwrap();
+    assert_ne!(before, after, "A's list moved");
+    assert_eq!((scan.listed, scan.unresolved), (2, 0));
+    assert!(live(&q, A).is_some(), "A tracked");
+    assert_eq!(q.sh_spend_status().unwrap().unresolved_total, 0);
+}
+
+/// A key whose slab list grows into a larger class and whose head word
+/// a seal then moves to another overflow layer, both between the census
+/// and its naming: the word at the census's position no longer names the
+/// key, and the freed slab where the census found its list no longer
+/// decodes. The key is unresolved as `unreadable`, counted in the scan and
+/// written with its reason, creates and location to the file, which the
+/// status serves.
+#[test]
+fn a_slab_moved_and_sealed_before_naming_is_unreadable_and_in_the_file() {
     let (_dir, q) = new_query("shsn-slab");
     let mut g = Gen::default();
     g.first(&q);
@@ -51,6 +74,7 @@ fn a_slab_moved_before_naming_is_unreadable_and_in_the_file() {
     let before = q.store.scripthash.head_value(&script_hash(A)).unwrap();
     let scan = scan_with(&q, &mut || {
         g.pay_each(&q, A, 5);
+        q.store.scripthash.seal_ingest().unwrap();
     });
     let after = q.store.scripthash.head_value(&script_hash(A)).unwrap();
     assert_ne!(before, after, "A's list moved");
@@ -79,11 +103,36 @@ fn a_slab_moved_before_naming_is_unreadable_and_in_the_file() {
     assert_eq!(file, format!("{line}\n"));
 }
 
-/// A key whose extent gets a new page between the census and its naming:
-/// the page the census found is no longer the last one and holds no
-/// pointer to the first page, so the key is `unreadable`.
+/// A key whose extent gets a new page between the census and its naming
+/// is named from the last page its head word names now.
 #[test]
-fn an_extent_grown_by_a_page_before_naming_is_unreadable() {
+fn an_extent_grown_by_a_page_before_naming_is_named_from_its_new_page() {
+    let (_dir, q) = new_query("shsn-extent-named");
+    let mut g = Gen::default();
+    g.first(&q);
+    g.pay_each(&q, A, 2000);
+    q.set_sh_spend_index(true).unwrap();
+    let head = || q.store.scripthash.head_value(&script_hash(A)).unwrap();
+    let before = head();
+    assert!(
+        matches!(before, Some(ShHeadValue::Extent { .. })),
+        "{before:?}"
+    );
+    let scan = scan_with(&q, &mut || {
+        while head() == before {
+            g.pay_each(&q, A, 1000);
+        }
+    });
+    assert_eq!(scan.unresolved, 0, "{:?}", scan.reasons);
+    assert!(live(&q, A).is_some(), "A tracked");
+}
+
+/// A key whose extent gets a new page and whose head word a seal then
+/// moves, both between the census and its naming: the page the census
+/// found is no longer the last one and holds no pointer to the first
+/// page, so the key is `unreadable`.
+#[test]
+fn an_extent_grown_by_a_page_and_sealed_before_naming_is_unreadable() {
     let (_dir, q) = new_query("shsn-extent");
     let mut g = Gen::default();
     g.first(&q);
@@ -101,6 +150,7 @@ fn an_extent_grown_by_a_page_before_naming_is_unreadable() {
             g.pay_each(&q, A, 1000);
             grown += 1000;
         }
+        q.store.scripthash.seal_ingest().unwrap();
     });
     assert!(scan.reasons.unreadable >= 1, "{:?}", scan.reasons);
     let st = q.sh_spend_status().unwrap();

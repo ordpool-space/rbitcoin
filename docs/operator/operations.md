@@ -661,9 +661,14 @@ Spends at or below it are the script's history.
   for it) and removes the position file. A script it cannot
   name (`unresolved`) is tracked when a later block pays it.
   The scan names a key by the scripts every one of its first creates pays
-  whose create list starts like the key's. `unresolved` splits into
-  `unreadable` (the key's list did not read where the census found it, as
-  when the key's list moved or grew a page before it was named),
+  whose create list starts like the key's. It reads the key's list where
+  the key's head word names it at naming time: the word at the census's
+  position read twice and the same both times, behind the same record key
+  for an overflow word, so a list that moved to a larger slab or grew a
+  page since the census is read at its new place. `unresolved` splits into
+  `unreadable` (the list did not read there nor where the census found it,
+  as when a seal moved an overflow key to another layer after its list
+  moved),
   `creates_unread` (none of the first creates decoded), `no_common_script`
   (they pay no script in common), `no_matching_list` (no script in common
   has a list that starts like the key's) and `ambiguous` (several such

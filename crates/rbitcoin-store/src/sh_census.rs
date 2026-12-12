@@ -135,6 +135,9 @@ pub struct LargeKey {
     list: ListAt,
     /// The head file and byte offset of the key's head word.
     word: (PathBuf, u64),
+    /// The record bytes in front of the word: the 16-byte key of an
+    /// overflow ingest or segment slot, empty for an MPHF `.val` word.
+    word_key: Vec<u8>,
 }
 
 impl LargeKey {
@@ -151,6 +154,61 @@ impl LargeKey {
             }
         };
         format!("list={list} word={}@{}", self.word.0.display(), self.word.1)
+    }
+
+    /// The key where its head word names it now: the word at the census's
+    /// position read twice and the same both times, behind the same record
+    /// key, and its slab or extent in the same body file; an extent's last
+    /// page is read between two reads of the word. A list that grew into
+    /// another slab class or past a page since the census is found there.
+    /// `None` when the reads differ, the record key changed (a seal or a
+    /// promotion moved the key to another layer), the word names no slab or
+    /// extent, or the page does not read.
+    pub fn current(&self) -> Option<LargeKey> {
+        let body = match &self.list {
+            ListAt::Slab { body, .. } | ListAt::Extent { body, .. } => body.clone(),
+        };
+        let f = File::open(&self.word.0).ok()?;
+        let klen = self.word_key.len() as u64;
+        let start = self.word.1.checked_sub(klen)?;
+        let mut a = vec![0u8; self.word_key.len() + 8];
+        let mut b = vec![0u8; a.len()];
+        if !pread_ro(&f, start, &mut a).ok()? || !pread_ro(&f, start, &mut b).ok()? || a != b {
+            return None;
+        }
+        if a[..self.word_key.len()] != self.word_key[..] {
+            return None;
+        }
+        let word = word_at(&a, self.word_key.len());
+        let (creates, list) = match unpack8(word).ok()? {
+            ShHeadValue::Slab { used, class, off } => {
+                (u32::from(used), ListAt::Slab { body, class, off })
+            }
+            ShHeadValue::Extent { last_page } => {
+                let bf = File::open(&body).ok()?;
+                let mut page = [0u8; SH_PAGE_SIZE];
+                if !pread_ro(&bf, last_page, &mut page).ok()? {
+                    return None;
+                }
+                let mut again = [0u8; 8];
+                if !pread_ro(&f, self.word.1, &mut again).ok()? || u64::from_le_bytes(again) != word
+                {
+                    return None;
+                }
+                let n = sh_page_extent_creates(&page);
+                (n, ListAt::Extent { body, last_page })
+            }
+            _ => return None,
+        };
+        // Lists only grow; an unstamped extent page counts none.
+        Some(LargeKey {
+            creates: creates.max(self.creates),
+            edges_upper: self.edges_upper,
+            spend_txs_upper: self.spend_txs_upper,
+            list,
+            word: self.word.clone(),
+            word_key: self.word_key.clone(),
+        })
     }
 
     /// The key's create fks, oldest first, read from its list as the census
@@ -317,6 +375,8 @@ struct WordAt<'a> {
     path: &'a Path,
     file: &'a File,
     off: u64,
+    /// The record bytes in front of the word ([`LargeKey::current`]).
+    key: &'a [u8],
 }
 
 struct Census<'a> {
@@ -379,6 +439,7 @@ impl<'a> Census<'a> {
                 spend_txs_upper: None,
                 list: list(self.cur_body.clone()),
                 word: (at.path.to_path_buf(), at.off),
+                word_key: at.key.to_vec(),
             });
         }
     }
@@ -507,6 +568,7 @@ impl<'a> Census<'a> {
                     path,
                     file: f,
                     off: off + (rec + word_off) as u64,
+                    key: &a[rec..rec + word_off],
                 };
                 self.value(word_at(&a, rec + word_off), at, body);
             }

@@ -1049,3 +1049,120 @@ fn paced_census_reports_its_reads_and_stops_on_false() {
     drop(t);
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// The listed key of `sh`, from a full census at `min_creates`.
+fn listed_key(
+    dir: &Path,
+    min_creates: u32,
+    sh: &[u8; 32],
+    t: &ScriptHashTable,
+) -> rbitcoin_store::sh_census::LargeKey {
+    t.flush().unwrap();
+    let want = t.create_fks(sh).unwrap();
+    sh_census(dir, None, listing(min_creates), &mut |_| {})
+        .unwrap()
+        .large_keys
+        .into_iter()
+        .find(|k| k.create_fks().as_deref() == Some(&want[..]))
+        .expect("listed")
+}
+
+/// A listed key read again where its head word names it now: the same
+/// list while nothing moved; the grown list after its slab moved to a
+/// larger class or its extent grew a page, where the census's location
+/// still reads the old list; nothing once a seal moved an overflow key
+/// to another layer, whose record key no longer stands at the word.
+#[test]
+fn a_listed_key_is_read_again_where_its_word_names_it_now() {
+    let dir = tmp("sh-census-current");
+    let t = ScriptHashTable::create_tiny(&dir).unwrap();
+    let slab = script_hash(&[0xd1]);
+    let ext = script_hash(&[0xd2]);
+    let put = |sh: [u8; 32], fks: std::ops::Range<u64>| {
+        let recs: Vec<_> = fks.map(|f| ScriptHashRecord::from_fk(sh, Fk(f))).collect();
+        t.put_create_batch_append(&recs).unwrap();
+    };
+    put(slab, 1..31);
+    put(ext, 1000..1300);
+    let ks = listed_key(&dir, 20, &slab, &t);
+    let ke = listed_key(&dir, 20, &ext, &t);
+    assert_eq!(
+        ks.current().unwrap().create_fks(),
+        Some(t.create_fks(&slab).unwrap())
+    );
+    assert_eq!(
+        ke.current().unwrap().create_fks(),
+        Some(t.create_fks(&ext).unwrap())
+    );
+
+    let slab_was = t.head_value(&slab).unwrap();
+    put(slab, 31..80);
+    let ext_was = t.head_value(&ext).unwrap();
+    let mut next = 1300;
+    while t.head_value(&ext).unwrap() == ext_was {
+        put(ext, next..next + 500);
+        next += 500;
+    }
+    t.flush().unwrap();
+    assert_ne!(t.head_value(&slab).unwrap(), slab_was, "the slab moved");
+    for (k, sh) in [(&ks, slab), (&ke, ext)] {
+        let now = t.create_fks(&sh).unwrap();
+        assert_ne!(
+            k.create_fks(),
+            Some(now.clone()),
+            "the census's location is stale"
+        );
+        let cur = k.current().expect("the word still names the key");
+        assert_eq!(cur.create_fks(), Some(now.clone()));
+        assert_eq!(cur.first_create_fks().unwrap()[0], now[0]);
+        assert!(cur.creates >= k.creates);
+    }
+
+    t.seal_ingest().unwrap();
+    t.flush().unwrap();
+    assert!(ks.current().is_none(), "sealed into a segment");
+    assert!(ke.current().is_none(), "sealed into a segment");
+    drop(t);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// The head file and offset of a listed key's word, from its description.
+fn word_of(k: &rbitcoin_store::sh_census::LargeKey) -> (std::path::PathBuf, u64) {
+    let d = k.describe();
+    let (path, off) = d.split_once(" word=").unwrap().1.rsplit_once('@').unwrap();
+    (path.into(), off.parse().unwrap())
+}
+
+/// An overflow word is the key's only behind the key's own record: after a
+/// seal, a new ingest file whose slot at the census's offset holds the
+/// census's word behind another record does not name the key.
+#[test]
+fn an_overflow_word_behind_another_record_is_not_the_key() {
+    let dir = tmp("sh-census-record");
+    let t = ScriptHashTable::create_tiny(&dir).unwrap();
+    let sh = script_hash(&[0xd3]);
+    let recs: Vec<_> = (1..31)
+        .map(|f| ScriptHashRecord::from_fk(sh, Fk(f)))
+        .collect();
+    t.put_create_batch_append(&recs).unwrap();
+    let k = listed_key(&dir, 20, &sh, &t);
+    let (path, off) = word_of(&k);
+    let mut word = [0u8; 8];
+    {
+        use std::os::unix::fs::FileExt;
+        std::fs::File::open(&path)
+            .unwrap()
+            .read_exact_at(&mut word, off)
+            .unwrap();
+    }
+    assert!(k.current().is_some());
+    t.seal_ingest().unwrap();
+    t.put_create_batch_append(&[ScriptHashRecord::from_fk(script_hash(&[0xd4]), Fk(900))])
+        .unwrap();
+    t.flush().unwrap();
+    assert!(path.is_file(), "a new ingest file at the same path");
+    patch(&path, off, &word);
+    assert!(k.current().is_none());
+    drop(t);
+    let _ = std::fs::remove_dir_all(&dir);
+}
