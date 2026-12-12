@@ -832,13 +832,6 @@ impl Query {
         self.read_sh_spend_unresolved_known().unwrap_or_default()
     }
 
-    /// [`SH_SPEND_UNRESOLVED_NAME`] is there: the keys the scan left
-    /// unnamed are on record, and no recovery is due
-    /// ([`Self::sh_spend_recover`]).
-    pub(crate) fn sh_spend_unresolved_on_record(&self) -> bool {
-        self.sh_spend_unresolved_path().is_file()
-    }
-
     /// The lines of [`SH_SPEND_UNRESOLVED_NAME`]; `None` when it is missing
     /// or does not read, so that the keys left unnamed are unknown.
     fn read_sh_spend_unresolved_known(&self) -> Option<Vec<String>> {
@@ -1902,7 +1895,7 @@ impl Query {
     }
 
     /// The recovery of an ended scan whose [`SH_SPEND_UNRESOLVED_NAME`] is
-    /// missing, as after a scan by a build that kept no
+    /// missing or does not read, as after a scan by a build that kept no
     /// such file: the keys it left unnamed are then known nowhere. The
     /// census reads every head word again at the read budget and lists the
     /// keys above the threshold. A key is skipped when a tracked script's
@@ -1913,8 +1906,8 @@ impl Query {
     /// again, which tracks nothing new. Keys still unnamed are written to
     /// the file at the end, in one atomic write, so a stop or a crash
     /// before it leaves the file missing and the next start recovers
-    /// again. `None` when the scan has not ended, the file is there, the
-    /// index went away or `stop` is set.
+    /// again. `None` when the scan has not ended, the file reads, the index
+    /// went away or `stop` is set.
     pub fn sh_spend_recover(
         &self,
         throttle: ShSpendBackfillThrottle,
@@ -1936,7 +1929,9 @@ impl Query {
         let Some(keys) = self.sh_spend.snapshot() else {
             return Ok(None);
         };
-        if !keys.scan_done || !self.sh_spend_index_enabled() || self.sh_spend_unresolved_on_record()
+        if !keys.scan_done
+            || !self.sh_spend_index_enabled()
+            || self.read_sh_spend_unresolved_known().is_some()
         {
             return Ok(None);
         }

@@ -694,7 +694,7 @@ Spends at or below it are the script's history.
   and `sh-spend-index: follow-up done …` with the fields of `scan done`.
   Overflow lines stay in the file until the overflow is read again, so a
   stop or a crash loses none.
-  When the file is missing after the scan ended, the keys
+  When the file is missing or does not read after the scan ended, the keys
   the scan left unnamed are unknown, and that start runs the recovery
   instead: it looks up the list place of every tracked script in the head,
   reads every head word again at the read budget as the scan does
@@ -787,9 +787,6 @@ Spends at or below it are the script's history.
   `COMPAT.md`, section "scripthash spend index"):
   `scripthash spend index: building` with `Retry-After: 60` for a script
   not tracked yet or whose history is not complete,
-  `scripthash spend index: script not tracked` without `Retry-After` for a
-  script the ended scan could not name, once its unresolved keys are on
-  record (a missing file means a recovery is due, and that is `building`),
   `scripthash spend index: view too far ahead` with `Retry-After: 10` for
   a farther view, and `scripthash spend index: page read budget exceeded`
   without `Retry-After` for a page that read more than
