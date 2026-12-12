@@ -1450,63 +1450,9 @@ impl Query {
         let shards = sh_census_main_shards(store)?;
         let main_total: u64 = shards.iter().map(|s| s.val_bytes).sum();
         let total = main_total.saturating_add(sh_census_overflow_bytes(store)?);
-        // Bytes of head words before each shard.
-        let before = |name: &str| -> u64 {
-            shards
-                .iter()
-                .take_while(|s| s.name != name)
-                .map(|s| s.val_bytes)
-                .sum()
-        };
-        let from = match &keys.scan {
-            None => None,
-            Some(ShSpendScanAt::Overflow) => Some(ShSpendScanAt::Overflow),
-            Some(ShSpendScanAt::Main { pos, shard }) => {
-                if shards.contains(shard) {
-                    Some(ShSpendScanAt::Main {
-                        pos: pos.clone(),
-                        shard: shard.clone(),
-                    })
-                } else {
-                    rbitcoin_log::warn!(
-                        "sh-spend-index: main shard {} changed since the scan stopped; \
-                         the scan starts over",
-                        shard.name
-                    );
-                    None
-                }
-            }
-        };
-        let at = match &from {
-            None => 0,
-            Some(ShSpendScanAt::Overflow) => main_total,
-            Some(ShSpendScanAt::Main { pos, .. }) => {
-                before(&pos.shard).saturating_add(pos.slot.saturating_mul(8))
-            }
-        };
-        match &from {
-            None => rbitcoin_log::info!(
-                "sh-spend-index: scan starts shards={} at_bytes=0 of {total}",
-                shards.len()
-            ),
-            Some(ShSpendScanAt::Overflow) => rbitcoin_log::info!(
-                "sh-spend-index: scan resumes at=overflow shards={} at_bytes={at} of {total}",
-                shards.len()
-            ),
-            Some(ShSpendScanAt::Main { pos, .. }) => rbitcoin_log::info!(
-                "sh-spend-index: scan resumes at=shard {} slot {} shards={} at_bytes={at} of {total}",
-                pos.shard,
-                pos.slot,
-                shards.len()
-            ),
-        }
-        let unresolved_lines = match &from {
-            None => {
-                self.write_sh_spend_unresolved(&[])?;
-                Vec::new()
-            }
-            Some(_) => self.read_sh_spend_unresolved(),
-        };
+        let before = |name: &str| head_bytes_before(&shards, name);
+        let (from, at, unresolved_lines) =
+            self.sh_spend_scan_resume(keys.scan.as_ref(), &shards, main_total, total)?;
         let t0 = Instant::now();
         let elapsed0 = meter.elapsed();
         let thread0 = meter.thread();
@@ -1655,29 +1601,71 @@ impl Query {
             slept: run.slept,
             elapsed: t0.elapsed(),
         };
-        rbitcoin_log::info!(
-            "sh-spend-index: scan done keys_above={} threshold={} unresolved={} unreadable={} \
-             creates_unread={} no_common_script={} no_matching_list={} ambiguous={} \
-             shared_lists={} unresolved_file={} added={} \
-             live_from={} read_bytes={} charged_bytes={} slept_ms={} elapsed_ms={}",
-            scan.listed,
-            keys.threshold,
-            scan.unresolved,
-            scan.reasons.unreadable,
-            scan.reasons.creates_unread,
-            scan.reasons.no_common_script,
-            scan.reasons.no_matching_list,
-            scan.reasons.ambiguous,
-            scan.shared_lists,
-            run.unresolved_lines.len(),
-            scan.added,
-            scan.live_from,
-            scan.read_bytes,
-            scan.charged_bytes,
-            scan.slept.as_millis(),
-            scan.elapsed.as_millis()
-        );
+        log_sh_spend_scan_done(&scan, keys.threshold, run.unresolved_lines.len());
         Ok(Some(scan))
+    }
+
+    /// Where a scan goes on: the position the keys name if its main shard
+    /// is unchanged, else the start; the head-word bytes before that
+    /// position; and the unresolved lines the run carries on (none from the
+    /// start, whose file it empties). Logs the start or resume line.
+    fn sh_spend_scan_resume(
+        &self,
+        scan: Option<&ShSpendScanAt>,
+        shards: &[ShCensusShard],
+        main_total: u64,
+        total: u64,
+    ) -> Result<(Option<ShSpendScanAt>, u64, Vec<String>), QueryError> {
+        let from = match scan {
+            None => None,
+            Some(ShSpendScanAt::Overflow) => Some(ShSpendScanAt::Overflow),
+            Some(ShSpendScanAt::Main { pos, shard }) => {
+                if shards.contains(shard) {
+                    Some(ShSpendScanAt::Main {
+                        pos: pos.clone(),
+                        shard: shard.clone(),
+                    })
+                } else {
+                    rbitcoin_log::warn!(
+                        "sh-spend-index: main shard {} changed since the scan stopped; \
+                         the scan starts over",
+                        shard.name
+                    );
+                    None
+                }
+            }
+        };
+        let at = match &from {
+            None => 0,
+            Some(ShSpendScanAt::Overflow) => main_total,
+            Some(ShSpendScanAt::Main { pos, .. }) => {
+                head_bytes_before(shards, &pos.shard).saturating_add(pos.slot.saturating_mul(8))
+            }
+        };
+        match &from {
+            None => rbitcoin_log::info!(
+                "sh-spend-index: scan starts shards={} at_bytes=0 of {total}",
+                shards.len()
+            ),
+            Some(ShSpendScanAt::Overflow) => rbitcoin_log::info!(
+                "sh-spend-index: scan resumes at=overflow shards={} at_bytes={at} of {total}",
+                shards.len()
+            ),
+            Some(ShSpendScanAt::Main { pos, .. }) => rbitcoin_log::info!(
+                "sh-spend-index: scan resumes at=shard {} slot {} shards={} at_bytes={at} of {total}",
+                pos.shard,
+                pos.slot,
+                shards.len()
+            ),
+        }
+        let unresolved_lines = match &from {
+            None => {
+                self.write_sh_spend_unresolved(&[])?;
+                Vec::new()
+            }
+            Some(_) => self.read_sh_spend_unresolved(),
+        };
+        Ok((from, at, unresolved_lines))
     }
 
     /// Name the scripts of `found`, track the untracked ones from the
@@ -2079,6 +2067,42 @@ fn at_bytes_field(at_bytes: Option<(u64, u64)>) -> String {
         Some((at, total)) => format!("at_bytes={at} of {total}"),
         None => "at_bytes=none".to_string(),
     }
+}
+
+/// The `scan done` line: what the scan found, why keys stayed unnamed, and
+/// what it read and slept.
+fn log_sh_spend_scan_done(scan: &ShSpendScan, threshold: u32, unresolved_file: usize) {
+    rbitcoin_log::info!(
+        "sh-spend-index: scan done keys_above={} threshold={} unresolved={} unreadable={} \
+         creates_unread={} no_common_script={} no_matching_list={} ambiguous={} \
+         shared_lists={} unresolved_file={} added={} \
+         live_from={} read_bytes={} charged_bytes={} slept_ms={} elapsed_ms={}",
+        scan.listed,
+        threshold,
+        scan.unresolved,
+        scan.reasons.unreadable,
+        scan.reasons.creates_unread,
+        scan.reasons.no_common_script,
+        scan.reasons.no_matching_list,
+        scan.reasons.ambiguous,
+        scan.shared_lists,
+        unresolved_file,
+        scan.added,
+        scan.live_from,
+        scan.read_bytes,
+        scan.charged_bytes,
+        scan.slept.as_millis(),
+        scan.elapsed.as_millis()
+    );
+}
+
+/// Bytes of main-shard head words before shard `name`.
+fn head_bytes_before(shards: &[ShCensusShard], name: &str) -> u64 {
+    shards
+        .iter()
+        .take_while(|s| s.name != name)
+        .map(|s| s.val_bytes)
+        .sum()
 }
 
 /// The scan fields of a progress line.
