@@ -3245,13 +3245,10 @@ impl ActiveMempool {
             .iter()
             .enumerate()
             .map(|(i, inp)| {
-                // None for a prevout no scripthash view lists.
                 let script_hash = prep
                     .prevouts
                     .get(i)
-                    .map(|o| o.script_pubkey.as_bytes())
-                    .filter(|s| !rbitcoin_consensus::policy::electrs_skips_script(s))
-                    .map(rbitcoin_store::script_hash);
+                    .map(|o| rbitcoin_store::script_hash(o.script_pubkey.as_bytes()));
                 let create_fk = prep
                     .chain_coins
                     .get(i)

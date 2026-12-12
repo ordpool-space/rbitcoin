@@ -158,32 +158,6 @@ pub fn is_unspendable(script: &[u8]) -> bool {
         || script.len() > crate::script::interpreter::MAX_SCRIPT_SIZE_LEGACY
 }
 
-/// Whether mempool/electrs, run without `--index-unspendables`, leaves an
-/// output paying `script` out of every scripthash view: its first opcode is
-/// of class `ReturnOp` or `IllegalOp` in the legacy context (mempool/electrs
-/// `e55bd2a4`: `is_spendable`, `src/util/transaction.rs:72`, through
-/// `is_provably_unspendable_`, `src/util/script.rs:20`; applied in
-/// `add_transaction`, `src/new_index/schema.rs:1547`, and to the mempool
-/// in `src/new_index/mempool.rs:563`). That is `OP_RETURN`, `OP_RESERVED`,
-/// `OP_VER`, `OP_VERIF`, `OP_VERNOTIF`, `OP_RESERVED1`, `OP_RESERVED2`,
-/// the opcodes disabled in legacy script, and `0xba` to `0xff`. An empty
-/// script is indexed.
-///
-/// A spend of such an output is left out as well. electrs writes a spend
-/// row for every prevout, but its bitcoind never admits such a spend: the
-/// script fails. Here a trusted-session script fault is warn-and-applied
-/// ([`crate::trust::reason_is_warn_and_apply`]), so the spend side applies
-/// the same rule and the scripthash keeps no history.
-pub fn electrs_skips_script(script: &[u8]) -> bool {
-    use bitcoin::opcodes::{Class, ClassifyContext, Opcode};
-    script.first().is_some_and(|b| {
-        matches!(
-            Opcode::from(*b).classify(ClassifyContext::Legacy),
-            Class::ReturnOp | Class::IllegalOp
-        )
-    })
-}
-
 /// Libre has no dust *limit*; a 0-value spendable output is still dust.
 pub fn is_dust(out: &TxOut) -> bool {
     out.value.to_sat() == 0 && !is_unspendable(out.script_pubkey.as_bytes())
