@@ -767,7 +767,7 @@ pub struct Query {
     /// [`Self::block_touch`] sets of the last few blocks, keyed by height and
     /// hash, shared by every subscriber. Each is built under this lock, once.
     pub block_touch_cache: Mutex<VecDeque<scripthash::CachedTouch>>,
-    /// Scripthash posting-list loads. Debug builds only.
+    /// Durable scripthash posting-list loads. Debug builds only.
     #[cfg(debug_assertions)]
     pub sh_posting_loads: AtomicU64,
     /// [`Self::block_touch`] sets built from the store. Debug builds only.

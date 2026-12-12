@@ -2122,6 +2122,88 @@ fn sh_views_skip_unspendable_outputs() {
     assert_eq!(q.scripthash_balance(&sh).unwrap().confirmed, 99_0000_0000);
 }
 
+/// A skipped script is read from one create before its posting list: a
+/// pending create, or the newest durable one from the last page. The views
+/// then stay empty without loading the durable list, however long it is. A
+/// script that is indexed loads its list as before.
+#[cfg(debug_assertions)]
+#[test]
+fn sh_views_of_a_skipped_script_load_no_posting_list() {
+    let (_dir, q) = temp_query("sh-skipped-no-list");
+    let (h0, t0) = coinbase_block(0, Fk::NULL, None);
+    let mut hash = h0.hash;
+    let mut hfk = q.connect_block(Height(0), &h0, &[t0]).unwrap();
+    let reserved = vec![0x50];
+    let indexed = vec![0x51];
+    let verif = vec![0x65];
+    let mut connect = |h: u32, also: Option<&Vec<u8>>| {
+        let (hdr, mut t) = coinbase_block(h, hfk, Some(hash));
+        t.outputs = vec![
+            OutputRecord::unspent(48_0000_0000, indexed.clone()),
+            OutputRecord::unspent(1_0000_0000, reserved.clone()),
+        ];
+        if let Some(script) = also {
+            t.outputs
+                .push(OutputRecord::unspent(1_0000_0000, script.clone()));
+        }
+        t.tx.output_count = t.outputs.len() as u32;
+        hash = hdr.hash;
+        // A block with a second script stays pending: no `apply_sh_pending`.
+        hfk = match also {
+            None => q.connect_block(Height(h), &hdr, &[t]).unwrap(),
+            Some(_) => {
+                q.commit_class_a_only(&hdr, &[t]).unwrap();
+                q.confirm_block(Height(h), &hdr.hash).unwrap()
+            }
+        };
+    };
+    for h in 1..=4 {
+        connect(h, None);
+    }
+    q.apply_sh_pending().unwrap();
+    let skipped = script_hash(&reserved);
+    let kept = script_hash(&indexed);
+    let reads = |sh: &[u8; 32]| {
+        let view = q.pin_sh_chain_view().unwrap().expect("SH view");
+        let _ = q.sample_reset_sh_posting_loads();
+        let history = q.scripthash_history(sh).unwrap().len();
+        let stats = q.scripthash_chain_stats(sh).unwrap().tx_count;
+        let page = q
+            .scripthash_history_summary_filtered_in(
+                sh,
+                &HistoryFilter::esplora_chain_page(None),
+                &view,
+            )
+            .unwrap()
+            .rows
+            .len();
+        let utxos = q.scripthash_listunspent(sh).unwrap().len();
+        (
+            (history, stats, page, utxos),
+            q.sample_reset_sh_posting_loads(),
+        )
+    };
+    let (sizes, loads) = reads(&skipped);
+    assert_eq!(sizes, (0, 0, 0, 0), "durable: no history");
+    assert_eq!(loads, 0, "durable: the skipped script loads no list");
+    let (sizes, loads) = reads(&kept);
+    // Block 0's coinbase pays it too.
+    assert_eq!(sizes.0, 5, "the indexed script keeps its history");
+    assert!(loads > 0, "the indexed script loads its list");
+
+    // A create still pending is the one read first; a script with only a
+    // pending create has no durable one to read.
+    connect(5, Some(&verif));
+    assert_eq!(q.pending_sh_create_fks(&script_hash(&verif)).len(), 1);
+    assert_eq!(q.pending_sh_create_fks(&skipped).len(), 1);
+    for (script, beat) in [(&reserved, "durable and pending"), (&verif, "pending only")] {
+        let (sizes, loads) = reads(&script_hash(script));
+        assert_eq!(sizes, (0, 0, 0, 0), "{beat}: no history");
+        assert_eq!(loads, 0, "{beat}: the skipped script loads no list");
+    }
+    assert_eq!(reads(&kept).0 .0, 6);
+}
+
 /// A script longer than 10,000 bytes (`MAX_SCRIPT_SIZE`) whose first opcode
 /// electrs indexes keeps the paying transaction in its history and
 /// `tx_count`, as in electrs. Unlike electrs, which has no size rule in

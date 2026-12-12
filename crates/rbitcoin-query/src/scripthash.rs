@@ -1563,21 +1563,29 @@ impl Query {
 
     /// Durable creates and pending RAM creates from one even `publish_seq`;
     /// none for a script electrs does not index ([`electrs_skips_script`]).
+    /// That script is read from one create first (a pending one, or the
+    /// newest durable one from the last page), so a skipped script never
+    /// loads its durable list.
     fn stable_sh_postings(&self, scripthash: &[u8; 32]) -> Result<(Vec<Fk>, Vec<Fk>), QueryError> {
-        #[cfg(debug_assertions)]
-        self.sh_posting_loads
-            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        let (durable, pending) = self.read_stable_sh_publish(|query| {
+        self.read_stable_sh_publish(|query| {
+            let pending = query.pending_sh_create_fks(scripthash);
+            let any = match pending.first() {
+                Some(&fk) => Some(fk),
+                None => query.sh_last_create_fk(scripthash)?,
+            };
+            if let Some(fk) = any {
+                if query.sh_script_skipped(scripthash, fk)? {
+                    return Ok((Vec::new(), Vec::new()));
+                }
+            }
+            #[cfg(debug_assertions)]
+            query
+                .sh_posting_loads
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             let durable = query.sh_create_fks(scripthash)?;
             note_sh_posting_gap(query)?;
-            Ok((durable, query.pending_sh_create_fks(scripthash)))
-        })?;
-        if let Some(&fk) = durable.first().or(pending.first()) {
-            if self.sh_script_skipped(scripthash, fk)? {
-                return Ok((Vec::new(), Vec::new()));
-            }
-        }
-        Ok((durable, pending))
+            Ok((durable, pending))
+        })
     }
 
     /// Whether the outputs paying `scripthash` have a script electrs does
