@@ -42,9 +42,6 @@ pub const ACCEPT_SECS_OFF: usize = SIGOP_COST_OFF + 8;
 pub struct VinAux {
     pub prev_txid: Txid,
     pub vout: u32,
-    /// Prevout scripthash for the SH index. None when the prevout was not
-    /// resolved, or its script is one no scripthash view lists
-    /// ([`rbitcoin_consensus::policy::electrs_skips_script`]).
     pub script_hash: Option<[u8; 32]>,
     pub create_fk: Option<Fk>,
 }

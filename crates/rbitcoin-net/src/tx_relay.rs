@@ -2279,9 +2279,14 @@ impl MempoolHub {
 
     /// Output + spent-input Electrum scripthashes for a live (or just-accepted) tx.
     /// An output or prevout electrs does not index
-    /// ([`rbitcoin_query::scripthash::electrs_skips_script`]) adds none. A
-    /// restored input's stored hash is already absent for such a prevout
-    /// ([`rbitcoin_mempool::packed::VinAux`]).
+    /// ([`rbitcoin_query::scripthash::electrs_skips_script`]) adds none.
+    ///
+    /// A restored input's stored prevout hash carries no script, so it is
+    /// used only for a tx without the trust mark: such a prevout fails every
+    /// script check, and only a trusted-session script fault (which sets the
+    /// mark) admits its spend. A marked tx's confirmed inputs are read from
+    /// the store ([`Self::batch_fill_script_hashes`]), which checks the
+    /// script. That holds for a pool record of any age.
     #[doc(hidden)]
     pub fn collect_tx_scripthashes(
         &self,
@@ -2299,6 +2304,7 @@ impl MempoolHub {
             }
         }
         let aux = mp.vin_aux(txid);
+        let marked = mp.trust_kept.contains(txid);
         for (i, inp) in tx.input.iter().enumerate() {
             let op = inp.previous_output;
             if let Some(creator) = mp.graph.creator(&op) {
@@ -2313,7 +2319,7 @@ impl MempoolHub {
                     continue;
                 }
             }
-            if let Some(sh) = aux.get(i).and_then(|a| a.script_hash) {
+            if let Some(sh) = aux.get(i).and_then(|a| a.script_hash).filter(|_| !marked) {
                 out.push(sh);
                 continue;
             }

@@ -129,8 +129,9 @@ through `is_provably_unspendable_`). Such a scripthash has no history,
 an output too: electrs writes a spend row for every prevout, but its
 bitcoind never admits such a spend, because the script fails. Here a script
 fault from the trusted peer is warn-and-applied, so the spend can reach the
-mempool, and it stays out of that scripthash's views. Blockstream/electrs `new-index` skips only a
-script that starts with `OP_RETURN` (`is_spendable` through
+mempool, and it stays out of that scripthash's views, also after a restart
+over a saved pool. Blockstream/electrs `new-index` skips only a script that
+starts with `OP_RETURN` (`is_spendable` through
 `is_op_return`), so there a script starting with another of those opcodes
 keeps its history.
 

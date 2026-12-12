@@ -10376,8 +10376,11 @@ fn mempool_scripthash_views_skip_outputs_electrs_does_not_index() {
 /// (`electrs_skips_script`) stays out of that scripthash's mempool view too.
 /// Consensus never lets such a spend in, but the trusted session's script
 /// fault is warn-and-applied, so the spend reaches the pool. Both kinds of
-/// prevout are covered: a confirmed coin (live admit, stored vin hash, store
-/// read on rebuild) and an output of a pool parent. The script is `[0x50]`
+/// prevout are covered: a confirmed coin and an output of a pool parent.
+/// The pool record stores the confirmed prevout's scripthash, skipped script
+/// included, as every record written by any version does; the rebuild and
+/// the open over the saved pool do not index it, and the ordinary confirmed
+/// prevout of the same tx stays indexed. The script is `[0x50]`
 /// (`OP_RESERVED`): an `OP_RETURN` coin never enters the UTXO set, so not
 /// even the trusted session can spend one.
 #[test]
@@ -10441,7 +10444,13 @@ fn trusted_spend_of_a_skipped_script_stays_out_of_its_scripthash_view() {
         tx.output[0].script_pubkey = to.clone();
         tx
     };
-    let of_confirmed = spend_skipped(confirmed.compute_txid());
+    let mut of_confirmed = spend_skipped(confirmed.compute_txid());
+    let mut ordinary = of_confirmed.input[0].clone();
+    ordinary.previous_output.vout = 0;
+    of_confirmed.input.push(ordinary);
+    of_confirmed.output[0].value = Amount::from_sat(
+        confirmed.output[0].value.to_sat() + confirmed.output[1].value.to_sat() - 2_000,
+    );
     let of_pool = spend_skipped(pool_parent.compute_txid());
     for tx in [&of_confirmed, &of_pool] {
         hub.admit_from(tx, TxOrigin::Relay(Some(session)))
@@ -10464,6 +10473,10 @@ fn trusted_spend_of_a_skipped_script_stays_out_of_its_scripthash_view() {
             v
         };
         assert_eq!(rows(&to), both, "{beat}: the spends keep their output");
+        assert!(
+            rows(&spk).contains(&of_confirmed.compute_txid().to_byte_array()),
+            "{beat}: the ordinary confirmed prevout stays indexed"
+        );
         assert_eq!(
             rows(&skipped),
             Vec::<[u8; 32]>::new(),
@@ -10477,8 +10490,26 @@ fn trusted_spend_of_a_skipped_script_stays_out_of_its_scripthash_view() {
     drop(hub);
     let hub = MempoolHub::open(&mp, Arc::clone(&q)).unwrap();
     assert!(hub.try_contains(&of_confirmed.compute_txid()));
+    let stored: Vec<Option<[u8; 32]>> = hub
+        .lock_read()
+        .vin_aux(&of_confirmed.compute_txid())
+        .iter()
+        .map(|a| a.script_hash)
+        .collect();
+    assert_eq!(
+        stored,
+        vec![
+            Some(script_hash(skipped.as_bytes())),
+            Some(script_hash(spk.as_bytes())),
+        ],
+        "the saved record carries the skipped prevout's scripthash"
+    );
     assert!(hub.try_contains(&of_pool.compute_txid()));
     check(&hub, "open over the saved pool");
+    // The store writes its snapshot on drop, so it closes before its
+    // directory goes.
+    drop(hub);
+    drop(q);
     let _ = std::fs::remove_dir_all(&mp);
     let _ = std::fs::remove_dir_all(&store);
 }
