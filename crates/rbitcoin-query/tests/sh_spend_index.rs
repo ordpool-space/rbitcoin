@@ -276,6 +276,49 @@ fn crossing_tracks_from_its_block_and_lists_the_spenders_above() {
     assert!(info.disk_bytes > 0);
 }
 
+/// The crossing line and the history line name a script by the value
+/// `/scripthash/:hash` takes: SHA256 in digest order, read back with
+/// `parse_hash32_hex` as the route's `parse_scripthash` does.
+#[test]
+fn log_lines_name_a_script_as_its_route_takes_it() {
+    let (_dir, q) = new_query("shsi-log-route");
+    q.set_sh_spend_index(true).unwrap();
+    let mut g = Gen::default();
+    g.first(&q);
+    g.pay_each(&q, D, 3);
+    rbitcoin_log::capture_logs(true);
+    g.pay_each(&q, B, 20);
+    let crossing = rbitcoin_log::take_logs();
+    let stop = AtomicBool::new(false);
+    q.sh_spend_activate(ShSpendBackfillThrottle::default(), &stop)
+        .unwrap()
+        .expect("scan ran");
+    let _ = rbitcoin_log::take_logs();
+    let r = round(&q);
+    let history = rbitcoin_log::take_logs();
+    rbitcoin_log::capture_logs(false);
+    assert!(r.runs.iter().any(|run| run.scripthash == script_hash(B)));
+    let named = |logs: &[(rbitcoin_log::Level, String)], prefix: &str| -> Vec<String> {
+        logs.iter()
+            .filter_map(|(_, l)| l.strip_prefix(prefix))
+            .filter_map(|t| t.split_whitespace().next())
+            .map(str::to_string)
+            .collect()
+    };
+    let route = rbitcoin_primitives::hex_encode(script_hash(B));
+    let crossed = named(&crossing, "sh-spend-index: script ");
+    assert!(crossed.contains(&route), "{crossing:?}");
+    let done = named(&history, "sh-spend-index: history of script ");
+    assert!(done.contains(&route), "{history:?}");
+    for h in crossed.iter().chain(&done) {
+        let sh = rbitcoin_primitives::parse_hash32_hex(h).unwrap();
+        assert!(
+            [A, B, C, D, E].iter().any(|s| script_hash(s) == sh),
+            "{h} is no script of the chain in route order"
+        );
+    }
+}
+
 /// The scan tracks scripts already above the threshold from the watermark
 /// when it ends. A block connected in the middle of the scan spends A,
 /// which no block paid since the index came on, and pays B over the

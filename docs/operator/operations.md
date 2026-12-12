@@ -737,7 +737,9 @@ Spends at or below it are the script's history.
   The pass covers the scripts pending when it started; scripts tracked
   later go in a later round, a round every 60 s. Each per-script history
   logs
-  `sh-spend-index: history of script … done live_from=… creates=… spenders=… read_bytes=… slept_ms=… elapsed_ms=…`,
+  `sh-spend-index: history of script … done live_from=… creates=… spenders=… read_bytes=… slept_ms=… elapsed_ms=…`
+  (the script in digest order, as `/scripthash/:hash` takes it; so does the
+  crossing line),
   the pass one line per run and
   `sh-spend-index: history pass done creates=… outs=… edges=… runs=… run_bytes=… scripts_done=… spenders=… read_bytes=… slept_ms=… elapsed_ms=…`.
 - **Progress without RPC:** the background thread logs

@@ -809,12 +809,6 @@ impl ShSpendIndex {
     }
 }
 
-/// A scripthash as the `/scripthash/:hash` routes and Electrum write it:
-/// the SHA256 bytes reversed, in hex.
-fn scripthash_hex(sh: &[u8; 32]) -> String {
-    sh.iter().rev().map(|b| format!("{b:02x}")).collect()
-}
-
 fn add_ns(a: &AtomicU64, t0: Instant) {
     a.fetch_add(t0.elapsed().as_nanos() as u64, AtomicOrdering::Relaxed);
 }
@@ -1099,9 +1093,12 @@ impl Query {
             work.crossings
                 .fetch_add(crossed.len() as u64, AtomicOrdering::Relaxed);
             for sh in &crossed {
+                // The scripthash in digest order, as `/scripthash/:hash`
+                // reads it (`parse_scripthash`), so the logged value opens
+                // that route.
                 rbitcoin_log::info!(
                     "sh-spend-index: script {} crossed {} creates at height {}; live from there",
-                    scripthash_hex(sh),
+                    rbitcoin_primitives::hex_encode(sh),
                     keys.threshold,
                     height.0
                 );
@@ -2788,10 +2785,11 @@ impl Query {
         work.history_read_bytes
             .fetch_add(read_bytes, AtomicOrdering::Relaxed);
         add_ns(&work.history_ns, t0);
+        // Digest order, as `/scripthash/:hash` reads it.
         rbitcoin_log::info!(
             "sh-spend-index: history of script {} done live_from={} creates={} spenders={} \
              read_bytes={} slept_ms={} elapsed_ms={}",
-            scripthash_hex(scripthash),
+            rbitcoin_primitives::hex_encode(scripthash),
             run.live_from,
             run.creates,
             run.spenders,

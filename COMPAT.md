@@ -175,6 +175,20 @@ That output is a script that starts with
 `OP_RETURN` (the witness commitment too), or one longer than 10,000 bytes.
 The transaction that paid it stays in that script's history and `tx_count`.
 
+mempool/electrs answers such a script differently, and how depends on
+`--index-unspendables` (default off). It indexes an output only if
+`is_spendable` or that flag is set (`src/new_index/schema.rs`,
+`add_transaction`); `is_spendable` is false when the script's first opcode
+is of rust-bitcoin's legacy class `ReturnOp` or `IllegalOp`
+(`src/util/script.rs`), with no size rule. Its stats count `tx_count`,
+`funded_txo_count` and `funded_txo_sum` from those same rows
+(`stats_delta`). With the flag off, an `OP_RETURN` script has no rows:
+`tx_count` 0 and an empty history, where this node lists the paying
+transactions. With it on, every such output is a funded row:
+`funded_txo_count` is the number of outputs and `funded_txo_sum` their
+value, where this node answers 0 for both. So this node's `tx_count` above
+0 with `funded_txo_count` 0 matches neither mode.
+
 The genesis coinbase is in no scripthash view: no history row, balance, or
 UTXO. It cannot be spent, and Electrum height `0` means mempool.
 
