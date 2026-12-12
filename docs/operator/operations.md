@@ -682,6 +682,18 @@ Spends at or below it are the script's history.
   position that follows its keys, holds every run of one scan
   (`unresolved_file` its lines), and starts empty with a scan from the
   start.
+  A start after the scan ended runs the follow-up over this file instead,
+  at the same read budget: each line of a main-shard key is named again
+  where its head word names it now; if a line names an overflow head file,
+  the overflow layers are read again whole and every key above the
+  threshold there is named, since a seal or a promotion moves overflow
+  keys to other files. Scripts named are tracked from the scripthash
+  watermark and their lines leave the file; a key still unnamed keeps a
+  line with its reason now; a line that does not parse stays. It logs
+  `sh-spend-index: follow-up starts main=… overflow=… unparsed=… at_bytes=0 of …`
+  and `sh-spend-index: follow-up done …` with the fields of `scan done`.
+  Overflow lines stay in the file until the overflow is read again, so a
+  stop or a crash loses none.
 - **Per block:** after the write-behind appends a block's creates, every
   script the block paid that is not tracked and now has more creates than
   the threshold is tracked from that block (`sh-spend-index: script … crossed

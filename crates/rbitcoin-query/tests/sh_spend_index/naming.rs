@@ -101,6 +101,12 @@ fn a_slab_moved_and_sealed_before_naming_is_unreadable_and_in_the_file() {
     assert!(line.contains(" word="), "{line}");
     let file = std::fs::read_to_string(q.store.path().join(SH_SPEND_UNRESOLVED_NAME)).unwrap();
     assert_eq!(file, format!("{line}\n"));
+    // The block that grew A tracked it; the follow-up names A in the
+    // overflow again and its line leaves the file.
+    assert!(live(&q, A).is_some(), "tracked by the block that paid it");
+    let done = follow_up(&q).expect("follow-up ran");
+    assert_eq!((done.unresolved, done.added), (0, 0), "{:?}", done.reasons);
+    assert_eq!(unresolved_file(&q), "");
 }
 
 /// A key whose extent gets a new page between the census and its naming
@@ -273,4 +279,127 @@ fn the_scan_tracks_every_script_of_a_shared_list() {
     assert_eq!((st.unresolved_total, st.unresolved.len()), (0, 0));
     let file = std::fs::read_to_string(q.store.path().join(SH_SPEND_UNRESOLVED_NAME)).unwrap();
     assert_eq!(file, "");
+}
+
+fn follow_up(q: &Query) -> Option<ShSpendScan> {
+    q.sh_spend_follow_up(ShSpendBackfillThrottle::default(), &AtomicBool::new(false))
+        .unwrap()
+}
+
+fn unresolved_file(q: &Query) -> String {
+    std::fs::read_to_string(q.store.path().join(SH_SPEND_UNRESOLVED_NAME)).unwrap()
+}
+
+/// The follow-up over the unresolved file: a main-shard key whose slab did
+/// not decode at the scan is named where its head word names it once the
+/// slab reads, tracked from the scripthash watermark, and its line leaves
+/// the file. A second follow-up finds the file empty and does nothing.
+#[test]
+fn the_follow_up_names_a_main_shard_key_the_scan_could_not_read() {
+    let (_dir, q) = super::scan_resume::sealed_store("shsn-follow-main");
+    let script: &[u8] = &[0x60, 3];
+    let sh = script_hash(script);
+    let t = &q.store.scripthash;
+    let Some(ShHeadValue::Slab { class, off, .. }) = t.head_value(&sh).unwrap() else {
+        panic!("a slab key");
+    };
+    let body = t.body_for(&sh, t.key_home(&sh).unwrap());
+    let mut saved = vec![0u8; rbitcoin_store::scripthash_layout::slab_bytes(class) as usize];
+    body.read_at(off, &mut saved).unwrap();
+    let scan = scan_with(&q, &mut || {
+        body.write_at(off, &vec![0u8; saved.len()]).unwrap();
+    });
+    body.write_at(off, &saved).unwrap();
+    assert_eq!(scan.reasons.unreadable, 1, "{:?}", scan.reasons);
+    assert!(live(&q, script).is_none(), "untracked after the scan");
+    let file = unresolved_file(&q);
+    assert!(
+        file.contains("scripthash.head"),
+        "a main-shard word: {file}"
+    );
+    let tracked = q.sh_spend.snapshot().unwrap().keys.len();
+
+    let done = follow_up(&q).expect("follow-up ran");
+    assert_eq!((done.listed, done.unresolved, done.added), (1, 0, 1));
+    let (live_from, _) = live(&q, script).expect("tracked by the follow-up");
+    assert_eq!(Some(live_from), q.sh_indexed_through_height());
+    assert_eq!(q.sh_spend.snapshot().unwrap().keys.len(), tracked + 1);
+    assert_eq!(unresolved_file(&q), "");
+    assert_eq!(q.sh_spend_status().unwrap().unresolved_total, 0);
+    assert!(follow_up(&q).is_none(), "nothing left to read again");
+}
+
+/// The follow-up over an overflow key whose slab did not decode at the
+/// scan: the overflow layers are read again whole, the key is named there
+/// and tracked, and its line leaves the file.
+#[test]
+fn the_follow_up_reads_the_overflow_again_for_an_overflow_line() {
+    let (_dir, q) = new_query("shsn-follow-ovf");
+    let mut g = Gen::default();
+    g.first(&q);
+    g.pay_each(&q, A, 30);
+    q.set_sh_spend_index(true).unwrap();
+    let sh = script_hash(A);
+    let t = &q.store.scripthash;
+    let Some(ShHeadValue::Slab { class, off, .. }) = t.head_value(&sh).unwrap() else {
+        panic!("a slab key");
+    };
+    let body = t.body_for(&sh, t.key_home(&sh).unwrap());
+    let mut saved = vec![0u8; rbitcoin_store::scripthash_layout::slab_bytes(class) as usize];
+    body.read_at(off, &mut saved).unwrap();
+    let scan = scan_with(&q, &mut || {
+        body.write_at(off, &vec![0u8; saved.len()]).unwrap();
+    });
+    body.write_at(off, &saved).unwrap();
+    assert_eq!(scan.reasons.unreadable, 1, "{:?}", scan.reasons);
+    assert!(live(&q, A).is_none(), "untracked after the scan");
+    let file = unresolved_file(&q);
+    assert!(file.contains("scripthash.ovf"), "an overflow word: {file}");
+
+    let done = follow_up(&q).expect("follow-up ran");
+    assert_eq!((done.unresolved, done.added), (0, 1), "{:?}", done.reasons);
+    assert!(live(&q, A).is_some(), "A tracked");
+    assert_eq!(unresolved_file(&q), "");
+}
+
+/// A line the follow-up cannot parse stays as it is, and a key it still
+/// cannot name keeps its line with its reason now; nothing is tracked.
+#[test]
+fn the_follow_up_keeps_what_it_cannot_parse_or_name() {
+    let (_dir, q) = new_query("shsn-follow-keep");
+    let mut g = Gen::default();
+    g.first(&q);
+    g.pay_each(&q, A, 30);
+    q.set_sh_spend_index(true).unwrap();
+    scan_with(&q, &mut || {});
+    let tracked = q.sh_spend.snapshot().unwrap().keys.len();
+    let gone = q.store.path().join("gone");
+    let unnamed = format!(
+        "unreadable candidates=0 creates=30 list=slab:{}:3:0 word={}@8",
+        gone.join("body").display(),
+        gone.join("head").display()
+    );
+    let lines = format!("not a line\n{unnamed}\n");
+    std::fs::write(q.store.path().join(SH_SPEND_UNRESOLVED_NAME), &lines).unwrap();
+
+    let done = follow_up(&q).expect("follow-up ran");
+    assert_eq!((done.listed, done.unresolved, done.added), (1, 1, 0));
+    assert_eq!(done.reasons.unreadable, 1);
+    assert_eq!(unresolved_file(&q), lines);
+    assert_eq!(q.sh_spend.snapshot().unwrap().keys.len(), tracked);
+    assert_eq!(q.sh_spend_status().unwrap().unresolved_total, 2);
+}
+
+/// Before the scan has ended there is no follow-up, and the file stays.
+#[test]
+fn there_is_no_follow_up_before_the_scan_ends() {
+    let (_dir, q) = new_query("shsn-follow-early");
+    let mut g = Gen::default();
+    g.first(&q);
+    g.pay_each(&q, A, 30);
+    q.set_sh_spend_index(true).unwrap();
+    let path = q.store.path().join(SH_SPEND_UNRESOLVED_NAME);
+    std::fs::write(&path, "not a line\n").unwrap();
+    assert!(follow_up(&q).is_none());
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), "not a line\n");
 }

@@ -1456,14 +1456,7 @@ impl Query {
         let t0 = Instant::now();
         let elapsed0 = meter.elapsed();
         let thread0 = meter.thread();
-        let opts = ShCensusOpts {
-            min_creates: keys.threshold,
-            count_spends: false,
-            walk_unstamped: true,
-            large_key_spends: false,
-            list_large_keys: true,
-            group_creates: DEFAULT_GROUP_CREATES,
-        };
+        let opts = sh_spend_scan_opts(keys.threshold);
         let mut run = ShSpendScanRun {
             throttle,
             stop,
@@ -1601,7 +1594,149 @@ impl Query {
             slept: run.slept,
             elapsed: t0.elapsed(),
         };
-        log_sh_spend_scan_done(&scan, keys.threshold, run.unresolved_lines.len());
+        log_sh_spend_scan_done("scan", &scan, keys.threshold, run.unresolved_lines.len());
+        Ok(Some(scan))
+    }
+
+    /// The follow-up of an ended scan over [`SH_SPEND_UNRESOLVED_NAME`].
+    /// A line of a main-shard key is named again where its head word names
+    /// it now ([`Self::sh_name_large_key`]). The overflow layers, where a
+    /// seal or a promotion moves keys to other files, are read again whole
+    /// when a line names one of them, and every key above the threshold
+    /// there is named. Scripts named are tracked from the scripthash
+    /// watermark and their lines leave the file; a key still unnamed keeps
+    /// a line with its reason now, and a line that does not parse stays.
+    /// Reads at most `throttle.read_kib_s` on average. `None` when the scan
+    /// has not ended, the file is empty, the index went away or `stop` is
+    /// set; the file then keeps every line not yet read again.
+    pub fn sh_spend_follow_up(
+        &self,
+        throttle: ShSpendBackfillThrottle,
+        stop: &AtomicBool,
+    ) -> Result<Option<ShSpendScan>, QueryError> {
+        self.sh_spend_follow_up_metered(throttle, stop, &mut ProcScanMeter::new())
+    }
+
+    /// [`Self::sh_spend_follow_up`] with the clock, sleep and read counters
+    /// of `meter`.
+    #[doc(hidden)]
+    pub fn sh_spend_follow_up_metered(
+        &self,
+        throttle: ShSpendBackfillThrottle,
+        stop: &AtomicBool,
+        meter: &mut dyn ShSpendScanMeter,
+    ) -> Result<Option<ShSpendScan>, QueryError> {
+        let Some(keys) = self.sh_spend.snapshot() else {
+            return Ok(None);
+        };
+        if !keys.scan_done || !self.sh_spend_index_enabled() {
+            return Ok(None);
+        }
+        let lines = self.read_sh_spend_unresolved();
+        if lines.is_empty() {
+            return Ok(None);
+        }
+        let store = self.store.path();
+        let ovf_dir = ShFiles::CREATES.ovf_dir(store);
+        let (mut kept, mut ovf_lines, mut main) = (Vec::new(), Vec::new(), Vec::new());
+        for line in lines {
+            match LargeKey::from_line(&line) {
+                Some(k) if k.word_under(&ovf_dir) => ovf_lines.push(line),
+                Some(k) => main.push(k),
+                None => kept.push(line),
+            }
+        }
+        let total = if ovf_lines.is_empty() {
+            0
+        } else {
+            sh_census_overflow_bytes(store)?
+        };
+        rbitcoin_log::info!(
+            "sh-spend-index: follow-up starts main={} overflow={} unparsed={} at_bytes=0 of {total}",
+            main.len(),
+            ovf_lines.len(),
+            kept.len()
+        );
+        let t0 = Instant::now();
+        let elapsed0 = meter.elapsed();
+        let thread0 = meter.thread();
+        let mut checkpoint = || {};
+        // Overflow lines stay in the file until the overflow is read again.
+        kept.extend(ovf_lines.iter().cloned());
+        let mut run = ShSpendScanRun {
+            throttle,
+            stop,
+            meter,
+            done_reads: 0,
+            census_reads: 0,
+            charge: ShSpendScanCharge {
+                thread0,
+                ..ShSpendScanCharge::default()
+            },
+            slept: Duration::ZERO,
+            start_at: 0,
+            clock0: t0,
+            elapsed0,
+            at: 0,
+            main_total: 0,
+            total,
+            listed: 0,
+            unresolved: 0,
+            reasons: ShSpendUnresolved::default(),
+            shared_lists: 0,
+            unresolved_lines: kept,
+            added: 0,
+            live_from: 0,
+            between: None,
+            checkpoint: &mut checkpoint,
+        };
+        if !self.sh_spend_scan_checkpoint(&mut run, &main, None)? {
+            return Ok(None);
+        }
+        if !ovf_lines.is_empty() {
+            let ovf = match sh_census_overflow_paced(
+                store,
+                sh_spend_scan_opts(keys.threshold),
+                &mut |line| rbitcoin_log::debug!(Query, "{line}"),
+                &mut |read| {
+                    run.census_reads = read.read_bytes;
+                    run.at = read.head_bytes.min(run.total);
+                    run.pace(self)
+                },
+            ) {
+                Ok(c) => c,
+                Err(StoreError::Cancelled(_)) => return Ok(None),
+                Err(e) => return Err(e),
+            };
+            run.done_reads = run.done_reads.saturating_add(run.census_reads);
+            run.census_reads = 0;
+            run.at = run.total;
+            let reread: std::collections::HashSet<String> = ovf_lines.into_iter().collect();
+            run.unresolved_lines.retain(|l| !reread.contains(l));
+            if !self.sh_spend_scan_checkpoint(&mut run, &ovf.large_keys, None)? {
+                return Ok(None);
+            }
+        }
+        self.write_sh_spend_unresolved(&run.unresolved_lines)?;
+        let thread_now = run.meter.thread();
+        let scan = ShSpendScan {
+            listed: run.listed,
+            unresolved: run.unresolved,
+            reasons: run.reasons,
+            shared_lists: run.shared_lists,
+            added: run.added,
+            live_from: run.live_from,
+            read_bytes: run.done_reads,
+            charged_bytes: run.charge.charged(thread_now, run.counted()),
+            slept: run.slept,
+            elapsed: t0.elapsed(),
+        };
+        log_sh_spend_scan_done(
+            "follow-up",
+            &scan,
+            keys.threshold,
+            run.unresolved_lines.len(),
+        );
         Ok(Some(scan))
     }
 
@@ -2028,6 +2163,19 @@ impl Query {
     }
 }
 
+/// The census options of the scan and its follow-up: every key above
+/// `threshold`, listed, unstamped extents walked.
+fn sh_spend_scan_opts(threshold: u32) -> ShCensusOpts {
+    ShCensusOpts {
+        min_creates: threshold,
+        count_spends: false,
+        walk_unstamped: true,
+        large_key_spends: false,
+        list_large_keys: true,
+        group_creates: DEFAULT_GROUP_CREATES,
+    }
+}
+
 /// The line of [`SH_SPEND_UNRESOLVED_NAME`] for a key `named` did not name.
 fn unresolved_line(named: &ShListedName, key: &LargeKey) -> String {
     let candidates = match named {
@@ -2071,9 +2219,9 @@ fn at_bytes_field(at_bytes: Option<(u64, u64)>) -> String {
 
 /// The `scan done` line: what the scan found, why keys stayed unnamed, and
 /// what it read and slept.
-fn log_sh_spend_scan_done(scan: &ShSpendScan, threshold: u32, unresolved_file: usize) {
+fn log_sh_spend_scan_done(what: &str, scan: &ShSpendScan, threshold: u32, unresolved_file: usize) {
     rbitcoin_log::info!(
-        "sh-spend-index: scan done keys_above={} threshold={} unresolved={} unreadable={} \
+        "sh-spend-index: {what} done keys_above={} threshold={} unresolved={} unreadable={} \
          creates_unread={} no_common_script={} no_matching_list={} ambiguous={} \
          shared_lists={} unresolved_file={} added={} \
          live_from={} read_bytes={} charged_bytes={} slept_ms={} elapsed_ms={}",

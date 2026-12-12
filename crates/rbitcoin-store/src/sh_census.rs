@@ -156,11 +156,52 @@ impl LargeKey {
         format!("list={list} word={}@{}", self.word.0.display(), self.word.1)
     }
 
+    /// The key of a line that ends in `creates=<n>` and the fields of
+    /// [`Self::describe`], as the unresolved file of the spend index holds
+    /// them. The line carries no record key: a key read from it is read as
+    /// a main-shard word, and [`Self::word_under`] tells an overflow word
+    /// apart. `None` when a field is missing or does not parse.
+    pub fn from_line(line: &str) -> Option<LargeKey> {
+        let (head, rest) = line.split_once(" list=")?;
+        let creates = head.rsplit_once("creates=")?.1.parse().ok()?;
+        let (list, word) = rest.split_once(" word=")?;
+        let (path, off) = word.rsplit_once('@')?;
+        let list = if let Some(slab) = list.strip_prefix("slab:") {
+            let (rest, off) = slab.rsplit_once(':')?;
+            let (body, class) = rest.rsplit_once(':')?;
+            ListAt::Slab {
+                body: PathBuf::from(body),
+                class: class.parse().ok()?,
+                off: off.parse().ok()?,
+            }
+        } else {
+            let (body, last_page) = list.strip_prefix("extent:")?.rsplit_once(':')?;
+            ListAt::Extent {
+                body: PathBuf::from(body),
+                last_page: last_page.parse().ok()?,
+            }
+        };
+        Some(LargeKey {
+            creates,
+            edges_upper: None,
+            spend_txs_upper: None,
+            list,
+            word: (PathBuf::from(path), off.parse().ok()?),
+            word_key: Vec::new(),
+        })
+    }
+
+    /// Whether the key's head word is in a file below `dir`.
+    pub fn word_under(&self, dir: &Path) -> bool {
+        self.word.0.starts_with(dir)
+    }
+
     /// The key where its head word names it now: the word at the census's
     /// position read twice and the same both times, behind the same record
     /// key, and its slab or extent in the same body file; an extent's last
     /// page is read between two reads of the word. A list that grew into
-    /// another slab class or past a page since the census is found there.
+    /// another slab class or past a page since the census is found there,
+    /// with the creates it holds now.
     /// `None` when the reads differ, the record key changed (a seal or a
     /// promotion moved the key to another layer), the word names no slab or
     /// extent, or the page does not read.
@@ -195,14 +236,17 @@ impl LargeKey {
                 {
                     return None;
                 }
-                let n = sh_page_extent_creates(&page);
+                // An unstamped page counts none; the census's count stands.
+                let n = match sh_page_extent_creates(&page) {
+                    0 => self.creates,
+                    n => n,
+                };
                 (n, ListAt::Extent { body, last_page })
             }
             _ => return None,
         };
-        // Lists only grow; an unstamped extent page counts none.
         Some(LargeKey {
-            creates: creates.max(self.creates),
+            creates,
             edges_upper: self.edges_upper,
             spend_txs_upper: self.spend_txs_upper,
             list,
