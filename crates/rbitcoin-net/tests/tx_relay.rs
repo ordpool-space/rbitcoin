@@ -10322,3 +10322,143 @@ fn expiry_tick_writes_a_due_orphan_eviction_summary_once() {
     );
     assert_eq!(info(&again), Vec::<String>::new());
 }
+
+/// Open rebuilds the mempool scripthash index. A pool input without a stored
+/// prevout scripthash is read from the chain store. A prevout with no row
+/// (an unknown txid, or a vout past the outputs) is not an error and adds no
+/// hash. A failed store read fails the open, so no index without that
+/// prevout is published.
+#[cfg(debug_assertions)]
+#[test]
+fn open_fails_on_a_store_read_error_in_the_scripthash_rebuild() {
+    use rbitcoin_consensus::{ChainParams, Milestone};
+    use rbitcoin_query::accept_and_connect_block;
+    use rbitcoin_store::script_hash;
+
+    let (store, q, cbs) = copy_maturity_pad(3);
+    let params = ChainParams::regtest();
+    let tip_h = q.tip_height().expect("tip").0;
+    let fk = q.tip_header_fk().unwrap().expect("tip header");
+    let rec = q.get_header(fk).unwrap();
+    let tip = bitcoin::BlockHash::from_byte_array(rec.hash);
+    let paid = ScriptBuf::from_bytes(vec![0x51]);
+    let confirmed = spend_true(cbs[0], 1_000, paid.clone());
+    let b = rbitcoin_consensus::mine_regtest_paying(
+        tip,
+        rec.timestamp + 600,
+        tip_h + 1,
+        paid.clone(),
+        vec![confirmed.clone()],
+    );
+    accept_and_connect_block(&q, &params, Height(tip_h + 1), &b, Milestone::NONE).unwrap();
+
+    let to_known = ScriptBuf::from_bytes(vec![0x52]);
+    let to_unknown = ScriptBuf::from_bytes(vec![0x53]);
+    let mut known = spend_vout(
+        OutPoint {
+            txid: confirmed.compute_txid(),
+            vout: 0,
+        },
+        1_000,
+    );
+    known.output[0].script_pubkey = to_known.clone();
+    let mut unknown = spend_vout(
+        OutPoint {
+            txid: Txid::from_byte_array([7; 32]),
+            vout: 0,
+        },
+        1_000,
+    );
+    unknown.input.push(TxIn {
+        previous_output: OutPoint {
+            txid: confirmed.compute_txid(),
+            vout: 5,
+        },
+        ..unknown.input[0].clone()
+    });
+    unknown.output[0].script_pubkey = to_unknown.clone();
+    let mp = tmp();
+    {
+        let mut pool = rbitcoin_mempool::Mempool::open_or_create(&mp).unwrap();
+        for tx in [&known, &unknown] {
+            let vins: Vec<rbitcoin_mempool::VinAux> = tx
+                .input
+                .iter()
+                .map(|i| rbitcoin_mempool::VinAux {
+                    prev_txid: i.previous_output.txid,
+                    vout: i.previous_output.vout,
+                    script_hash: None,
+                    create_fk: None,
+                })
+                .collect();
+            pool.append_live_tx(
+                tx,
+                &tx.compute_txid(),
+                &tx.compute_wtxid(),
+                1_000,
+                tx.weight().to_wu(),
+                0,
+                0,
+                &vins,
+            )
+            .unwrap();
+        }
+        pool.flush().unwrap();
+    }
+
+    let hub = MempoolHub::open(&mp, Arc::clone(&q)).expect("open reads the prevouts");
+    let rows = |hub: &MempoolHub, s: &ScriptBuf| -> Vec<[u8; 32]> {
+        hub.scripthash_mempool(&script_hash(s.as_bytes()))
+            .iter()
+            .map(|r| r.txid)
+            .collect()
+    };
+    let known_id = known.compute_txid().to_byte_array();
+    assert_eq!(
+        rows(&hub, &paid),
+        vec![known_id],
+        "prevout read from the store"
+    );
+    assert_eq!(rows(&hub, &to_known), vec![known_id]);
+    assert_eq!(
+        rows(&hub, &to_unknown),
+        vec![unknown.compute_txid().to_byte_array()],
+        "a prevout with no row is not an error"
+    );
+    drop(hub);
+
+    // One failed pread on the file each read needs: `txid.body` for the
+    // txid batch resolve, the tx body for the output itself. The arm fires in
+    // `IoHandle::pread`; an io_uring read (the Linux default) does not
+    // consult it, so this runs on the pread backend (macOS, Windows,
+    // `RBITCOIN_IO=pread`).
+    let pread = rbitcoin_store::io_backend::read_io_backend()
+        == rbitcoin_store::io_backend::ReadIoBackend::Pread;
+    let stores = if !pread {
+        Vec::new()
+    } else {
+        vec![
+            ("txid batch", q.store().txs.txid_sidefile().file.read_fd()),
+            ("output read", q.store().txs.body.body.read_fd()),
+        ]
+    };
+    for (beat, fd) in stores {
+        rbitcoin_store::io_handle::arm_fail_preads(fd, 1);
+        let err = MempoolHub::open(&mp, Arc::clone(&q));
+        rbitcoin_store::io_handle::arm_fail_preads(fd, 0);
+        let err = match err {
+            Ok(_) => panic!("{beat}: open published an index without the failed prevout"),
+            Err(e) => e,
+        };
+        assert!(
+            err.starts_with("mempool open: scripthash index: "),
+            "{beat}: {err}"
+        );
+    }
+    let hub = MempoolHub::open(&mp, Arc::clone(&q)).expect("open once the store reads");
+    assert_eq!(rows(&hub, &paid), vec![known_id]);
+    drop(hub);
+    drop(q);
+    let _ = std::fs::remove_dir_all(&mp);
+    let _ = std::fs::remove_dir_all(&store);
+}

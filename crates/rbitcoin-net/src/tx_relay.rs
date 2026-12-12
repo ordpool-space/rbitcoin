@@ -2272,7 +2272,8 @@ impl MempoolHub {
             let mut u = hub.unbroadcast.lock().unwrap();
             u.live.retain(|t| hub.contains(t));
         }
-        hub.reindex_live_scripthashes();
+        hub.reindex_live_scripthashes()
+            .map_err(|e| format!("mempool open: scripthash index: {e}"))?;
         hub.publish_fee_floor();
         Ok(Arc::new(hub))
     }
@@ -2315,8 +2316,11 @@ impl MempoolHub {
         out
     }
 
+    /// Build the scripthash index of every live tx and publish it. A store
+    /// read error fails the rebuild and publishes nothing, so no view serves
+    /// an index without that tx's prevout.
     #[doc(hidden)]
-    pub fn reindex_live_scripthashes(&self) {
+    pub fn reindex_live_scripthashes(&self) -> Result<(), rbitcoin_store::StoreError> {
         let g = self.lock_read();
         let mut idx = MempoolShIndex::new();
         let mut missing_ops: Vec<OutPoint> = Vec::new();
@@ -2333,7 +2337,7 @@ impl MempoolHub {
             }
         }
         drop(g);
-        let filled = self.batch_fill_script_hashes(&missing_ops);
+        let filled = self.batch_fill_script_hashes(&missing_ops)?;
         for (txid, mut shs, miss) in pending {
             for op in miss {
                 if let Some(sh) = filled.get(&op) {
@@ -2345,14 +2349,21 @@ impl MempoolHub {
             idx.insert(txid, shs);
         }
         *self.sh_index.lock().unwrap() = idx;
+        Ok(())
     }
 
+    /// Scripthashes of confirmed prevouts `ops`, read from the store. A
+    /// prevout with no row (unknown txid, or a vout past the outputs) gets
+    /// none. Any other read error is returned.
     #[doc(hidden)]
-    pub fn batch_fill_script_hashes(&self, ops: &[OutPoint]) -> HashMap<OutPoint, [u8; 32]> {
+    pub fn batch_fill_script_hashes(
+        &self,
+        ops: &[OutPoint],
+    ) -> Result<HashMap<OutPoint, [u8; 32]>, rbitcoin_store::StoreError> {
         use rbitcoin_store::script_hash;
         let mut out = HashMap::new();
         if ops.is_empty() {
-            return out;
+            return Ok(out);
         }
         let mut by_txid: HashMap<[u8; 32], Vec<u32>> = HashMap::new();
         for op in ops {
@@ -2362,25 +2373,26 @@ impl MempoolHub {
                 .push(op.vout);
         }
         let txids: Vec<[u8; 32]> = by_txid.keys().copied().collect();
-        let Ok(hits) = self.query.store().get_fk_by_txid_batch(&txids) else {
-            return out;
-        };
+        let hits = self.query.store().get_fk_by_txid_batch(&txids)?;
         for (tid, row) in hits {
             let Some((fk, _pair)) = row else { continue };
             let Some(vouts) = by_txid.get(&tid) else {
                 continue;
             };
             for &vout in vouts {
-                if let Ok(rec) = self.query.tx_output_at_fk(fk, vout) {
-                    let op = OutPoint {
-                        txid: Txid::from_byte_array(tid),
-                        vout,
-                    };
-                    out.insert(op, script_hash(&rec.script));
-                }
+                let rec = match self.query.tx_output_at_fk(fk, vout) {
+                    Ok(rec) => rec,
+                    Err(rbitcoin_store::StoreError::NotFound) => continue,
+                    Err(e) => return Err(e),
+                };
+                let op = OutPoint {
+                    txid: Txid::from_byte_array(tid),
+                    vout,
+                };
+                out.insert(op, script_hash(&rec.script));
             }
         }
-        out
+        Ok(out)
     }
 
     #[doc(hidden)]
