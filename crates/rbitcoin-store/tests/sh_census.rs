@@ -22,6 +22,7 @@ fn census(dir: &Path, min_creates: u32, count_spends: bool) -> ShCensus {
         large_key_spends: false,
         list_large_keys: false,
         group_creates: DEFAULT_GROUP_CREATES,
+        strict: false,
     };
     sh_census(dir, None, opts, &mut |_| {}).unwrap()
 }
@@ -382,6 +383,7 @@ fn listing(min_creates: u32) -> ShCensusOpts {
         large_key_spends: false,
         list_large_keys: true,
         group_creates: DEFAULT_GROUP_CREATES,
+        strict: false,
     }
 }
 
@@ -499,6 +501,7 @@ fn census_reports_spends_unknown_when_the_last_window_changes() {
         large_key_spends: false,
         list_large_keys: false,
         group_creates: DEFAULT_GROUP_CREATES,
+        strict: false,
     };
     let c = sh_census(&dir, None, opts, &mut |line| {
         if line.contains("checking the last window") {
@@ -526,6 +529,7 @@ fn census_reads_inputs_from_the_cold_store() {
         large_key_spends: false,
         list_large_keys: false,
         group_creates: DEFAULT_GROUP_CREATES,
+        strict: false,
     };
     let s = sh_census(&dir, Some(&cold), opts, &mut |_| {})
         .unwrap()
@@ -562,6 +566,7 @@ fn census_rescans_overflow_sealed_during_the_pass() {
         large_key_spends: false,
         list_large_keys: false,
         group_creates: DEFAULT_GROUP_CREATES,
+        strict: false,
     };
     let (mut sealed, mut rescans) = (false, 0);
     let c = sh_census(&dir, None, opts, &mut |line| {
@@ -633,6 +638,7 @@ fn census_walks_unstamped_extents_when_asked() {
         large_key_spends: false,
         list_large_keys: false,
         group_creates: DEFAULT_GROUP_CREATES,
+        strict: false,
     };
     let skip = sh_census(&dir, None, opts(false), &mut |_| {}).unwrap();
     assert_eq!(skip.keys_extent_unstamped, 3);
@@ -691,6 +697,7 @@ fn census_counts_a_broken_walk_as_unknown() {
             large_key_spends: false,
             list_large_keys: false,
             group_creates: DEFAULT_GROUP_CREATES,
+            strict: false,
         },
         &mut |_| {},
     )
@@ -739,6 +746,7 @@ fn census_counts_a_walk_ending_on_another_list_as_unknown() {
             large_key_spends: false,
             list_large_keys: false,
             group_creates: DEFAULT_GROUP_CREATES,
+            strict: false,
         },
         &mut |_| {},
     )
@@ -804,6 +812,7 @@ fn census_bounds_the_spends_of_each_large_key() {
                 large_key_spends: true,
                 list_large_keys: false,
                 group_creates,
+                strict: false,
             },
             &mut |_| {},
         )
@@ -844,6 +853,7 @@ fn census_bounds_the_spends_of_each_large_key() {
             large_key_spends: true,
             list_large_keys: false,
             group_creates: DEFAULT_GROUP_CREATES,
+            strict: false,
         },
         &mut |_| {},
     )
@@ -886,6 +896,7 @@ fn census_reports_large_spends_unknown_when_a_checkpoint_disagrees() {
             large_key_spends: true,
             list_large_keys: false,
             group_creates: 1,
+            strict: false,
         },
         &mut |line| {
             if line.contains("large keys 2..2") {
@@ -939,6 +950,7 @@ fn census_reports_a_large_key_whose_list_does_not_read() {
             large_key_spends: true,
             list_large_keys: false,
             group_creates: DEFAULT_GROUP_CREATES,
+            strict: false,
         },
         &mut |_| {},
     )
@@ -988,6 +1000,7 @@ fn first_create_fks_is_the_head_of_the_list() {
         large_key_spends: false,
         list_large_keys: true,
         group_creates: DEFAULT_GROUP_CREATES,
+        strict: false,
     };
     let c = sh_census(&dir, None, opts, &mut |_| {}).unwrap();
     let mut got: Vec<_> = c
@@ -1024,6 +1037,7 @@ fn paced_census_reports_its_reads_and_stops_on_false() {
         large_key_spends: false,
         list_large_keys: true,
         group_creates: DEFAULT_GROUP_CREATES,
+        strict: false,
     };
     let mut seen = Vec::new();
     let c = sh_census_paced(&dir, None, opts(), &mut |_| {}, &mut |b| {
@@ -1162,6 +1176,206 @@ fn an_overflow_word_behind_another_record_is_not_the_key() {
     assert!(path.is_file(), "a new ingest file at the same path");
     patch(&path, off, &word);
     assert!(k.current().is_none());
+    drop(t);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+fn strict_opts(min_creates: u32) -> ShCensusOpts {
+    ShCensusOpts {
+        min_creates,
+        count_spends: false,
+        walk_unstamped: false,
+        large_key_spends: false,
+        list_large_keys: false,
+        group_creates: DEFAULT_GROUP_CREATES,
+        strict: true,
+    }
+}
+
+/// A sealed main shard 0 holding one key with one create, its `.val`, and
+/// the byte offset of the key's word there.
+fn one_main_key(dir: &Path) -> (ScriptHashTable, std::path::PathBuf, u64) {
+    let t = four_shard_dir_table(dir);
+    let mut s = t.pack_shard_session(0).unwrap();
+    push_chain(&mut s, sh_prefix_key(0, 1), &[Fk(7)]);
+    seal_session(&t, 0, s);
+    t.flush().unwrap();
+    let val = dir.join("scripthash.head").join("00.val");
+    let bytes = std::fs::read(&val).unwrap();
+    let at: Vec<u64> = bytes
+        .chunks(8)
+        .enumerate()
+        .filter(|(_, w)| u64::from_le_bytes((*w).try_into().unwrap()) == 7)
+        .map(|(i, _)| i as u64 * 8)
+        .collect();
+    assert_eq!(at.len(), 1, "one word holds the inline create");
+    (t, val, at[0])
+}
+
+/// A word that reads the same twice and does not decode (mode 2).
+const UNDECODABLE: u64 = 2 << 62 | 1;
+
+/// A strict census reads a main-shard word again while two reads of it
+/// differ, and counts it once they agree. A writer flips the word between
+/// two inline creates; both count one create, so every census counts
+/// exactly one whenever it reads a word that agreed with itself.
+#[test]
+fn a_strict_census_reads_a_changing_main_word_again() {
+    use std::os::unix::fs::FileExt;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    let dir = tmp("sh-census-strict-unstable");
+    let (t, val, off) = one_main_key(&dir);
+    let stop = std::sync::Arc::new(AtomicBool::new(false));
+    let writer = {
+        let (stop, val) = (stop.clone(), val.clone());
+        std::thread::spawn(move || {
+            let f = std::fs::OpenOptions::new().write(true).open(&val).unwrap();
+            let mut w = 7u64;
+            while !stop.load(Ordering::Acquire) {
+                w = if w == 7 { 8 } else { 7 };
+                f.write_at(&w.to_le_bytes(), off).unwrap();
+            }
+            f.write_at(&7u64.to_le_bytes(), off).unwrap();
+        })
+    };
+    let mut runs = 0u32;
+    let reread = loop {
+        let c = sh_census(&dir, None, strict_opts(256), &mut |_| {}).unwrap();
+        runs += 1;
+        assert_eq!((c.creates, c.unknown), (1, 0), "run {runs}");
+        if c.reread > 0 || runs == 2000 {
+            break c.reread;
+        }
+    };
+    stop.store(true, Ordering::Release);
+    writer.join().unwrap();
+    assert!(reread > 0, "no read of {runs} censuses met the writer");
+    drop(t);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A main-shard word that reads the same twice and does not decode is read
+/// again [`BROKEN_TRIES`] times and then fails the strict census; one that
+/// decodes before then is counted. Without strict it is `unknown`.
+#[test]
+fn a_strict_census_fails_on_a_broken_main_word() {
+    let dir = tmp("sh-census-strict-broken");
+    let (t, val, off) = one_main_key(&dir);
+    patch(&val, off, &UNDECODABLE.to_le_bytes());
+    assert!(rbitcoin_store::scripthash_layout::unpack8(UNDECODABLE).is_err());
+    let loose = census(&dir, 256, false);
+    assert_eq!((loose.creates, loose.unknown), (0, 1));
+    let mut paces = 0u32;
+    let err = rbitcoin_store::sh_census::sh_census_paced(
+        &dir,
+        None,
+        strict_opts(256),
+        &mut |_| {},
+        &mut |_| {
+            paces += 1;
+            true
+        },
+    )
+    .unwrap_err();
+    assert!(
+        err.to_string().contains("head word does not decode"),
+        "{err}"
+    );
+    assert!(paces >= rbitcoin_store::sh_census::BROKEN_TRIES - 1);
+
+    let mut fixed = false;
+    let c = rbitcoin_store::sh_census::sh_census_paced(
+        &dir,
+        None,
+        strict_opts(256),
+        &mut |_| {},
+        &mut |_| {
+            if !fixed {
+                patch(&val, off, &7u64.to_le_bytes());
+                fixed = true;
+            }
+            true
+        },
+    )
+    .unwrap();
+    assert!(fixed);
+    assert_eq!((c.creates, c.unknown, c.reread), (1, 0, 1));
+    drop(t);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A main shard with a `.val` and no pack commit fails a strict census;
+/// without strict it is skipped and counted in `unsealed_shards`.
+#[test]
+fn a_strict_census_fails_on_a_main_shard_without_a_pack_commit() {
+    let dir = tmp("sh-census-strict-unsealed");
+    let (t, _val, _) = one_main_key(&dir);
+    drop(t);
+    std::fs::remove_file(dir.join("scripthash.head").join("00.packed")).unwrap();
+    let loose = census(&dir, 256, false);
+    assert_eq!((loose.creates, loose.unsealed_shards), (0, 1));
+    let err = sh_census(&dir, None, strict_opts(256), &mut |_| {}).unwrap_err();
+    assert!(
+        err.to_string().contains("main shard without a pack commit"),
+        "{err}"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A strict census reads the overflow layers again until a pass reads
+/// every word: an ingest word that does not decode fails the pass, and the
+/// pass after the word decodes again counts it. Without strict the census
+/// stops after [`OVF_TRIES`] passes with the word `unknown`.
+#[test]
+fn a_strict_census_reads_the_overflow_until_every_word_reads() {
+    let dir = tmp("sh-census-strict-ovf");
+    let t = ScriptHashTable::create_tiny(&dir).unwrap();
+    let sh = script_hash(&[0xd7]);
+    t.put_create_batch_append(&[ScriptHashRecord::from_fk(sh, Fk(9))])
+        .unwrap();
+    t.flush().unwrap();
+    let key = rbitcoin_store::scripthash_layout::head_key_from_full(&sh);
+    let ovf = rbitcoin_store::scripthash::ShFiles::CREATES.ovf_dir(&dir);
+    let mut at = Vec::new();
+    for e in std::fs::read_dir(&ovf).unwrap() {
+        let p = e.unwrap().path();
+        let bytes = std::fs::read(&p).unwrap();
+        for (i, w) in bytes.windows(24).enumerate() {
+            if w[..16] == key[..] && u64::from_le_bytes(w[16..].try_into().unwrap()) == 9 {
+                at.push((p.clone(), i as u64 + 16));
+            }
+        }
+    }
+    assert_eq!(at.len(), 1, "one ingest record holds the key: {at:?}");
+    let (path, off) = at.remove(0);
+    patch(&path, off, &UNDECODABLE.to_le_bytes());
+    let loose = census(&dir, 256, false);
+    assert_eq!((loose.creates, loose.unknown), (0, 1));
+
+    let failed = std::cell::Cell::new(0u32);
+    let mut fixed = false;
+    let c = rbitcoin_store::sh_census::sh_census_paced(
+        &dir,
+        None,
+        strict_opts(256),
+        &mut |line| {
+            if line.contains("overflow changed during pass") {
+                failed.set(failed.get() + 1);
+            }
+        },
+        &mut |_| {
+            if failed.get() >= 2 && !fixed {
+                patch(&path, off, &9u64.to_le_bytes());
+                fixed = true;
+            }
+            true
+        },
+    )
+    .unwrap();
+    assert!(fixed);
+    assert_eq!(failed.get(), 2, "two passes met the broken word");
+    assert_eq!((c.creates, c.unknown), (1, 0));
+    assert!(!c.ovf_unstable);
     drop(t);
     let _ = std::fs::remove_dir_all(&dir);
 }

@@ -24,10 +24,10 @@ use std::sync::atomic::AtomicBool;
 mod catch_up;
 mod naming;
 mod reader;
-mod recovery;
 mod refusal;
 mod scan_budget;
 mod scan_resume;
+mod siblings;
 
 /// Paid 30 times: above the threshold.
 const A: &[u8] = &[0x52];
@@ -355,7 +355,6 @@ fn scan_tracks_old_scripts_and_a_block_in_the_middle() {
         scan.listed, 2,
         "A and C were above when the index was listed"
     );
-    assert_eq!(scan.unresolved, 0);
     assert_eq!(scan.added, 1, "C was already tracked by the middle block");
     assert_eq!(scan.live_from, middle);
     assert_eq!(live(&q, A).unwrap(), (middle, vec![]));

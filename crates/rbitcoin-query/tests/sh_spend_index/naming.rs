@@ -1,25 +1,31 @@
-//! Naming the keys the scan lists, and the reason for each key it cannot
-//! name: in the scan's counters, in the unresolved file and in the status.
+//! Naming the keys the scan lists by their head word: the scripts of a
+//! key's first create that the scripthash table reads from that word. A
+//! key that moved in the overflow layers before it was named is named
+//! after the layers are read again; anything else that does not name is an
+//! error that stops the scan.
 
 use super::*;
-use rbitcoin_query::sh_spend_backfill::ShListedName;
-use rbitcoin_query::sh_spend_index::{ShSpendScan, ShSpendUnresolved, SH_SPEND_UNRESOLVED_NAME};
+use rbitcoin_query::sh_spend_index::ShSpendScan;
+use rbitcoin_store::scripthash::{HeadWordAt, ScriptHashRecord};
+use rbitcoin_store::scripthash_layout::head_key_from_full;
+use rbitcoin_store::sh_census::{sh_census, LargeKey, ShCensusOpts, DEFAULT_GROUP_CREATES};
 use rbitcoin_store::ShHeadValue;
 
 const X: &[u8] = &[0x57];
 const Y: &[u8] = &[0x58];
 
-fn creates(q: &Query, script: &[u8]) -> Vec<Fk> {
-    q.store.scripthash.create_fks(&script_hash(script)).unwrap()
-}
-
 /// The scan with `between` run once between the census and the naming of
 /// the keys it found.
 fn scan_with(q: &Query, between: &mut dyn FnMut()) -> ShSpendScan {
+    try_scan(q, between).unwrap().expect("scan ran")
+}
+
+fn try_scan(
+    q: &Query,
+    between: &mut dyn FnMut(),
+) -> Result<Option<ShSpendScan>, rbitcoin_query::QueryError> {
     let stop = AtomicBool::new(false);
     q.sh_spend_activate_with(ShSpendBackfillThrottle::default(), &stop, between)
-        .unwrap()
-        .expect("scan ran")
 }
 
 /// `n` transactions in one block, each paying every script of `to` and
@@ -36,9 +42,48 @@ fn pay_together(g: &mut Gen, q: &Query, to: &[&[u8]], n: u32) {
     g.block(q, &txs);
 }
 
+/// The key a strict census lists for `sh`: the one at `sh`'s head word.
+fn listed_key(q: &Query, sh: &[u8; 32]) -> LargeKey {
+    q.store.scripthash.flush().unwrap();
+    let opts = ShCensusOpts {
+        min_creates: T,
+        count_spends: false,
+        walk_unstamped: true,
+        large_key_spends: false,
+        list_large_keys: true,
+        group_creates: DEFAULT_GROUP_CREATES,
+        strict: true,
+    };
+    let at = q.store.scripthash.head_word_at(sh).unwrap();
+    sh_census(q.store.path(), None, opts, &mut |_| {})
+        .unwrap()
+        .large_keys
+        .into_iter()
+        .find(|k| match &at {
+            Some(HeadWordAt::Keyed) => k.word_key() == &head_key_from_full(sh)[..],
+            Some(HeadWordAt::Slot { val, off }) => {
+                k.word_key().is_empty() && k.word() == (val.as_path(), *off)
+            }
+            None => false,
+        })
+        .expect("listed")
+}
+
+/// The slab of `script`: its body, offset, and bytes.
+fn slab<'q>(q: &'q Query, script: &[u8]) -> (&'q rbitcoin_store::file::TableFile, u64, Vec<u8>) {
+    let sh = script_hash(script);
+    let t = &q.store.scripthash;
+    let Some(ShHeadValue::Slab { class, off, .. }) = t.head_value(&sh).unwrap() else {
+        panic!("a slab key");
+    };
+    let body = t.body_for(&sh, t.key_home(&sh).unwrap());
+    let mut saved = vec![0u8; rbitcoin_store::scripthash_layout::slab_bytes(class) as usize];
+    body.read_at(off, &mut saved).unwrap();
+    (body, off, saved)
+}
+
 /// A key whose slab list grows into a larger class between the census and
-/// its naming is named from the slab its head word names now: tracked,
-/// nothing unresolved.
+/// its naming is named from the slab its head word names now.
 #[test]
 fn a_slab_moved_before_naming_is_named_from_its_new_slab() {
     let (_dir, q) = new_query("shsn-slab-named");
@@ -52,24 +97,23 @@ fn a_slab_moved_before_naming_is_named_from_its_new_slab() {
     });
     let after = q.store.scripthash.head_value(&script_hash(A)).unwrap();
     assert_ne!(before, after, "A's list moved");
-    assert_eq!((scan.listed, scan.unresolved), (2, 0));
+    assert_eq!(scan.listed, 2);
     assert!(live(&q, A).is_some(), "A tracked");
-    assert_eq!(q.sh_spend_status().unwrap().unresolved_total, Some(0));
 }
 
-/// A key whose slab list grows into a larger class and whose head word
-/// a seal then moves to another overflow layer, both between the census
-/// and its naming: the word at the census's position no longer names the
-/// key, and the freed slab where the census found its list no longer
-/// decodes. The key is unresolved as `unreadable`, counted in the scan and
-/// written with its reason, creates and location to the file, which the
-/// status serves.
+/// A key whose slab list grows into a larger class and whose head word a
+/// seal then moves to another overflow layer, both between the census and
+/// its naming: the word at the census's place no longer names the key, so
+/// the overflow layers are read again, and the key is named and listed
+/// from that census. D, whose word the seal moved too and which no block
+/// pays in between, is tracked by the scan alone.
 #[test]
-fn a_slab_moved_and_sealed_before_naming_is_unreadable_and_in_the_file() {
+fn a_slab_moved_and_sealed_before_naming_is_named_after_the_overflow_is_read_again() {
     let (_dir, q) = new_query("shsn-slab");
     let mut g = Gen::default();
     g.first(&q);
     g.pay_each(&q, A, 30);
+    g.pay_each(&q, D, 30);
     q.set_sh_spend_index(true).unwrap();
     let before = q.store.scripthash.head_value(&script_hash(A)).unwrap();
     let scan = scan_with(&q, &mut || {
@@ -78,35 +122,13 @@ fn a_slab_moved_and_sealed_before_naming_is_unreadable_and_in_the_file() {
     });
     let after = q.store.scripthash.head_value(&script_hash(A)).unwrap();
     assert_ne!(before, after, "A's list moved");
-    assert_eq!((scan.listed, scan.unresolved), (2, 1));
-    assert_eq!(
-        scan.reasons,
-        ShSpendUnresolved {
-            unreadable: 1,
-            ..Default::default()
-        }
-    );
-    let st = q.sh_spend_status().unwrap();
-    assert_eq!(st.unresolved_total, Some(1));
-    assert_eq!(
-        st.unresolved_reasons,
-        [("unreadable".to_string(), 1)].into()
-    );
-    assert_eq!(st.unresolved.len(), 1);
-    let line = &st.unresolved[0];
+    assert_eq!(scan.listed, 3, "A, C and D, from the second census");
+    assert!(live(&q, A).is_some(), "A tracked");
     assert!(
-        line.starts_with("unreadable candidates=0 creates=30 list=slab:"),
-        "{line}"
+        live(&q, D).is_some(),
+        "D, whose word the seal moved, tracked by the scan"
     );
-    assert!(line.contains(" word="), "{line}");
-    let file = std::fs::read_to_string(q.store.path().join(SH_SPEND_UNRESOLVED_NAME)).unwrap();
-    assert_eq!(file, format!("{line}\n"));
-    // The block that grew A tracked it; the follow-up names A in the
-    // overflow again and its line leaves the file.
-    assert!(live(&q, A).is_some(), "tracked by the block that paid it");
-    let done = follow_up(&q).expect("follow-up ran");
-    assert_eq!((done.unresolved, done.added), (0, 0), "{:?}", done.reasons);
-    assert_eq!(unresolved_file(&q), "");
+    assert!(q.sh_spend_status().unwrap().scan_done);
 }
 
 /// A key whose extent gets a new page between the census and its naming
@@ -129,20 +151,21 @@ fn an_extent_grown_by_a_page_before_naming_is_named_from_its_new_page() {
             g.pay_each(&q, A, 1000);
         }
     });
-    assert_eq!(scan.unresolved, 0, "{:?}", scan.reasons);
+    assert_eq!(scan.listed, 2);
     assert!(live(&q, A).is_some(), "A tracked");
 }
 
 /// A key whose extent gets a new page and whose head word a seal then
-/// moves, both between the census and its naming: the page the census
-/// found is no longer the last one and holds no pointer to the first
-/// page, so the key is `unreadable`.
+/// moves, both between the census and its naming: the overflow layers are
+/// read again and the key is named there, as is D, whose word the seal
+/// moved too.
 #[test]
-fn an_extent_grown_by_a_page_and_sealed_before_naming_is_unreadable() {
+fn an_extent_grown_by_a_page_and_sealed_before_naming_is_named_after_the_overflow_is_read_again() {
     let (_dir, q) = new_query("shsn-extent");
     let mut g = Gen::default();
     g.first(&q);
     g.pay_each(&q, A, 2000);
+    g.pay_each(&q, D, 30);
     q.set_sh_spend_index(true).unwrap();
     let head = || q.store.scripthash.head_value(&script_hash(A)).unwrap();
     let before = head();
@@ -150,275 +173,149 @@ fn an_extent_grown_by_a_page_and_sealed_before_naming_is_unreadable() {
         matches!(before, Some(ShHeadValue::Extent { .. })),
         "{before:?}"
     );
-    let mut grown = 0;
     let scan = scan_with(&q, &mut || {
         while head() == before {
             g.pay_each(&q, A, 1000);
-            grown += 1000;
         }
         q.store.scripthash.seal_ingest().unwrap();
     });
-    assert!(scan.reasons.unreadable >= 1, "{:?}", scan.reasons);
-    let st = q.sh_spend_status().unwrap();
+    assert_eq!(scan.listed, 3, "A, C and D, from the second census");
+    assert!(live(&q, A).is_some(), "A tracked");
     assert!(
-        st.unresolved
-            .iter()
-            .any(|l| l.starts_with("unreadable candidates=0 creates=2000 list=extent:")),
-        "{:?}",
-        st.unresolved
+        live(&q, D).is_some(),
+        "D, whose word the seal moved, tracked by the scan"
     );
+    assert!(q.sh_spend_status().unwrap().scan_done);
 }
 
-/// Every reason [`Query::sh_name_listed`] gives for a list, and the
-/// scripts it names, on lists built from the chain.
+/// A main-shard key whose list does not read when it is named (here its
+/// slab is zeroed between the census and the naming) stops the scan with
+/// an error: the scan does not end, and nothing of that checkpoint is
+/// tracked. Once the list reads, the next scan names and tracks it.
 #[test]
-fn each_reason_from_its_list() {
-    let (_dir, q) = new_query("shsn-reasons");
+fn a_main_shard_list_that_does_not_read_stops_the_scan() {
+    let (_dir, q) = super::scan_resume::sealed_store("shsn-main-unread");
+    let script: &[u8] = &[0x60, 3];
+    let (body, off, saved) = slab(&q, script);
+    let err = try_scan(&q, &mut || {
+        body.write_at(off, &vec![0u8; saved.len()]).unwrap();
+    })
+    .unwrap_err();
+    body.write_at(off, &saved).unwrap();
+    assert!(err.to_string().contains("list does not read"), "{err}");
+    assert!(live(&q, script).is_none());
+    assert!(!q.sh_spend_status().unwrap().scan_done);
+
+    let scan = scan_with(&q, &mut || {});
+    assert!(scan.added >= 1);
+    assert!(live(&q, script).is_some(), "tracked once its list reads");
+    assert!(q.sh_spend_status().unwrap().scan_done);
+}
+
+/// An overflow key whose list does not read under the word the census
+/// read (its slab zeroed between the census and the naming) is an error:
+/// the word did not move, so reading the layers again would find the same.
+#[test]
+fn an_overflow_list_that_does_not_read_under_its_word_is_an_error() {
+    let (_dir, q) = new_query("shsn-ovf-unread");
     let mut g = Gen::default();
     g.first(&q);
     g.pay_each(&q, A, 30);
-    let e_only = g.tx(&[], &[(50, E)]);
-    let e_fk_block = g.block(&q, &[e_only]);
-    let a = creates(&q, A);
-    let e_fk = q.block_tx_fks(Height(e_fk_block)).unwrap()[0];
-    let whole = |v: Vec<Fk>| move || Some(v.clone());
-
-    assert_eq!(
-        q.sh_name_listed(&a, &mut whole(a.clone())).unwrap(),
-        ShListedName::Named(vec![script_hash(A)])
-    );
-    assert_eq!(
-        q.sh_name_listed(&[], &mut || None).unwrap(),
-        ShListedName::Unreadable
-    );
-    let past_tip = Fk(e_fk.0 + 1_000_000);
-    assert_eq!(
-        q.sh_name_listed(&[past_tip], &mut || None).unwrap(),
-        ShListedName::CreatesUnread
-    );
-    // A's creates pay A and C, the coinbase pays only E.
-    assert_eq!(
-        q.sh_name_listed(&[a[0], e_fk], &mut || None).unwrap(),
-        ShListedName::NoCommonScript
-    );
-    // Without A's first create: A and C in common, neither list starts so.
-    assert_eq!(
-        q.sh_name_listed(&a[1..], &mut || None).unwrap(),
-        ShListedName::NoMatchingList { candidates: 2 }
-    );
+    q.set_sh_spend_index(true).unwrap();
+    let (body, off, saved) = slab(&q, A);
+    let err = try_scan(&q, &mut || {
+        body.write_at(off, &vec![0u8; saved.len()]).unwrap();
+    })
+    .unwrap_err();
+    body.write_at(off, &saved).unwrap();
+    assert!(err.to_string().contains("list does not read"), "{err}");
+    assert!(!q.sh_spend_status().unwrap().scan_done);
 }
 
-/// Two scripts paid by the same transactions have the same list. Both
-/// first pages match, the whole lists decide: equal lists name both,
-/// a list that is only the start of another names the longer one too, as
-/// both hold at least the key's creates. With the key's whole list
-/// unreadable or held by neither the key stays `ambiguous`.
+/// A listed key whose first create has no transaction body (a list that
+/// names creates the store does not hold) is an error.
 #[test]
-fn equal_first_pages_are_decided_by_the_whole_list() {
-    let (_dir, q) = new_query("shsn-shared");
+fn a_create_without_a_body_is_an_error() {
+    let (_dir, q) = new_query("shsn-no-body");
+    let mut g = Gen::default();
+    g.first(&q);
+    let sh = [0x5a; 32];
+    let recs: Vec<_> = (0..30u64)
+        .map(|i| ScriptHashRecord::from_fk(sh, Fk(1_000_000 + i)))
+        .collect();
+    q.store.scripthash.put_create_batch_append(&recs).unwrap();
+    let key = listed_key(&q, &sh);
+    let err = q.sh_name_large_key(&key).unwrap_err();
+    assert!(err.to_string().contains("has no body"), "{err}");
+}
+
+/// A key in an ingest record whose first create pays no script with the
+/// key's word is an error: the record still holds the key, so its list
+/// is the key's and nothing moved.
+#[test]
+fn a_create_without_the_key_is_an_error() {
+    let (_dir, q) = new_query("shsn-no-key");
+    let mut g = Gen::default();
+    g.first(&q);
+    g.pay_each(&q, A, 30);
+    let x = script_hash(X);
+    let recs: Vec<_> = creates(&q, A)
+        .into_iter()
+        .map(|fk| ScriptHashRecord::from_fk(x, fk))
+        .collect();
+    q.store.scripthash.put_create_batch_append(&recs).unwrap();
+    let key = listed_key(&q, &x);
+    let err = q.sh_name_large_key(&key).unwrap_err();
+    assert!(err.to_string().contains("has its head word"), "{err}");
+}
+
+fn creates(q: &Query, script: &[u8]) -> Vec<Fk> {
+    q.store.scripthash.create_fks(&script_hash(script)).unwrap()
+}
+
+/// Two scripts paid by the same transactions are two keys, each named
+/// with its own script alone: equal lists and a list that starts another
+/// name nothing more than the key's own word.
+#[test]
+fn scripts_paid_together_are_each_named_by_their_own_key() {
+    let (_dir, q) = new_query("shsn-together");
     let mut g = Gen::default();
     g.first(&q);
     pay_together(&mut g, &q, &[X, Y], 30);
     let (x, y) = (script_hash(X), script_hash(Y));
-    let mut both = vec![x, y];
-    both.sort_unstable();
-    let xs = creates(&q, X);
-    assert_eq!(xs, creates(&q, Y));
-    let whole = |v: Vec<Fk>| move || Some(v.clone());
+    assert_eq!(creates(&q, X), creates(&q, Y));
     assert_eq!(
-        q.sh_name_listed(&xs, &mut whole(xs.clone())).unwrap(),
-        ShListedName::Named(both.clone())
+        q.sh_name_large_key(&listed_key(&q, &x)).unwrap(),
+        Some(vec![x])
     );
     assert_eq!(
-        q.sh_name_listed(&xs, &mut || None).unwrap(),
-        ShListedName::Ambiguous { candidates: 2 }
-    );
-    let mut other = xs.clone();
-    other.push(Fk(xs[xs.len() - 1].0 + 1_000_000));
-    assert_eq!(
-        q.sh_name_listed(&xs, &mut whole(other)).unwrap(),
-        ShListedName::Ambiguous { candidates: 2 }
+        q.sh_name_large_key(&listed_key(&q, &y)).unwrap(),
+        Some(vec![y])
     );
 
     g.pay_each(&q, X, 5);
-    let xs = creates(&q, X);
-    let ys = creates(&q, Y);
+    assert_ne!(creates(&q, X), creates(&q, Y));
     assert_eq!(
-        q.sh_name_listed(&xs, &mut whole(xs.clone())).unwrap(),
-        ShListedName::Named(vec![x]),
-        "Y's list is shorter than X's"
+        q.sh_name_large_key(&listed_key(&q, &x)).unwrap(),
+        Some(vec![x])
     );
     assert_eq!(
-        q.sh_name_listed(&ys, &mut whole(ys.clone())).unwrap(),
-        ShListedName::Named(both),
-        "X's list starts with all of Y's"
+        q.sh_name_large_key(&listed_key(&q, &y)).unwrap(),
+        Some(vec![y])
     );
 }
 
-/// The scan tracks both scripts of a shared list and counts the keys named
-/// with more than one script; nothing is unresolved, and the file a scan
-/// from the start begins with is empty.
+/// The scan tracks both scripts paid together; no key names more than
+/// its own script.
 #[test]
-fn the_scan_tracks_every_script_of_a_shared_list() {
+fn the_scan_tracks_every_script_paid_together() {
     let (_dir, q) = new_query("shsn-scan-shared");
     let mut g = Gen::default();
     g.first(&q);
     pay_together(&mut g, &q, &[X, Y], 30);
     q.set_sh_spend_index(true).unwrap();
-    std::fs::write(
-        q.store.path().join(SH_SPEND_UNRESOLVED_NAME),
-        "unreadable candidates=0 creates=1 list=slab:b:0:0 word=w@0\n",
-    )
-    .unwrap();
     let scan = scan_with(&q, &mut || {});
-    assert_eq!(scan.unresolved, 0);
-    assert_eq!(scan.shared_lists, 2, "X and Y each name both");
+    assert_eq!((scan.listed, scan.shared_lists), (2, 0), "X and Y");
     assert!(live(&q, X).is_some());
     assert!(live(&q, Y).is_some());
-    let st = q.sh_spend_status().unwrap();
-    assert_eq!((st.unresolved_total, st.unresolved.len()), (Some(0), 0));
-    let file = std::fs::read_to_string(q.store.path().join(SH_SPEND_UNRESOLVED_NAME)).unwrap();
-    assert_eq!(file, "");
-}
-
-fn follow_up(q: &Query) -> Option<ShSpendScan> {
-    q.sh_spend_follow_up(ShSpendBackfillThrottle::default(), &AtomicBool::new(false))
-        .unwrap()
-}
-
-fn unresolved_file(q: &Query) -> String {
-    std::fs::read_to_string(q.store.path().join(SH_SPEND_UNRESOLVED_NAME)).unwrap()
-}
-
-/// The follow-up over the unresolved file: a main-shard key whose slab did
-/// not decode at the scan is named where its head word names it once the
-/// slab reads, tracked from the scripthash watermark, and its line leaves
-/// the file. A second follow-up finds the file empty and does nothing.
-#[test]
-fn the_follow_up_names_a_main_shard_key_the_scan_could_not_read() {
-    let (_dir, q) = super::scan_resume::sealed_store("shsn-follow-main");
-    let script: &[u8] = &[0x60, 3];
-    let sh = script_hash(script);
-    let t = &q.store.scripthash;
-    let Some(ShHeadValue::Slab { class, off, .. }) = t.head_value(&sh).unwrap() else {
-        panic!("a slab key");
-    };
-    let body = t.body_for(&sh, t.key_home(&sh).unwrap());
-    let mut saved = vec![0u8; rbitcoin_store::scripthash_layout::slab_bytes(class) as usize];
-    body.read_at(off, &mut saved).unwrap();
-    let scan = scan_with(&q, &mut || {
-        body.write_at(off, &vec![0u8; saved.len()]).unwrap();
-    });
-    body.write_at(off, &saved).unwrap();
-    assert_eq!(scan.reasons.unreadable, 1, "{:?}", scan.reasons);
-    assert!(live(&q, script).is_none(), "untracked after the scan");
-    let file = unresolved_file(&q);
-    assert!(
-        file.contains("scripthash.head"),
-        "a main-shard word: {file}"
-    );
-    let tracked = q.sh_spend.snapshot().unwrap().keys.len();
-
-    let done = follow_up(&q).expect("follow-up ran");
-    assert_eq!((done.listed, done.unresolved, done.added), (1, 0, 1));
-    let (live_from, _) = live(&q, script).expect("tracked by the follow-up");
-    assert_eq!(Some(live_from), q.sh_indexed_through_height());
-    assert_eq!(q.sh_spend.snapshot().unwrap().keys.len(), tracked + 1);
-    assert_eq!(unresolved_file(&q), "");
-    assert_eq!(q.sh_spend_status().unwrap().unresolved_total, Some(0));
-    assert!(follow_up(&q).is_none(), "nothing left to read again");
-}
-
-/// The follow-up over an overflow key whose slab did not decode at the
-/// scan: the overflow layers are read again whole, the key is named there
-/// and tracked, and its line leaves the file.
-#[test]
-fn the_follow_up_reads_the_overflow_again_for_an_overflow_line() {
-    let (_dir, q) = new_query("shsn-follow-ovf");
-    let mut g = Gen::default();
-    g.first(&q);
-    g.pay_each(&q, A, 30);
-    q.set_sh_spend_index(true).unwrap();
-    let sh = script_hash(A);
-    let t = &q.store.scripthash;
-    let Some(ShHeadValue::Slab { class, off, .. }) = t.head_value(&sh).unwrap() else {
-        panic!("a slab key");
-    };
-    let body = t.body_for(&sh, t.key_home(&sh).unwrap());
-    let mut saved = vec![0u8; rbitcoin_store::scripthash_layout::slab_bytes(class) as usize];
-    body.read_at(off, &mut saved).unwrap();
-    let scan = scan_with(&q, &mut || {
-        body.write_at(off, &vec![0u8; saved.len()]).unwrap();
-    });
-    body.write_at(off, &saved).unwrap();
-    assert_eq!(scan.reasons.unreadable, 1, "{:?}", scan.reasons);
-    assert!(live(&q, A).is_none(), "untracked after the scan");
-    let file = unresolved_file(&q);
-    assert!(file.contains("scripthash.ovf"), "an overflow word: {file}");
-
-    let done = follow_up(&q).expect("follow-up ran");
-    assert_eq!((done.unresolved, done.added), (0, 1), "{:?}", done.reasons);
-    assert!(live(&q, A).is_some(), "A tracked");
-    assert_eq!(unresolved_file(&q), "");
-}
-
-/// A line the follow-up cannot parse stays as it is, and a key it still
-/// cannot name keeps its line with its reason now; nothing is tracked.
-#[test]
-fn the_follow_up_keeps_what_it_cannot_parse_or_name() {
-    let (_dir, q) = new_query("shsn-follow-keep");
-    let mut g = Gen::default();
-    g.first(&q);
-    g.pay_each(&q, A, 30);
-    q.set_sh_spend_index(true).unwrap();
-    scan_with(&q, &mut || {});
-    let tracked = q.sh_spend.snapshot().unwrap().keys.len();
-    let gone = q.store.path().join("gone");
-    let unnamed = format!(
-        "unreadable candidates=0 creates=30 list=slab:{}:3:0 word={}@8",
-        gone.join("body").display(),
-        gone.join("head").display()
-    );
-    let lines = format!("not a line\n{unnamed}\n");
-    std::fs::write(q.store.path().join(SH_SPEND_UNRESOLVED_NAME), &lines).unwrap();
-
-    let done = follow_up(&q).expect("follow-up ran");
-    assert_eq!((done.listed, done.unresolved, done.added), (1, 1, 0));
-    assert_eq!(done.reasons.unreadable, 1);
-    assert_eq!(unresolved_file(&q), lines);
-    assert_eq!(q.sh_spend.snapshot().unwrap().keys.len(), tracked);
-    assert_eq!(q.sh_spend_status().unwrap().unresolved_total, Some(2));
-}
-
-/// Before the scan has ended there is no follow-up, and the file stays.
-#[test]
-fn there_is_no_follow_up_before_the_scan_ends() {
-    let (_dir, q) = new_query("shsn-follow-early");
-    let mut g = Gen::default();
-    g.first(&q);
-    g.pay_each(&q, A, 30);
-    q.set_sh_spend_index(true).unwrap();
-    let path = q.store.path().join(SH_SPEND_UNRESOLVED_NAME);
-    std::fs::write(&path, "not a line\n").unwrap();
-    assert!(follow_up(&q).is_none());
-    assert_eq!(std::fs::read_to_string(&path).unwrap(), "not a line\n");
-}
-
-/// After the scan, a missing unresolved file is an unknown count, not zero,
-/// and the follow-up has nothing to read again.
-#[test]
-fn a_missing_unresolved_file_is_an_unknown_count() {
-    let (_dir, q) = new_query("shsn-follow-missing");
-    let mut g = Gen::default();
-    g.first(&q);
-    g.pay_each(&q, A, 30);
-    q.set_sh_spend_index(true).unwrap();
-    scan_with(&q, &mut || {});
-    assert_eq!(q.sh_spend_status().unwrap().unresolved_total, Some(0));
-    std::fs::remove_file(q.store.path().join(SH_SPEND_UNRESOLVED_NAME)).unwrap();
-    let st = q.sh_spend_status().unwrap();
-    assert!(st.scan_done);
-    assert_eq!(st.unresolved_total, None);
-    assert!(st.unresolved.is_empty() && st.unresolved_reasons.is_empty());
-    assert!(follow_up(&q).is_none());
 }

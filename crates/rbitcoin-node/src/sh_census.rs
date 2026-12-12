@@ -126,6 +126,7 @@ pub fn sh_census_main(args: &[OsString]) -> ExitCode {
         large_key_spends: a.large_key_spends,
         list_large_keys: false,
         group_creates: a.group_creates,
+        strict: false,
     };
     let mut progress = |line: &str| eprintln!("{line}");
     match sh_census(&store, cold.as_deref(), opts, &mut progress) {

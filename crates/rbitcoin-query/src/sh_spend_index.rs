@@ -21,8 +21,13 @@
 //! Scripts already above the threshold when the index is turned on are
 //! found by a throttled background scan of the create index
 //! ([`Query::sh_spend_activate`]). It runs beside block connects; the
-//! scripts it finds are tracked from the scripthash watermark at the moment
-//! the scan ends, taken under the appender lock.
+//! scripts it finds are tracked from the scripthash watermark at each of
+//! its checkpoints, taken under the appender lock. It names each key it
+//! lists by its head word ([`Query::sh_name_large_key`]), and ends only
+//! when every key above the threshold is tracked; what it cannot name is
+//! an error. Scripts that read a tracked script's head word without paying
+//! its first create are tracked by that script's history backfill, which
+//! reads every create on the list ([`Query::sh_same_head_word`]).
 //!
 //! The tracked scripts, their `L` and the threshold are in
 //! [`SH_SPEND_KEYS_NAME`], written before the scripthash `include_hwm`
@@ -38,13 +43,12 @@
 
 use super::*;
 use crate::sh_spend_backfill::{
-    throttle_wait, ProcIo, ProcScanMeter, ShListedName, ShSpendBackfillThrottle, ShSpendPacer,
-    ShSpendScanMeter,
+    throttle_wait, ProcIo, ProcScanMeter, ShSpendBackfillThrottle, ShSpendPacer, ShSpendScanMeter,
 };
 use rbitcoin_store::scripthash::{ScriptHashTable, ShFiles};
 use rbitcoin_store::sh_census::{
     sh_census_main_resumable, sh_census_main_shards, sh_census_overflow_bytes,
-    sh_census_overflow_paced, LargeKey, ListPlace, ShCensusCheckpoints, ShCensusOpts, ShCensusPos,
+    sh_census_overflow_paced, LargeKey, ShCensusCheckpoints, ShCensusOpts, ShCensusPos,
     ShCensusShard, DEFAULT_GROUP_CREATES,
 };
 use rbitcoin_store::{script_hash, ScriptHashRecord};
@@ -66,14 +70,10 @@ pub const SH_SPEND_APPLIED_NAME: &str = "scripthash_spend.applied";
 /// done.
 pub const SH_SPEND_SCAN_NAME: &str = "scripthash_spend.scan";
 const SH_SPEND_SCAN_MAGIC: &[u8; 8] = b"SHSPSCN1";
-/// The keys the scan listed and could not name, one line each: the reason
-/// ([`ShListedName::reason`]), `candidates=`, `creates=`, then where the
-/// census found the key ([`LargeKey::describe`]). Written before the scan
-/// position that follows them, so a resumed scan never lacks a line; it
-/// starts empty with every scan from the start.
-pub const SH_SPEND_UNRESOLVED_NAME: &str = "scripthash_spend.unresolved";
-/// Lines of [`SH_SPEND_UNRESOLVED_NAME`] in [`ShSpendStatus::unresolved`].
-pub const SH_SPEND_UNRESOLVED_SHOWN: usize = 64;
+/// A file of the index kept beside the keys file by a build whose keys
+/// file is `SHSPKEY2` or older. A start that reads such a keys file
+/// removes it.
+const SH_SPEND_UNNAMED_NAME: &str = "scripthash_spend.unresolved";
 
 /// Slots of a main shard the scan reads between two checkpoints: 8 MiB of
 /// head words.
@@ -81,7 +81,12 @@ pub const SH_SPEND_SCAN_CHECKPOINT_SLOTS: u64 = 1 << 20;
 
 /// Records without a history mark.
 const SH_SPEND_KEYS_MAGIC_V1: &[u8; 8] = b"SHSPKEY1";
-const SH_SPEND_KEYS_MAGIC: &[u8; 8] = b"SHSPKEY2";
+/// Records with a history mark, tracked by a scan that named the keys it
+/// listed from their create lists rather than from their head words.
+const SH_SPEND_KEYS_MAGIC_V2: &[u8; 8] = b"SHSPKEY2";
+/// Records with a history mark, tracked by a scan that names every key it
+/// lists by its head word ([`Query::sh_name_large_key`]).
+const SH_SPEND_KEYS_MAGIC: &[u8; 8] = b"SHSPKEY3";
 /// Header: magic, threshold, scan done, record count.
 const SH_SPEND_KEYS_HEAD_LEN: usize = 8 + 4 + 1 + 4;
 /// Record of `SHSPKEY1`: scripthash, `live_from`.
@@ -230,13 +235,18 @@ impl ShSpendKeys {
         buf
     }
 
-    /// Decode `SHSPKEY2`, or `SHSPKEY1`, whose scripts have no history yet.
+    /// Decode `SHSPKEY3`, `SHSPKEY2`, or `SHSPKEY1`, whose scripts have no
+    /// history yet. A scan recorded as done in `SHSPKEY2` or `SHSPKEY1` may
+    /// have left keys above the threshold untracked, so it decodes as not
+    /// done: the scan runs again from the start, and keeps the tracked
+    /// scripts and their histories.
     #[doc(hidden)]
     pub fn decode(buf: &[u8]) -> Option<Self> {
         let head = buf.get(..SH_SPEND_KEYS_HEAD_LEN)?;
-        let rec_len = match &head[..8] {
-            m if m == SH_SPEND_KEYS_MAGIC => SH_SPEND_KEYS_RECORD_LEN,
-            m if m == SH_SPEND_KEYS_MAGIC_V1 => SH_SPEND_KEYS_RECORD_LEN_V1,
+        let (rec_len, named_by_word) = match &head[..8] {
+            m if m == SH_SPEND_KEYS_MAGIC => (SH_SPEND_KEYS_RECORD_LEN, true),
+            m if m == SH_SPEND_KEYS_MAGIC_V2 => (SH_SPEND_KEYS_RECORD_LEN, false),
+            m if m == SH_SPEND_KEYS_MAGIC_V1 => (SH_SPEND_KEYS_RECORD_LEN_V1, false),
             _ => return None,
         };
         if head[12] > 1 {
@@ -265,7 +275,7 @@ impl ShSpendKeys {
         }
         Some(Self {
             threshold: u32_at(head, 8),
-            scan_done: head[12] == 1,
+            scan_done: head[12] == 1 && named_by_word,
             keys,
             history_done,
             scan: None,
@@ -338,12 +348,8 @@ pub struct ShSpendInfo {
 pub struct ShSpendScan {
     /// Keys above the threshold in the create index.
     pub listed: u64,
-    /// Of those, keys whose script could not be named.
-    pub unresolved: u64,
-    /// `unresolved` by reason, as [`ShListedName::reason`] names them.
-    pub reasons: ShSpendUnresolved,
-    /// Keys named with more than one script, all paid by the same
-    /// transactions.
+    /// Keys named with more than one script: scripts whose head word is
+    /// one, so whose creates are one list.
     pub shared_lists: u64,
     /// Scripts the scan added to the tracked set.
     pub added: u64,
@@ -356,42 +362,6 @@ pub struct ShSpendScan {
     /// Time slept for the read budget.
     pub slept: Duration,
     pub elapsed: Duration,
-}
-
-/// What [`Query::sh_spend_recover`] did: the keys above the threshold the
-/// census listed, those a tracked script's head named throughout, and the
-/// naming of the rest.
-#[derive(Clone, Debug)]
-pub struct ShSpendRecovery {
-    pub census_keys: u64,
-    pub already_tracked: u64,
-    pub scan: ShSpendScan,
-}
-
-/// Tracked scripts looked up between two progress reports of the recovery.
-const SH_SPEND_PLACE_PACE: usize = 256;
-
-/// Keys the scan could not name, by reason.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub struct ShSpendUnresolved {
-    pub unreadable: u64,
-    pub creates_unread: u64,
-    pub no_common_script: u64,
-    pub no_matching_list: u64,
-    pub ambiguous: u64,
-}
-
-impl ShSpendUnresolved {
-    fn count(&mut self, named: &ShListedName) {
-        match named {
-            ShListedName::Named(_) => {}
-            ShListedName::Unreadable => self.unreadable += 1,
-            ShListedName::CreatesUnread => self.creates_unread += 1,
-            ShListedName::NoCommonScript => self.no_common_script += 1,
-            ShListedName::NoMatchingList { .. } => self.no_matching_list += 1,
-            ShListedName::Ambiguous { .. } => self.ambiguous += 1,
-        }
-    }
 }
 
 /// What the scan's read budget holds ([`ShSpendScanMeter`]).
@@ -468,6 +438,30 @@ pub fn sh_spend_scan_eta(done: u64, left: u64, run: Duration) -> Option<Duration
     ))
 }
 
+/// Pages the scan charges for naming one key when the process has no
+/// read counters: the head word, the list's first page, the create's
+/// location and outputs, and a head lookup of two pages for each of two
+/// output scripts.
+pub const SH_SPEND_NAME_PAGES: u64 = 8;
+
+/// Wait before the overflow layers are read again for a key that moved,
+/// times the pass (at most five).
+const SH_SPEND_OVERFLOW_BACKOFF: Duration = Duration::from_millis(200);
+
+/// Censuses of the overflow layers for keys that moved during naming,
+/// before the scan reports them as an error.
+const SH_SPEND_OVERFLOW_PASSES: u32 = 50;
+
+/// How a checkpoint of the scan ended.
+enum Checkpoint {
+    /// The keys are tracked and the position kept.
+    Kept,
+    /// The scan stopped, or the index went away.
+    Stopped,
+    /// A key of the overflow layers moved before it was named.
+    Moved,
+}
+
 /// One run of the scan: pacing, position, and what it found.
 struct ShSpendScanRun<'s, 'b> {
     throttle: ShSpendBackfillThrottle,
@@ -494,18 +488,10 @@ struct ShSpendScanRun<'s, 'b> {
     /// Head-word bytes of the main shards plus the overflow head files.
     total: u64,
     listed: u64,
-    unresolved: u64,
-    reasons: ShSpendUnresolved,
     shared_lists: u64,
-    /// The lines of [`SH_SPEND_UNRESOLVED_NAME`], those of earlier runs of
-    /// this scan first.
-    unresolved_lines: Vec<String>,
     added: u64,
     /// The `live_from` of the last insert.
     live_from: u32,
-    /// Whether a checkpoint writes [`SH_SPEND_UNRESOLVED_NAME`] when its
-    /// lines changed; the recovery writes it once at its end.
-    write_lines: bool,
     between: Option<&'b mut dyn FnMut()>,
     checkpoint: &'b mut dyn FnMut(),
 }
@@ -731,13 +717,6 @@ pub struct ShSpendStatus {
     pub eta: Option<Duration>,
     /// Why the index is off for the rest of the run.
     pub disabled_reason: Option<String>,
-    /// Lines of [`SH_SPEND_UNRESOLVED_NAME`], and of those the first
-    /// [`SH_SPEND_UNRESOLVED_SHOWN`] and the count per reason.
-    /// `unresolved_total` is `None` when the file is missing or does not
-    /// read: how many keys the scan left unnamed is then unknown, not zero.
-    pub unresolved_total: Option<u64>,
-    pub unresolved: Vec<String>,
-    pub unresolved_reasons: std::collections::BTreeMap<String, u64>,
 }
 
 /// The last progress line: its phase, time and read counter.
@@ -822,37 +801,6 @@ impl Query {
         self.store.path().join(SH_SPEND_SCAN_NAME)
     }
 
-    fn sh_spend_unresolved_path(&self) -> std::path::PathBuf {
-        self.store.path().join(SH_SPEND_UNRESOLVED_NAME)
-    }
-
-    /// The lines of [`SH_SPEND_UNRESOLVED_NAME`]; none when it is missing
-    /// or does not read.
-    fn read_sh_spend_unresolved(&self) -> Vec<String> {
-        self.read_sh_spend_unresolved_known().unwrap_or_default()
-    }
-
-    /// The lines of [`SH_SPEND_UNRESOLVED_NAME`]; `None` when it is missing
-    /// or does not read, so that the keys left unnamed are unknown.
-    fn read_sh_spend_unresolved_known(&self) -> Option<Vec<String>> {
-        std::fs::read_to_string(self.sh_spend_unresolved_path())
-            .ok()
-            .map(|t| t.lines().map(str::to_string).collect())
-    }
-
-    fn write_sh_spend_unresolved(&self, lines: &[String]) -> Result<(), QueryError> {
-        let mut text = String::new();
-        for l in lines {
-            text.push_str(l);
-            text.push('\n');
-        }
-        rbitcoin_store::file::write_synced_tmp_rename(
-            &self.sh_spend_unresolved_path(),
-            text.as_bytes(),
-        )?;
-        Ok(())
-    }
-
     /// The scan position on disk. A missing file is a scan from the start;
     /// an unreadable one is too, and says so.
     fn read_sh_spend_scan(&self, threshold: u32) -> Option<ShSpendScanAt> {
@@ -886,9 +834,29 @@ impl Query {
             return Ok(());
         }
         let dir = self.store.path().to_path_buf();
-        let loaded = std::fs::read(self.sh_spend_keys_path())
-            .ok()
-            .and_then(|buf| ShSpendKeys::decode(&buf));
+        let raw = std::fs::read(self.sh_spend_keys_path()).ok();
+        let loaded = raw.as_deref().and_then(ShSpendKeys::decode);
+        if raw
+            .as_deref()
+            .is_some_and(|b| !b.starts_with(SH_SPEND_KEYS_MAGIC))
+        {
+            // A scan position or a file of unnamed keys of that build
+            // describes its own scan, not the one that runs now.
+            for p in [self.sh_spend_scan_path(), dir.join(SH_SPEND_UNNAMED_NAME)] {
+                match std::fs::remove_file(&p) {
+                    Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
+                        return Err(StoreError::io(&p, e))
+                    }
+                    _ => {}
+                }
+            }
+            if loaded.as_ref().is_some_and(|k| !k.keys.is_empty()) {
+                rbitcoin_log::info!(
+                    "sh-spend-index: keys file of an earlier scan; the scan runs again from \
+                     the start and keeps the tracked scripts and their histories"
+                );
+            }
+        }
         let scale = self.store.head_scale();
         let opened = match &loaded {
             Some(_) if ShFiles::SPENDS.body_dir(&dir).exists() => {
@@ -1472,8 +1440,7 @@ impl Query {
         let main_total: u64 = shards.iter().map(|s| s.val_bytes).sum();
         let total = main_total.saturating_add(sh_census_overflow_bytes(store)?);
         let before = |name: &str| head_bytes_before(&shards, name);
-        let (from, at, unresolved_lines) =
-            self.sh_spend_scan_resume(keys.scan.as_ref(), &shards, main_total, total)?;
+        let (from, at) = self.sh_spend_scan_resume(keys.scan.as_ref(), &shards, main_total, total);
         let t0 = Instant::now();
         let elapsed0 = meter.elapsed();
         let thread0 = meter.thread();
@@ -1496,11 +1463,7 @@ impl Query {
             main_total,
             total,
             listed: 0,
-            unresolved: 0,
-            reasons: ShSpendUnresolved::default(),
             shared_lists: 0,
-            unresolved_lines,
-            write_lines: true,
             added: 0,
             live_from: 0,
             between: Some(between),
@@ -1539,12 +1502,18 @@ impl Query {
                         }
                     };
                     match self.sh_spend_scan_checkpoint(&mut r, &found, Some(next)) {
-                        Ok(true) => {
+                        Ok(Checkpoint::Kept) => {
                             r.at = reached;
                             (r.checkpoint)();
                             Ok(r.pace(self))
                         }
-                        Ok(false) => Ok(false),
+                        Ok(Checkpoint::Stopped) => Ok(false),
+                        Ok(Checkpoint::Moved) => {
+                            failed = Some(StoreError::Corrupt(
+                                "sh-spend-index: a main-shard key moved under the scan",
+                            ));
+                            Ok(false)
+                        }
                         Err(e) => {
                             failed = Some(e);
                             Ok(false)
@@ -1580,156 +1549,22 @@ impl Query {
             run.done_reads = run.done_reads.saturating_add(run.census_reads);
             run.census_reads = 0;
         }
-        let ovf = match sh_census_overflow_paced(
-            store,
-            opts,
-            &mut |line| rbitcoin_log::debug!(Query, "{line}"),
-            &mut |read| {
-                run.census_reads = read.read_bytes;
-                run.at = run
-                    .main_total
-                    .saturating_add(read.head_bytes)
-                    .min(run.total);
-                run.pace(self)
-            },
-        ) {
-            Ok(c) => c,
-            Err(StoreError::Cancelled(_)) => return Ok(None),
-            Err(e) => return Err(e),
-        };
-        run.done_reads = run.done_reads.saturating_add(run.census_reads);
-        run.census_reads = 0;
-        run.at = run.total;
-        if !self.sh_spend_scan_checkpoint(&mut run, &ovf.large_keys, None)? {
-            return Ok(None);
-        }
-        let thread_now = run.meter.thread();
-        let scan = ShSpendScan {
-            listed: run.listed,
-            unresolved: run.unresolved,
-            reasons: run.reasons,
-            shared_lists: run.shared_lists,
-            added: run.added,
-            live_from: run.live_from,
-            read_bytes: run.done_reads,
-            charged_bytes: run.charge.charged(thread_now, run.counted()),
-            slept: run.slept,
-            elapsed: t0.elapsed(),
-        };
-        log_sh_spend_scan_done("scan", &scan, keys.threshold, run.unresolved_lines.len());
-        Ok(Some(scan))
-    }
-
-    /// The follow-up of an ended scan over [`SH_SPEND_UNRESOLVED_NAME`].
-    /// A line of a main-shard key is named again where its head word names
-    /// it now ([`Self::sh_name_large_key`]). The overflow layers, where a
-    /// seal or a promotion moves keys to other files, are read again whole
-    /// when a line names one of them, and every key above the threshold
-    /// there is named. Scripts named are tracked from the scripthash
-    /// watermark and their lines leave the file; a key still unnamed keeps
-    /// a line with its reason now, and a line that does not parse stays.
-    /// Reads at most `throttle.read_kib_s` on average. `None` when the scan
-    /// has not ended, the file is empty, the index went away or `stop` is
-    /// set; the file then keeps every line not yet read again.
-    pub fn sh_spend_follow_up(
-        &self,
-        throttle: ShSpendBackfillThrottle,
-        stop: &AtomicBool,
-    ) -> Result<Option<ShSpendScan>, QueryError> {
-        self.sh_spend_follow_up_metered(throttle, stop, &mut ProcScanMeter::new())
-    }
-
-    /// [`Self::sh_spend_follow_up`] with the clock, sleep and read counters
-    /// of `meter`.
-    #[doc(hidden)]
-    pub fn sh_spend_follow_up_metered(
-        &self,
-        throttle: ShSpendBackfillThrottle,
-        stop: &AtomicBool,
-        meter: &mut dyn ShSpendScanMeter,
-    ) -> Result<Option<ShSpendScan>, QueryError> {
-        let Some(keys) = self.sh_spend.snapshot() else {
-            return Ok(None);
-        };
-        if !keys.scan_done || !self.sh_spend_index_enabled() {
-            return Ok(None);
-        }
-        let Some(lines) = self.read_sh_spend_unresolved_known() else {
-            rbitcoin_log::warn!(
-                "sh-spend-index: {SH_SPEND_UNRESOLVED_NAME} is missing or does not read; \
-                 the keys the scan left unnamed are unknown"
-            );
-            return Ok(None);
-        };
-        if lines.is_empty() {
-            return Ok(None);
-        }
-        let store = self.store.path();
-        let ovf_dir = ShFiles::CREATES.ovf_dir(store);
-        let (mut kept, mut ovf_lines, mut main) = (Vec::new(), Vec::new(), Vec::new());
-        for line in lines {
-            match LargeKey::from_line(&line) {
-                Some(k) if k.word_under(&ovf_dir) => ovf_lines.push(line),
-                Some(k) => main.push(k),
-                None => kept.push(line),
-            }
-        }
-        let total = if ovf_lines.is_empty() {
-            0
-        } else {
-            sh_census_overflow_bytes(store)?
-        };
-        rbitcoin_log::info!(
-            "sh-spend-index: follow-up starts main={} overflow={} unparsed={} at_bytes=0 of {total}",
-            main.len(),
-            ovf_lines.len(),
-            kept.len()
-        );
-        let t0 = Instant::now();
-        let elapsed0 = meter.elapsed();
-        let thread0 = meter.thread();
-        let mut checkpoint = || {};
-        // Overflow lines stay in the file until the overflow is read again.
-        kept.extend(ovf_lines.iter().cloned());
-        let mut run = ShSpendScanRun {
-            throttle,
-            stop,
-            meter,
-            done_reads: 0,
-            census_reads: 0,
-            charge: ShSpendScanCharge {
-                thread0,
-                ..ShSpendScanCharge::default()
-            },
-            slept: Duration::ZERO,
-            start_at: 0,
-            clock0: t0,
-            elapsed0,
-            at: 0,
-            main_total: 0,
-            total,
-            listed: 0,
-            unresolved: 0,
-            reasons: ShSpendUnresolved::default(),
-            shared_lists: 0,
-            unresolved_lines: kept,
-            write_lines: true,
-            added: 0,
-            live_from: 0,
-            between: None,
-            checkpoint: &mut checkpoint,
-        };
-        if !self.sh_spend_scan_checkpoint(&mut run, &main, None)? {
-            return Ok(None);
-        }
-        if !ovf_lines.is_empty() {
+        // A key that moved between the census of the overflow layers and
+        // its naming (a seal or a promotion) is listed again by the next
+        // census of the layers.
+        let mut pass = 0u32;
+        loop {
+            pass += 1;
             let ovf = match sh_census_overflow_paced(
                 store,
-                sh_spend_scan_opts(keys.threshold),
+                opts,
                 &mut |line| rbitcoin_log::debug!(Query, "{line}"),
                 &mut |read| {
                     run.census_reads = read.read_bytes;
-                    run.at = read.head_bytes.min(run.total);
+                    run.at = run
+                        .main_total
+                        .saturating_add(read.head_bytes)
+                        .min(run.total);
                     run.pace(self)
                 },
             ) {
@@ -1740,18 +1575,26 @@ impl Query {
             run.done_reads = run.done_reads.saturating_add(run.census_reads);
             run.census_reads = 0;
             run.at = run.total;
-            let reread: std::collections::HashSet<String> = ovf_lines.into_iter().collect();
-            run.unresolved_lines.retain(|l| !reread.contains(l));
-            if !self.sh_spend_scan_checkpoint(&mut run, &ovf.large_keys, None)? {
-                return Ok(None);
+            match self.sh_spend_scan_checkpoint(&mut run, &ovf.large_keys, None)? {
+                Checkpoint::Kept => break,
+                Checkpoint::Stopped => return Ok(None),
+                Checkpoint::Moved if pass >= SH_SPEND_OVERFLOW_PASSES => {
+                    return Err(StoreError::Corrupt(
+                        "sh-spend-index: keys in the overflow layers kept moving during naming",
+                    ));
+                }
+                Checkpoint::Moved => {
+                    rbitcoin_log::info!(
+                        "sh-spend-index: a key moved in the overflow layers during naming; \
+                         reading them again (pass {pass})"
+                    );
+                    std::thread::sleep(SH_SPEND_OVERFLOW_BACKOFF * pass.min(5));
+                }
             }
         }
-        self.write_sh_spend_unresolved(&run.unresolved_lines)?;
         let thread_now = run.meter.thread();
         let scan = ShSpendScan {
             listed: run.listed,
-            unresolved: run.unresolved,
-            reasons: run.reasons,
             shared_lists: run.shared_lists,
             added: run.added,
             live_from: run.live_from,
@@ -1760,26 +1603,17 @@ impl Query {
             slept: run.slept,
             elapsed: t0.elapsed(),
         };
-        log_sh_spend_scan_done(
-            "follow-up",
-            &scan,
-            keys.threshold,
-            run.unresolved_lines.len(),
-        );
+        log_sh_spend_scan_done(&scan, keys.threshold);
         Ok(Some(scan))
     }
 
-    /// Where a scan goes on: the position the keys name if its main shard
-    /// is unchanged, else the start; the head-word bytes before that
-    /// position; and the unresolved lines the run carries on (none from the
-    /// start, whose file it empties). Logs the start or resume line.
     fn sh_spend_scan_resume(
         &self,
         scan: Option<&ShSpendScanAt>,
         shards: &[ShCensusShard],
         main_total: u64,
         total: u64,
-    ) -> Result<(Option<ShSpendScanAt>, u64, Vec<String>), QueryError> {
+    ) -> (Option<ShSpendScanAt>, u64) {
         let from = match scan {
             None => None,
             Some(ShSpendScanAt::Overflow) => Some(ShSpendScanAt::Overflow),
@@ -1822,318 +1656,104 @@ impl Query {
                 shards.len()
             ),
         }
-        let unresolved_lines = match &from {
-            None => {
-                self.write_sh_spend_unresolved(&[])?;
-                Vec::new()
-            }
-            Some(_) => self.read_sh_spend_unresolved(),
-        };
-        Ok((from, at, unresolved_lines))
+        (from, at)
     }
 
-    /// Name the scripts of `found`, track the untracked ones from the
-    /// scripthash watermark, and keep `next` as the scan position with
-    /// them; `None` ends the scan. Both land in the keys in one step and
-    /// are written under the appender lock before it returns, the keys file
-    /// first, so the scan file on disk never names a position past a script
-    /// the keys file lacks. `false` when the scan stopped or the index went
-    /// away. The reads of naming and tracking are charged as process reads
-    /// ([`ShSpendScanRun::window`]).
+    /// Name the scripts of `found` ([`Self::sh_name_large_key`]), track
+    /// the untracked ones from the scripthash watermark, and keep `next` as
+    /// the scan position with them; `None` ends the scan. Both land in the
+    /// keys in one step and are written under the appender lock before it
+    /// returns, the keys file first, so the scan file on disk never names a
+    /// position past a script the keys file lacks. The reads of naming and
+    /// tracking are charged as process reads ([`ShSpendScanRun::window`]).
+    /// A key of the overflow layers that moved before it was named tracks
+    /// nothing of `found` and keeps the position.
     fn sh_spend_scan_checkpoint(
         &self,
         run: &mut ShSpendScanRun<'_, '_>,
         found: &[LargeKey],
         next: Option<ShSpendScanAt>,
-    ) -> Result<bool, QueryError> {
+    ) -> Result<Checkpoint, QueryError> {
         if !found.is_empty() {
             if let Some(between) = run.between.take() {
                 between();
             }
         }
         let mut named = Vec::with_capacity(found.len());
-        let lines_before = run.unresolved_lines.len();
         for key in found {
-            // Without process counters: one body read per resolved create
-            // and one head page per candidate.
-            let got = run.window(17 * 4096, || self.sh_name_large_key(key))?;
-            match got {
-                ShListedName::Named(shs) => {
-                    if shs.len() > 1 {
-                        run.shared_lists += 1;
-                    }
-                    named.extend(shs);
-                }
-                other => {
-                    run.unresolved += 1;
-                    run.reasons.count(&other);
-                    let line = unresolved_line(&other, key);
-                    if !run.unresolved_lines.contains(&line) {
-                        run.unresolved_lines.push(line);
-                    }
-                }
+            let got = run.window(SH_SPEND_NAME_PAGES * 4096, || self.sh_name_large_key(key))?;
+            let Some(shs) = got else {
+                return Ok(Checkpoint::Moved);
+            };
+            if shs.len() > 1 {
+                run.shared_lists += 1;
             }
+            named.extend(shs);
             if !run.pace(self) {
-                return Ok(false);
+                return Ok(Checkpoint::Stopped);
             }
         }
         run.listed += found.len() as u64;
-        if run.write_lines && run.unresolved_lines.len() != lines_before {
-            self.write_sh_spend_unresolved(&run.unresolved_lines)?;
-        }
         let done = next.is_none();
-        let tracked = run.window(0, || self.sh_spend_scan_track(&mut named, next, done))?;
+        let tracked = run.window(0, || {
+            self.sh_spend_scan_track(&mut named, Some((next, done)))
+        })?;
         match tracked {
-            None => Ok(false),
-            Some(None) => Ok(true),
+            None => Ok(Checkpoint::Stopped),
+            Some(None) => Ok(Checkpoint::Kept),
             Some(Some(live_from)) => {
                 run.added += named.len() as u64;
                 run.live_from = live_from;
-                Ok(true)
+                Ok(Checkpoint::Kept)
             }
         }
     }
 
-    /// The recovery of an ended scan whose [`SH_SPEND_UNRESOLVED_NAME`] is
-    /// missing or does not read, as after a scan by a build that kept no
-    /// such file: the keys it left unnamed are then known nowhere. The
-    /// census reads every head word again at the read budget and lists the
-    /// keys above the threshold. A key is skipped when a tracked script's
-    /// head names its list both before and after the census (lists only
-    /// grow and move to new places, so that script owned the place
-    /// throughout). Every other key is named and its scripts tracked from
-    /// the scripthash watermark; a tracked key whose list moved is named
-    /// again, which tracks nothing new. Keys still unnamed are written to
-    /// the file at the end, in one atomic write, so a stop or a crash
-    /// before it leaves the file missing and the next start recovers
-    /// again. `None` when the scan has not ended, the file reads, the index
-    /// went away or `stop` is set.
-    pub fn sh_spend_recover(
-        &self,
-        throttle: ShSpendBackfillThrottle,
-        stop: &AtomicBool,
-    ) -> Result<Option<ShSpendRecovery>, QueryError> {
-        self.sh_spend_recover_with(throttle, stop, &mut || {})
-    }
-
-    /// [`Self::sh_spend_recover`] with `between` run after the census and
-    /// before the second head lookup of the tracked scripts.
-    #[doc(hidden)]
-    pub fn sh_spend_recover_with(
-        &self,
-        throttle: ShSpendBackfillThrottle,
-        stop: &AtomicBool,
-        between: &mut dyn FnMut(),
-    ) -> Result<Option<ShSpendRecovery>, QueryError> {
-        let meter: &mut dyn ShSpendScanMeter = &mut ProcScanMeter::new();
-        let Some(keys) = self.sh_spend.snapshot() else {
-            return Ok(None);
-        };
-        if !keys.scan_done
-            || !self.sh_spend_index_enabled()
-            || self.read_sh_spend_unresolved_known().is_some()
-        {
-            return Ok(None);
+    /// Track `found`, scripts the backfill met on a tracked script's
+    /// creates whose head word is that script's
+    /// ([`Self::sh_same_head_word`]), from the scripthash watermark; those
+    /// already tracked are left. Their creates are the tracked script's
+    /// list, so each is above the threshold as that script is.
+    pub(crate) fn sh_spend_track_siblings(&self, found: &[[u8; 32]]) -> Result<(), QueryError> {
+        if found.is_empty() {
+            return Ok(());
         }
-        let store = self.store.path();
-        let shards = sh_census_main_shards(store)?;
-        let main_total: u64 = shards.iter().map(|s| s.val_bytes).sum();
-        let total = main_total.saturating_add(sh_census_overflow_bytes(store)?);
-        let tracked: Vec<[u8; 32]> = keys.keys.keys().copied().collect();
-        rbitcoin_log::info!(
-            "sh-spend-index: recovery starts tracked={} shards={} slots=0 of {}",
-            tracked.len(),
-            shards.len(),
-            total / 8
-        );
-        let t0 = Instant::now();
-        let elapsed0 = meter.elapsed();
-        let thread0 = meter.thread();
-        let mut checkpoint = || {};
-        let mut run = ShSpendScanRun {
-            throttle,
-            stop,
-            meter,
-            done_reads: 0,
-            census_reads: 0,
-            charge: ShSpendScanCharge {
-                thread0,
-                ..ShSpendScanCharge::default()
-            },
-            slept: Duration::ZERO,
-            start_at: 0,
-            clock0: t0,
-            elapsed0,
-            at: 0,
-            main_total,
-            total,
-            listed: 0,
-            unresolved: 0,
-            reasons: ShSpendUnresolved::default(),
-            shared_lists: 0,
-            unresolved_lines: Vec::new(),
-            write_lines: false,
-            added: 0,
-            live_from: 0,
-            between: None,
-            checkpoint: &mut checkpoint,
-        };
-        let Some(before) = self.sh_spend_tracked_places(&mut run, &tracked)? else {
-            return Ok(None);
-        };
-        let opts = sh_spend_scan_opts(keys.threshold);
-        let mut found: Vec<LargeKey> = Vec::new();
-        let census = {
-            let run = std::cell::RefCell::new(&mut run);
-            let mut on_checkpoint = |_: &ShCensusPos, keys: Vec<LargeKey>| {
-                found.extend(keys);
-                Ok(run.borrow_mut().pace(self))
-            };
-            let mut cp = ShCensusCheckpoints {
-                from: None,
-                every_slots: SH_SPEND_SCAN_CHECKPOINT_SLOTS,
-                at: &mut on_checkpoint,
-            };
-            sh_census_main_resumable(
-                store,
-                opts,
-                &mut cp,
-                &mut |line| rbitcoin_log::debug!(Query, "{line}"),
-                &mut |read| {
-                    let mut r = run.borrow_mut();
-                    r.census_reads = read.read_bytes;
-                    r.at = read.head_bytes.min(r.main_total);
-                    r.pace(self)
-                },
-            )
-        };
-        match census {
-            Ok(_) => {}
-            Err(StoreError::Cancelled(_)) => return Ok(None),
-            Err(e) => return Err(e),
-        }
-        run.done_reads = run.done_reads.saturating_add(run.census_reads);
-        run.census_reads = 0;
-        let ovf = match sh_census_overflow_paced(
-            store,
-            opts,
-            &mut |line| rbitcoin_log::debug!(Query, "{line}"),
-            &mut |read| {
-                run.census_reads = read.read_bytes;
-                run.at = run
-                    .main_total
-                    .saturating_add(read.head_bytes)
-                    .min(run.total);
-                run.pace(self)
-            },
-        ) {
-            Ok(c) => c,
-            Err(StoreError::Cancelled(_)) => return Ok(None),
-            Err(e) => return Err(e),
-        };
-        run.done_reads = run.done_reads.saturating_add(run.census_reads);
-        run.census_reads = 0;
-        run.at = run.total;
-        found.extend(ovf.large_keys);
-        between();
-        let Some(after) = self.sh_spend_tracked_places(&mut run, &tracked)? else {
-            return Ok(None);
-        };
-        let owned: std::collections::HashSet<ListPlace> = before
-            .into_iter()
-            .filter(|(sh, place)| after.get(sh) == Some(place))
-            .map(|(_, place)| place)
-            .collect();
-        let census_keys = found.len() as u64;
-        let open: Vec<LargeKey> = found
-            .into_iter()
-            .filter(|k| !owned.contains(&k.place()))
-            .collect();
-        let skipped = census_keys - open.len() as u64;
-        if !self.sh_spend_scan_checkpoint(&mut run, &open, None)? {
-            return Ok(None);
-        }
-        self.write_sh_spend_unresolved(&run.unresolved_lines)?;
-        let thread_now = run.meter.thread();
-        let scan = ShSpendScan {
-            listed: run.listed,
-            unresolved: run.unresolved,
-            reasons: run.reasons,
-            shared_lists: run.shared_lists,
-            added: run.added,
-            live_from: run.live_from,
-            read_bytes: run.done_reads,
-            charged_bytes: run.charge.charged(thread_now, run.counted()),
-            slept: run.slept,
-            elapsed: t0.elapsed(),
-        };
-        rbitcoin_log::info!(
-            "sh-spend-index: recovery done census_keys={census_keys} tracked={} \
-             already_tracked={skipped} named={} added={} unresolved={} unreadable={} \
-             creates_unread={} no_common_script={} no_matching_list={} ambiguous={} \
-             read_bytes={} charged_bytes={} slept_ms={} elapsed_ms={}",
-            tracked.len(),
-            scan.listed - scan.unresolved,
-            scan.added,
-            scan.unresolved,
-            scan.reasons.unreadable,
-            scan.reasons.creates_unread,
-            scan.reasons.no_common_script,
-            scan.reasons.no_matching_list,
-            scan.reasons.ambiguous,
-            scan.read_bytes,
-            scan.charged_bytes,
-            scan.slept.as_millis(),
-            scan.elapsed.as_millis()
-        );
-        Ok(Some(ShSpendRecovery {
-            census_keys,
-            already_tracked: skipped,
-            scan,
-        }))
-    }
-
-    /// The list place each of `tracked` has in the head now: one head
-    /// lookup per script, charged as an index page and a head page
-    /// ([`ScriptHashTable::locate_head`]). A script without a list (inline
-    /// or absent) has none. `None` once `stop` is set.
-    fn sh_spend_tracked_places(
-        &self,
-        run: &mut ShSpendScanRun<'_, '_>,
-        tracked: &[[u8; 32]],
-    ) -> Result<Option<HashMap<[u8; 32], ListPlace>>, QueryError> {
-        let t = &self.store.scripthash;
-        let mut out = HashMap::with_capacity(tracked.len());
-        for (i, sh) in tracked.iter().enumerate() {
-            let got = run.window(2 * 4096, || t.locate_head(sh))?;
-            if let Some((value, home)) = got {
-                let body = t.body_for(sh, home.into()).path();
-                if let Some(place) = ListPlace::of(body, &value) {
-                    out.insert(*sh, place);
-                }
-            }
-            if i % SH_SPEND_PLACE_PACE == 0 && !run.pace(self) {
-                return Ok(None);
+        let mut named = found.to_vec();
+        if let Some(Some(live_from)) = self.sh_spend_scan_track(&mut named, None)? {
+            for sh in &named {
+                rbitcoin_log::info!(
+                    "sh-spend-index: script {} shares a tracked script's head word; \
+                     live from {live_from}",
+                    rbitcoin_primitives::hex_encode(sh)
+                );
             }
         }
-        Ok(Some(out))
+        Ok(())
     }
 
-    /// The tracking step of [`Self::sh_spend_scan_checkpoint`]: `named`
-    /// keeps the scripts it tracked. `None` when the index went away,
-    /// `Some(None)` when it kept only the position, else the `live_from` of
+    /// The tracking step of [`Self::sh_spend_scan_checkpoint`] and
+    /// [`Self::sh_spend_track_siblings`]: `named` keeps the scripts it
+    /// tracked. `scan` is the scan position to keep with them and whether
+    /// the scan is done; `None` leaves both. `None` when the index went
+    /// away, `Some(None)` when it tracked nothing, else the `live_from` of
     /// the scripts it tracked.
     fn sh_spend_scan_track(
         &self,
         named: &mut Vec<[u8; 32]>,
-        next: Option<ShSpendScanAt>,
-        done: bool,
+        scan: Option<(Option<ShSpendScanAt>, bool)>,
     ) -> Result<Option<Option<u32>>, QueryError> {
         let _appender = self.sh.appender.lock().unwrap();
         if !self.sh_spend_index_enabled() {
             return Ok(None);
         }
-        if named.is_empty() && !done {
+        let tracked = self.sh_spend.snapshot().unwrap_or_default();
+        named.sort_unstable();
+        named.dedup();
+        named.retain(|sh| !tracked.keys.contains_key(sh));
+        if named.is_empty() && !scan.as_ref().is_some_and(|(_, done)| *done) {
+            let Some((next, _)) = scan else {
+                return Ok(Some(None));
+            };
             let mut g = self.sh_spend.keys_write();
             let Some(k) = g.as_mut() else {
                 return Ok(None);
@@ -2151,10 +1771,6 @@ impl Query {
         let Some(table) = table_guard.as_ref() else {
             return Ok(None);
         };
-        let tracked = self.sh_spend.snapshot().unwrap_or_default();
-        named.sort_unstable();
-        named.dedup();
-        named.retain(|sh| !tracked.keys.contains_key(sh));
         self.clear_sh_spend_live(table, named)?;
         let mut g = self.sh_spend.keys_write();
         let Some(k) = g.as_mut() else {
@@ -2163,8 +1779,10 @@ impl Query {
         for sh in named.iter() {
             k.keys.insert(*sh, live_from);
         }
-        k.scan = next;
-        k.scan_done = done;
+        if let Some((next, done)) = scan {
+            k.scan = next;
+            k.scan_done = done;
+        }
         drop(g);
         self.sh_spend.set_applied(|_| Some(live_from));
         self.sh_spend.dirty.store(true, AtomicOrdering::SeqCst);
@@ -2393,18 +2011,7 @@ impl Query {
         let live = *self.sh_spend.live.lock().unwrap_or_else(|e| e.into_inner());
         let at = live.and_then(|l| l.at);
         let eta = live.and_then(|l| l.eta(now));
-        let known = self.read_sh_spend_unresolved_known();
-        let unresolved_total = known.as_ref().map(|l| l.len() as u64);
-        let lines = known.unwrap_or_default();
-        let mut unresolved_reasons = std::collections::BTreeMap::new();
-        for l in &lines {
-            let reason = l.split(' ').next().unwrap_or_default().to_string();
-            *unresolved_reasons.entry(reason).or_insert(0u64) += 1;
-        }
         Some(ShSpendStatus {
-            unresolved_total,
-            unresolved: lines.into_iter().take(SH_SPEND_UNRESOLVED_SHOWN).collect(),
-            unresolved_reasons,
             ready: scan_done && history_pending == 0 && disabled_reason.is_none(),
             phase: live.map(|l| l.phase.as_str()),
             scan_done,
@@ -2419,8 +2026,8 @@ impl Query {
     }
 }
 
-/// The census options of the scan and its follow-up: every key above
-/// `threshold`, listed, unstamped extents walked.
+/// The census options of the scan: every key above `threshold`, listed,
+/// unstamped extents walked, strict.
 fn sh_spend_scan_opts(threshold: u32) -> ShCensusOpts {
     ShCensusOpts {
         min_creates: threshold,
@@ -2429,23 +2036,8 @@ fn sh_spend_scan_opts(threshold: u32) -> ShCensusOpts {
         large_key_spends: false,
         list_large_keys: true,
         group_creates: DEFAULT_GROUP_CREATES,
+        strict: true,
     }
-}
-
-/// The line of [`SH_SPEND_UNRESOLVED_NAME`] for a key `named` did not name.
-fn unresolved_line(named: &ShListedName, key: &LargeKey) -> String {
-    let candidates = match named {
-        ShListedName::NoMatchingList { candidates } | ShListedName::Ambiguous { candidates } => {
-            *candidates
-        }
-        _ => 0,
-    };
-    format!(
-        "{} candidates={candidates} creates={} {}",
-        named.reason().unwrap_or("named"),
-        key.creates,
-        key.describe()
-    )
 }
 
 /// The position fields of a merge progress line: tracked scripts with a
@@ -2473,24 +2065,15 @@ fn at_bytes_field(at_bytes: Option<(u64, u64)>) -> String {
     }
 }
 
-/// The `scan done` line: what the scan found, why keys stayed unnamed, and
-/// what it read and slept.
-fn log_sh_spend_scan_done(what: &str, scan: &ShSpendScan, threshold: u32, unresolved_file: usize) {
+/// The `scan done` line: what the scan found, what it tracked, and what it
+/// read and slept.
+fn log_sh_spend_scan_done(scan: &ShSpendScan, threshold: u32) {
     rbitcoin_log::info!(
-        "sh-spend-index: {what} done keys_above={} threshold={} unresolved={} unreadable={} \
-         creates_unread={} no_common_script={} no_matching_list={} ambiguous={} \
-         shared_lists={} unresolved_file={} added={} \
+        "sh-spend-index: scan done keys_above={} threshold={} shared_lists={} added={} \
          live_from={} read_bytes={} charged_bytes={} slept_ms={} elapsed_ms={}",
         scan.listed,
         threshold,
-        scan.unresolved,
-        scan.reasons.unreadable,
-        scan.reasons.creates_unread,
-        scan.reasons.no_common_script,
-        scan.reasons.no_matching_list,
-        scan.reasons.ambiguous,
         scan.shared_lists,
-        unresolved_file,
         scan.added,
         scan.live_from,
         scan.read_bytes,
@@ -2757,6 +2340,7 @@ impl Query {
         if pass.cancelled {
             return Ok(None);
         }
+        self.sh_spend_track_siblings(&pass.siblings)?;
         between();
         spenders.sort_unstable_by_key(|f| f.0);
         spenders.dedup();
@@ -2918,7 +2502,7 @@ fn sh_spend_disk_bytes(dir: &std::path::Path, keys: &std::path::Path) -> u64 {
         + dir_bytes(&f.dirty(dir))
         + dir_bytes(keys)
         + dir_bytes(&keys.with_file_name(SH_SPEND_SCAN_NAME))
-        + dir_bytes(&keys.with_file_name(SH_SPEND_UNRESOLVED_NAME))
+        + dir_bytes(&keys.with_file_name(SH_SPEND_UNNAMED_NAME))
         + dir_bytes(&dir.join(crate::sh_spend_history::SH_SPEND_PASS_DIR))
 }
 
@@ -2943,8 +2527,8 @@ fn remove_sh_spend_files(dir: &std::path::Path, keys: &std::path::Path) -> Resul
     }
     let applied = keys.with_file_name(SH_SPEND_APPLIED_NAME);
     let scan = keys.with_file_name(SH_SPEND_SCAN_NAME);
-    let unresolved = keys.with_file_name(SH_SPEND_UNRESOLVED_NAME);
-    for p in [f.dirty(dir), keys.to_path_buf(), applied, scan, unresolved] {
+    let unnamed = keys.with_file_name(SH_SPEND_UNNAMED_NAME);
+    for p in [f.dirty(dir), keys.to_path_buf(), applied, scan, unnamed] {
         match std::fs::remove_file(&p) {
             Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
                 return Err(StoreError::io(&p, e))

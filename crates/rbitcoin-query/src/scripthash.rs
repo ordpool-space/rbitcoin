@@ -795,6 +795,33 @@ impl Query {
         fks: &[Fk],
         need: ShJoinNeed,
     ) -> Result<Vec<ScriptHashOutpoint>, QueryError> {
+        self.expand_create_fks_wave_inner(scripthash, fks, need, None)
+    }
+
+    /// [`Self::expand_create_fks_wave`], adding to `siblings` every other
+    /// output script of the creates whose head word is `scripthash`'s
+    /// ([`Self::sh_same_head_word`]), once.
+    #[doc(hidden)]
+    pub fn expand_create_fks_wave_siblings(
+        &self,
+        scripthash: &[u8; 32],
+        fks: &[Fk],
+        need: ShJoinNeed,
+        siblings: &mut Vec<[u8; 32]>,
+    ) -> Result<Vec<ScriptHashOutpoint>, QueryError> {
+        self.expand_create_fks_wave_inner(scripthash, fks, need, Some(siblings))
+    }
+
+    fn expand_create_fks_wave_inner(
+        &self,
+        scripthash: &[u8; 32],
+        fks: &[Fk],
+        need: ShJoinNeed,
+        mut siblings: Option<&mut Vec<[u8; 32]>>,
+    ) -> Result<Vec<ScriptHashOutpoint>, QueryError> {
+        use rbitcoin_store::scripthash_layout::head_key_from_full;
+        use rbitcoin_store::scripthash_mphf::mix_key16;
+        let tag = mix_key16(&head_key_from_full(scripthash));
         if fks.is_empty() {
             return Ok(Vec::new());
         }
@@ -844,7 +871,16 @@ impl Query {
             };
             let height = heights[i].unwrap_or(0);
             for (vout, o) in outs.iter().enumerate() {
-                if script_hash(&o.script) != *scripthash {
+                let sh = script_hash(&o.script);
+                if sh != *scripthash {
+                    if let Some(found) = siblings.as_deref_mut() {
+                        if mix_key16(&head_key_from_full(&sh)) == tag
+                            && !found.contains(&sh)
+                            && self.sh_same_head_word(scripthash, &sh)?
+                        {
+                            found.push(sh);
+                        }
+                    }
                     continue;
                 }
                 out.push(ScriptHashOutpoint {

@@ -7,7 +7,7 @@ use rbitcoin_log::Level;
 use rbitcoin_query::scripthash::{
     set_offset_walk_chunk, HistoryFilter, HistoryOrder, ScriptHashTxSummary,
 };
-use rbitcoin_query::sh_spend_index::SH_SPEND_APPLIED_NAME;
+use rbitcoin_query::sh_spend_index::{ShSpendScanAt, SH_SPEND_APPLIED_NAME, SH_SPEND_SCAN_NAME};
 use rbitcoin_query::sh_spend_reader::{
     allow_sh_spend_reader, set_sh_spend_reader_max_entries, set_sh_spend_reader_page_budget,
     sh_spend_reader_max_entries, sh_spend_reader_page_budget, SH_SPEND_READER_MAX_GAP,
@@ -1420,4 +1420,59 @@ fn a_deep_page_reads_about_the_pages_of_the_first_page() {
             "{order:?}: deep {deep}, first {first}"
         );
     }
+}
+
+/// A keys file of a scan that named keys from their create lists
+/// (`SHSPKEY2`), recorded as done, with a key above the threshold it left
+/// untracked (C), its scan file and its file of unnamed keys. A start
+/// removes both files and reads the scan as not done; A stays tracked
+/// with its history and its pages keep being served from the index. The
+/// scan then runs from the start, tracks C, and writes `SHSPKEY3`.
+#[test]
+fn a_keys_file_of_an_earlier_scan_runs_the_scan_again_and_keeps_what_it_tracked() {
+    let (dir, q) = new_query("shsr-keys-v2");
+    let mut g = Gen::default();
+    done_chain(&q, &mut g);
+    let (a, c) = (script_hash(A), script_hash(C));
+    let a_from = live(&q, A).unwrap().0;
+    let pages = assert_walk_is_join(&q, A, 3);
+    drop(q);
+
+    let keys_path = dir.path().join(SH_SPEND_KEYS_NAME);
+    let mut keys = ShSpendKeys::decode(&std::fs::read(&keys_path).unwrap()).unwrap();
+    assert!(keys.scan_done && keys.keys.contains_key(&c));
+    keys.keys.remove(&c);
+    keys.history_done.remove(&c);
+    let mut v2 = keys.encode();
+    v2[..8].copy_from_slice(b"SHSPKEY2");
+    std::fs::write(&keys_path, &v2).unwrap();
+    let scan_path = dir.path().join(SH_SPEND_SCAN_NAME);
+    std::fs::write(&scan_path, ShSpendScanAt::Overflow.encode(T)).unwrap();
+    let unnamed = dir.path().join("scripthash_spend.unresolved");
+    std::fs::write(&unnamed, "unreadable creates=40\n").unwrap();
+
+    let q = reopen(dir.path());
+    assert!(!scan_path.exists() && !unnamed.exists());
+    let st = q.sh_spend_status().unwrap();
+    assert!(!st.scan_done, "the scan runs again");
+    let tracked = q.sh_spend.snapshot().unwrap();
+    assert_eq!(tracked.keys.get(&a), Some(&a_from));
+    assert!(tracked.history_done.contains(&a));
+    assert!(!tracked.keys.contains_key(&c));
+    assert_eq!(assert_walk_is_join(&q, A, 3), pages, "A served throughout");
+
+    let stop = AtomicBool::new(false);
+    let scan = q
+        .sh_spend_activate(ShSpendBackfillThrottle::default(), &stop)
+        .unwrap()
+        .expect("scan ran");
+    assert_eq!(scan.added, 1, "C");
+    assert!(live(&q, C).is_some());
+    assert_eq!(live(&q, A).unwrap().0, a_from);
+    assert!(q.sh_spend.snapshot().unwrap().history_done.contains(&a));
+    assert!(q.sh_spend_status().unwrap().scan_done);
+    drop(q);
+    let on_disk = std::fs::read(&keys_path).unwrap();
+    assert_eq!(&on_disk[..8], b"SHSPKEY3");
+    assert!(ShSpendKeys::decode(&on_disk).unwrap().scan_done);
 }

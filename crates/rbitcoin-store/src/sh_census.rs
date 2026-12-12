@@ -97,7 +97,22 @@ pub struct ShCensusOpts {
     pub list_large_keys: bool,
     /// Creates of large keys loaded per `input.body` pass, 8 bytes each.
     pub group_creates: u64,
+    /// Leave no key uncounted. A main-shard head word that differs between
+    /// two reads (a writer is changing it) is read again until it reads the
+    /// same; one that reads the same but does not decode, or whose list
+    /// does not read, is read again [`BROKEN_TRIES`] times and is then an
+    /// error, as is a main shard whose `.val` is gone, shorter than its
+    /// slots, or has no pack commit. In the overflow layers any of these
+    /// reads the layers again until a pass reads every word the same. Off,
+    /// they are counted (`unknown`, `vanished`, `unsealed_shards`,
+    /// `ovf_unstable`) and the census goes on.
+    pub strict: bool,
 }
+
+/// Reads of a main-shard head word that reads the same twice but does not
+/// decode or whose list does not read, before a strict census
+/// ([`ShCensusOpts::strict`]) reports the store corrupt.
+pub const BROKEN_TRIES: u32 = 3;
 
 /// What a census has done when it calls `pace`, counted from its start.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -120,36 +135,16 @@ enum ListAt {
     Extent { body: PathBuf, last_page: u64 },
 }
 
-/// Where a key's list lies: the body file's name, and the slab's class and
-/// offset or an extent's last page. Two keys never share one; a key whose
-/// list moved has another. Comparable across a census ([`LargeKey::place`])
-/// and a head lookup ([`ListPlace::of`]).
-#[derive(Clone, Debug, PartialEq, Eq, Hash)]
-pub struct ListPlace {
-    body: std::ffi::OsString,
-    slab_class: Option<u8>,
-    off: u64,
-}
-
-impl ListPlace {
-    /// The place a head value names in `body`; `None` for an inline or
-    /// empty value, which has no list.
-    pub fn of(body: &Path, value: &ShHeadValue) -> Option<ListPlace> {
-        let body = body.file_name()?.to_os_string();
-        match *value {
-            ShHeadValue::Slab { class, off, .. } => Some(ListPlace {
-                body,
-                slab_class: Some(class),
-                off,
-            }),
-            ShHeadValue::Extent { last_page } => Some(ListPlace {
-                body,
-                slab_class: None,
-                off: last_page,
-            }),
-            _ => None,
-        }
-    }
+/// A listed key's head word read again ([`LargeKey::now`]).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum KeyNow {
+    /// The word names a list of the key: where it is now.
+    Listed(LargeKey),
+    /// The word differed between two reads: a writer is changing it.
+    Unstable,
+    /// The file or the word is gone, the record holds another key, or the
+    /// word names no slab or extent.
+    Gone,
 }
 
 /// One key above `min_creates` and the upper bound of its spend postings.
@@ -188,57 +183,16 @@ impl LargeKey {
         format!("list={list} word={}@{}", self.word.0.display(), self.word.1)
     }
 
-    /// Where the census found the key's list.
-    pub fn place(&self) -> ListPlace {
-        let (body, slab_class, off) = match &self.list {
-            ListAt::Slab { body, class, off } => (body, Some(*class), *off),
-            ListAt::Extent { body, last_page } => (body, None, *last_page),
-        };
-        ListPlace {
-            body: body.file_name().unwrap_or_default().to_os_string(),
-            slab_class,
-            off,
-        }
+    /// The file and byte offset of the key's head word.
+    pub fn word(&self) -> (&Path, u64) {
+        (&self.word.0, self.word.1)
     }
 
-    /// The key of a line that ends in `creates=<n>` and the fields of
-    /// [`Self::describe`], as the unresolved file of the spend index holds
-    /// them. The line carries no record key: a key read from it is read as
-    /// a main-shard word, and [`Self::word_under`] tells an overflow word
-    /// apart. `None` when a field is missing or does not parse.
-    pub fn from_line(line: &str) -> Option<LargeKey> {
-        let (head, rest) = line.split_once(" list=")?;
-        let creates = head.rsplit_once("creates=")?.1.parse().ok()?;
-        let (list, word) = rest.split_once(" word=")?;
-        let (path, off) = word.rsplit_once('@')?;
-        let list = if let Some(slab) = list.strip_prefix("slab:") {
-            let (rest, off) = slab.rsplit_once(':')?;
-            let (body, class) = rest.rsplit_once(':')?;
-            ListAt::Slab {
-                body: PathBuf::from(body),
-                class: class.parse().ok()?,
-                off: off.parse().ok()?,
-            }
-        } else {
-            let (body, last_page) = list.strip_prefix("extent:")?.rsplit_once(':')?;
-            ListAt::Extent {
-                body: PathBuf::from(body),
-                last_page: last_page.parse().ok()?,
-            }
-        };
-        Some(LargeKey {
-            creates,
-            edges_upper: None,
-            spend_txs_upper: None,
-            list,
-            word: (PathBuf::from(path), off.parse().ok()?),
-            word_key: Vec::new(),
-        })
-    }
-
-    /// Whether the key's head word is in a file below `dir`.
-    pub fn word_under(&self, dir: &Path) -> bool {
-        self.word.0.starts_with(dir)
+    /// The 16-byte key in front of the word in an ingest or segment
+    /// record; empty for a word of an MPHF `.val` (a main shard or the
+    /// L1), which is found by its slot alone.
+    pub fn word_key(&self) -> &[u8] {
+        &self.word_key
     }
 
     /// The key where its head word names it now: the word at the census's
@@ -251,35 +205,62 @@ impl LargeKey {
     /// promotion moved the key to another layer), the word names no slab or
     /// extent, or the page does not read.
     pub fn current(&self) -> Option<LargeKey> {
+        match self.now() {
+            KeyNow::Listed(k) => Some(k),
+            _ => None,
+        }
+    }
+
+    /// Whether `self` and `other` name one list at one place: the same
+    /// word value read at the same head word.
+    pub fn same_list(&self, other: &LargeKey) -> bool {
+        self.word == other.word && self.list == other.list
+    }
+
+    /// [`Self::current`], telling a word in flux from a word that holds no
+    /// list of the key any more.
+    pub fn now(&self) -> KeyNow {
         let body = match &self.list {
             ListAt::Slab { body, .. } | ListAt::Extent { body, .. } => body.clone(),
         };
-        let f = File::open(&self.word.0).ok()?;
+        let Ok(f) = File::open(&self.word.0) else {
+            return KeyNow::Gone;
+        };
         let klen = self.word_key.len() as u64;
-        let start = self.word.1.checked_sub(klen)?;
+        let Some(start) = self.word.1.checked_sub(klen) else {
+            return KeyNow::Gone;
+        };
         let mut a = vec![0u8; self.word_key.len() + 8];
         let mut b = vec![0u8; a.len()];
-        if !pread_ro(&f, start, &mut a).ok()? || !pread_ro(&f, start, &mut b).ok()? || a != b {
-            return None;
+        match (pread_ro(&f, start, &mut a), pread_ro(&f, start, &mut b)) {
+            (Ok(true), Ok(true)) if a == b => {}
+            (Ok(true), Ok(true)) => return KeyNow::Unstable,
+            _ => return KeyNow::Gone,
         }
         if a[..self.word_key.len()] != self.word_key[..] {
-            return None;
+            return KeyNow::Gone;
         }
         let word = word_at(&a, self.word_key.len());
-        let (creates, list) = match unpack8(word).ok()? {
+        let Ok(value) = unpack8(word) else {
+            return KeyNow::Gone;
+        };
+        let (creates, list) = match value {
             ShHeadValue::Slab { used, class, off } => {
                 (u32::from(used), ListAt::Slab { body, class, off })
             }
             ShHeadValue::Extent { last_page } => {
-                let bf = File::open(&body).ok()?;
+                let Ok(bf) = File::open(&body) else {
+                    return KeyNow::Gone;
+                };
                 let mut page = [0u8; SH_PAGE_SIZE];
-                if !pread_ro(&bf, last_page, &mut page).ok()? {
-                    return None;
+                if !pread_ro(&bf, last_page, &mut page).unwrap_or(false) {
+                    return KeyNow::Gone;
                 }
                 let mut again = [0u8; 8];
-                if !pread_ro(&f, self.word.1, &mut again).ok()? || u64::from_le_bytes(again) != word
+                if !pread_ro(&f, self.word.1, &mut again).unwrap_or(false)
+                    || u64::from_le_bytes(again) != word
                 {
-                    return None;
+                    return KeyNow::Unstable;
                 }
                 // An unstamped page counts none; the census's count stands.
                 let n = match sh_page_extent_creates(&page) {
@@ -288,9 +269,9 @@ impl LargeKey {
                 };
                 (n, ListAt::Extent { body, last_page })
             }
-            _ => return None,
+            _ => return KeyNow::Gone,
         };
-        Some(LargeKey {
+        KeyNow::Listed(LargeKey {
             creates,
             edges_upper: self.edges_upper,
             spend_txs_upper: self.spend_txs_upper,
@@ -375,6 +356,10 @@ pub struct ShCensus {
     pub above: u64,
     /// Head words that could not be read consistently.
     pub unknown: u64,
+    /// Main-shard head words a strict census ([`ShCensusOpts::strict`])
+    /// read again: once per read that differed from the one before it, or
+    /// that read the same and did not decode or list.
+    pub reread: u64,
     /// Overflow segments listed but gone when opened.
     pub vanished: u64,
     /// The overflow listing changed during every pass.
@@ -458,6 +443,28 @@ fn word_at(buf: &[u8], i: usize) -> u64 {
     u64::from_le_bytes(w)
 }
 
+/// What one read of a head record gave.
+#[derive(Clone, Copy, Debug)]
+enum WordRead {
+    /// Counted, listed when large, or empty.
+    Counted,
+    /// The word differed between two reads: a writer is changing it.
+    Unstable,
+    /// The word read the same, and it or its list does not read.
+    Broken(&'static str),
+}
+
+/// A head record: its file, its offset, its length and the offset of the
+/// word within it.
+#[derive(Clone, Copy)]
+struct Rec<'a> {
+    path: &'a Path,
+    file: &'a File,
+    off: u64,
+    stride: usize,
+    word_off: usize,
+}
+
 /// Where a head word lives, so it can be read again after its page.
 #[derive(Clone, Copy)]
 struct WordAt<'a> {
@@ -473,6 +480,14 @@ struct Census<'a> {
     min_creates: u32,
     walk_unstamped: bool,
     collect_large: bool,
+    strict: bool,
+    /// Strict, in the main shards: read a record again until it settles.
+    /// Strict in the overflow layers, `unstable` is set instead and the
+    /// layers are read again.
+    retry_records: bool,
+    /// A strict overflow pass met a word that did not read the same twice,
+    /// a file gone or short, or a list that did not read.
+    unstable: bool,
     /// Body file of the head words being read.
     cur_body: PathBuf,
     progress: &'a mut dyn FnMut(&str),
@@ -499,6 +514,9 @@ impl<'a> Census<'a> {
             min_creates: opts.min_creates,
             walk_unstamped: opts.walk_unstamped,
             collect_large: opts.large_key_spends || opts.list_large_keys,
+            strict: opts.strict,
+            retry_records: false,
+            unstable: false,
             cur_body: PathBuf::new(),
             progress,
             started: Instant::now(),
@@ -544,10 +562,9 @@ impl<'a> Census<'a> {
     }
 
     /// One head word, read the same twice. `body` holds its slab or extent.
-    fn value(&mut self, word: u64, at: WordAt<'_>, body: Option<&File>) {
+    fn value(&mut self, word: u64, at: WordAt<'_>, body: Option<&File>) -> WordRead {
         let Ok(val) = unpack8(word) else {
-            self.out.unknown += 1;
-            return;
+            return WordRead::Broken("sh-census: head word does not decode");
         };
         match val {
             ShHeadValue::Empty => {}
@@ -571,13 +588,14 @@ impl<'a> Census<'a> {
                 let mut again = [0u8; 8];
                 let same = pread_ro(at.file, at.off, &mut again).unwrap_or(false)
                     && u64::from_le_bytes(again) == word;
+                if !same {
+                    return WordRead::Unstable;
+                }
                 if !read
-                    || !same
                     || page[crate::scripthash_pages::SH_PAGE_OFF_VER]
                         != crate::scripthash_pages::SH_PAGE_EXTENT_VER
                 {
-                    self.out.unknown += 1;
-                    return;
+                    return WordRead::Broken("sh-census: extent's last page does not read");
                 }
                 let n = sh_page_extent_creates(&page);
                 if n == 0 && self.walk_unstamped {
@@ -604,7 +622,11 @@ impl<'a> Census<'a> {
                                 self.note(&what);
                             }
                         }
-                        _ => self.out.unknown += 1,
+                        Some(_) => return WordRead::Unstable,
+                        None if !still => return WordRead::Unstable,
+                        None => {
+                            return WordRead::Broken("sh-census: extent's page chain does not read")
+                        }
                     }
                 } else if n == 0 {
                     self.out.keys_extent_unstamped += 1;
@@ -614,6 +636,109 @@ impl<'a> Census<'a> {
                     self.note_large(n, &at, |body| ListAt::Extent { body, last_page });
                 }
             }
+        }
+        WordRead::Counted
+    }
+
+    /// A record read twice as `a` and `b`, at `r`: its word counted, or how
+    /// the read failed.
+    fn read_record(&mut self, r: Rec<'_>, a: &[u8], b: &[u8], body: Option<&File>) -> WordRead {
+        if a != b {
+            return WordRead::Unstable;
+        }
+        if a.iter().all(|x| *x == 0) {
+            return WordRead::Counted;
+        }
+        let at = WordAt {
+            path: r.path,
+            file: r.file,
+            off: r.off + r.word_off as u64,
+            key: &a[..r.word_off],
+        };
+        self.value(word_at(a, r.word_off), at, body)
+    }
+
+    /// A read of the census that did not count a word: `unknown` without
+    /// [`ShCensusOpts::strict`]; strict, the overflow pass is marked
+    /// unstable, or the error a main shard ends with.
+    fn missed(&mut self, what: &'static str) -> Result<(), StoreError> {
+        if !self.strict {
+            self.out.unknown += 1;
+            Ok(())
+        } else if self.retry_records {
+            Err(StoreError::Corrupt(what))
+        } else {
+            self.unstable = true;
+            Ok(())
+        }
+    }
+
+    /// A file of the census gone before it was opened: `vanished` without
+    /// [`ShCensusOpts::strict`], else as [`Self::missed`].
+    fn gone(&mut self) -> Result<(), StoreError> {
+        if self.strict {
+            self.missed("sh-census: main shard head file is gone")
+        } else {
+            self.out.vanished += 1;
+            Ok(())
+        }
+    }
+
+    fn pace_now(&mut self) -> bool {
+        let read = ShCensusRead {
+            read_bytes: self.read_bytes,
+            head_bytes: self.head_bytes,
+        };
+        (self.pace)(read)
+    }
+
+    /// One record of a chunk, first read as `a` and `b`. A read that does
+    /// not count its word is `unknown` without [`ShCensusOpts::strict`].
+    /// Strict in the overflow layers it marks the pass unstable. Strict in
+    /// a main shard the record is read again: until it reads the same
+    /// twice, and at most [`BROKEN_TRIES`] times while it reads the same but
+    /// is broken, which is then an error.
+    fn record(
+        &mut self,
+        r: Rec<'_>,
+        a: &[u8],
+        b: &[u8],
+        body: Option<&File>,
+    ) -> Result<(), StoreError> {
+        let mut outcome = self.read_record(r, a, b, body);
+        let (mut broken, mut tries) = (0u32, 0u32);
+        let len = r.stride;
+        let (mut a2, mut b2) = (vec![0u8; len], vec![0u8; len]);
+        loop {
+            let what = match outcome {
+                WordRead::Counted => return Ok(()),
+                WordRead::Unstable => "sh-census: head word does not read the same twice",
+                WordRead::Broken(what) => {
+                    broken += 1;
+                    what
+                }
+            };
+            if !self.strict || !self.retry_records {
+                return self.missed(what);
+            }
+            if broken >= BROKEN_TRIES {
+                return Err(StoreError::Corrupt(what));
+            }
+            tries += 1;
+            self.out.reread += 1;
+            std::thread::sleep(OVF_BACKOFF * tries.min(5));
+            if !self.pace_now() {
+                return Err(StoreError::Cancelled("sh-census"));
+            }
+            let ok_a = pread_ro(r.file, r.off, &mut a2).map_err(|e| StoreError::io(r.path, e))?;
+            let ok_b = pread_ro(r.file, r.off, &mut b2).map_err(|e| StoreError::io(r.path, e))?;
+            self.read_bytes += 2 * len as u64;
+            if !ok_a || !ok_b {
+                return Err(StoreError::Corrupt(
+                    "sh-census: head file shorter than its records",
+                ));
+            }
+            outcome = self.read_record(r, &a2, &b2, body);
         }
     }
 
@@ -641,25 +766,18 @@ impl<'a> Census<'a> {
             let ok_b = pread_ro(f, off, &mut b[..len]).map_err(|e| StoreError::io(path, e))?;
             self.read_bytes += 2 * len as u64;
             if !ok_a || !ok_b {
-                self.out.unknown += 1;
-                return Ok(());
+                return self.missed("sh-census: head file shorter than its records");
             }
             for r in 0..take as usize {
                 let rec = r * stride;
-                if a[rec..rec + stride] != b[rec..rec + stride] {
-                    self.out.unknown += 1;
-                    continue;
-                }
-                if a[rec..rec + stride].iter().all(|x| *x == 0) {
-                    continue;
-                }
-                let at = WordAt {
+                let at = Rec {
                     path,
                     file: f,
-                    off: off + (rec + word_off) as u64,
-                    key: &a[rec..rec + word_off],
+                    off: off + rec as u64,
+                    stride,
+                    word_off,
                 };
-                self.value(word_at(&a, rec + word_off), at, body);
+                self.record(at, &a[rec..rec + stride], &b[rec..rec + stride], body)?;
             }
             i += take;
             self.head_bytes += len as u64;
@@ -677,8 +795,7 @@ impl<'a> Census<'a> {
     /// An MPHF `.val`: one pack8 word per slot from offset 0.
     fn val_file(&mut self, path: &Path, body: Option<&File>) -> Result<(), StoreError> {
         let Some(f) = open_ro(path)? else {
-            self.out.vanished += 1;
-            return Ok(());
+            return self.gone();
         };
         let n = file_len(&f, path)? / 8;
         self.records(path, &f, (0, n), (8, 0), body)
@@ -697,8 +814,7 @@ impl<'a> Census<'a> {
         cp: &mut ShCensusCheckpoints<'_>,
     ) -> Result<(), StoreError> {
         let Some(f) = open_ro(path)? else {
-            self.out.vanished += 1;
-            return Ok(());
+            return self.gone();
         };
         let n = file_len(&f, path)? / 8;
         let every = cp.every_slots.max(1);
@@ -742,8 +858,7 @@ impl<'a> Census<'a> {
     /// A sealed sorted segment: `SHSR` header with the record count.
     fn shsr_file(&mut self, path: &Path, body: Option<&File>) -> Result<(), StoreError> {
         let Some(f) = open_ro(path)? else {
-            self.out.vanished += 1;
-            return Ok(());
+            return self.gone();
         };
         let mut head = [0u8; SHSR_HEADER_LEN as usize];
         if !pread_ro(&f, 0, &mut head).map_err(|e| StoreError::io(path, e))?
@@ -896,11 +1011,28 @@ fn main_heads_from(
     mut cp: Option<&mut ShCensusCheckpoints<'_>>,
 ) -> Result<(), StoreError> {
     let from = cp.as_ref().and_then(|cp| cp.from.clone());
+    c.retry_records = true;
+    let read = main_shards_read(c, store, from, &mut cp);
+    c.retry_records = false;
+    read
+}
+
+fn main_shards_read(
+    c: &mut Census<'_>,
+    store: &Path,
+    from: Option<ShCensusPos>,
+    cp: &mut Option<&mut ShCensusCheckpoints<'_>>,
+) -> Result<(), StoreError> {
     for (base, body_path, nn) in main_shard_paths(store)? {
         if !sidecar(&base, ".val").is_file() {
             continue;
         }
         if !sidecar(&base, ".packed").is_file() {
+            if c.strict {
+                return Err(StoreError::Corrupt(
+                    "sh-census: main shard without a pack commit",
+                ));
+            }
             c.out.unsealed_shards += 1;
             continue;
         }
@@ -930,8 +1062,14 @@ fn overflow_heads(c: &mut Census<'_>, store: &Path) -> Result<(), StoreError> {
     };
     let body = open_ro(&body_path)?;
     c.cur_body = body_path.clone();
-    for attempt in 1..=OVF_TRIES {
+    let mut attempt = 0u32;
+    loop {
+        attempt += 1;
+        if attempt > OVF_TRIES && !c.strict {
+            break;
+        }
         let saved = c.out.clone();
+        c.unstable = false;
         let before = ovf_listing(&dir)?;
         for (name, _) in &before {
             let p = dir.join(name);
@@ -946,7 +1084,7 @@ fn overflow_heads(c: &mut Census<'_>, store: &Path) -> Result<(), StoreError> {
             }
             c.note(&format!("overflow {name} pass {attempt}"));
         }
-        if ovf_settled(&before) && same_names(&ovf_listing(&dir)?, &before) {
+        if !c.unstable && ovf_settled(&before) && same_names(&ovf_listing(&dir)?, &before) {
             c.note("overflow");
             return Ok(());
         }
@@ -954,7 +1092,10 @@ fn overflow_heads(c: &mut Census<'_>, store: &Path) -> Result<(), StoreError> {
         c.note(&format!(
             "overflow changed during pass {attempt}, rescanning"
         ));
-        std::thread::sleep(OVF_BACKOFF * attempt);
+        std::thread::sleep(OVF_BACKOFF * attempt.min(OVF_TRIES));
+        if !c.pace_now() {
+            return Err(StoreError::Cancelled("sh-census"));
+        }
     }
     c.out.ovf_unstable = true;
     Ok(())

@@ -4822,43 +4822,12 @@ fn sh_spend_thread_scans_once_then_backfills_until_stopped() {
     scan.join().unwrap();
     let keys = q.sh_spend.snapshot().expect("on");
     assert!(keys.scan_done && keys.keys.is_empty(), "{keys:?}");
-    // A start after the scan runs the follow-up over the unresolved file:
-    // a line whose key is gone is named again and keeps a line with the
-    // reason it has now.
-    let unresolved = q
-        .store
-        .path()
-        .join(rbitcoin_query::sh_spend_index::SH_SPEND_UNRESOLVED_NAME);
-    let gone = q.store.path().join("gone");
-    let tail = format!(
-        "creates=30 list=slab:{}:3:0 word={}@8",
-        gone.join("body").display(),
-        gone.join("head").display()
-    );
-    // A start after a scan whose file is missing runs the recovery, which
-    // writes the file at its end.
-    std::fs::remove_file(&unresolved).unwrap();
-    stop.store(false, std::sync::atomic::Ordering::SeqCst);
-    let recovering = spawn_sh_spend_scan(&q, &config, &stop)
-        .expect("after the scan the flag starts the backfill thread");
-    let t0 = std::time::Instant::now();
-    while !unresolved.exists() {
-        assert!(t0.elapsed() < Duration::from_secs(30), "the recovery ran");
-        std::thread::sleep(Duration::from_millis(10));
-    }
-    stop.store(true, std::sync::atomic::Ordering::SeqCst);
-    recovering.join().unwrap();
-    assert_eq!(std::fs::read_to_string(&unresolved).unwrap(), "");
-    std::fs::write(&unresolved, format!("ambiguous candidates=2 {tail}\n")).unwrap();
+    // A start after the scan goes straight to the backfill rounds.
     stop.store(false, std::sync::atomic::Ordering::SeqCst);
     let again = spawn_sh_spend_scan(&q, &config, &stop)
         .expect("after the scan the flag starts the backfill thread");
-    let want = format!("unreadable candidates=0 {tail}\n");
-    let t0 = std::time::Instant::now();
-    while std::fs::read_to_string(&unresolved).unwrap() != want {
-        assert!(t0.elapsed() < Duration::from_secs(30), "the follow-up ran");
-        std::thread::sleep(Duration::from_millis(10));
-    }
+    std::thread::sleep(Duration::from_millis(600));
+    assert!(!again.is_finished(), "the backfill keeps the thread");
     stop.store(true, std::sync::atomic::Ordering::SeqCst);
     again.join().unwrap();
     assert_eq!(q.sh_spend.snapshot().expect("on"), keys, "no second scan");

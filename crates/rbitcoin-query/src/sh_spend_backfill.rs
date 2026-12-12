@@ -18,7 +18,10 @@
 use super::*;
 use crate::scripthash::{ShJoinNeed, ShJoinedOut, SH_JOIN_WAVE};
 use rbitcoin_store::file::ReadAdvice;
-use rbitcoin_store::sh_census::LargeKey;
+use rbitcoin_store::scripthash::{HeadWordAt, ShFiles};
+use rbitcoin_store::scripthash_layout::head_key_from_full;
+use rbitcoin_store::scripthash_mphf::mix_key16;
+use rbitcoin_store::sh_census::{KeyNow, LargeKey};
 use rbitcoin_store::{script_hash, IdxBodyMode};
 use std::collections::BTreeSet;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -28,41 +31,12 @@ use std::time::{Duration, Instant};
 /// Deliberately low until a throttled mainnet run sets it.
 pub const DEFAULT_SH_SPEND_BACKFILL_READ_KIB_S: u64 = 1024;
 
-/// Creates whose output scripts name the script of a listed key.
-const SH_OF_LIST_CREATES: usize = 16;
+/// Reads of a listed key's head word that differ, before naming gives up
+/// on it ([`Query::sh_name_large_key`]).
+const SH_NAME_UNSTABLE_TRIES: u32 = 20;
 
-/// What naming a key the census listed found ([`Query::sh_name_large_key`]).
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub enum ShListedName {
-    /// The scripts whose list starts with the key's: one, or several paid
-    /// by the same transactions.
-    Named(Vec<[u8; 32]>),
-    /// The key's list did not read where the census found it.
-    Unreadable,
-    /// None of the key's first creates decoded.
-    CreatesUnread,
-    /// The key's first creates pay no script in common.
-    NoCommonScript,
-    /// `candidates` scripts in common, none whose list starts like the key's.
-    NoMatchingList { candidates: u32 },
-    /// `candidates` scripts whose first page starts like the key's list,
-    /// none whose list starts with the whole of it.
-    Ambiguous { candidates: u32 },
-}
-
-impl ShListedName {
-    /// The reason in the scan's log and file; `None` for a named key.
-    pub fn reason(&self) -> Option<&'static str> {
-        match self {
-            Self::Named(_) => None,
-            Self::Unreadable => Some("unreadable"),
-            Self::CreatesUnread => Some("creates_unread"),
-            Self::NoCommonScript => Some("no_common_script"),
-            Self::NoMatchingList { .. } => Some("no_matching_list"),
-            Self::Ambiguous { .. } => Some("ambiguous"),
-        }
-    }
-}
+/// Wait before reading a word in flux again, times the try (at most 1 s).
+const SH_NAME_BACKOFF: Duration = Duration::from_millis(50);
 
 /// How fast the backfill may read.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -259,6 +233,10 @@ pub struct ShSpendPass {
     pub io: Option<ProcIo>,
     /// Stopped by the cancel before the last wave.
     pub cancelled: bool,
+    /// Other output scripts of the creates read whose head word is the
+    /// script's ([`Query::sh_same_head_word`]): they share its create list
+    /// and, untracked, are tracked after the pass.
+    pub siblings: Vec<[u8; 32]>,
 }
 
 /// One `--sh-spend-backfill-probe RANK:N[/K][@SKIP][:random]`.
@@ -495,7 +473,12 @@ impl Query {
                 pass.cancelled = true;
                 break;
             }
-            let created = self.expand_create_fks_wave(scripthash, wave, ShJoinNeed::BALANCE)?;
+            let created = self.expand_create_fks_wave_siblings(
+                scripthash,
+                wave,
+                ShJoinNeed::BALANCE,
+                &mut pass.siblings,
+            )?;
             let joined = self.join_spends_wave(&created, ShJoinNeed::BALANCE, view)?;
             pass.creates += wave.len() as u64;
             pass.outs += joined.len() as u64;
@@ -524,106 +507,106 @@ impl Query {
         Ok(pass)
     }
 
-    /// The script of a listed key: the one output script hash every one of
-    /// its first creates pays whose create list in the scripthash table
-    /// starts like `listed`, the oldest fks of the key's list. A candidate's
-    /// list is compared by its first page, so `listed` may be the whole list
-    /// or only its start. `None` when no single script matches.
-    pub fn sh_of_listed_creates(&self, listed: &[Fk]) -> Result<Option<[u8; 32]>, QueryError> {
-        let named = self.sh_name_listed(listed, &mut || Some(listed.to_vec()))?;
-        Ok(match named {
-            ShListedName::Named(v) if v.len() == 1 => Some(v[0]),
-            _ => None,
-        })
-    }
-
-    /// The scripts of a key the census listed, or why there are none. The
-    /// key is named from where its head word names it now
-    /// ([`LargeKey::current`]): a list that moved since the census (a slab
-    /// that grew into another class, an extent that grew a page) is read
-    /// at its new place. A word that no longer names the key leaves the
-    /// census's location.
-    pub fn sh_name_large_key(&self, key: &LargeKey) -> Result<ShListedName, QueryError> {
-        let now = key.current();
-        let key = now.as_ref().unwrap_or(key);
-        match key.first_create_fks() {
-            Some(first) => self.sh_name_listed(&first, &mut || key.create_fks()),
-            None => Ok(ShListedName::Unreadable),
-        }
-    }
-
-    /// [`Self::sh_name_large_key`] from `first`, the oldest fks of the key's
-    /// list. Candidates are the scripts every one of the first
-    /// [`SH_OF_LIST_CREATES`] creates pays, kept when their list starts like
-    /// `first`. With more than one, `whole` gives the key's whole list and
-    /// a candidate is kept when its list starts with all of it.
+    /// The scripts of a key the census listed: the output scripts of the
+    /// first create on its list now whose head word is the key's, so
+    /// exactly the scripts the scripthash table answers from that list.
+    /// Every create on a key's list pays a script of the key, so a list
+    /// read where the word names it has at least one.
     ///
-    /// Every script kept then holds at least the key's creates, so each is
-    /// above the threshold the key was listed at and belongs in the tracked
-    /// set: two scripts paid by the same transactions have the same list,
-    /// and both are tracked rather than neither. A list that only grew
-    /// since the census still starts with the key's, as creates are
-    /// appended in fk order.
-    #[doc(hidden)]
-    pub fn sh_name_listed(
-        &self,
-        first: &[Fk],
-        whole: &mut dyn FnMut() -> Option<Vec<Fk>>,
-    ) -> Result<ShListedName, QueryError> {
-        let head = &first[..first.len().min(SH_OF_LIST_CREATES)];
-        if head.is_empty() {
-            return Ok(ShListedName::Unreadable);
-        }
-        let loaded = load_creates_once(&self.store, head, IdxBodyMode::Outs)?;
-        let mut common: Option<BTreeSet<[u8; 32]>> = None;
-        for create in &loaded {
-            let Some((_tx, outs, _rels)) = &create.decoded_outs else {
-                continue;
+    /// The word is read again ([`LargeKey::now`]); one in flux is read
+    /// again up to `SH_NAME_UNSTABLE_TRIES` times. A word in the
+    /// overflow layers that no longer names the key, or whose list holds
+    /// no script with its word, moved with a seal or a promotion: `None`,
+    /// and the caller reads the layers again. In a main shard, where slots
+    /// stay put, either is an error. So are, in any layer, a create without
+    /// a body, a list that does not read under the word the census read,
+    /// and a create without the key behind an ingest or segment record that
+    /// still holds the key.
+    pub fn sh_name_large_key(&self, key: &LargeKey) -> Result<Option<Vec<[u8; 32]>>, QueryError> {
+        let overflow = key
+            .word()
+            .0
+            .starts_with(ShFiles::CREATES.ovf_dir(self.store.path()));
+        let moved = |what: &'static str| -> Result<Option<Vec<[u8; 32]>>, QueryError> {
+            if overflow {
+                Ok(None)
+            } else {
+                Err(StoreError::Corrupt(what))
+            }
+        };
+        let mut tries = 0u32;
+        let listed = loop {
+            match key.now() {
+                KeyNow::Listed(k) => break k,
+                KeyNow::Unstable if tries < SH_NAME_UNSTABLE_TRIES => {
+                    tries += 1;
+                    std::thread::sleep(SH_NAME_BACKOFF * tries);
+                }
+                KeyNow::Unstable => {
+                    return moved("sh-spend-index: a listed key's head word does not settle")
+                }
+                KeyNow::Gone => {
+                    return moved("sh-spend-index: a listed key's head word names no list")
+                }
+            }
+        };
+        let Some(&first) = listed.first_create_fks().as_deref().and_then(|f| f.first()) else {
+            let what = "sh-spend-index: a listed key's list does not read";
+            // The word the census read, still in place: its list is broken.
+            if listed.same_list(key) {
+                return Err(StoreError::Corrupt(what));
+            }
+            return moved(what);
+        };
+        let loaded = load_creates_once(&self.store, &[first], IdxBodyMode::Outs)?;
+        let Some((_tx, outs, _rels)) = loaded.first().and_then(|c| c.decoded_outs.as_ref()) else {
+            return Err(StoreError::Corrupt(
+                "sh-spend-index: a listed create has no body",
+            ));
+        };
+        let scripts: BTreeSet<[u8; 32]> = outs.iter().map(|o| script_hash(&o.script)).collect();
+        let mut named = Vec::new();
+        for sh in scripts {
+            let mine = if key.word_key().is_empty() {
+                let (val, off) = key.word();
+                self.store.scripthash.head_word_at(&sh)?
+                    == Some(HeadWordAt::Slot {
+                        val: val.to_path_buf(),
+                        off,
+                    })
+            } else {
+                head_key_from_full(&sh)[..] == *key.word_key()
             };
-            let mine: BTreeSet<[u8; 32]> = outs.iter().map(|o| script_hash(&o.script)).collect();
-            common = Some(match common {
-                None => mine,
-                Some(c) => c.intersection(&mine).copied().collect(),
-            });
-        }
-        let Some(common) = common else {
-            return Ok(ShListedName::CreatesUnread);
-        };
-        if common.is_empty() {
-            return Ok(ShListedName::NoCommonScript);
-        }
-        let mut matched = Vec::new();
-        for sh in &common {
-            let list = self.store.scripthash.first_create_fks(sh)?;
-            let n = list.len().min(first.len());
-            if n > 0 && list[..n] == first[..n] {
-                matched.push(*sh);
+            if mine {
+                named.push(sh);
             }
         }
-        let candidates = u32::try_from(matched.len()).unwrap_or(u32::MAX);
-        match matched.len() {
-            0 => {
-                return Ok(ShListedName::NoMatchingList {
-                    candidates: u32::try_from(common.len()).unwrap_or(u32::MAX),
-                })
+        if named.is_empty() {
+            let what = "sh-spend-index: no script of a listed key's create has its head word";
+            // An ingest or segment record that still holds the key names
+            // its list now: a create there without the key is no move.
+            if !key.word_key().is_empty() {
+                return Err(StoreError::Corrupt(what));
             }
-            1 => return Ok(ShListedName::Named(matched)),
-            _ => {}
+            return moved(what);
         }
-        let Some(all) = whole() else {
-            return Ok(ShListedName::Ambiguous { candidates });
-        };
-        let mut kept = Vec::new();
-        for sh in matched {
-            let list = self.store.scripthash.create_fks_from(&sh, 0, all.len())?;
-            if list.len() >= all.len() && list[..all.len()] == all[..] {
-                kept.push(sh);
-            }
+        Ok(Some(named))
+    }
+
+    /// Whether the scripthash table reads `a` and `b` from one head word,
+    /// so from one create list: the same 16-byte key, or two keys of one
+    /// MPHF slot (equal 64-bit tags).
+    pub fn sh_same_head_word(&self, a: &[u8; 32], b: &[u8; 32]) -> Result<bool, QueryError> {
+        let (ka, kb) = (head_key_from_full(a), head_key_from_full(b));
+        if ka == kb {
+            return Ok(true);
         }
-        if kept.is_empty() {
-            return Ok(ShListedName::Ambiguous { candidates });
+        if mix_key16(&ka) != mix_key16(&kb) {
+            return Ok(false);
         }
-        Ok(ShListedName::Named(kept))
+        let at = self.store.scripthash.head_word_at(a)?;
+        Ok(matches!(at, Some(HeadWordAt::Slot { .. }))
+            && at == self.store.scripthash.head_word_at(b)?)
     }
 
     /// The dry run of one probe: one backfill pass per window of
@@ -642,13 +625,11 @@ impl Query {
         let key = keys
             .get(probe.rank as usize - 1)
             .ok_or_else(|| format!("rank {} of {} keys", probe.rank, keys.len()))?;
-        let listed = key
-            .create_fks()
-            .ok_or("the key's create list does not read")?;
         let sh = self
-            .sh_of_listed_creates(&listed)
+            .sh_name_large_key(key)
             .map_err(|e| e.to_string())?
-            .ok_or("no single script matches the key's creates")?;
+            .and_then(|named| named.first().copied())
+            .ok_or("the key moved in the overflow layers; run the probe again")?;
         let view = self
             .pin_sh_chain_view()
             .map_err(|e| e.to_string())?
@@ -708,6 +689,7 @@ impl Query {
             large_key_spends: false,
             list_large_keys: true,
             group_creates: rbitcoin_store::sh_census::DEFAULT_GROUP_CREATES,
+            strict: false,
         };
         let census = match rbitcoin_store::sh_census::sh_census(
             self.store.path(),

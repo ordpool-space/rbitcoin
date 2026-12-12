@@ -654,59 +654,41 @@ Spends at or below it are the script's history.
   position file that does not read, was written for another threshold, or
   names a shard sealed again since starts the scan over. The overflow
   layers (`store/scripthash.ovf`) change with every block and are read
-  whole at the end; then the scan logs
-  `sh-spend-index: scan done keys_above=… threshold=… unresolved=… unreadable=… creates_unread=… no_common_script=… no_matching_list=… ambiguous=… shared_lists=… unresolved_file=… added=… live_from=… read_bytes=… charged_bytes=… slept_ms=… elapsed_ms=…`
+  whole at the end, again until a pass reads every head word the same
+  twice and the listing does not change under it; then the scan logs
+  `sh-spend-index: scan done keys_above=… threshold=… shared_lists=… added=… live_from=… read_bytes=… charged_bytes=… slept_ms=… elapsed_ms=…`
   (counts of this run: `read_bytes` the bytes asked of the files,
   `charged_bytes` the disk reads the budget held, `slept_ms` the time slept
-  for it) and removes the position file. A script it cannot
-  name (`unresolved`) is tracked when a later block pays it.
-  The scan names a key by the scripts every one of its first creates pays
-  whose create list starts like the key's. It reads the key's list where
-  the key's head word names it at naming time: the word at the census's
-  position read twice and the same both times, behind the same record key
-  for an overflow word, so a list that moved to a larger slab or grew a
-  page since the census is read at its new place. `unresolved` splits into
-  `unreadable` (the list did not read there nor where the census found it,
-  as when a seal moved an overflow key to another layer after its list
-  moved),
-  `creates_unread` (none of the first creates decoded), `no_common_script`
-  (they pay no script in common), `no_matching_list` (no script in common
-  has a list that starts like the key's) and `ambiguous` (several such
-  scripts, none whose list starts with the key's whole list).
-  `shared_lists` counts keys named with several scripts whose lists start
-  with the key's whole list, which happens when the same transactions pay
-  them; all of them are tracked. Each unresolved key is a line of
-  `store/scripthash_spend.unresolved`:
-  `<reason> candidates=… creates=… list=slab:<body>:<class>:<offset>|extent:<body>:<last page> word=<head file>@<offset>`,
-  the place the census found the key. The file is written before the scan
-  position that follows its keys, holds every run of one scan
-  (`unresolved_file` its lines), and starts empty with a scan from the
-  start.
-  A start after the scan ended runs the follow-up over this file instead,
-  at the same read budget: each line of a main-shard key is named again
-  where its head word names it now; if a line names an overflow head file,
-  the overflow layers are read again whole and every key above the
-  threshold there is named, since a seal or a promotion moves overflow
-  keys to other files. Scripts named are tracked from the scripthash
-  watermark and their lines leave the file; a key still unnamed keeps a
-  line with its reason now; a line that does not parse stays. It logs
-  `sh-spend-index: follow-up starts main=… overflow=… unparsed=… at_bytes=0 of …`
-  and `sh-spend-index: follow-up done …` with the fields of `scan done`.
-  Overflow lines stay in the file until the overflow is read again, so a
-  stop or a crash loses none.
-  When the file is missing or does not read after the scan ended, the keys
-  the scan left unnamed are unknown, and that start runs the recovery
-  instead: it looks up the list place of every tracked script in the head,
-  reads every head word again at the read budget as the scan does
-  (`sh-spend-index: recovery starts tracked=… shards=… slots=0 of …`, then
-  the scan's progress line), and looks the tracked scripts up again. A key
-  whose list a tracked script named at both lookups is skipped; every other
-  key is named and tracked, and a tracked key whose list moved in between
-  is named again, which tracks nothing new. It ends with
-  `sh-spend-index: recovery done census_keys=… tracked=… already_tracked=… named=… added=… unresolved=… unreadable=… creates_unread=… no_common_script=… no_matching_list=… ambiguous=… read_bytes=… charged_bytes=… slept_ms=… elapsed_ms=…`
-  and writes the file with the keys still unnamed, once, at the end; a stop
-  or a crash before that leaves it missing and the next start recovers
-  again.
+  for it) and removes the position file. The scan is done only when every
+  key above the threshold is named and tracked.
+  The scan names a key by its head word: the output scripts of the first
+  create on the key's list whose scripthash the scripthash table reads from
+  that word (the same 16-byte key in an ingest or segment record; the same
+  slot of a main shard or the overflow L1, whose 64-bit tag two scripts can
+  share). It reads the word again at naming time, so a list that moved to a
+  larger slab or grew a page since the census is read at its new place.
+  `shared_lists` counts keys named with more than one script, which share
+  one list. A head word that differs between two reads is read again; in a
+  main shard, a word that reads the same and does not decode or whose list
+  does not read is read again three times. An overflow key that a seal or
+  a promotion moved before it was named makes the scan read the overflow
+  layers again (`sh-spend-index: a key moved in the overflow layers during
+  naming; reading them again (pass N)`). Anything else stops the scan with
+  an error that turns the index off until the next start, which builds it
+  again from an empty keys file
+  (`sh-spend-index: scan: …; the index is off until the next start rebuilds it`):
+  a main-shard word that stays broken, a main shard with a `.val` and no
+  pack commit, a list that does not read under the word the census read, a
+  create without a transaction body, a create that pays no script with the
+  key's word behind a record that still holds the key, and overflow keys
+  that keep moving for 50 passes.
+  A keys file written by a scan that named keys from their create lists
+  (`SHSPKEY2`, `SHSPKEY1`) reads as a scan not done: the start removes
+  `store/scripthash_spend.scan` and `store/scripthash_spend.unresolved`
+  and the scan runs again from the first shard, keeping every tracked
+  script, its `live_from` and its history; tracked scripts with a complete
+  history are read from the index throughout. The keys file is written as
+  `SHSPKEY3` at the scan's first checkpoint.
 - **Per block:** after the write-behind appends a block's creates, every
   script the block paid that is not tracked and now has more creates than
   the threshold is tracked from that block (`sh-spend-index: script … crossed
@@ -1229,12 +1211,7 @@ before the chain is open, else the spend index's state, the same object the
 unix-socket Esplora route `GET /internal/sh-spend-index` answers, with the
 fields `ready`, `phase`, `scan_done`, `tracked`, `history_done`,
 `history_pending`, `done`, `total`, `percent`, `eta_secs`,
-`disabled_reason`, `unresolved_total` (lines of
-`store/scripthash_spend.unresolved`; `null` when that file is missing or
-does not read, so how many keys the scan left unnamed is unknown rather
-than zero) and `unresolved_reasons` (those lines
-by reason). `GET /internal/sh-spend-index` adds `unresolved`, the first 64
-lines of that file.
+and `disabled_reason`.
 
 `ready` turns true once the scan is done and every tracked script's history
 is complete; from then on no read above `--max-sh-creates` answers

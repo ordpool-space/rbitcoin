@@ -1439,6 +1439,15 @@ pub enum KeyHome {
     Absent,
 }
 
+/// Where the head word of a scripthash is ([`ScriptHashTable::head_word_at`]).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum HeadWordAt {
+    /// An ingest or sealed-segment record, found by its 16-byte key.
+    Keyed,
+    /// A slot of an MPHF `.val`: the file and the word's byte offset.
+    Slot { val: PathBuf, off: u64 },
+}
+
 /// A key [`ScriptHashTable::locate_head`] actually found. Absent is not a home
 /// on that path: a miss is `Ok(None)`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -2058,6 +2067,47 @@ impl ScriptHashTable {
                 if let Some(h) = g.as_ref() {
                     if let Some(v) = h.get(&hk)? {
                         return Ok(Some((v, LocatedHome::Main)));
+                    }
+                }
+            }
+        }
+        Ok(None)
+    }
+
+    /// Where [`Self::locate_head`] reads the head word of `scripthash`:
+    /// a slot of an MPHF `.val` (the L1 or a main shard) as that file and
+    /// the word's byte offset, or a record found by its 16-byte key (the
+    /// ingest or a sealed segment). `None` when no layer holds the key.
+    pub fn head_word_at(&self, scripthash: &[u8; 32]) -> Result<Option<HeadWordAt>, StoreError> {
+        if let Some(h) = self.ingest.lock().unwrap().as_ref() {
+            if h.get(scripthash)?.is_some() {
+                return Ok(Some(HeadWordAt::Keyed));
+            }
+        }
+        let hk = head_key_from_full(scripthash);
+        for h in self.sealed_ovf.lock().unwrap().iter().rev() {
+            if h.get(&hk)?.is_some() {
+                return Ok(Some(HeadWordAt::Keyed));
+            }
+        }
+        let at = |head: &MphfHead, slot: u64| HeadWordAt::Slot {
+            val: crate::scripthash_mphf::val_path(&head.base),
+            off: slot * 8,
+        };
+        if let Some(l1) = self.ovf_l1.lock().unwrap().as_ref() {
+            if l1.fuse.contains(mix_key16(&hk)) {
+                if let Some(slot) = l1.head.slot_if_present(&hk)? {
+                    return Ok(Some(at(&l1.head, slot)));
+                }
+            }
+        }
+        if self.has_sorted_main() {
+            let si = self.shard_index(scripthash);
+            if let Some(slot) = self.sorted_main.get(si) {
+                let g = slot.read().unwrap();
+                if let Some(h) = g.as_ref() {
+                    if let Some(s) = h.slot_if_present(&hk)? {
+                        return Ok(Some(at(h, s)));
                     }
                 }
             }

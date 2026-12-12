@@ -776,26 +776,11 @@ pub fn sh_spend_status_json(
         "percent": percent,
         "eta_secs": s.eta.map(|d| d.as_secs()),
         "disabled_reason": s.disabled_reason,
-        "unresolved_total": s.unresolved_total,
-        "unresolved_reasons": s.unresolved_reasons,
     })
 }
 
 /// `GET /internal/sh-spend-index`: [`sh_spend_status_json`].
 #[cfg(unix)]
 pub async fn get_internal_sh_spend_index(State(st): State<AppState>) -> Response {
-    spawn_join(move || json_reply_here(sh_spend_index_json(st.query.sh_spend_status()))).await
-}
-
-/// [`sh_spend_status_json`] with the first lines of the unresolved keys
-/// file under `unresolved`, as `GET /internal/sh-spend-index` answers.
-pub fn sh_spend_index_json(
-    status: Option<rbitcoin_query::sh_spend_index::ShSpendStatus>,
-) -> serde_json::Value {
-    let lines = status.as_ref().map(|s| s.unresolved.clone());
-    let mut v = sh_spend_status_json(status);
-    if let (Some(obj), Some(lines)) = (v.as_object_mut(), lines) {
-        obj.insert("unresolved".into(), serde_json::json!(lines));
-    }
-    v
+    spawn_join(move || json_reply_here(sh_spend_status_json(st.query.sh_spend_status()))).await
 }

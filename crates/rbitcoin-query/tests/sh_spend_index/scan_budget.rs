@@ -6,8 +6,8 @@ use super::scan_resume::{cut_point, cut_store, reference, sealed_store, EVERY};
 use super::*;
 use rbitcoin_query::sh_spend_backfill::ShSpendScanMeter;
 use rbitcoin_query::sh_spend_index::{
-    sh_spend_scan_eta, ShSpendScan, ShSpendScanAt, ShSpendScanCharge, SH_SPEND_PROGRESS_EVERY,
-    SH_SPEND_SCAN_ETA_AFTER,
+    sh_spend_scan_eta, ShSpendScan, ShSpendScanAt, ShSpendScanCharge, SH_SPEND_NAME_PAGES,
+    SH_SPEND_PROGRESS_EVERY, SH_SPEND_SCAN_ETA_AFTER,
 };
 use rbitcoin_store::sh_census::{
     sh_census_main_resumable, sh_census_overflow_paced, ShCensusCheckpoints, ShCensusOpts,
@@ -163,6 +163,7 @@ fn counted_bytes_add_each_census_read_once() {
         large_key_spends: false,
         list_large_keys: true,
         group_creates: DEFAULT_GROUP_CREATES,
+        strict: false,
     };
     let (mut main, mut ovf, mut checkpoints) = (0u64, 0u64, 0u64);
     let mut at = |_: &_, _| {
@@ -185,7 +186,10 @@ fn counted_bytes_add_each_census_read_once() {
     })
     .unwrap();
     assert!(checkpoints > 2, "{checkpoints}");
-    assert_eq!(done.read_bytes, main + ovf + done.listed * 17 * 4096);
+    assert_eq!(
+        done.read_bytes,
+        main + ovf + done.listed * SH_SPEND_NAME_PAGES * 4096
+    );
     assert!(m.slept > Duration::ZERO, "1 KiB/s holds the counted bytes");
 }
 

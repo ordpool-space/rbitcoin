@@ -16,6 +16,10 @@
 //! 3. keeps each spender that is confirmed-strong at or below the script's
 //!    `live_from` of that moment, as an edge (script index, spender fk).
 //!
+//! An output script that is not a pass script but has a pass script's head
+//! word (`Query::sh_same_head_word`) shares that script's create list; the
+//! chunk tracks it if it is not tracked.
+//!
 //! A script's history list takes spender fks in ascending order only, and
 //! the pass meets them in create order. So edges collect in RAM up to
 //! [`SH_SPEND_PASS_SPILL_EDGES`], then go sorted and deduplicated into a run
@@ -317,6 +321,8 @@ impl Query {
     /// Edges of creates `first..=last`: for each output paying a pass
     /// script, its spenders confirmed-strong at or below that script's
     /// `live_from` now. Returns (outputs paying a pass script, edges).
+    /// Output scripts with a pass script's head word that are not pass
+    /// scripts are tracked.
     #[doc(hidden)]
     pub fn sh_spend_pass_chunk(
         &self,
@@ -326,6 +332,15 @@ impl Query {
         last: u64,
         edges: &mut Vec<u128>,
     ) -> Result<(u64, u64), QueryError> {
+        use rbitcoin_store::scripthash_layout::head_key_from_full;
+        use rbitcoin_store::scripthash_mphf::mix_key16;
+        let mut tags: HashMap<u64, Vec<[u8; 32]>> = HashMap::new();
+        for sh in index.keys() {
+            tags.entry(mix_key16(&head_key_from_full(sh)))
+                .or_default()
+                .push(*sh);
+        }
+        let mut near: Vec<([u8; 32], u64)> = Vec::new();
         let fks: Vec<Fk> = (first..=last).map(Fk).collect();
         let mut locs = Vec::with_capacity(fks.len());
         for pair in self.store.txs.create_loc.range_batch(&fks)? {
@@ -346,6 +361,11 @@ impl Query {
                 }
                 if let Some(&i) = index.get(&sh) {
                     hits.push((fk, vout, i));
+                } else {
+                    let tag = mix_key16(&head_key_from_full(&sh));
+                    if tags.contains_key(&tag) && !near.iter().any(|(n, _)| *n == sh) {
+                        near.push((sh, tag));
+                    }
                 }
                 vout += 1;
                 seen += 1;
@@ -355,6 +375,16 @@ impl Query {
         if seen != outs {
             return Err(StoreError::Corrupt("invariant: sh-spend pass output count"));
         }
+        let mut siblings = Vec::new();
+        for (sh, tag) in &near {
+            for s in tags.get(tag).into_iter().flatten() {
+                if self.sh_same_head_word(s, sh)? {
+                    siblings.push(*sh);
+                    break;
+                }
+            }
+        }
+        self.sh_spend_track_siblings(&siblings)?;
         let abs: Vec<u64> = hits
             .iter()
             .map(|(fk, vout, _)| spent_abs(locs[(fk.0 - first) as usize].spent.0, *vout))
