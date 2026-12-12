@@ -125,7 +125,11 @@ with an opcode of class `ReturnOp` or `IllegalOp` in legacy script
 `OP_RESERVED1`, `OP_RESERVED2`, the disabled opcodes, `0xba` to `0xff`), as
 mempool/electrs run without `--index-unspendables` does (`is_spendable`
 through `is_provably_unspendable_`). Such a scripthash has no history,
-`tx_count` 0, and zero stats. Blockstream/electrs `new-index` skips only a
+`tx_count` 0, and zero stats. That holds for a transaction spending such
+an output too: electrs writes a spend row for every prevout, but its
+bitcoind never admits such a spend, because the script fails. Here a script
+fault from the trusted peer is warn-and-applied, so the spend can reach the
+mempool, and it stays out of that scripthash's views. Blockstream/electrs `new-index` skips only a
 script that starts with `OP_RETURN` (`is_spendable` through
 `is_op_return`), so there a script starting with another of those opcodes
 keeps its history.

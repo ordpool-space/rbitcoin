@@ -10371,3 +10371,114 @@ fn mempool_scripthash_views_skip_outputs_electrs_does_not_index() {
     assert!(rows(&op_return).is_empty(), "rebuilt without it");
     let _ = std::fs::remove_dir_all(&mp);
 }
+
+/// A spend of an output whose script no scripthash view lists
+/// (`electrs_skips_script`) stays out of that scripthash's mempool view too.
+/// Consensus never lets such a spend in, but the trusted session's script
+/// fault is warn-and-applied, so the spend reaches the pool. Both kinds of
+/// prevout are covered: a confirmed coin (live admit, stored vin hash, store
+/// read on rebuild) and an output of a pool parent. The script is `[0x50]`
+/// (`OP_RESERVED`): an `OP_RETURN` coin never enters the UTXO set, so not
+/// even the trusted session can spend one.
+#[test]
+fn trusted_spend_of_a_skipped_script_stays_out_of_its_scripthash_view() {
+    use rbitcoin_consensus::{ChainParams, Milestone};
+    use rbitcoin_primitives::Height;
+    use rbitcoin_query::accept_and_connect_block;
+    use rbitcoin_store::script_hash;
+
+    let (store, q, cbs) = copy_maturity_pad(3);
+    let params = ChainParams::regtest();
+    let tip_h = q.tip_height().expect("tip").0;
+    let fk = q.tip_header_fk().unwrap().expect("tip header");
+    let rec = q.get_header(fk).unwrap();
+    let tip = bitcoin::BlockHash::from_byte_array(rec.hash);
+    let spk = ScriptBuf::from_bytes(vec![0x51]);
+    let skipped = ScriptBuf::from_bytes(vec![0x50]);
+    let paying_skipped = |cb: Txid| {
+        let mut tx = spend_true(cb, 1_000, spk.clone());
+        let total = tx.output[0].value.to_sat();
+        tx.output = vec![
+            TxOut {
+                value: Amount::from_sat(total - 5_000),
+                script_pubkey: spk.clone(),
+            },
+            TxOut {
+                value: Amount::from_sat(5_000),
+                script_pubkey: skipped.clone(),
+            },
+        ];
+        tx
+    };
+    let confirmed = paying_skipped(cbs[0]);
+    let b = rbitcoin_consensus::mine_regtest_paying(
+        tip,
+        rec.timestamp + 600,
+        tip_h + 1,
+        spk.clone(),
+        vec![confirmed.clone()],
+    );
+    accept_and_connect_block(&q, &params, Height(tip_h + 1), &b, Milestone::NONE).unwrap();
+    q.apply_sh_pending().unwrap();
+
+    let mp = tmp();
+    let hub = MempoolHub::open(&mp, Arc::clone(&q)).unwrap();
+    hub.set_relay_enabled(true);
+    q.set_trust_peer(true);
+    let session = 13u64;
+    hub.set_trusted_session(Some(session));
+    let pool_parent = paying_skipped(cbs[1]);
+    hub.admit(&pool_parent).expect("pool parent");
+    let to = ScriptBuf::from_bytes(vec![0x52]);
+    let spend_skipped = |prev: Txid| {
+        let mut tx = spend_vout(
+            OutPoint {
+                txid: prev,
+                vout: 1,
+            },
+            4_000,
+        );
+        tx.output[0].script_pubkey = to.clone();
+        tx
+    };
+    let of_confirmed = spend_skipped(confirmed.compute_txid());
+    let of_pool = spend_skipped(pool_parent.compute_txid());
+    for tx in [&of_confirmed, &of_pool] {
+        hub.admit_from(tx, TxOrigin::Relay(Some(session)))
+            .expect("script fault from the trusted session is applied");
+        assert!(hub.lock_read().trust_kept.contains(&tx.compute_txid()));
+    }
+    let mut both = vec![
+        of_confirmed.compute_txid().to_byte_array(),
+        of_pool.compute_txid().to_byte_array(),
+    ];
+    both.sort_unstable();
+    let check = |hub: &MempoolHub, beat: &str| {
+        let rows = |s: &ScriptBuf| -> Vec<[u8; 32]> {
+            let mut v: Vec<[u8; 32]> = hub
+                .scripthash_mempool(&script_hash(s.as_bytes()))
+                .iter()
+                .map(|r| r.txid)
+                .collect();
+            v.sort_unstable();
+            v
+        };
+        assert_eq!(rows(&to), both, "{beat}: the spends keep their output");
+        assert_eq!(
+            rows(&skipped),
+            Vec::<[u8; 32]>::new(),
+            "{beat}: no row for the skipped script"
+        );
+    };
+    check(&hub, "admit");
+    hub.reindex_live_scripthashes();
+    check(&hub, "rebuild from the live pool");
+    hub.flush().expect("shutdown flush");
+    drop(hub);
+    let hub = MempoolHub::open(&mp, Arc::clone(&q)).unwrap();
+    assert!(hub.try_contains(&of_confirmed.compute_txid()));
+    assert!(hub.try_contains(&of_pool.compute_txid()));
+    check(&hub, "open over the saved pool");
+    let _ = std::fs::remove_dir_all(&mp);
+    let _ = std::fs::remove_dir_all(&store);
+}
