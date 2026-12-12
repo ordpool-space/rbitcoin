@@ -1221,7 +1221,7 @@ const UNDECODABLE: u64 = 2 << 62 | 1;
 /// exactly one whenever it reads a word that agreed with itself.
 #[test]
 fn a_strict_census_reads_a_changing_main_word_again() {
-    use std::os::unix::fs::FileExt;
+    use std::io::{Seek, SeekFrom, Write};
     use std::sync::atomic::{AtomicBool, Ordering};
     let dir = tmp("sh-census-strict-unstable");
     let (t, val, off) = one_main_key(&dir);
@@ -1229,13 +1229,17 @@ fn a_strict_census_reads_a_changing_main_word_again() {
     let writer = {
         let (stop, val) = (stop.clone(), val.clone());
         std::thread::spawn(move || {
-            let f = std::fs::OpenOptions::new().write(true).open(&val).unwrap();
+            let mut f = std::fs::OpenOptions::new().write(true).open(&val).unwrap();
+            let mut put = |w: u64| {
+                f.seek(SeekFrom::Start(off)).unwrap();
+                f.write_all(&w.to_le_bytes()).unwrap();
+            };
             let mut w = 7u64;
             while !stop.load(Ordering::Acquire) {
                 w = if w == 7 { 8 } else { 7 };
-                f.write_at(&w.to_le_bytes(), off).unwrap();
+                put(w);
             }
-            f.write_at(&7u64.to_le_bytes(), off).unwrap();
+            put(7);
         })
     };
     let mut runs = 0u32;
