@@ -1257,7 +1257,8 @@ fn progress_line_names_the_pass_position_every_ten_minutes_and_at_phase_changes(
     );
 
     // The rest of the pass: a line as the read goes on and one as the
-    // merge begins, with no script done yet.
+    // merge begins, with no script done yet of the three tracked and no
+    // remaining time on the merge's first line.
     rbitcoin_log::capture_logs(true);
     let r = pass_round(&q, &mut || Box::new(free()));
     let logs = rbitcoin_log::take_logs();
@@ -1277,7 +1278,7 @@ fn progress_line_names_the_pass_position_every_ten_minutes_and_at_phase_changes(
     assert!(
         merge.contains(" history_done=0 history_pending=3 ")
             && merge.contains(" pass_merging=true ")
-            && merge.contains(" at_bytes=none "),
+            && merge.contains(" scripts_done=0 of 3 (0.0%) eta_s=unknown "),
         "{merge}"
     );
 }
@@ -1313,6 +1314,24 @@ fn pass_resumes_after_a_stop_in_the_merge() {
     assert_eq!(hist.len(), 2 + 1 + 3, "the last block's spend is gone");
     assert_histories_are_the_join(&q);
     let _ = a;
+}
+
+/// The merge's position counts the scripts it completes: stopped as it
+/// asks before the third script, it last named one of three done, the
+/// position it reached as the second began.
+#[test]
+fn the_merge_position_counts_the_scripts_it_completes() {
+    let (_dir, q) = new_query("shsi-pass-merge-pos");
+    let mut g = Gen::default();
+    pass_chain(&q, &mut g);
+    q.set_sh_spend_pass_sizes(1 << 20, 1 << 20);
+    let r = pass_round(&q, &mut || Box::new(stop_after(4)));
+    assert_eq!(r.pass.unwrap().scripts_done, 2);
+    let st = q.sh_spend_status().unwrap();
+    assert_eq!(
+        (st.phase, st.done, st.total),
+        (Some("merge"), Some(1), Some(3))
+    );
 }
 
 fn on_disk_scripts(state_file: &std::path::Path) -> Vec<[u8; 32]> {

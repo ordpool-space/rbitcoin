@@ -300,6 +300,35 @@ fn the_status_shows_readiness_phase_position_and_eta() {
         (merge.phase, merge.done, merge.total, merge.eta),
         (Some("merge"), None, None, None)
     );
+    use rbitcoin_query::sh_spend_index::SH_SPEND_PROGRESS_EVERY;
+    // The merge's position: scripts with a complete history of all
+    // tracked, with the rest at its rate once the phase is old enough, in
+    // the status and in the progress line.
+    let merge_at = |done: u64| ShSpendPosition {
+        phase: ShSpendPhase::Merge,
+        at_bytes: Some((done, 4)),
+        read_bytes: None,
+        scan: None,
+    };
+    let t2 = t + Duration::from_secs(82);
+    q.sh_spend_progress(merge_at(1), t2);
+    let line = q
+        .sh_spend_progress(merge_at(3), t2 + SH_SPEND_PROGRESS_EVERY)
+        .expect("a line after the interval");
+    assert!(
+        line.contains(" scripts_done=3 of 4 (75.0%) eta_s=300 "),
+        "{line}"
+    );
+    let merge = q.sh_spend_status_at(t2 + SH_SPEND_PROGRESS_EVERY).unwrap();
+    assert_eq!(
+        (merge.phase, merge.done, merge.total, merge.eta),
+        (
+            Some("merge"),
+            Some(3),
+            Some(4),
+            Some(Duration::from_secs(300))
+        )
+    );
     assert!(!round(&q).stopped);
     let done = q.sh_spend_status().unwrap();
     assert!(done.ready, "{done:?}");

@@ -717,7 +717,11 @@ Spends at or below it are the script's history.
   `getindexinfo` ones; `pass=none` stands for the four pass fields when no
   pass is under way. In the pass read `at_bytes` is the bytes of
   `txout.body` plus `spent.body` up to the end of the last create read, of
-  those up to its last create; outside the pass and the scan it is `none`.
+  those up to its last create. In the merge `at_bytes` gives way to
+  `scripts_done=… of … (…%) eta_s=…`: the tracked scripts with a complete
+  history of all tracked, and the remaining time at the merge's rate since
+  it began (`unknown` before it is 60 s old). Outside the pass, the merge
+  and the scan it is `none`.
   `proc_read_kib_s` is the whole process's disk read rate from
   `/proc/self/io` since the last line of the same phase, block connects and
   clients included; `unknown` on a phase's first line and where the counter
@@ -1196,11 +1200,12 @@ lines of that file.
 `ready` turns true once the scan is done and every tracked script's history
 is complete; from then on no read above `--max-sh-creates` answers
 `scripthash spend index: building`. `phase` is `wait`, `scan`, `script`,
-`pass` or `merge`. `done` and `total` are the scan's 8-byte head words or the
-pass read's bytes, `null` in the other phases. `eta_secs` is `null` until
+`pass` or `merge`. `done` and `total` are the scan's 8-byte head words, the
+pass read's bytes, or in the merge the tracked scripts with a complete
+history and all tracked, `null` in the other phases. `eta_secs` is `null` until
 the phase's run is 60 s old; in the scan it is then the `eta_s` of the
 scan's progress line (the rate of this run on the scan's clock), in the
-pass the rest at its rate since the pass started.
+pass and the merge the rest at its rate since the phase started.
 
 | `stage` | `phase` | Unit of `done` / `total` | Matching INFO line |
 |---------|---------|--------------------------|-------------------------------|

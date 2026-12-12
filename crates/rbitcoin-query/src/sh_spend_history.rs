@@ -537,12 +537,17 @@ impl Query {
             }
         }
         let mut chunk: Vec<Fk> = Vec::new();
+        // The merge's position: tracked scripts with a complete history,
+        // of all tracked, counted once here and then per script it marks.
+        let (mut done, tracked) = self
+            .sh_spend_info()
+            .map_or((0, 0), |i| (i.history_done, i.tracked));
         for (idx, sh) in state.scripts.iter().enumerate() {
             let idx = idx as u32;
             if pacer.cancelled() || !self.sh_spend_index_enabled() {
                 return Ok(true);
             }
-            self.sh_spend_progress_now(ShSpendPhase::Merge, None);
+            self.sh_spend_progress_now(ShSpendPhase::Merge, Some((done, tracked.max(done))));
             let pending = self.sh_spend_live_from_pending(sh).is_some();
             if pending {
                 let _appender = self.sh.appender.lock().unwrap();
@@ -577,6 +582,7 @@ impl Query {
             chunk.clear();
             if let Some(n) = appended {
                 if self.sh_spend_history_mark_done(sh)?.is_some() {
+                    done += 1;
                     run.scripts_done += 1;
                     run.spenders += n;
                     rbitcoin_log::debug!(

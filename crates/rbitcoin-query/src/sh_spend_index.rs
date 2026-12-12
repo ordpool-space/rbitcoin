@@ -673,6 +673,25 @@ struct ShSpendLive {
     scan_eta: Option<Option<Duration>>,
 }
 
+impl ShSpendLive {
+    /// The remaining time at `now`: the scan's is the one its progress line
+    /// names; other phases take the same rule over the time since they
+    /// began.
+    fn eta(&self, now: Instant) -> Option<Duration> {
+        match self.scan_eta {
+            Some(eta) => eta,
+            None => {
+                let (at, total) = self.at?;
+                sh_spend_run_eta(
+                    at.saturating_sub(self.at_start),
+                    total.saturating_sub(at),
+                    now.saturating_duration_since(self.started),
+                )
+            }
+        }
+    }
+}
+
 /// What the spend index is doing and whether it can answer, for the health
 /// `/progress` route and the Esplora `/internal/sh-spend-index` route.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -1867,6 +1886,10 @@ impl Query {
         };
         let at = match (pos.scan, pos.at_bytes) {
             (Some(scan), _) => scan_fields(&scan),
+            (None, Some(at)) if pos.phase == ShSpendPhase::Merge => {
+                let live = *self.sh_spend.live.lock().unwrap_or_else(|e| e.into_inner());
+                merge_fields(at, live.and_then(|l| l.eta(now)))
+            }
             (None, at_bytes) => at_bytes_field(at_bytes),
         };
         let rate = match (prev, pos.read_bytes) {
@@ -1992,19 +2015,7 @@ impl Query {
         let history_pending = tracked - history_done;
         let live = *self.sh_spend.live.lock().unwrap_or_else(|e| e.into_inner());
         let at = live.and_then(|l| l.at);
-        // The scan's remaining time is the one its progress line names;
-        // other phases take the same rule over the time since they began.
-        let eta = live.and_then(|l| match l.scan_eta {
-            Some(eta) => eta,
-            None => {
-                let (at, total) = l.at?;
-                sh_spend_run_eta(
-                    at.saturating_sub(l.at_start),
-                    total.saturating_sub(at),
-                    now.saturating_duration_since(l.started),
-                )
-            }
-        });
+        let eta = live.and_then(|l| l.eta(now));
         let lines = self.read_sh_spend_unresolved();
         let mut unresolved_reasons = std::collections::BTreeMap::new();
         for l in &lines {
@@ -2043,6 +2054,19 @@ fn unresolved_line(named: &ShListedName, key: &LargeKey) -> String {
         key.creates,
         key.describe()
     )
+}
+
+/// The position fields of a merge progress line: tracked scripts with a
+/// complete history of all tracked, and the remaining time
+/// ([`ShSpendStatus::eta`]).
+fn merge_fields((done, total): (u64, u64), eta: Option<Duration>) -> String {
+    let pct = if total > 0 {
+        format!(" ({:.1}%)", done as f64 * 100.0 / total as f64)
+    } else {
+        String::new()
+    };
+    let eta = eta.map_or_else(|| "unknown".to_string(), |d| d.as_secs().to_string());
+    format!("scripts_done={done} of {total}{pct} eta_s={eta}")
 }
 
 /// The `at_bytes` field of a progress line outside the scan.
