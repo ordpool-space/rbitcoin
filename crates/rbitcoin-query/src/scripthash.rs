@@ -10,6 +10,8 @@ use std::sync::Arc;
 
 thread_local! {
     static MAX_SH_CREATES_LIFTED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// [`set_offset_walk_chunk`] on this thread.
+    static OFFSET_WALK_CHUNK_SET: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(None) };
     /// The [`heavy_turn_job`] on this thread holds the heavy turn.
     static HEAVY_TURN_GRANTED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     /// A heavy join in the [`heavy_turn_job`] on this thread found the turn
@@ -165,6 +167,8 @@ pub const NEWEST_TAIL_CHUNK: usize = 256;
 pub struct NewestPageScan {
     pub high: u32,
     pub strict: bool,
+    /// Lowest height an oldest-first page without a cursor starts at.
+    pub low: u32,
 }
 
 #[doc(hidden)]
@@ -236,6 +240,104 @@ pub fn merge_from(n: usize, parts: Vec<RangePart>) -> Vec<Fk> {
 /// Reads at least `n` fks below the first argument (or from it), as
 /// [`merge_before`] and [`merge_from`] join them.
 type RangeRead<'r> = dyn FnMut(u64, usize) -> Result<Vec<Fk>, QueryError> + 'r;
+
+/// Fks a list read by range gives per call of an offset walk: large, so
+/// the search for the page that holds the bound is paid rarely.
+const OFFSET_WALK_CHUNK: usize = 1 << 16;
+
+/// While held, an offset walk on this thread reads `n` fks per call in
+/// place of [`OFFSET_WALK_CHUNK`]. For tests whose lists are shorter than
+/// one chunk.
+#[doc(hidden)]
+#[must_use]
+pub struct OffsetWalkChunk {
+    was: Option<usize>,
+    _thread: std::marker::PhantomData<*const ()>,
+}
+
+#[doc(hidden)]
+pub fn set_offset_walk_chunk(n: usize) -> OffsetWalkChunk {
+    OffsetWalkChunk {
+        was: OFFSET_WALK_CHUNK_SET.with(|c| c.replace(Some(n.max(1)))),
+        _thread: std::marker::PhantomData,
+    }
+}
+
+impl Drop for OffsetWalkChunk {
+    fn drop(&mut self) {
+        OFFSET_WALK_CHUNK_SET.with(|c| c.set(self.was));
+    }
+}
+
+/// One list walked by fk from its newest end, or with `asc` its oldest.
+struct FkWalk {
+    asc: bool,
+    /// Fks read and not yet taken, in walking order.
+    buf: std::collections::VecDeque<Fk>,
+    /// The next read's bound: below it from the newest end, from it from
+    /// the oldest.
+    bound: u64,
+    done: bool,
+}
+
+impl FkWalk {
+    fn new(asc: bool) -> Self {
+        Self {
+            asc,
+            buf: std::collections::VecDeque::new(),
+            bound: if asc { 0 } else { u64::MAX },
+            done: false,
+        }
+    }
+
+    /// Read the next fks when none are left: fewer than asked means the
+    /// list ends there.
+    fn fill(&mut self, read: &mut RangeRead<'_>) -> Result<(), QueryError> {
+        if !self.buf.is_empty() || self.done {
+            return Ok(());
+        }
+        let n = OFFSET_WALK_CHUNK_SET
+            .with(std::cell::Cell::get)
+            .unwrap_or(OFFSET_WALK_CHUNK);
+        let chunk = read(self.bound, n)?;
+        self.done = chunk.len() < n;
+        if self.asc {
+            if let Some(last) = chunk.last() {
+                self.bound = last.0.saturating_add(1);
+            }
+            self.buf.extend(chunk);
+        } else {
+            if let Some(first) = chunk.first() {
+                self.bound = first.0;
+            }
+            self.buf.extend(chunk.into_iter().rev());
+        }
+        Ok(())
+    }
+
+    /// The next fk of either walk in walking order, once when both hold it.
+    fn next_of(a: &mut Self, b: &mut Self) -> Option<Fk> {
+        let first = match (a.buf.front(), b.buf.front()) {
+            (None, None) => return None,
+            (Some(x), None) => *x,
+            (None, Some(y)) => *y,
+            (Some(x), Some(y)) => {
+                if (x.0 > y.0) != a.asc {
+                    *x
+                } else {
+                    *y
+                }
+            }
+        };
+        if a.buf.front() == Some(&first) {
+            a.buf.pop_front();
+        }
+        if b.buf.front() == Some(&first) {
+            b.buf.pop_front();
+        }
+        Some(first)
+    }
+}
 
 /// Expanded Electrum create outpoint (Class A + height joins).
 ///
@@ -322,6 +424,9 @@ pub struct HistoryFilter {
     /// when `after_absent_keeps_older` is set. `None` keeps every row the
     /// walk already bounded.
     pub after_height: Option<i64>,
+    /// Rows skipped after the window, the order and the cursor, before
+    /// `limit`: a classic page number is `offset = page * limit`.
+    pub offset: usize,
 }
 
 impl Default for HistoryFilter {
@@ -334,6 +439,7 @@ impl Default for HistoryFilter {
             order: HistoryOrder::HeightAsc,
             after_absent_keeps_older: false,
             after_height: None,
+            offset: 0,
         }
     }
 }
@@ -353,6 +459,7 @@ impl HistoryFilter {
             order: HistoryOrder::HeightAsc,
             after_absent_keeps_older: false,
             after_height: None,
+            offset: 0,
         }
     }
 
@@ -366,6 +473,7 @@ impl HistoryFilter {
             order: HistoryOrder::NewestFirst,
             after_absent_keeps_older: false,
             after_height: None,
+            offset: 0,
         }
     }
 }
@@ -386,7 +494,7 @@ pub struct FilteredHistory<T> {
 /// Apply [`HistoryFilter`] to an already-built history list (no store I/O).
 ///
 /// Does not re-sort input beyond the filter's [`HistoryOrder`]. Window is applied
-/// first, then order, then `after_txid`, then `limit`.
+/// first, then order, then `after_txid`, then `offset`, then `limit`.
 pub fn apply_history_filter(
     items: &[ScriptHashHistoryItem],
     filter: &HistoryFilter,
@@ -437,6 +545,7 @@ pub fn apply_history_filter(
         }
     }
 
+    out.drain(..filter.offset.min(out.len()));
     if let Some(lim) = filter.limit {
         if out.len() > lim {
             out.truncate(lim);
@@ -804,6 +913,7 @@ impl Query {
             let open = HistoryFilter {
                 limit: None,
                 after_txid: None,
+                offset: 0,
                 ..filter.clone()
             };
             let seen = history_items_from_joined(joined, &open);
@@ -1676,7 +1786,7 @@ impl Query {
             }));
         }
         let reader = self.sh_spend_reader_or_refusal(scripthash, creates, view)?;
-        self.reader_page(scripthash, filter, view, &scan, k, &reader)
+        self.reader_offset_page(scripthash, filter, view, scan, k, &reader)
             .map(Some)
     }
 
@@ -1736,6 +1846,7 @@ impl Query {
             return Ok(Some(NewestPageScan {
                 high,
                 strict: false,
+                low: 0,
             }));
         };
         let Some((fk, h)) = self.store.get_fk_by_txid_tip_height(&txid)? else {
@@ -1755,6 +1866,7 @@ impl Query {
         Ok(Some(NewestPageScan {
             high: h,
             strict: true,
+            low: 0,
         }))
     }
 
@@ -2274,10 +2386,10 @@ impl Query {
         // A list no longer than the page reads at most a page of creates. A
         // longer one can walk every create above a deep cursor, so it takes
         // the unpaged cap and heavy turn from the create count, before the
-        // posting list is loaded.
-        let over = |n: usize| n > k;
+        // posting list is loaded. The reader walks to an offset; the
+        // create walk below widens its window by the rows the offset skips.
         let creates = self.scripthash_create_count(scripthash)?;
-        if self.sh_creates_over_cap(creates) && usize::try_from(creates).map_or(true, over) {
+        if self.sh_creates_over_cap(creates) && usize::try_from(creates).map_or(true, |n| n > k) {
             if !filter.after_absent_keeps_older && !self.cursor_in_script(scripthash, filter)? {
                 return Ok(FilteredHistory {
                     rows: Vec::new(),
@@ -2285,8 +2397,10 @@ impl Query {
                 });
             }
             let reader = self.sh_spend_reader_or_refusal(scripthash, creates, view)?;
-            return self.reader_page(scripthash, filter, view, &scan, k, &reader);
+            return self.reader_offset_page(scripthash, filter, view, scan, k, &reader);
         }
+        let k = k.saturating_add(filter.offset);
+        let over = |n: usize| n > k;
         let t0 = std::time::Instant::now();
         let r0 = rbitcoin_store::read_count::now();
         let mut admit = if usize::try_from(creates).map_or(true, over) {
@@ -2334,6 +2448,120 @@ impl Query {
         Ok(page)
     }
 
+    /// [`Self::reader_page`] after `filter.offset` rows: the page starts at
+    /// the height that holds the first row it keeps
+    /// ([`Self::reader_offset_start`]) and drops the rows of that height
+    /// before it. Past the last row the page is empty.
+    fn reader_offset_page(
+        &self,
+        scripthash: &[u8; 32],
+        filter: &HistoryFilter,
+        view: &ChainView,
+        scan: NewestPageScan,
+        k: usize,
+        reader: &crate::sh_spend_reader::ShSpendReader,
+    ) -> Result<FilteredHistory<ScriptHashTxSummary>, QueryError> {
+        if filter.offset == 0 {
+            return self.reader_page(scripthash, filter, view, &scan, k, reader);
+        }
+        let asc = filter.order == HistoryOrder::HeightAsc;
+        let Some((h, within)) =
+            self.reader_offset_start(scripthash, view, reader, filter.offset, asc)?
+        else {
+            return Ok(FilteredHistory {
+                rows: Vec::new(),
+                cursor_missing: false,
+            });
+        };
+        let scan = if asc {
+            NewestPageScan { low: h, ..scan }
+        } else {
+            NewestPageScan {
+                high: h,
+                strict: false,
+                low: 0,
+            }
+        };
+        let skipped = HistoryFilter {
+            offset: within,
+            ..filter.clone()
+        };
+        self.reader_page(
+            scripthash,
+            &skipped,
+            view,
+            &scan,
+            k.saturating_add(within),
+            reader,
+        )
+    }
+
+    /// The height that holds row `offset` of a script's history in the
+    /// page's order, and how many rows of that height come before it;
+    /// `None` when the history has no more rows. A row is a strong create or
+    /// spender at or below the view, each tx once, without the genesis
+    /// coinbase, as [`Self::reader_page`] keeps them. The create list and
+    /// the spend lists are walked together in fk order, which is height
+    /// order for strong txs, from the newest end or with `asc` from the
+    /// oldest; heights and strong bits are resident, so the walk reads
+    /// only the lists, under the reader's budget.
+    fn reader_offset_start(
+        &self,
+        scripthash: &[u8; 32],
+        view: &ChainView,
+        reader: &crate::sh_spend_reader::ShSpendReader,
+        offset: usize,
+        asc: bool,
+    ) -> Result<Option<(u32, usize)>, QueryError> {
+        let genesis = self.genesis_coinbase_fk()?;
+        let mut creates = FkWalk::new(asc);
+        let mut spenders = FkWalk::new(asc);
+        let mut passed = 0usize;
+        let mut cur: Option<(u32, usize)> = None;
+        loop {
+            reader.budget.check()?;
+            creates.fill(&mut |b, n| {
+                if asc {
+                    self.stable_sh_create_fks_from(scripthash, b, n)
+                } else {
+                    self.stable_sh_create_fks_before(scripthash, b, n)
+                }
+            })?;
+            spenders.fill(&mut |b, n| {
+                if asc {
+                    self.sh_spend_spenders_from(reader, b, n)
+                } else {
+                    self.sh_spend_spenders_before(reader, b, n)
+                }
+            })?;
+            let Some(fk) = FkWalk::next_of(&mut creates, &mut spenders) else {
+                break;
+            };
+            if Some(fk) == genesis || !self.confirmed_strong_in(fk, view)? {
+                continue;
+            }
+            let h = self
+                .store
+                .tx_height_get_batch(&[fk])?
+                .first()
+                .copied()
+                .flatten()
+                .unwrap_or(0);
+            cur = match cur {
+                Some((ch, n)) if ch == h => Some((h, n + 1)),
+                Some((ch, n)) => {
+                    if passed + n > offset {
+                        return Ok(Some((ch, offset - passed)));
+                    }
+                    passed += n;
+                    Some((h, 1))
+                }
+                None => Some((h, 1)),
+            };
+        }
+        Ok(cur.and_then(|(ch, n)| (passed + n > offset).then(|| (ch, offset - passed))))
+    }
+
     /// A page of a script with a complete spend history, from the spend
     /// index ([`crate::sh_spend_reader`]). Newest first: the newest `k`
     /// creates and the newest `k` spenders by the same window walk, both
@@ -2358,7 +2586,7 @@ impl Query {
         // ([`Self::height_first_fk`]), never from their far end.
         let (creates, spenders, keep): (NewestWindow, NewestWindow, Box<dyn Fn(u32) -> bool>) =
             if asc {
-                let low = if scan.strict { scan.high } else { 0 };
+                let low = if scan.strict { scan.high } else { scan.low };
                 let lo = match low {
                     0 => 0,
                     h => self

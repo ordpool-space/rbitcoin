@@ -130,6 +130,25 @@ pub fn sh_spend_reader_page_budget(cap: u32) -> u64 {
     u64::from(cap).saturating_mul(crate::sh_spend_index::SH_SPEND_RANDOM_PAGES_PER_CREATE)
 }
 
+/// Fewest fks a scripthash list page holds: its stream after the longest
+/// header (an extent's last page, 24 bytes) in ulebs of at most 5 bytes,
+/// which holds while fks, one per transaction, stay below 2^35.
+pub const SH_PAGE_MIN_FKS: u64 = ((rbitcoin_store::scripthash_pages::SH_PAGE_SIZE
+    - rbitcoin_store::scripthash_pages::SH_PAGE_EXTENT_HEADER_LEN)
+    / 5) as u64;
+
+/// Largest history `offset` a page takes: the rows whose skip reads no more
+/// list pages than [`sh_spend_reader_page_budget`] holds at
+/// [`SH_PAGE_MIN_FKS`] per page. A skip below it can still pass the budget
+/// (several lists, the search for each read's page); it then stops as any
+/// page does. `cap` 0 has no bound.
+pub fn sh_history_offset_max(cap: u32) -> u64 {
+    if cap == 0 {
+        return u64::MAX;
+    }
+    sh_spend_reader_page_budget(cap).saturating_mul(SH_PAGE_MIN_FKS)
+}
+
 /// While held, the reader on this thread takes `n` as its page budget in
 /// place of [`sh_spend_reader_page_budget`]. For tests whose scripts are
 /// far above a small cap.

@@ -1658,12 +1658,17 @@ pub async fn scripthash_txs_chain(
     AsOf(asof): AsOf,
     AxumQuery(pq): AxumQuery<PageParams>,
     AxumQuery(q): AxumQuery<AfterTxidQuery>,
+    AxumQuery(oq): AxumQuery<OffsetQuery>,
     JoinClient(client): JoinClient,
 ) -> Response {
     if q.after_txid.is_some() {
         return after_txid_not_on_chain_route();
     }
-    let spec = match parse_page_params(&pq, HISTORY_TXS_MAX_LIMIT) {
+    let mut spec = match parse_page_params(&pq, HISTORY_TXS_MAX_LIMIT) {
+        Ok(v) => v,
+        Err(r) => return r,
+    };
+    spec.offset = match parse_chain_offset(&st, &oq, false) {
         Ok(v) => v,
         Err(r) => return r,
     };
@@ -1676,12 +1681,17 @@ pub async fn scripthash_txs_chain_cursor(
     AsOf(asof): AsOf,
     AxumQuery(pq): AxumQuery<PageParams>,
     AxumQuery(q): AxumQuery<AfterTxidQuery>,
+    AxumQuery(oq): AxumQuery<OffsetQuery>,
     JoinClient(client): JoinClient,
 ) -> Response {
     if q.after_txid.is_some() {
         return after_txid_not_on_chain_route();
     }
-    let spec = match parse_page_params(&pq, HISTORY_TXS_MAX_LIMIT) {
+    let mut spec = match parse_page_params(&pq, HISTORY_TXS_MAX_LIMIT) {
+        Ok(v) => v,
+        Err(r) => return r,
+    };
+    spec.offset = match parse_chain_offset(&st, &oq, true) {
         Ok(v) => v,
         Err(r) => return r,
     };
@@ -1697,12 +1707,17 @@ pub async fn address_txs_chain(
     AsOf(asof): AsOf,
     AxumQuery(pq): AxumQuery<PageParams>,
     AxumQuery(q): AxumQuery<AfterTxidQuery>,
+    AxumQuery(oq): AxumQuery<OffsetQuery>,
     JoinClient(client): JoinClient,
 ) -> Response {
     if q.after_txid.is_some() {
         return after_txid_not_on_chain_route();
     }
-    let spec = match parse_page_params(&pq, HISTORY_TXS_MAX_LIMIT) {
+    let mut spec = match parse_page_params(&pq, HISTORY_TXS_MAX_LIMIT) {
+        Ok(v) => v,
+        Err(r) => return r,
+    };
+    spec.offset = match parse_chain_offset(&st, &oq, false) {
         Ok(v) => v,
         Err(r) => return r,
     };
@@ -1720,12 +1735,17 @@ pub async fn address_txs_chain_cursor(
     AsOf(asof): AsOf,
     AxumQuery(pq): AxumQuery<PageParams>,
     AxumQuery(q): AxumQuery<AfterTxidQuery>,
+    AxumQuery(oq): AxumQuery<OffsetQuery>,
     JoinClient(client): JoinClient,
 ) -> Response {
     if q.after_txid.is_some() {
         return after_txid_not_on_chain_route();
     }
-    let spec = match parse_page_params(&pq, HISTORY_TXS_MAX_LIMIT) {
+    let mut spec = match parse_page_params(&pq, HISTORY_TXS_MAX_LIMIT) {
+        Ok(v) => v,
+        Err(r) => return r,
+    };
+    spec.offset = match parse_chain_offset(&st, &oq, true) {
         Ok(v) => v,
         Err(r) => return r,
     };
@@ -3147,6 +3167,8 @@ pub struct PageSpec {
     /// Oldest first (height, then txid ascending): the exact reverse of
     /// the default newest first.
     pub asc: bool,
+    /// Rows skipped before the page (`/txs/chain?offset=`).
+    pub offset: usize,
 }
 
 impl PageSpec {
@@ -3159,6 +3181,7 @@ impl PageSpec {
         if self.asc {
             filter.order = rbitcoin_query::scripthash::HistoryOrder::HeightAsc;
         }
+        filter.offset = self.offset;
         filter
     }
 }
@@ -3188,7 +3211,47 @@ pub fn parse_page_params(q: &PageParams, max: usize) -> Result<PageSpec, Respons
             return Err((StatusCode::BAD_REQUEST, "order must be asc or desc").into_response())
         }
     };
-    Ok(PageSpec { limit, asc })
+    Ok(PageSpec {
+        limit,
+        asc,
+        offset: 0,
+    })
+}
+
+/// `offset` of the confirmed history pages (`/txs/chain`).
+#[derive(Deserialize, Default, Clone)]
+pub struct OffsetQuery {
+    pub offset: Option<String>,
+}
+
+/// The rows `/txs/chain` skips before its page: 400 for an `offset` that
+/// is not a decimal integer from 0 to
+/// [`rbitcoin_query::sh_spend_reader::sh_history_offset_max`] at the
+/// node's `--max-sh-creates`, and for an `offset` beside a cursor.
+#[allow(clippy::result_large_err)] // axum Response
+#[doc(hidden)]
+pub fn parse_chain_offset(st: &AppState, q: &OffsetQuery, cursor: bool) -> Result<usize, Response> {
+    let Some(s) = q.offset.as_deref() else {
+        return Ok(0);
+    };
+    if cursor {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            "offset does not combine with a cursor",
+        )
+            .into_response());
+    }
+    let max = rbitcoin_query::sh_spend_reader::sh_history_offset_max(st.query.max_sh_creates());
+    match s.parse::<u64>() {
+        Ok(n) if n <= max && s.bytes().all(|b| b.is_ascii_digit()) => {
+            Ok(usize::try_from(n).unwrap_or(usize::MAX))
+        }
+        _ => Err((
+            StatusCode::BAD_REQUEST,
+            format!("offset must be an integer from 0 to {max}"),
+        )
+            .into_response()),
+    }
 }
 
 #[derive(Deserialize, Default, Clone)]

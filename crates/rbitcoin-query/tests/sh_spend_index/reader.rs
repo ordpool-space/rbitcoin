@@ -4,7 +4,9 @@
 
 use super::*;
 use rbitcoin_log::Level;
-use rbitcoin_query::scripthash::{HistoryFilter, HistoryOrder, ScriptHashTxSummary};
+use rbitcoin_query::scripthash::{
+    set_offset_walk_chunk, HistoryFilter, HistoryOrder, ScriptHashTxSummary,
+};
 use rbitcoin_query::sh_spend_index::SH_SPEND_APPLIED_NAME;
 use rbitcoin_query::sh_spend_reader::{
     allow_sh_spend_reader, set_sh_spend_reader_max_entries, set_sh_spend_reader_page_budget,
@@ -980,6 +982,251 @@ fn a_cursor_inside_a_block_continues_right_after_it_in_both_orders() {
     }
     assert!(all.iter().any(|r| r.height < h));
     assert_every_cursor_is_join(&q, 3);
+    assert_every_offset_is_join(&q, 3);
+}
+
+/// The page of `k` after `offset` rows in `order` at `view`: from the
+/// reader as Esplora asks for it (budget lifted) when `reader`, else with
+/// the cap lifted, which answers from the join below the cap.
+fn offset_page_at(
+    q: &Query,
+    view: &rbitcoin_query::ChainView,
+    offset: usize,
+    order: HistoryOrder,
+    k: usize,
+    reader: bool,
+) -> Vec<ScriptHashTxSummary> {
+    let f = HistoryFilter {
+        limit: Some(k),
+        offset,
+        order,
+        ..HistoryFilter::open()
+    };
+    let sh = script_hash(A);
+    let page = if reader {
+        let _allow = allow_sh_spend_reader();
+        let _max = set_sh_spend_reader_page_budget(u64::MAX);
+        q.scripthash_history_summary_filtered_in(&sh, &f, view)
+            .unwrap()
+    } else {
+        let _lift = lift_max_sh_creates();
+        q.scripthash_history_summary_filtered_in(&sh, &f, view)
+            .unwrap()
+    };
+    assert!(!page.cursor_missing);
+    page.rows
+}
+
+/// [`offset_page_at`] at the tip.
+fn offset_page(
+    q: &Query,
+    offset: usize,
+    order: HistoryOrder,
+    k: usize,
+    reader: bool,
+) -> Vec<ScriptHashTxSummary> {
+    let view = q.pin_sh_chain_view().unwrap().expect("sh view");
+    offset_page_at(q, &view, offset, order, k, reader)
+}
+
+/// Every offset of A's history up to past its end, in both orders: the
+/// reader's page and the page of the join below the cap are both the `k`
+/// rows after `offset` in the whole history.
+fn assert_every_offset_is_join(q: &Query, k: usize) {
+    for order in [HistoryOrder::NewestFirst, HistoryOrder::HeightAsc] {
+        let mut all = joined_all(q, A);
+        if order == HistoryOrder::HeightAsc {
+            all.reverse();
+        }
+        for offset in 0..=all.len() + 1 {
+            let want: Vec<_> = all.iter().skip(offset).take(k).cloned().collect();
+            assert_eq!(
+                offset_page(q, offset, order, k, true),
+                want,
+                "{order:?} k={k} offset={offset}: reader"
+            );
+            assert_eq!(
+                offset_page(q, offset, order, k, false),
+                want,
+                "{order:?} k={k} offset={offset}: join below the cap"
+            );
+        }
+    }
+}
+
+/// What the offset walk counts on: every strong fk at or below the view in
+/// A's create list pays A, every one in its spend lists (history and live)
+/// spends an output that pays A, and those fks, each once, are the rows of
+/// the whole history.
+fn assert_lists_are_the_rows(q: &Query) {
+    let view = q.pin_sh_chain_view().unwrap().expect("sh view");
+    let sh = script_hash(A);
+    let strong = |fks: Vec<Fk>| -> Vec<Fk> {
+        fks.into_iter()
+            .filter(|f| q.confirmed_strong_in(*f, &view).unwrap())
+            .collect()
+    };
+    let creates = strong(q.store.scripthash.create_fks(&sh).unwrap());
+    let mut spenders = history(q, A).expect("tracked").1;
+    spenders.extend(q.sh_spend_live(&sh).unwrap().expect("tracked").1);
+    let spenders = strong(spenders);
+    let paid = q.sh_matched_outs(&sh, &creates).unwrap();
+    for fk in &creates {
+        assert!(
+            paid.get(fk).is_some_and(|o| !o.is_empty()),
+            "create {fk:?} pays A"
+        );
+    }
+    for fk in &spenders {
+        let prevouts = q.tx_prevouts_for_fk(*fk).unwrap();
+        let parents: Vec<Fk> = prevouts
+            .iter()
+            .map(|(p, _)| *p)
+            .filter(|p| !p.is_null())
+            .collect();
+        let outs = q.sh_matched_outs(&sh, &parents).unwrap();
+        assert!(
+            prevouts.iter().any(|(p, v)| outs
+                .get(p)
+                .is_some_and(|o| o.iter().any(|(vout, _)| vout == v))),
+            "spender {fk:?} spends an output of A"
+        );
+    }
+    let mut rows: Vec<Fk> = creates.into_iter().chain(spenders).collect();
+    rows.sort_unstable_by_key(|f| f.0);
+    rows.dedup();
+    let mut want: Vec<Fk> = joined_all(q, A).iter().map(|r| r.tx_fk).collect();
+    want.sort_unstable_by_key(|f| f.0);
+    assert_eq!(
+        rows, want,
+        "the lists, each tx once, are the history's rows"
+    );
+}
+
+/// Offsets across history and live list, a live spend a disconnect took
+/// out, a tx spending several outputs, a create spent in its own block,
+/// and a tx that spends an output of A and pays A, in both lists: every
+/// offset gives the join's rows, and the lists the walk counts are
+/// exactly the history's rows.
+#[test]
+fn every_offset_is_the_join_across_history_and_live() {
+    let (_dir, q) = new_query("shsr-offset");
+    let mut g = Gen::default();
+    let (a, _) = done_chain(&q, &mut g);
+    g.spend(&q, &[a[8]], 1);
+    g.disconnect(&q);
+    g.spend(&q, &[a[8], a[9]], 1);
+    g.spend(&q, &a[10..13], 3);
+    let cb = g.tx(&[], &[(10_000, C)]);
+    let change = g.tx(&[(a[13], 0)], &[(500, A)]);
+    let change_fk = {
+        let h = g.block(&q, &[cb, change]);
+        q.block_tx_fks(Height(h)).unwrap()[1]
+    };
+    let sh = script_hash(A);
+    assert!(q
+        .store
+        .scripthash
+        .create_fks(&sh)
+        .unwrap()
+        .contains(&change_fk));
+    assert!(q
+        .sh_spend_live(&sh)
+        .unwrap()
+        .unwrap()
+        .1
+        .contains(&change_fk));
+    assert_lists_are_the_rows(&q);
+    for k in [1, 2, 5, 25] {
+        assert_every_offset_is_join(&q, k);
+    }
+    // Lists read a few fks per call, as a list longer than one read is.
+    for n in [1, 2, 3] {
+        let _chunk = set_offset_walk_chunk(n);
+        assert_every_offset_is_join(&q, 2);
+    }
+    // At a view two blocks below the tip (`?asof=`) the lists hold fks
+    // above the view, which no row of that view counts.
+    let old = q.pin_sh_chain_view().unwrap().expect("sh view");
+    g.spend(&q, &a[14..16], 1);
+    let cb = g.tx(&[], &[(10_000, C)]);
+    let pay = g.tx(&[(a[16], 0)], &[(500, A), (500, A)]);
+    g.block(&q, &[cb, pay]);
+    let old = q
+        .pin_sh_chain_view_at(&old.hash)
+        .unwrap()
+        .expect("old view");
+    let all_old = {
+        let _lift = lift_max_sh_creates();
+        let f = HistoryFilter {
+            order: HistoryOrder::NewestFirst,
+            ..HistoryFilter::open()
+        };
+        q.scripthash_history_summary_filtered_in(&sh, &f, &old)
+            .unwrap()
+            .rows
+    };
+    assert!(all_old.len() + 2 <= joined_all(&q, A).len());
+    for (order, rev) in [
+        (HistoryOrder::NewestFirst, false),
+        (HistoryOrder::HeightAsc, true),
+    ] {
+        let mut want_all = all_old.clone();
+        if rev {
+            want_all.reverse();
+        }
+        for offset in 0..=want_all.len() + 1 {
+            let want: Vec<_> = want_all.iter().skip(offset).take(3).cloned().collect();
+            assert_eq!(
+                offset_page_at(&q, &old, offset, order, 3, true),
+                want,
+                "{order:?} offset={offset} at the older view"
+            );
+        }
+    }
+}
+
+/// The offset walk reads its lists under the page's budget: with the
+/// lists read one fk per call, a budget that holds the first page stops a
+/// page far into the history oldest first, where the create list is
+/// still read long after the spend lists ended, with the budget's refusal.
+#[test]
+fn the_offset_walk_stops_at_the_page_budget() {
+    let (_dir, q) = new_query("shsr-offset-budget");
+    let mut g = Gen::default();
+    tracked(&q, &mut g, 40, 2);
+    let view = q.pin_sh_chain_view().unwrap().expect("sh view");
+    let sh = script_hash(A);
+    let _allow = allow_sh_spend_reader();
+    let _chunk = set_offset_walk_chunk(1);
+    let page = |offset: usize, budget: u64| {
+        let _max = set_sh_spend_reader_page_budget(budget);
+        let f = HistoryFilter {
+            limit: Some(2),
+            offset,
+            order: HistoryOrder::HeightAsc,
+            ..HistoryFilter::open()
+        };
+        q.scripthash_history_summary_filtered_in(&sh, &f, &view)
+            .map(|p| p.rows)
+    };
+    let all = joined_all(&q, A);
+    let deep = all.len() - 2;
+    let r0 = rbitcoin_store::read_count::now();
+    assert_eq!(page(1, u64::MAX).unwrap().len(), 2);
+    let first = rbitcoin_store::read_count::now().since(r0).pages;
+    assert_eq!(page(1, first).unwrap().len(), 2, "the first page fits");
+    let r1 = rbitcoin_store::read_count::now();
+    assert_eq!(page(deep, u64::MAX).unwrap().len(), 2);
+    let walked = rbitcoin_store::read_count::now().since(r1).pages;
+    assert!(
+        walked > first,
+        "the deep walk reads more: {walked} > {first}"
+    );
+    assert!(
+        refused_as(page(deep, first), ShSpendRefusal::PageBudget),
+        "the deep page stops at the budget"
+    );
 }
 
 /// A tx paying A and spending two outputs of A, in a block of its own
@@ -1011,7 +1258,9 @@ fn deep_cursors_follow_the_join_across_a_reorg_and_back() {
     g.spend(&q, &[a2[2]], 1);
     for k in [1, 2, 5] {
         assert_every_cursor_is_join(&q, k);
+        assert_every_offset_is_join(&q, k);
     }
+    assert_lists_are_the_rows(&q);
 
     // B: the same txs at the same height, at new fks.
     g.disconnect(&q);
@@ -1027,7 +1276,9 @@ fn deep_cursors_follow_the_join_across_a_reorg_and_back() {
     g.spend(&q, &[a2[3]], 1);
     for k in [1, 2, 5] {
         assert_every_cursor_is_join(&q, k);
+        assert_every_offset_is_join(&q, k);
     }
+    assert_lists_are_the_rows(&q);
 
     // X again, at its old fks, above B's.
     g.disconnect(&q);
@@ -1047,7 +1298,9 @@ fn deep_cursors_follow_the_join_across_a_reorg_and_back() {
     assert!(creates.last().unwrap().0 > b_fks[b_fks.len() - 1].0);
     for k in [1, 2, 5] {
         assert_every_cursor_is_join(&q, k);
+        assert_every_offset_is_join(&q, k);
     }
+    assert_lists_are_the_rows(&q);
 }
 
 /// A cursor on a tx that only a block off the best chain holds is not the

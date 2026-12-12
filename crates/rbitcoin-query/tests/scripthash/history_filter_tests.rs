@@ -69,6 +69,7 @@ fn after_txid_skips_through_cursor_then_limit() {
         order: HistoryOrder::NewestFirst,
         after_absent_keeps_older: false,
         after_height: None,
+        offset: 0,
     };
     let got = apply_history_filter(&items, &f);
     assert!(!got.cursor_missing);
@@ -91,6 +92,7 @@ fn after_txid_missing_is_not_the_first_page() {
         order: HistoryOrder::NewestFirst,
         after_absent_keeps_older: false,
         after_height: None,
+        offset: 0,
     };
     let got = apply_history_filter(&items, &f);
     assert!(got.cursor_missing);
@@ -116,6 +118,7 @@ fn limit_truncates_after_window() {
         order: HistoryOrder::HeightAsc,
         after_absent_keeps_older: false,
         after_height: None,
+        offset: 0,
     };
     let got = apply_history_filter(&items, &f);
     assert_eq!(got.rows.len(), 3);
@@ -138,6 +141,7 @@ fn after_absent_keeps_older_than_the_cursor_height() {
         order: HistoryOrder::HeightAsc,
         after_absent_keeps_older: true,
         after_height: Some(10),
+        offset: 0,
     };
     let got = apply_history_filter(&items, &f);
     assert!(got.cursor_missing);
@@ -162,6 +166,7 @@ fn limit_equal_to_len_keeps_every_row() {
         order: HistoryOrder::HeightAsc,
         after_absent_keeps_older: false,
         after_height: None,
+        offset: 0,
     };
     let got = apply_history_filter(&items, &f);
     assert_eq!(got.rows.len(), 3);
@@ -221,6 +226,7 @@ fn history_items_from_joined_neighborhood() {
         order: HistoryOrder::HeightAsc,
         after_absent_keeps_older: false,
         after_height: None,
+        offset: 0,
     };
     let got = history_items_from_joined(&[a, later, high, skipped], &f);
     assert_eq!(
@@ -257,6 +263,7 @@ fn history_page_full_sees_after_on_the_unfiltered_join() {
         order: HistoryOrder::NewestFirst,
         after_absent_keeps_older: false,
         after_height: None,
+        offset: 0,
     };
     assert!(Query::history_page_full(
         &[newest.clone(), mid.clone(), old.clone()],

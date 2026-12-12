@@ -1077,6 +1077,73 @@ async fn limit_and_order_walk_the_whole_history_in_both_directions() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// `offset` on `/txs/chain` of an address and a scripthash, in both
+/// orders: above the cap (the spend index) and below it (the join) every
+/// page is the `limit` rows after `offset` of the whole history, and past
+/// the end it is empty. An `offset` that is not a decimal integer from 0
+/// to the bound at the node's `--max-sh-creates` is 400 naming the bound,
+/// and one beside a path cursor is 400.
+#[tokio::test]
+async fn offset_pages_are_the_slices_of_the_whole_history_in_both_orders() {
+    let (addr, spk) = regtest_p2wpkh();
+    let sh = hex_encode(script_hash(spk.as_bytes()));
+    let Tracked { dir, q, .. } = tracked_address("esplora-page-offset", &spk, 28, 14);
+    let q = Arc::new(q);
+    let cfg = EsploraConfig::with_network("127.0.0.1:0".parse().unwrap(), Network::Regtest);
+    let handle = run_esplora(cfg, Arc::clone(&q), None).await.expect("listen");
+    let a = handle.local_addr;
+    let (_, all) = http_get(a, &format!("/scripthash/{sh}/txs/summary?limit=5000")).await;
+    let newest_first = page_txids(&all);
+    assert_eq!(newest_first.len(), 28 + 2);
+    let mut oldest_first = newest_first.clone();
+    oldest_first.reverse();
+    let routes = [
+        format!("/address/{addr}/txs/chain"),
+        format!("/scripthash/{sh}/txs/chain"),
+    ];
+    for r in &routes {
+        for k in [1usize, 4, 7] {
+            for (order, want) in [("desc", &newest_first), ("asc", &oldest_first)] {
+                for offset in 0..=want.len() + 1 {
+                    let path = format!("{r}?limit={k}&order={order}&offset={offset}");
+                    let mut bodies = Vec::new();
+                    for cap in [14, 0] {
+                        q.set_max_sh_creates(cap);
+                        let (st, body) = http_get(a, &path).await;
+                        assert_eq!(st, 200, "{path} cap {cap}: {body}");
+                        bodies.push(body);
+                    }
+                    assert_eq!(bodies[0], bodies[1], "{path}: index and join");
+                    let rows: Vec<String> = want.iter().skip(offset).take(k).cloned().collect();
+                    assert_eq!(page_txids(&bodies[0]), rows, "{path}");
+                }
+            }
+        }
+    }
+
+    q.set_max_sh_creates(14);
+    let max = rbitcoin_query::sh_spend_reader::sh_history_offset_max(14);
+    assert_eq!(max, 14 * 3 * 814);
+    let range = format!("offset must be an integer from 0 to {max}");
+    let last = &newest_first[3];
+    for r in &routes {
+        for bad in ["-1", "%2B5", "abc", "", "2.5", &(max + 1).to_string()] {
+            let (st, body) = http_get(a, &format!("{r}?offset={bad}")).await;
+            assert_eq!((st, body.as_str()), (400, range.as_str()), "{r}?offset={bad}");
+        }
+        let (st, body) = http_get(a, &format!("{r}?offset={max}")).await;
+        assert_eq!((st, body.as_str()), (200, "[]"), "{r}?offset={max}");
+        let (st, body) = http_get(a, &format!("{r}/{last}?offset=1")).await;
+        assert_eq!(
+            (st, body.as_str()),
+            (400, "offset does not combine with a cursor"),
+            "{r}/{last}?offset=1"
+        );
+    }
+    handle.shutdown().await;
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// With a mempool tx paying the address, `/txs?order=asc` pages the
 /// confirmed history only, as `/txs/chain?order=asc` does, while the
 /// default `/txs` keeps the mempool row in front.

@@ -770,7 +770,12 @@ Spends at or below it are the script's history.
   the script's history is 422 `after_txid not found` first.
   Above `--heavy-sh-creates` creates plus spending transactions a page
   takes the heavy turn. Pages with `?order=asc` (oldest first) are read
-  the same way from the oldest end, and refused the same way. Each such page logs
+  the same way from the oldest end, and refused the same way. A page with
+  `?offset=K` (`/txs/chain`) first walks the create list and the spend
+  lists together by fk, from the end the page starts at, up to the block
+  that holds row `K`; the walk reads only the lists (heights and strong
+  bits are in memory) and is counted against the same budget. The page is
+  then read from that block. Each such page logs
   `sh-spend-index: reader page creates=… spenders=… rows=… reads=… read_bytes=… pages=… elapsed_ms=… order=asc|desc budget_pages=… budget=…`:
   the reads the request handed the kernel on its thread (`pages` are the
   4 KiB pages they touch, from the page cache or the disk; `budget_pages`
