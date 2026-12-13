@@ -1839,3 +1839,43 @@ async fn stats_above_the_cap_without_kept_totals_are_503_seeding() {
     handle.shutdown().await;
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// With `--sh-totals`, stats reads of a script above `--max-sh-creates`
+/// that the client abandons after 50 ms, and one more it waits for, start
+/// no scripthash join: no work keeps running for a client that has gone,
+/// and abandoned reads cannot pile joins up side by side.
+#[tokio::test(flavor = "multi_thread")]
+async fn abandoned_stats_reads_start_no_join() {
+    let (addr, spk) = regtest_p2wpkh();
+    let sh = hex_encode(script_hash(spk.as_bytes()));
+    let Tracked { dir, q, .. } = tracked_address("esplora-sh-totals-abandoned", &spk, 31, 14);
+    q.set_sh_totals(true);
+    let q = Arc::new(q);
+    let cfg = EsploraConfig::with_network("127.0.0.1:0".parse().unwrap(), Network::Regtest);
+    let handle = run_esplora(cfg, Arc::clone(&q), None).await.expect("listen");
+    q.sh_join_probe.arm();
+    let reads = [format!("/address/{addr}"), format!("/scripthash/{sh}")];
+    for _ in 0..4 {
+        for r in &reads {
+            let abandoned = tokio::time::timeout(
+                std::time::Duration::from_millis(50),
+                http_get(handle.local_addr, r),
+            )
+            .await;
+            drop(abandoned);
+        }
+    }
+    let (st, body) = http_get(handle.local_addr, &reads[0]).await;
+    q.sh_join_probe.disarm();
+    assert_eq!(
+        (q.sh_join_probe.entered(), q.sh_join_probe.peaks()),
+        ((0, 0), (0, 0)),
+        "(light, heavy) joins started and their peak overlap"
+    );
+    assert_eq!(
+        (st, body.as_str()),
+        (503, rbitcoin_store::error::SH_TOTALS_SEEDING)
+    );
+    handle.shutdown().await;
+    let _ = std::fs::remove_dir_all(&dir);
+}
