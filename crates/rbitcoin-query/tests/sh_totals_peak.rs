@@ -13,8 +13,6 @@ use std::alloc::{GlobalAlloc, Layout, System};
 use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
 use std::time::Duration;
 
-rbitcoin_store::skip_flushes_before_main!();
-
 /// Bytes the process holds through the allocator, and the most it held
 /// since [`peak_by`] last reset it. Every thread counts.
 static HELD: AtomicI64 = AtomicI64::new(0);
