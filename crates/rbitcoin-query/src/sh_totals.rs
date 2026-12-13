@@ -931,7 +931,12 @@ impl Query {
                     wave.push(fk);
                 }
             }
-            for out in self.expand_create_fks_wave(&fold.sh, &wave, ShJoinNeed::BALANCE)? {
+            // Decode the window's creates in output-bounded waves, so a
+            // window holding creates with large output bodies does not decode
+            // them all at once.
+            for out in
+                self.expand_create_fks_waved_uncounted(&fold.sh, &wave, ShJoinNeed::BALANCE)?
+            {
                 if side.pending.back() != Some(&out.create_tx_fk.0) {
                     side.pending.push_back(out.create_tx_fk.0);
                 }
