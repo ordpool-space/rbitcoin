@@ -22,6 +22,7 @@ fn following() -> ReadySnapshot {
         max_tip_age_secs: 24 * 60 * 60,
         sh_lag: None,
         electrum_listen: rbitcoin_electrum::LISTEN_OFF,
+        mempool_unchecked: false,
     }
 }
 
@@ -98,6 +99,24 @@ fn readiness_reports_the_first_failing_gate() {
             ..following()
         },
         Ok(()),
+    ));
+    cases.push((
+        ReadySnapshot {
+            mempool_unchecked: true,
+            ..following()
+        },
+        Err("mempool not yet checked against the peer".into()),
+    ));
+    cases.push((
+        ReadySnapshot {
+            mempool_unchecked: true,
+            sh_lag: Some(READY_LAG_BLOCKS + 1),
+            ..following()
+        },
+        Err(format!(
+            "scripthash index {} blocks behind tip",
+            READY_LAG_BLOCKS + 1
+        )),
     ));
     for (snap, want) in cases {
         assert_eq!(readiness(&snap), want, "{snap:?}");

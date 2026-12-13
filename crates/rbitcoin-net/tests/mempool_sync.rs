@@ -742,3 +742,291 @@ async fn reconnect_drops_the_old_backlog() {
     assert!(!mp.peer_has_waiting_tx_requests(new.id));
     assert!(new.mempool_sync.backlog().is_empty());
 }
+
+/// One input spending `prev`, one `OP_TRUE` output.
+fn pool_tx(prev: bitcoin::OutPoint) -> bitcoin::Transaction {
+    bitcoin::Transaction {
+        version: bitcoin::transaction::Version::TWO,
+        lock_time: bitcoin::absolute::LockTime::ZERO,
+        input: vec![bitcoin::TxIn {
+            previous_output: prev,
+            script_sig: bitcoin::ScriptBuf::new(),
+            sequence: bitcoin::Sequence::ENABLE_RBF_NO_LOCKTIME,
+            witness: bitcoin::Witness::new(),
+        }],
+        output: vec![bitcoin::TxOut {
+            value: bitcoin::Amount::from_sat(1_000),
+            script_pubkey: bitcoin::ScriptBuf::from_bytes(vec![0x51]),
+        }],
+    }
+}
+
+/// A regtest hub with `n` mature coinbases paying `OP_TRUE`.
+fn coin_hub(
+    label: &str,
+    n: u32,
+) -> (
+    rbitcoin_query::testutil::TempDir,
+    ChainHub,
+    Vec<bitcoin::OutPoint>,
+) {
+    let (dir, hub) = rbitcoin_net::chain::tiny_regtest_hub_labeled(label);
+    hub.ensure_genesis().unwrap();
+    let params = rbitcoin_consensus::ChainParams::regtest();
+    let genesis = bitcoin::blockdata::constants::genesis_block(bitcoin::Network::Regtest);
+    let (_tip, _t, cbs) = rbitcoin_query::pad_empty_from(
+        &hub.query,
+        &params,
+        genesis.block_hash(),
+        genesis.header.time,
+        1,
+        n + params.coinbase_maturity(),
+        n,
+    );
+    let t = hub.tip_header().unwrap().time;
+    hub.clock.set_mock(i64::from(t) + 1);
+    let coins = cbs
+        .into_iter()
+        .map(|txid| bitcoin::OutPoint { txid, vout: 0 })
+        .collect();
+    (dir, hub, coins)
+}
+
+/// Write `txs` as the saved pool of `hub`, each with its accept second,
+/// then open and attach it as a restart does.
+fn load_pool(
+    dir: &rbitcoin_query::testutil::TempDir,
+    hub: &ChainHub,
+    txs: &[(&bitcoin::Transaction, u64)],
+    now: u64,
+) {
+    {
+        let mut pool = rbitcoin_mempool::Mempool::open_or_create(dir.join("mp")).unwrap();
+        for (tx, at) in txs {
+            let vins: Vec<rbitcoin_mempool::VinAux> = tx
+                .input
+                .iter()
+                .map(|i| rbitcoin_mempool::VinAux {
+                    prev_txid: i.previous_output.txid,
+                    vout: i.previous_output.vout,
+                    script_hash: None,
+                    create_fk: None,
+                })
+                .collect();
+            pool.append_live_tx(
+                tx,
+                &tx.compute_txid(),
+                &tx.compute_wtxid(),
+                1_000,
+                tx.weight().to_wu(),
+                0,
+                *at,
+                &vins,
+            )
+            .unwrap();
+        }
+        pool.flush().unwrap();
+    }
+    let mp = MempoolHub::open(dir.join("mp"), Arc::clone(&hub.query)).unwrap();
+    mp.mock_now.store(now, std::sync::atomic::Ordering::Relaxed);
+    mp.set_relay_enabled(true);
+    assert!(hub.attach_mempool(mp).is_ok());
+    let mp = hub.mempool().unwrap();
+    for (tx, _) in txs {
+        assert!(
+            mp.contains(&tx.compute_txid()),
+            "loaded from disk; removed {:?}",
+            mp.removed_rows()
+                .rows
+                .iter()
+                .map(|r| r.reason.as_str())
+                .collect::<Vec<_>>()
+        );
+    }
+    hub.set_peer_mempool_sync(true);
+}
+
+fn wtx(tx: &bitcoin::Transaction) -> [u8; 32] {
+    tx.compute_wtxid().to_byte_array()
+}
+
+/// The wall clock: a pool opens against it, before a test mocks the hub's
+/// clock, and drops what is already past expiry.
+fn wall_secs() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs()
+}
+
+fn set_now(mp: &MempoolHub, now: u64) {
+    mp.mock_now.store(now, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// Core removes a tx without telling its peers (expiry, size limit, a
+/// dropped parent, a failed reload of its own saved pool), also while this
+/// node is down and its saved pool waits on disk. The reply to `mempool`
+/// lists the peer's pool; a pooled tx older than the request that the reply
+/// left out is asked for. Core also answers `notfound` for a tx it took
+/// after its last `inv` round to us, so one `notfound` only strikes; the
+/// second ask, after the recheck gap, removes the tx with its descendants.
+/// A listed tx is not asked, a tx the peer delivers stays, a tx taken after
+/// the request is not compared, and the loaded pool counts as checked once
+/// the comparison settles.
+#[tokio::test]
+async fn loaded_tx_the_peer_no_longer_has_leaves_after_two_notfounds() {
+    use rbitcoin_net::mempool_sync::{LIVENESS_RECHECK_SECS, LIVENESS_REPLY_WAIT_SECS};
+    let now0 = wall_secs();
+    let old = now0 - 10_000;
+    let mut now = now0;
+    let (dir, hub, coins) = coin_hub("mempool-liveness", 4);
+    let gone = pool_tx(coins[0]);
+    let child = pool_tx(bitcoin::OutPoint {
+        txid: gone.compute_txid(),
+        vout: 0,
+    });
+    let listed = pool_tx(coins[1]);
+    let racing = pool_tx(coins[2]);
+    let later = pool_tx(coins[3]);
+    load_pool(
+        &dir,
+        &hub,
+        &[
+            (&gone, old),
+            (&child, old),
+            (&listed, old),
+            (&racing, old),
+            (&later, now + 5),
+        ],
+        now,
+    );
+    let mp = Arc::clone(hub.mempool().unwrap());
+    assert!(
+        hub.mempool_peer_check_pending(),
+        "a loaded pool starts unchecked"
+    );
+    let peers = PeerHub::new();
+    peers.set_mock_now(now);
+    let p = connect_peer(&peers, 1);
+    p.mark_handshake_complete();
+    let (out_tx, mut rx) = rbitcoin_net::send_queue::peer_out_channel();
+    let mut follow = PeerFollowState::new();
+
+    heartbeat(&hub, &out_tx, &mut follow, &p).await;
+    let msgs = drain(&mut rx);
+    assert_eq!(mempool_requests(&msgs), 1);
+    assert!(asked(&msgs).is_empty(), "nothing asked before the reply");
+    on_inv(&hub, &out_tx, &mut follow, Some(&p), &inv(&[wtx(&listed)]))
+        .await
+        .unwrap();
+
+    now += LIVENESS_REPLY_WAIT_SECS - 1;
+    set_now(&mp, now);
+    heartbeat(&hub, &out_tx, &mut follow, &p).await;
+    assert!(asked(&drain(&mut rx)).is_empty(), "the reply wait holds");
+
+    now += 1;
+    set_now(&mp, now);
+    heartbeat(&hub, &out_tx, &mut follow, &p).await;
+    let mut first = asked(&drain(&mut rx));
+    first.sort_unstable();
+    let mut want = vec![wtx(&gone), wtx(&child), wtx(&racing)];
+    want.sort_unstable();
+    assert_eq!(first, want, "pooled before the request and not listed");
+
+    rbitcoin_net::peer::on_notfound(&hub, Some(&p), &inv(&want));
+    for tx in [&gone, &child, &listed, &racing, &later] {
+        assert!(mp.contains(&tx.compute_txid()), "one notfound only strikes");
+    }
+
+    now += LIVENESS_RECHECK_SECS - 1;
+    set_now(&mp, now);
+    heartbeat(&hub, &out_tx, &mut follow, &p).await;
+    assert!(
+        asked(&drain(&mut rx)).is_empty(),
+        "no second ask before the gap"
+    );
+    assert!(hub.mempool_peer_check_pending(), "strikes still open");
+
+    now += 1;
+    set_now(&mp, now);
+    heartbeat(&hub, &out_tx, &mut follow, &p).await;
+    let mut second = asked(&drain(&mut rx));
+    second.sort_unstable();
+    assert_eq!(second, want, "struck txs asked again");
+
+    rbitcoin_net::peer::on_tx(&hub, &out_tx, &mut follow, Some(&p), &racing)
+        .await
+        .unwrap();
+    rbitcoin_net::peer::on_notfound(&hub, Some(&p), &inv(&[wtx(&gone)]));
+    assert!(
+        !mp.contains(&gone.compute_txid()),
+        "second notfound removes"
+    );
+    assert!(
+        !mp.contains(&child.compute_txid()),
+        "its descendant goes with it"
+    );
+    for tx in [&listed, &racing, &later] {
+        assert!(
+            mp.contains(&tx.compute_txid()),
+            "listed, delivered or newer than the request"
+        );
+    }
+    let reasons: Vec<_> = mp
+        .removed_rows()
+        .rows
+        .iter()
+        .map(|r| (r.txid, r.reason.as_str()))
+        .collect();
+    assert!(reasons.contains(&(gone.compute_txid(), "peerdropped")));
+    assert!(reasons.contains(&(child.compute_txid(), "peerdropped")));
+
+    // The child's late notfound answers its open ask.
+    rbitcoin_net::peer::on_notfound(&hub, Some(&p), &inv(&[wtx(&child)]));
+    now += 1;
+    set_now(&mp, now);
+    heartbeat(&hub, &out_tx, &mut follow, &p).await;
+    assert!(
+        !hub.mempool_peer_check_pending(),
+        "the comparison and its strikes settled"
+    );
+}
+
+/// With a second peer that relays transactions, a `notfound` from one says
+/// nothing about the pool, so nothing is asked.
+#[tokio::test]
+async fn no_liveness_asks_with_a_second_tx_source() {
+    let now0 = wall_secs();
+    let old = now0 - 10_000;
+    let mut now = now0;
+    let (dir, hub, coins) = coin_hub("mempool-liveness-two", 1);
+    let tx = pool_tx(coins[0]);
+    load_pool(&dir, &hub, &[(&tx, old)], now);
+    let mp = Arc::clone(hub.mempool().unwrap());
+    let peers = PeerHub::new();
+    peers.set_mock_now(now);
+    let p = connect_peer(&peers, 1);
+    p.mark_handshake_complete();
+    let other = peer(&peers, 2, PeerConnType::OutboundFullRelay, true);
+    other.mark_handshake_complete();
+    let (out_tx, mut rx) = rbitcoin_net::send_queue::peer_out_channel();
+    let mut follow = PeerFollowState::new();
+    heartbeat(&hub, &out_tx, &mut follow, &p).await;
+    assert_eq!(mempool_requests(&drain(&mut rx)), 1);
+    now += 10 * rbitcoin_net::mempool_sync::LIVENESS_REPLY_WAIT_SECS;
+    set_now(&mp, now);
+    heartbeat(&hub, &out_tx, &mut follow, &p).await;
+    assert!(asked(&drain(&mut rx)).is_empty());
+    assert!(hub.mempool_peer_check_pending());
+    // An unchecked pool holds readiness only for a bounded time, counted
+    // from the open on the wall clock (a minute either side of the bound
+    // covers the seconds the open itself takes).
+    set_now(&mp, now0 + rbitcoin_net::tx_relay::PEER_CHECK_MAX_SECS - 60);
+    assert!(hub.mempool_peer_check_pending());
+    set_now(&mp, now0 + rbitcoin_net::tx_relay::PEER_CHECK_MAX_SECS + 60);
+    assert!(!hub.mempool_peer_check_pending());
+    hub.set_peer_mempool_sync(false);
+    set_now(&mp, now0);
+    assert!(!hub.mempool_peer_check_pending(), "only with the flag");
+}

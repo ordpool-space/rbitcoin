@@ -162,6 +162,7 @@ impl NodeStatus {
             max_tip_age_secs: 0,
             sh_lag: None,
             electrum_listen: self.electrum_listen.load(Ordering::Acquire),
+            mempool_unchecked: false,
         };
         if phase != Phase::Following {
             return snap;
@@ -175,6 +176,7 @@ impl NodeStatus {
                 .map(|h| chain.clock.now_secs().saturating_sub(u64::from(h.time)));
             snap.max_tip_age_secs = chain.max_tip_age_secs();
             snap.sh_lag = self.sh_index.then(|| chain.query.sh_lag_heights());
+            snap.mempool_unchecked = chain.mempool_peer_check_pending();
         }
         snap
     }
@@ -197,6 +199,10 @@ pub struct ReadySnapshot {
     pub sh_lag: Option<u32>,
     /// Electrum accept task: off, up, or down.
     pub electrum_listen: u8,
+    /// The pool loaded from disk waits for its first check against the
+    /// followed peer (`--peer-mempool-sync`), at most
+    /// `rbitcoin_net::tx_relay::PEER_CHECK_MAX_SECS`.
+    pub mempool_unchecked: bool,
 }
 
 /// `Ok` when ready; otherwise the first failing gate, in check order.
@@ -220,12 +226,15 @@ pub fn readiness(s: &ReadySnapshot) -> Result<(), String> {
     if behind > READY_LAG_BLOCKS {
         return Err(format!("tip {behind} blocks behind headers"));
     }
-    match s.sh_lag {
-        Some(lag) if lag > READY_LAG_BLOCKS => {
-            Err(format!("scripthash index {lag} blocks behind tip"))
+    if let Some(lag) = s.sh_lag {
+        if lag > READY_LAG_BLOCKS {
+            return Err(format!("scripthash index {lag} blocks behind tip"));
         }
-        _ => Ok(()),
     }
+    if s.mempool_unchecked {
+        return Err("mempool not yet checked against the peer".into());
+    }
+    Ok(())
 }
 
 /// Bound health listener. Dropping it stops serving.

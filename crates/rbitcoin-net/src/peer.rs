@@ -2255,6 +2255,7 @@ pub async fn on_heartbeat(
     }
     queue_due_tx_invs(hub, s, &follow.from_this_peer, out_tx);
     crate::mempool_sync::queue_backlog_getdata(hub, s, out_tx).await?;
+    crate::mempool_sync::queue_liveness_getdata(hub, s, out_tx);
     queue_due_parent_getdata(hub, s, out_tx);
     let _ = maybe_queue_local_addr(hub, s, out_tx);
     let _ = maybe_queue_initial_getheaders(out_tx, hub, s);
@@ -6062,6 +6063,9 @@ pub async fn on_inv(
         misbehaving(&mut follow.ban_score, session);
         return Ok(());
     }
+    if let Some(s) = session {
+        crate::mempool_sync::note_listed(s, items);
+    }
     let collected = collect_inv_items(hub, session, items);
     if let Some(mp) = hub.mempool() {
         mp.note_inv_tx(collected.inv_tx_n);
@@ -6109,7 +6113,7 @@ pub fn on_notfound(hub: &ChainHub, session: Option<&crate::peers::LivePeer>, ite
     let Some(mp) = hub.mempool() else {
         return;
     };
-    let mut hashes = items
+    let hashes: Vec<[u8; 32]> = items
         .iter()
         .filter_map(|item| match item {
             Inventory::WTx(w) => Some(w.to_byte_array()),
@@ -6118,8 +6122,9 @@ pub fn on_notfound(hub: &ChainHub, session: Option<&crate::peers::LivePeer>, ite
             }
             _ => None,
         })
-        .peekable();
-    if hashes.peek().is_none() {
+        .collect();
+    let hashes = crate::mempool_sync::on_liveness_notfound(hub, s, hashes);
+    if hashes.is_empty() {
         return;
     }
     mp.note_tx_not_found(s.id, hashes);
@@ -8324,6 +8329,9 @@ pub async fn on_tx(
 ) -> Result<(), NetError> {
     rbitcoin_log::trace!(Txrelay, "{}", received_tx_log());
     if hub.in_ibd() {
+        return Ok(());
+    }
+    if session.is_some_and(|s| crate::mempool_sync::on_liveness_tx(hub, s, tx)) {
         return Ok(());
     }
     if reject_unsolicited_tx(hub, session) {
