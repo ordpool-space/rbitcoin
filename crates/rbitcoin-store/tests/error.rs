@@ -70,6 +70,19 @@ fn display_and_source_arms() {
 }
 
 #[test]
+fn sh_outputs_cap_display_and_source() {
+    let e = StoreError::ShOutputsCap {
+        outputs: 16384,
+        cap: 10000,
+    };
+    assert_eq!(
+        e.to_string(),
+        "scripthash join exceeds --max-sh-creates (at least 16384 outputs, cap 10000)"
+    );
+    assert!(e.source().is_none());
+}
+
+#[test]
 fn uring_session_fault_strings() {
     for m in [
         "invariant: io_uring undrained",

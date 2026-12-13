@@ -36,6 +36,15 @@ pub enum StoreError {
         creates: u32,
         cap: u32,
     },
+    /// Unpaged scripthash join that would decode more than `--max-sh-creates`
+    /// outputs (DoS cap), not on-disk corruption. `outputs` is a lower bound:
+    /// the outputs paying the script counted so far, or the total output
+    /// count of one transaction refused before its body is decoded (that
+    /// total is not all paid to the script).
+    ShOutputsCap {
+        outputs: u32,
+        cap: u32,
+    },
     /// The chain stats of a script above `--max-sh-creates` are not kept
     /// yet: the script is queued for the background seed, or the queue is
     /// full. The text is [`SH_TOTALS_SEEDING`].
@@ -162,6 +171,10 @@ impl fmt::Display for StoreError {
             StoreError::ShCreatesCap { creates, cap } => write!(
                 f,
                 "scripthash join exceeds --max-sh-creates ({creates} creates, cap {cap})"
+            ),
+            StoreError::ShOutputsCap { outputs, cap } => write!(
+                f,
+                "scripthash join exceeds --max-sh-creates (at least {outputs} outputs, cap {cap})"
             ),
             StoreError::ShTotalsSeeding => f.write_str(SH_TOTALS_SEEDING),
             StoreError::Pruned { height } => write!(f, "pruned data at height {height}"),

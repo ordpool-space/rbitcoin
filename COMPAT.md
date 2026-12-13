@@ -112,7 +112,8 @@ address/**exact** scripthash history exist so wallets, APIs, and (after 0.8)
 electrs-shaped explorers can verify and sync.
 
 `--max-sh-creates N` (default **10000**; **0** = unlimited) refuses unpaged Electrum/Esplora SH
-joins with more than N creates. Esplora answers HTTP **503**. Electrum answers the JSON-RPC error
+joins with more than N creates (transactions paying the script) or more than N outputs paying
+the script. Esplora answers HTTP **503**. Electrum answers the JSON-RPC error
 `scripthash join exceeds --max-sh-creates`. Stats stay full when under the cap.
 
 `--sh-spend-index` (default **off**) keeps the spending transactions of every script above the cap.
@@ -161,7 +162,8 @@ Its `mempool_stats` count the confirmed coins a pooled tx spends from that tx's 
 answers above the cap only from the spend index (see `--sh-spend-index`).
 
 `--heavy-sh-creates N` (default **10000**; **0** = off) runs unpaged joins with
-more than N creates one at a time across the node; lighter joins stay parallel.
+more than N creates, or more than N outputs paying the script, one at a time
+across the node; lighter joins stay parallel.
 Outspends replies over 10,000 entries share that one turn whatever the flag
 says (see the Tx row).
 

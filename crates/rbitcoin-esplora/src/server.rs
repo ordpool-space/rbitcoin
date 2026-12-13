@@ -2399,7 +2399,7 @@ pub fn store_err(e: rbitcoin_query::QueryError) -> Response {
         StoreError::Pruned { .. } => (StatusCode::NOT_FOUND, "pruned").into_response(),
         StoreError::Stale(m) => (StatusCode::SERVICE_UNAVAILABLE, m).into_response(),
         StoreError::Rejected(m) => (StatusCode::SERVICE_UNAVAILABLE, m).into_response(),
-        e @ StoreError::ShCreatesCap { .. } => {
+        e @ (StoreError::ShCreatesCap { .. } | StoreError::ShOutputsCap { .. }) => {
             (StatusCode::SERVICE_UNAVAILABLE, e.to_string()).into_response()
         }
         // A property of the script, not a server fault: 400, as Blockstream

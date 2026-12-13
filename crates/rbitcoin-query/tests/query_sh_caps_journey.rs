@@ -985,3 +985,68 @@ fn height_page_and_unpaged_join_follow_spend_groups() {
     assert_eq!(quiet[1].txid, pay_txid(1));
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// One block on `tip` holding `txs`; the new tip.
+fn outputs_block(
+    q: &Query,
+    tip: Option<(u32, Fk, [u8; 32])>,
+    txs: &[TxApply],
+) -> Option<(u32, Fk, [u8; 32])> {
+    let (h, prev_fk, prev_hash) = match tip {
+        None => (0, Fk::NULL, None),
+        Some((h, fk, hash)) => (h + 1, fk, Some(hash)),
+    };
+    let header = rbitcoin_query::testutil::fixture_header(h, 0, prev_fk, prev_hash, txs);
+    let fk = q.connect_block(Height(h), &header, txs).unwrap();
+    Some((h, fk, header.hash))
+}
+
+/// One transaction paying `script` with `outputs` outputs.
+fn pay_outputs(tag: u8, outputs: u32, script: &[u8]) -> TxApply {
+    let mut txid = [0u8; 32];
+    txid[0] = tag;
+    txid[31] = 0xd7;
+    TxApply {
+        tx: TxRecord { txid, version: 2, locktime: 0, input_count: 1, output_count: outputs },
+        inputs: vec![InputRecord::coinbase(u32::MAX, vec![tag], vec![])],
+        outputs: (0..u64::from(outputs))
+            .map(|v| OutputRecord::unspent(v + 1, script.to_vec()))
+            .collect(),
+    }
+}
+
+/// With `--max-sh-creates` off, a script paid by two transactions is
+/// admitted light on its create count. Its expanded outputs count against
+/// `--heavy-sh-creates`: at the threshold the read stays light and answers
+/// while another read holds the heavy turn; one output past it the read
+/// takes the turn, so it refuses `heavy turn busy` while the turn is held
+/// and answers once the turn is free.
+#[test]
+fn heavy_turn_counts_outputs_not_transactions() {
+    let (_dir, q) = rbitcoin_query::testutil::tiny_query_labeled("sh-heavy-outputs");
+    let heavy = rbitcoin_query::DEFAULT_HEAVY_SH_CREATES;
+    assert_eq!(q.heavy_sh_creates(), heavy);
+    q.set_max_sh_creates(0);
+    let half = heavy / 2;
+    let (at, over): (&[u8], &[u8]) = (&[0x5a], &[0x5b]);
+    let tip = outputs_block(&q, None, &[pay_outputs(1, 1, &[0x53])]);
+    let tip = outputs_block(&q, tip, &[pay_outputs(2, half, at), pay_outputs(3, half, at)]);
+    outputs_block(&q, tip, &[pay_outputs(4, half, over), pay_outputs(5, half + 1, over)]);
+    let (sh_at, sh_over) = (script_hash(at), script_hash(over));
+    assert_eq!(q.scripthash_create_count(&sh_at).unwrap(), 2);
+    assert_eq!(q.scripthash_create_count(&sh_over).unwrap(), 2);
+    let view = q.pin_sh_chain_view().unwrap().expect("sh view");
+
+    let turn = std::sync::Arc::clone(&q.heavy_sh_join).try_acquire_owned().unwrap();
+    let stats = q.scripthash_chain_stats_in(&sh_at, &view).unwrap();
+    assert_eq!(stats.funded_txo_count, heavy);
+    let err = q.scripthash_chain_stats_in(&sh_over, &view).unwrap_err();
+    assert!(
+        matches!(err, rbitcoin_store::StoreError::Rejected("heavy turn busy")),
+        "{err}"
+    );
+    drop(turn);
+    let stats = q.scripthash_chain_stats_in(&sh_over, &view).unwrap();
+    assert_eq!(stats.funded_txo_count, heavy + 1);
+    assert_eq!(q.heavy_sh_join.available_permits(), 1);
+}

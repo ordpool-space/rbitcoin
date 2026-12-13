@@ -1484,3 +1484,114 @@ fn a_done_script_stays_capped_on_electrum() {
     .unwrap();
     assert_eq!(list.as_array().map(Vec::len), Some(13), "{list}");
 }
+
+/// One transaction paying `spk` with `outputs` outputs.
+fn pay_outputs(tag: u8, outputs: u32, spk: &[u8]) -> TxApply {
+    let mut txid = [0u8; 32];
+    txid[0] = tag;
+    txid[31] = 0xd7;
+    TxApply {
+        tx: TxRecord {
+            txid,
+            version: 2,
+            locktime: 0,
+            input_count: 1,
+            output_count: outputs,
+        },
+        inputs: vec![InputRecord {
+            prev_txid: [0u8; 32],
+            parent: rbitcoin_store::InputParent::Coinbase,
+            sequence: u32::MAX,
+            script_sig: vec![],
+            witness: vec![],
+        }],
+        outputs: (0..u64::from(outputs))
+            .map(|v| OutputRecord::unspent(v + 1, spk.to_vec()))
+            .collect(),
+    }
+}
+
+/// Two scripts, each paid by two transactions, far below the default
+/// `--max-sh-creates`. The cap also counts the outputs paying the script:
+/// at the cap in outputs, `get_balance` and `listunspent` answer; one
+/// output past it, both return the cap's error.
+#[test]
+fn output_cap_counts_outputs_not_transactions() {
+    let (_dir, q) = tmp_store();
+    let cap = rbitcoin_query::DEFAULT_MAX_SH_CREATES;
+    let half = cap / 2;
+    assert_eq!(q.max_sh_creates(), cap);
+    assert_eq!(
+        q.heavy_sh_creates(),
+        rbitcoin_query::DEFAULT_HEAVY_SH_CREATES
+    );
+    let at: &[u8] = &[
+        0x00, 0x14, 0xa1, 0xa1, 0xa1, 0xa1, 0xa1, 0xa1, 0xa1, 0xa1, 0xa1, 0xa1, 0xa1, 0xa1, 0xa1,
+        0xa1, 0xa1, 0xa1, 0xa1, 0xa1, 0xa1, 0xa1,
+    ];
+    let over: &[u8] = &[
+        0x00, 0x14, 0xb2, 0xb2, 0xb2, 0xb2, 0xb2, 0xb2, 0xb2, 0xb2, 0xb2, 0xb2, 0xb2, 0xb2, 0xb2,
+        0xb2, 0xb2, 0xb2, 0xb2, 0xb2, 0xb2, 0xb2,
+    ];
+    let (fk, hash, _) = connect_script_block(
+        &q,
+        0,
+        Fk::NULL,
+        [0u8; 32],
+        vec![pay_outputs(1, half, at), pay_outputs(2, half, at)],
+    );
+    connect_script_block(
+        &q,
+        1,
+        fk,
+        hash,
+        vec![pay_outputs(3, half, over), pay_outputs(4, half + 1, over)],
+    );
+    assert_eq!(
+        q.scripthash_create_count(&rbitcoin_store::script_hash(at))
+            .unwrap(),
+        2
+    );
+    assert_eq!(
+        q.scripthash_create_count(&rbitcoin_store::script_hash(over))
+            .unwrap(),
+        2
+    );
+    let params = ChainParams::regtest();
+    let cfg = ElectrumConfig::for_params("127.0.0.1:0".parse().unwrap(), &params);
+    let call = |method: &str, script: &[u8]| {
+        let mut conn = ElectrumConn::new();
+        dispatch_with_join(
+            method,
+            &json!([electrum_scripthash_hex(script)]),
+            &q,
+            &cfg,
+            &params,
+            None,
+            &mut conn,
+        )
+    };
+    let expected: u64 = (1..=u64::from(half)).sum::<u64>() * 2;
+    let bal = call("blockchain.scripthash.get_balance", at).unwrap();
+    assert_eq!(bal["confirmed"], expected, "{bal}");
+    let unspent = call("blockchain.scripthash.listunspent", at).unwrap();
+    assert_eq!(unspent.as_array().unwrap().len(), cap as usize);
+
+    let refusal = format!(
+        "scripthash join exceeds --max-sh-creates (at least {} outputs, cap {cap})",
+        cap + 1
+    );
+    for method in [
+        "blockchain.scripthash.get_balance",
+        "blockchain.scripthash.listunspent",
+        "blockchain.scripthash.get_history",
+    ] {
+        let err = call(method, over).unwrap_err();
+        assert!(err.contains(&refusal), "{method}: {err}");
+    }
+
+    // get_history answers for the at-cap script too: a bare call is unpaged,
+    // so it takes the same output-counting path as balance and listunspent.
+    let hist = call("blockchain.scripthash.get_history", at).unwrap();
+    assert_eq!(hist.as_array().unwrap().len(), 2, "{hist}");
+}
