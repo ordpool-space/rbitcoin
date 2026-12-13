@@ -355,6 +355,18 @@ fn sole_tx_source(s: &LivePeer) -> bool {
     }
 }
 
+/// The pool may follow this session: the flag is on, the node sent it
+/// `mempool`, it is a `--connect` or `--trust-peer` peer that relays
+/// transactions ([`wants_peer_mempool`]), and it is the only tx source
+/// ([`sole_tx_source`]). Only such a peer is trusted to say a tx is gone: a
+/// `notfound` from any other peer could evict honest transactions. Checked
+/// before each ask and again on each `notfound`, because a second source can
+/// connect, or the flag can turn off, while asks are open. A table that is
+/// busy counts as a failed check.
+fn follows_peer(hub: &ChainHub, s: &LivePeer) -> bool {
+    s.mempool_sync.sent() && wants_peer_mempool(hub, s) && sole_tx_source(s)
+}
+
 /// Note the tx hashes an `inv` from this session lists while a `mempool`
 /// listing is open.
 pub(crate) fn note_listed(s: &LivePeer, items: &[Inventory]) {
@@ -375,18 +387,17 @@ pub(crate) fn note_listed(s: &LivePeer, items: &[Inventory]) {
     }
 }
 
-/// Drive the pool check for a session that was sent `mempool`, while it is
-/// the node's only tx source: open a listing with the request, compare the
-/// pool with it once the reply is in, ask the candidates and the struck
-/// txs due for their second ask, and send the next request.
+/// Drive the pool check for a session the pool follows ([`follows_peer`]):
+/// open a listing with the request, compare the pool with it once the reply
+/// is in, ask the candidates and the struck txs due for their second ask,
+/// and send the next request. For any other session the open asks and
+/// strikes are dropped.
 pub(crate) fn queue_liveness_getdata(hub: &ChainHub, s: &LivePeer, out_tx: &PeerOutTx) {
-    if !s.mempool_sync.sent() || !wants_peer_mempool(hub, s) {
-        return;
-    }
     let Some(mp) = hub.mempool() else {
         return;
     };
-    if !sole_tx_source(s) {
+    if !follows_peer(hub, s) {
+        s.mempool_sync.liveness().drop_checks();
         return;
     }
     let now = mp.relay_now_secs();
@@ -424,6 +435,13 @@ pub(crate) fn queue_liveness_getdata(hub: &ChainHub, s: &LivePeer, out_tx: &Peer
 }
 
 impl Liveness {
+    /// Forget the open asks and strikes: a `notfound` that answers one of
+    /// them no longer counts.
+    fn drop_checks(&mut self) {
+        self.outstanding.clear();
+        self.strikes.clear();
+    }
+
     /// Start collecting the reply to a `mempool` request sent at `now`.
     fn open_listing(&mut self, now: u64) {
         self.listing = Some((now, HashSet::new()));
@@ -551,7 +569,10 @@ impl Liveness {
 
 /// `notfound` items that answer a liveness batch. A first one strikes the
 /// tx; a second one, asked after [`LIVENESS_RECHECK_SECS`], removes it and
-/// its descendants. Returns the hashes that were not liveness asks.
+/// its descendants. When the pool no longer follows this session
+/// ([`follows_peer`]), the answers count for nothing, its asks and strikes
+/// are dropped and nothing is removed. Returns the hashes that were not
+/// liveness asks.
 pub(crate) fn on_liveness_notfound(
     hub: &ChainHub,
     s: &LivePeer,
@@ -560,6 +581,18 @@ pub(crate) fn on_liveness_notfound(
     let Some(mp) = hub.mempool() else {
         return hashes;
     };
+    if s.mempool_sync.liveness().outstanding.is_empty() {
+        return hashes;
+    }
+    if !follows_peer(hub, s) {
+        let mut l = s.mempool_sync.liveness();
+        let rest = hashes
+            .into_iter()
+            .filter(|h| !l.outstanding.contains_key(h))
+            .collect();
+        l.drop_checks();
+        return rest;
+    }
     let now = mp.relay_now_secs();
     let mut drop_now = Vec::new();
     let mut rest = Vec::new();

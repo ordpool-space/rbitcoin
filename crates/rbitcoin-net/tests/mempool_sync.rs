@@ -1030,3 +1030,158 @@ async fn no_liveness_asks_with_a_second_tx_source() {
     set_now(&mp, now0);
     assert!(!hub.mempool_peer_check_pending(), "only with the flag");
 }
+
+/// Ask one pooled tx of a trusted sole peer twice: a reply that lists the
+/// rest of the pool, the reply wait, a first `notfound` that strikes, the
+/// recheck gap, and the second ask. Returns with the second ask open.
+async fn ask_twice(
+    hub: &ChainHub,
+    mp: &MempoolHub,
+    now: &mut u64,
+    p: &LivePeer,
+    tx: &bitcoin::Transaction,
+    listed: &[[u8; 32]],
+) {
+    use rbitcoin_net::mempool_sync::{LIVENESS_RECHECK_SECS, LIVENESS_REPLY_WAIT_SECS};
+    let (out_tx, mut rx) = rbitcoin_net::send_queue::peer_out_channel();
+    let mut follow = PeerFollowState::new();
+    heartbeat(hub, &out_tx, &mut follow, p).await;
+    assert_eq!(mempool_requests(&drain(&mut rx)), 1);
+    on_inv(hub, &out_tx, &mut follow, Some(p), &inv(listed))
+        .await
+        .unwrap();
+    drain(&mut rx);
+    *now += LIVENESS_REPLY_WAIT_SECS;
+    set_now(mp, *now);
+    heartbeat(hub, &out_tx, &mut follow, p).await;
+    assert_eq!(asked(&drain(&mut rx)), vec![wtx(tx)], "first ask");
+    rbitcoin_net::peer::on_notfound(hub, Some(p), &inv(&[wtx(tx)]));
+    assert_eq!(
+        p.mempool_sync.liveness().strikes(),
+        1,
+        "first notfound strikes"
+    );
+    *now += LIVENESS_RECHECK_SECS;
+    set_now(mp, *now);
+    heartbeat(hub, &out_tx, &mut follow, p).await;
+    assert_eq!(asked(&drain(&mut rx)), vec![wtx(tx)], "second ask");
+    assert_eq!(p.mempool_sync.liveness().outstanding(), 1);
+}
+
+/// Only a `--connect` or `--trust-peer` peer that is the node's only tx
+/// source is trusted to say a tx is gone, because a `notfound` from any
+/// other peer could evict honest transactions. The conditions hold at the
+/// ask and again at the `notfound`:
+///
+/// - an outbound full-relay peer the operator did not name, even as the
+///   only tx source, gets no `mempool` request and no ask, and its
+///   `notfound` answers, 120 s apart, remove nothing;
+/// - a second tx source that connects after the second ask went out makes
+///   the trusted peer's second `notfound` remove nothing and drops its asks
+///   and strikes;
+/// - so does the flag turning off after the second ask went out.
+///
+/// One chain serves all three cases: building it is the slow part, and the
+/// cases share nothing but the pool.
+#[tokio::test]
+async fn notfound_removes_only_from_a_trusted_sole_source() {
+    use rbitcoin_net::mempool_sync::{LIVENESS_RECHECK_SECS, LIVENESS_REPLY_WAIT_SECS};
+    let now0 = wall_secs();
+    let old = now0 - 10_000;
+    let mut now = now0;
+    let (dir, hub, coins) = coin_hub("mempool-liveness-trust", 3);
+    let untrusted_tx = pool_tx(coins[0]);
+    let second_tx = pool_tx(coins[1]);
+    let flag_tx = pool_tx(coins[2]);
+    load_pool(
+        &dir,
+        &hub,
+        &[(&untrusted_tx, old), (&second_tx, old), (&flag_tx, old)],
+        now,
+    );
+    let mp = Arc::clone(hub.mempool().unwrap());
+
+    // An untrusted sole peer.
+    let peers = PeerHub::new();
+    peers.set_mock_now(now);
+    let p = peer(&peers, 1, PeerConnType::OutboundFullRelay, true);
+    p.mark_handshake_complete();
+    let (out_tx, mut rx) = rbitcoin_net::send_queue::peer_out_channel();
+    let mut follow = PeerFollowState::new();
+    heartbeat(&hub, &out_tx, &mut follow, &p).await;
+    now += LIVENESS_REPLY_WAIT_SECS;
+    set_now(&mp, now);
+    heartbeat(&hub, &out_tx, &mut follow, &p).await;
+    rbitcoin_net::peer::on_notfound(&hub, Some(&p), &inv(&[wtx(&untrusted_tx)]));
+    now += LIVENESS_RECHECK_SECS;
+    set_now(&mp, now);
+    heartbeat(&hub, &out_tx, &mut follow, &p).await;
+    rbitcoin_net::peer::on_notfound(&hub, Some(&p), &inv(&[wtx(&untrusted_tx)]));
+    let msgs = drain(&mut rx);
+    assert_eq!(mempool_requests(&msgs), 0, "untrusted: no mempool request");
+    assert!(asked(&msgs).is_empty(), "untrusted: no liveness ask");
+    assert!(
+        mp.contains(&untrusted_tx.compute_txid()),
+        "untrusted: nothing removed"
+    );
+    drop(p);
+    drop(peers);
+
+    // A second tx source between the second ask and its notfound.
+    let peers = PeerHub::new();
+    peers.set_mock_now(now);
+    let p = connect_peer(&peers, 1);
+    p.mark_handshake_complete();
+    ask_twice(
+        &hub,
+        &mp,
+        &mut now,
+        &p,
+        &second_tx,
+        &[wtx(&untrusted_tx), wtx(&flag_tx)],
+    )
+    .await;
+    let other = peer(&peers, 2, PeerConnType::OutboundFullRelay, true);
+    other.mark_handshake_complete();
+    rbitcoin_net::peer::on_notfound(&hub, Some(&p), &inv(&[wtx(&second_tx)]));
+    assert!(
+        mp.contains(&second_tx.compute_txid()),
+        "second source: nothing removed"
+    );
+    {
+        let l = p.mempool_sync.liveness();
+        assert_eq!(l.outstanding(), 0, "second source: asks dropped");
+        assert_eq!(l.strikes(), 0, "second source: strikes dropped");
+    }
+    drop(other);
+    drop(p);
+    drop(peers);
+
+    // The flag off between the second ask and its notfound.
+    let peers = PeerHub::new();
+    peers.set_mock_now(now);
+    let p = connect_peer(&peers, 1);
+    p.mark_handshake_complete();
+    ask_twice(
+        &hub,
+        &mp,
+        &mut now,
+        &p,
+        &flag_tx,
+        &[wtx(&untrusted_tx), wtx(&second_tx)],
+    )
+    .await;
+    hub.set_peer_mempool_sync(false);
+    rbitcoin_net::peer::on_notfound(&hub, Some(&p), &inv(&[wtx(&flag_tx)]));
+    assert!(
+        mp.contains(&flag_tx.compute_txid()),
+        "flag off: nothing removed"
+    );
+    assert_eq!(
+        p.mempool_sync.liveness().strikes(),
+        0,
+        "flag off: strikes dropped"
+    );
+
+    assert!(mp.removed_rows().rows.is_empty(), "no removal at all");
+}

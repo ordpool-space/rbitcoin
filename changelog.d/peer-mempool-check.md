@@ -12,4 +12,7 @@ Fixed
   tx it took after its last `inv` round to this peer. The request repeats
   every 10 minutes. A pool loaded from disk keeps `/readyz` at
   `not ready: mempool not yet checked against the peer` until the first
-  comparison settles, for at most 15 minutes.
+  comparison settles, for at most 15 minutes. Only that peer can evict:
+  the conditions are checked again on each `notfound`, and a `notfound`
+  from any other peer, or once a second tx source is connected, removes
+  nothing.

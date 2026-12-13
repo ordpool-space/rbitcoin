@@ -418,6 +418,9 @@ Mempool: --mempool-size-mb (default 300 → 300e6 WU; N × 1_000_000 weight, not
 Peer mempool sync: --peer-mempool-sync (default off) sends BIP35 `mempool` once to each --connect or\n\
   --trust-peer peer that relays transactions, after tx relay turns on. Addrman, addnode-only,\n\
   block-relay-only, feeler and inbound peers are never asked. Core disconnects unless it has whitelist=mempool@<this node>.\n\
+  The node trusts that peer to say a tx is gone: while it is the only tx source, a pooled tx it answers\n\
+  `notfound` for twice, 120 s apart, is removed. A `notfound` from any other peer, or once a second\n\
+  tx source is connected, removes nothing. Name only a peer you control.\n\
   --peer-mempool-max-mb N is the peer's -maxmempool (default 300); it bounds the reply entries kept per session.\n\
 Peers: --max-outbound (default 16 live download), --max-inbound (default 200; half for tx-relaying peers).\n\
 Trust-peer: --trust-peer ADDR (conf trustpeer=) dials only that address, the same grammar as --connect.\n\
