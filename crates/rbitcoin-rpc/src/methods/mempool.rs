@@ -190,7 +190,7 @@ pub fn mempool_graph_json(mp: &MempoolHub, txid: &Txid, fee: u64, weight: u64) -
         // ancestorfees/descendantfees). Real modified value is `fees.modified`.
         "modifiedfee": sat_btc_json(fee as i64),
         "time": mp.accept_time_txid(txid).unwrap_or(0),
-        "height": 0,
+        "height": mp.accept_height_txid(txid).unwrap_or(0),
         "descendantcount": dc,
         "descendantsize": dsz,
         "descendantfees": dfee,
@@ -538,12 +538,24 @@ fn finish_verbose_tx(
     if verbosity >= 2 {
         if let Some((fee, prevouts)) = raw_tx_prevouts(ctx, tx, fk, block, UndoRead::Prevouts)? {
             extra.insert("fee".into(), sat_btc_json(fee));
-            let mut obj = tx_to_json(tx, Some(txid), Some(Value::Object(extra)), net);
+            let mut obj = tx_to_json(
+                tx,
+                Some(txid),
+                Some(Value::Object(extra)),
+                net,
+                TxHex::Print,
+            );
             insert_vin_prevouts(&mut obj, &prevouts);
             return Ok(obj);
         }
     }
-    Ok(tx_to_json(tx, Some(txid), Some(Value::Object(extra)), net))
+    Ok(tx_to_json(
+        tx,
+        Some(txid),
+        Some(Value::Object(extra)),
+        net,
+        TxHex::Print,
+    ))
 }
 
 fn getrawtransaction_in_block(
@@ -662,6 +674,7 @@ pub fn getrawtransaction(ctx: &RpcContext, params: &RpcParams) -> Result<Value, 
                 Some(&want),
                 Some(extra),
                 rpc_btc_network(ctx.network),
+                TxHex::Print,
             ))
         }
         RawTxHit::Chain { tx, fk } => {

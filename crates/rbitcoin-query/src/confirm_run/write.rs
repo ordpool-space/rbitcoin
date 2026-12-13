@@ -307,23 +307,13 @@ pub fn confirm_write_phase(
     query: &Query,
     params: &ChainParams,
     milestone: Milestone,
-    batch: ScriptOkBatch,
-) -> Result<Vec<rbitcoin_primitives::Fk>, ConfirmError> {
-    confirm_write_phase_or_return(query, params, milestone, batch).map_err(|(e, _)| e)
-}
-
-/// [`confirm_write_phase`] that hands the batch back on error, so a caller
-/// that retries the wave can offer its bodies back.
-#[allow(clippy::result_large_err)] // the batch is the point of the error
-pub fn confirm_write_phase_or_return(
-    query: &Query,
-    params: &ChainParams,
-    milestone: Milestone,
     mut batch: ScriptOkBatch,
-) -> Result<Vec<rbitcoin_primitives::Fk>, (ConfirmError, ScriptOkBatch)> {
-    write_phase(query, params, milestone, &mut batch).map_err(|e| (e, batch))
+) -> Result<Vec<rbitcoin_primitives::Fk>, ConfirmError> {
+    write_phase(query, params, milestone, &mut batch)
 }
 
+/// [`confirm_write_phase`] on a batch the caller keeps. IBD offers a failed
+/// batch's bodies back and frees a finished one off the write thread.
 #[doc(hidden)]
 pub fn write_phase(
     query: &Query,

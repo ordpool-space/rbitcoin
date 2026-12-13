@@ -701,6 +701,10 @@ fn sigop_reopen_and_compact(life: &mut Life, dir: &rbitcoin_store::testutil::Tem
     life.mp.set_bytes_per_sigop(7);
     life.mp.set_block_reserved_sigops(12);
     life.mp.accept_tx(&tx, &cutxos, TIP_OK).unwrap();
+    let height = |mp: &ActiveMempool| mp.graph.get(&tx.compute_txid()).unwrap().height;
+    assert_eq!(height(&life.mp), TIP_OK.height, "the tip the commit checked");
+    life.mp.compact().unwrap();
+    assert_eq!(height(&life.mp), TIP_OK.height, "compact keeps the height");
     life.mp.remove_for_block(&[tx.compute_txid()]).unwrap();
     let _ = life.mp.maybe_compact().unwrap();
     assert_eq!(life.mp.graph.bytes_per_sigop(), 7);

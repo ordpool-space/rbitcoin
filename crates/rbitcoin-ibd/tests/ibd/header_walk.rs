@@ -137,6 +137,116 @@ fn pow_linked_accepts_a_chain_and_rejects_a_bad_link_or_pow() {
     assert!(!pow_linked(&[a, b, bad_pow]));
 }
 
+/// A confirmed header whose `bits` decode to a zero target leaves
+/// `chain_work` all-ones. Each walk sum that starts there saturates on the
+/// next header instead of overflowing.
+#[test]
+fn walk_sums_saturate_past_a_zero_target_confirmed_header() {
+    let (_dir, hub) = rbitcoin_net::chain::tiny_regtest_hub_labeled("header-walk-zero-target");
+    hub.ensure_genesis().unwrap();
+    let mut prev = hub.tip_hash().unwrap();
+    for h in 1..=3 {
+        let b = rbitcoin_consensus::mine_empty_regtest(prev, 1_600_000_000 + 100 * h, h);
+        hub.accept_block(b.clone()).unwrap();
+        prev = b.block_hash();
+    }
+    let (parent_fk, parent) = hub
+        .query
+        .header_at_height(rbitcoin_primitives::Height(1))
+        .unwrap()
+        .unwrap();
+    let mut bad = rbitcoin_store::HeaderRecord {
+        prev_fk: parent_fk,
+        bits: 0,
+        ..parent.clone()
+    };
+    bad.hash = rbitcoin_store::block_header_hash(
+        bad.version,
+        &parent.hash,
+        &bad.merkle_root,
+        bad.timestamp,
+        bad.bits,
+        bad.nonce,
+    );
+    let bad_fk = hub.query.put_header(&bad).unwrap();
+    hub.query
+        .store()
+        .confirmed
+        .set(
+            &rbitcoin_store::ClassCWrite::for_test(),
+            rbitcoin_primitives::Height(2),
+            bad_fk,
+        )
+        .unwrap();
+    hub.test_clear_chain_work_prefix();
+    let saturated = Work::from_be_bytes([0xff; 32]);
+    assert_eq!(hub.chain_work().unwrap(), saturated);
+
+    let tip = hub.tip_hash().unwrap();
+    let next = mine(tip, 1_000);
+    let (tip_fk, _) = hub
+        .query
+        .get_header_by_hash(tip.as_byte_array())
+        .unwrap()
+        .unwrap();
+    hub.query
+        .put_header(&rbitcoin_store::HeaderRecord {
+            prev_fk: tip_fk,
+            version: next.version.to_consensus(),
+            timestamp: next.time,
+            bits: next.bits.to_consensus(),
+            nonce: next.nonce,
+            merkle_root: next.merkle_root.to_byte_array(),
+            hash: next.block_hash().to_byte_array(),
+            ..rbitcoin_store::HeaderRecord::default()
+        })
+        .unwrap();
+    let mut walk = WalkTip {
+        hash: Some(tip),
+        height: 3,
+        work: saturated,
+        ..WalkTip::default()
+    };
+    assert!(push_header(&mut walk, &hub, &next));
+    assert_eq!(walk.work, saturated, "push_header");
+
+    let mut st = IbdWorkState::new(Vec::new(), Some(tip), Some(3));
+    st.height_to_hash.insert(4, next.block_hash());
+    let anchor = StoredAnchor {
+        height: 3,
+        hash: tip,
+        work: saturated,
+        diff: DiffSnap::default(),
+    };
+    let folded = fold_stored_anchor(&st, &hub, anchor, 4, next.block_hash());
+    assert_eq!(
+        folded.map(|(w, _)| w),
+        Some(saturated),
+        "fold_stored_anchor"
+    );
+
+    let loaded = load_origin(
+        &hub,
+        &OriginInput {
+            already: false,
+            height: 3,
+            hash: Some(tip),
+            ordered_empty: false,
+            queue_tail: None,
+            next_hashes: vec![(4, next.block_hash())],
+            milestone_height: 0,
+            milestone_hash: None,
+        },
+    );
+    assert_eq!(loaded.work, saturated, "load_origin");
+
+    st.header_walk.origin = true;
+    assert!(
+        !short_below_floor(&st, &hub, &[next]),
+        "saturated work after the batch is not under the floor"
+    );
+}
+
 fn slot(id: usize) -> (PeerSlot, mpsc::UnboundedReceiver<PeerCmd>) {
     let (cmd_tx, rx) = mpsc::unbounded_channel();
     let task = tokio::runtime::Builder::new_current_thread()

@@ -246,10 +246,9 @@ impl BinaryFuse8 {
         let fp_array_len = geom.fp_array_len;
         let block_bits = geom.block_bits;
 
-        let mut fingerprints = vec![0u8; fp_array_len].into_boxed_slice();
         let mut rng = 1u64;
         let mut seed = crate::bdz::splitmix64(&mut rng);
-        let capacity = fingerprints.len();
+        let capacity = fp_array_len;
         let mut alone = vec![0u32; capacity];
         let mut t2count = vec![0u8; capacity];
         let mut t2hash = vec![0u64; capacity];
@@ -353,6 +352,12 @@ impl BinaryFuse8 {
         if !done {
             return Err("Failed to construct binary fuse filter.");
         }
+
+        drop(alone);
+        drop(t2count);
+        drop(t2hash);
+        drop(start_pos);
+        let mut fingerprints = vec![0u8; fp_array_len].into_boxed_slice();
 
         let size = ultimate_size;
         for i in (0..size).rev() {

@@ -1480,7 +1480,7 @@ fn fill_same_batch_abs_from_append_loc_ram() {
         "a multi-input parent is not a coinbase"
     );
 
-    q.set_lookup_started_hi(Some(4));
+    q.set_lookup_started_hi(q.lookup_taken_gen(), Some(4));
     q.note_write_create_loc(&fks, &loc, 1);
     let mut bp_later = BatchParents::new();
     bp_later.insert_create_pin(
@@ -1782,7 +1782,7 @@ fn fill_just_written_survives_until_last_started_write() {
             false,
         )
         .unwrap();
-    q.set_lookup_started_hi(Some(496));
+    q.set_lookup_started_hi(q.lookup_taken_gen(), Some(496));
     q.note_write_create_loc(&fks, &loc, 360);
     q.prune_write_create_loc(432);
     assert!(
@@ -1870,7 +1870,7 @@ fn fill_stamp_spent_hole_from_write_tls() {
     let ident = st.idents.get(&id).expect("ident");
     assert_eq!(ident.spent, None, "IBD stamp must not loc-by-fk");
 
-    q.set_lookup_started_hi(Some(133_433));
+    q.set_lookup_started_hi(q.lookup_taken_gen(), Some(133_433));
     q.note_write_create_loc(&fks, &loc, 360);
     let mut bp = BatchParents::new();
     bp.insert_create_pin(
@@ -1929,7 +1929,7 @@ fn pin_and_ensure_from_pin_loc_without_tls() {
         .unwrap();
     parent_pin.set_loc(loc[0]);
     q.store().txs.create_loc_truncate_to_count(0).unwrap();
-    q.set_lookup_started_hi(Some(1));
+    q.set_lookup_started_hi(q.lookup_taken_gen(), Some(1));
     q.note_write_create_loc(&fks, &loc, 1);
     q.prune_write_create_loc(2);
     assert!(q.write_create_loc(fks[0]).is_none(), "TLS pruned");
@@ -3052,7 +3052,7 @@ fn direct_write_skips_create_pin_map_idx_without_recent() {
     use rbitcoin_query::accept_and_connect_block;
     let (_path, q) = tmp_query();
     q.enter_direct_index_mode().unwrap();
-    q.set_lookup_started_hi(Some(32));
+    q.set_lookup_started_hi(q.lookup_taken_gen(), Some(32));
     let params = ChainParams::regtest();
     let genesis = bitcoin::blockdata::constants::genesis_block(bitcoin::Network::Regtest);
     accept_and_connect_block(&q, &params, Height::GENESIS, &genesis, Milestone::NONE).unwrap();

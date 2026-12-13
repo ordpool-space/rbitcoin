@@ -903,7 +903,8 @@ Relay-off leftover is confirmed, not a second mempool UTXO.
 With hub attached, `transaction.broadcast` of non-hex and consensus-invalid rejects (not hang / not admit).
 Same pad: confirmed `outpoint.get_status` (tip height, no `spending_txid`).
 
-`broadcast_package` invalid hex / reject / verbose success / non-verbose `"success"`.
+`broadcast_package` invalid hex / verbose reject / verbose success / non-verbose `{"success": true}`.
+A non-verbose refusal is `{"success": false, "errors": [...]}` naming the member that failed, and a refused package leaves no member in the pool.
 Mempool-spent outpoint is `height=0` with `spending_txid`.
 Mempool verbose `transaction.get` is `confirmations=0` with no `time`/`blocktime`/`blockhash`.
 

@@ -3644,7 +3644,7 @@ fn broadcast_tx_from_params(
 
 fn package_broadcast_value(verbose: bool, accepted: &[rbitcoin_net::AcceptResult]) -> Value {
     if !verbose {
-        return json!("success");
+        return json!({ "success": true });
     }
     let mut tx_results = serde_json::Map::new();
     for r in accepted {
@@ -3680,7 +3680,39 @@ pub(crate) async fn broadcast_raw_tx_async(
     Ok(json!(txid.to_string()))
 }
 
+/// A refused package: the reason, and the member it belongs to when that
+/// member failed on its own.
+struct PackageRefusal {
+    member: Option<bitcoin::Txid>,
+    message: String,
+}
+
+impl PackageRefusal {
+    fn of(member: &bitcoin::Transaction, reject: rbitcoin_net::BroadcastReject) -> Self {
+        Self {
+            member: Some(member.compute_txid()),
+            message: reject.message,
+        }
+    }
+}
+
+/// Electrum 1.6 non-verbose refusal: `{"success": false, "errors": [...]}`.
+/// A refusal of the whole package lists every member.
+fn package_refused_value(members: &[bitcoin::Txid], refusal: PackageRefusal) -> Value {
+    let named = refusal
+        .member
+        .as_ref()
+        .map_or(members, std::slice::from_ref);
+    let errors: Vec<Value> = named
+        .iter()
+        .map(|txid| json!({ "txid": txid.to_string(), "error": refusal.message }))
+        .collect();
+    json!({ "success": false, "errors": errors })
+}
+
 /// Accept a package, with each member's scripts awaited on the connection task.
+/// A refused package is a result with `success: false` (Electrum 1.6); with
+/// `verbose` it is the daemon error.
 pub(crate) async fn broadcast_package_async(
     params: &Value,
     config: &ElectrumConfig,
@@ -3702,12 +3734,29 @@ pub(crate) async fn broadcast_package_async(
     let mp = mempool
         .ok_or_else(|| "mempool not available".to_string())?
         .clone();
-    if txs.iter().any(rbitcoin_net::submit_tx_version_nonstandard) {
-        return Err(ReplyError::daemon(
-            rbitcoin_net::BroadcastReject::version().message,
+    let members: Vec<bitcoin::Txid> = txs.iter().map(|tx| tx.compute_txid()).collect();
+    match admit_broadcast_package(&mp, txs).await {
+        Ok(accepted) => Ok(package_broadcast_value(verbose, &accepted)),
+        Err(refusal) if verbose => Err(ReplyError::daemon(refusal.message)),
+        Err(refusal) => Ok(package_refused_value(&members, refusal)),
+    }
+}
+
+/// The version and fee screens, then the atomic package admit.
+async fn admit_broadcast_package(
+    mp: &Arc<MempoolHub>,
+    txs: Vec<bitcoin::Transaction>,
+) -> Result<Vec<rbitcoin_net::AcceptResult>, PackageRefusal> {
+    if let Some(tx) = txs
+        .iter()
+        .find(|tx| rbitcoin_net::submit_tx_version_nonstandard(tx))
+    {
+        return Err(PackageRefusal::of(
+            tx,
+            rbitcoin_net::BroadcastReject::version(),
         ));
     }
-    let mp_fee = Arc::clone(&mp);
+    let mp_fee = Arc::clone(mp);
     let txs_fee = txs.clone();
     let budget = mp.query.api_read_budget();
     // The package walk reads the chain, so it holds the Electrum store permit.
@@ -3715,28 +3764,33 @@ pub(crate) async fn broadcast_package_async(
         budget,
         ApiSurface::Electrum,
         rbitcoin_net::off_pool_budgeted(move || {
-            txs_fee.iter().any(|tx| {
-                rbitcoin_net::package_tx_fee_exceeds_max(
-                    &mp_fee,
-                    tx,
-                    &txs_fee,
-                    rbitcoin_consensus::policy::DEFAULT_MAX_RAW_TX_FEE_SAT_KVB,
-                ) == Some(true)
-            })
+            txs_fee
+                .iter()
+                .find(|tx| {
+                    rbitcoin_net::package_tx_fee_exceeds_max(
+                        &mp_fee,
+                        tx,
+                        &txs_fee,
+                        rbitcoin_consensus::policy::DEFAULT_MAX_RAW_TX_FEE_SAT_KVB,
+                    ) == Some(true)
+                })
+                .cloned()
         }),
     )
     .await;
-    if over_max {
-        return Err(ReplyError::daemon(
-            rbitcoin_net::BroadcastReject::max_fee().message,
+    if let Some(tx) = over_max {
+        return Err(PackageRefusal::of(
+            &tx,
+            rbitcoin_net::BroadcastReject::max_fee(),
         ));
     }
     let budget = mp.query.api_read_budget();
-    let accepted =
-        rbitcoin_net::with_store_budget(budget, ApiSurface::Electrum, mp.accept_package_async(txs))
-            .await
-            .map_err(|e| ReplyError::daemon(rbitcoin_net::BroadcastReject::of(&e).message))?;
-    Ok(package_broadcast_value(verbose, &accepted))
+    rbitcoin_net::with_store_budget(budget, ApiSurface::Electrum, mp.accept_package_async(txs))
+        .await
+        .map_err(|r| PackageRefusal {
+            member: r.member,
+            message: rbitcoin_net::BroadcastReject::of(&r.error).message,
+        })
 }
 
 /// The first param as hex transactions, at most `max_broadcast_hex` chars in all.
@@ -3918,6 +3972,7 @@ fn dispatch_method(
         }
         "blockchain.block.header" => {
             let height = param_u32(params, 0)?;
+            refuse_cp_height(params, 1)?;
             let hdr = query
                 .wire_header_at_height(Height(height))
                 .map_err(|e| e.to_string())?;
@@ -3926,6 +3981,7 @@ fn dispatch_method(
         "blockchain.block.headers" => {
             let start = param_u32(params, 0)?;
             let count = param_u32(params, 1)?.min(2016);
+            refuse_cp_height(params, 2)?;
             let mut hexes = Vec::new();
             for h in start..start.saturating_add(count) {
                 match query.wire_header_at_height(Height(h)) {
@@ -4296,6 +4352,16 @@ pub fn header_hex(hdr: &bitcoin::block::Header) -> String {
     let mut buf = Vec::new();
     hdr.consensus_encode(&mut buf).expect("header encode");
     rbitcoin_primitives::hex_encode(&(buf))
+}
+
+/// Checkpoint proofs (`branch` and `root`) are not served, so a non-zero
+/// `cp_height` is refused rather than answered with the plain header reply.
+fn refuse_cp_height(params: &Value, idx: usize) -> Result<(), String> {
+    let asked = params.as_array().is_some_and(|a| a.len() > idx);
+    if asked && param_u32(params, idx)? != 0 {
+        return Err("cp_height is not supported; checkpoint proofs are not served".into());
+    }
+    Ok(())
 }
 
 pub fn param_u32(params: &Value, idx: usize) -> Result<u32, String> {

@@ -577,7 +577,7 @@ pub struct NodeConfig {
     pub asmap: Option<PathBuf>,
     /// `--ua-comment` fragments (BIP14 parens in subversion).
     pub uacomments: Vec<String>,
-    /// `--test-activation-height=name@height` (regtest).
+    /// `--test-activation-height=name@height` (every network but mainnet).
     pub test_activation_heights: Vec<(String, u32)>,
     /// `--version-bits-params=deployment:start:end[:min_activation_height]`
     /// (Core `-vbparams`).

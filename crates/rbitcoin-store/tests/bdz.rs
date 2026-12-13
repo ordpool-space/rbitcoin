@@ -744,3 +744,35 @@ fn bdz_mix_hash3_resident_and_rank_cells() {
         }
     }
 }
+
+#[test]
+fn peel_scratch_prepare_pre_sizes_queue_for_m() {
+    let mut scratch = PeelScratch::default();
+    scratch.prepare(1_234, 1_000);
+    assert_eq!(scratch.q.capacity(), 1_234);
+    assert_eq!(scratch.order.capacity(), 1_000);
+    scratch.prepare(1_234, 1_000);
+    assert_eq!(scratch.q.capacity(), 1_234);
+    assert_eq!(scratch.order.capacity(), 1_000);
+    scratch.prepare(1_235, 1_001);
+    assert_eq!(scratch.deg.capacity(), 1_235);
+    assert_eq!(scratch.xor_e.capacity(), 1_235);
+    assert_eq!(scratch.q.capacity(), 1_235);
+    assert_eq!(scratch.order.capacity(), 1_001);
+}
+
+#[test]
+fn build_assigned_detects_duplicates_across_word_boundary() {
+    let keys = [11u64, 22, 33, 44, 55, 66];
+    let values = [0u32, 63, 64, 65, 127, 128];
+    let f = BdzMphf::build_assigned(&keys, &values, 129).unwrap();
+    for (&k, &v) in keys.iter().zip(values.iter()) {
+        assert_eq!(f.index(k).unwrap(), v);
+    }
+    for dup in [0u32, 63, 64, 65, 128] {
+        match BdzMphf::build_assigned(&[1, 2], &[dup, dup], 129) {
+            Err(StoreError::Corrupt(m)) => assert!(m.contains("duplicate"), "{m}"),
+            other => panic!("duplicate {dup} must be Corrupt, got {other:?}"),
+        }
+    }
+}

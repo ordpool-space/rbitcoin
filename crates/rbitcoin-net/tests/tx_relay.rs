@@ -311,6 +311,13 @@ fn reopen_keeps_accept_time_and_expiry() {
         Some(t0),
         "accept time must survive a restart"
     );
+    let tip = q.tip_height().expect("pad tip").0;
+    assert!(tip > 0);
+    assert_eq!(
+        hub2.accept_height_txid(&tid),
+        Some(tip),
+        "a loaded tx takes the tip at open"
+    );
     // Core gives a loaded tx a fresh entry sequence. A new peer starts at
     // last_inv_sequence 1, so it cannot getdata the tx before an INV.
     assert!(
@@ -529,6 +536,7 @@ fn tip_script_pres_skips_only_matching_wtxid() {
             sigop_cost: 0,
             slot: 0,
             seq: 0,
+            height: 0,
             parents: BTreeSet::new(),
             children: BTreeSet::new(),
         },
@@ -581,6 +589,7 @@ fn tip_script_pres_leaves_a_legacy_tx_on_connect() {
             sigop_cost: 0,
             slot: 0,
             seq: 0,
+            height: 0,
             parents: BTreeSet::new(),
             children: BTreeSet::new(),
         },
@@ -2387,16 +2396,19 @@ fn onep_rollback_unindexes_slot_eviction() {
 }
 
 /// A child that fails after its parent replaced a conflict puts that
-/// conflict back, with its relay and scripthash rows. The failed parent
-/// leaves both indexes.
+/// conflict back, with its relay and scripthash rows and the height it
+/// first entered at. The failed parent leaves both indexes.
 #[test]
 fn child_failure_restores_the_replaced_conflict() {
+    use rbitcoin_consensus::{mine_regtest_paying, ChainParams, Milestone};
+    use rbitcoin_primitives::Height;
+    use rbitcoin_query::accept_and_connect_block;
     use rbitcoin_store::script_hash;
     let (_store, q, cbs) = pad_cbs(2);
     let dir = tmp();
     let spk = ScriptBuf::from_bytes(vec![0x51]);
     let sh = script_hash(spk.as_bytes());
-    let hub = Arc::new(MempoolHub::open(&dir, q).unwrap());
+    let hub = Arc::new(MempoolHub::open(&dir, Arc::clone(&q)).unwrap());
     hub.set_relay_enabled(true);
     let victim = spend_true(cbs[0], 1_000, spk.clone());
     let victim_id = victim.compute_txid();
@@ -2404,6 +2416,28 @@ fn child_failure_restores_the_replaced_conflict() {
     assert!(hub.scripthash_indexes_tx(&sh, &victim_id));
     assert!(hub.relay_indexed(&victim_id));
     assert!(hub.is_local_origin(&victim_id));
+    let entered = q.tip_height().unwrap().0;
+    assert_eq!(hub.accept_height_txid(&victim_id), Some(entered));
+
+    // An empty block between the victim's admit and the failed
+    // replacement, so the replacement is checked at the next tip.
+    let fk = q.tip_header_fk().unwrap().unwrap();
+    let rec = q.get_header(fk).unwrap();
+    let block = mine_regtest_paying(
+        bitcoin::BlockHash::from_byte_array(rec.hash),
+        rec.timestamp + 600,
+        entered + 1,
+        ScriptBuf::from_bytes(vec![0x51]),
+        vec![],
+    );
+    accept_and_connect_block(
+        &q,
+        &ChainParams::regtest(),
+        Height(entered + 1),
+        &block,
+        Milestone::NONE,
+    )
+    .expect("connect");
 
     let parent = spend_true(cbs[0], 50_000, spk);
     let parent_id = parent.compute_txid();
@@ -2423,6 +2457,11 @@ fn child_failure_restores_the_replaced_conflict() {
     assert!(
         hub.is_local_origin(&victim_id),
         "restoring the conflict keeps its local-origin mark"
+    );
+    assert_eq!(
+        hub.accept_height_txid(&victim_id),
+        Some(entered),
+        "restoring the conflict keeps the height it entered at"
     );
     let _ = std::fs::remove_dir_all(&dir);
 }
@@ -4615,6 +4654,57 @@ fn broadcast_replaces_the_conflict_a_failed_package_restores() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// Every member of one tentative admit takes the admit's accept time, as
+/// Core's `ProcessNewPackage` reads `GetTime()` once: a clock that ticks
+/// between two member commits does not split the package's relay age.
+#[test]
+fn package_members_share_one_accept_time() {
+    let (_store, q, cbs) = pad_cbs(4);
+    let dir = tmp();
+    let hub = Arc::new(MempoolHub::open(&dir, Arc::clone(&q)).unwrap());
+    hub.set_relay_enabled(true);
+    let start = 1_900_000_000u64;
+
+    // Members committed one by one, as `submitpackage` tries each alone.
+    hub.note_mock_now(start);
+    let admit = hub.begin_tentative();
+    let a = spend_true(cbs[0], 10_000, ScriptBuf::from_bytes(vec![0x51]));
+    hub.accept_tx_defer_trim(&a, admit)
+        .expect("a pays for itself");
+    hub.note_mock_now(start + 1);
+    let b = spend_true(cbs[1], 10_000, ScriptBuf::from_bytes(vec![0x51]));
+    hub.accept_tx_defer_trim(&b, admit)
+        .expect("b pays for itself");
+    hub.settle(admit);
+    assert_eq!(hub.accept_time(&a.compute_wtxid()), Some(start));
+    assert_eq!(hub.accept_time(&b.compute_wtxid()), Some(start));
+
+    // A package admit whose clock ticks between its two commits.
+    hub.note_mock_now(start + 10);
+    let parent = spend_true(cbs[2], 1, ScriptBuf::from_bytes(vec![0x51]));
+    let child = spend_vout(
+        OutPoint::new(parent.compute_txid(), 0),
+        50_0000_0000 - 1 - 50_000,
+    );
+    hub.pause_after_tentative_commit
+        .store(true, Ordering::Release);
+    let hub_pkg = Arc::clone(&hub);
+    let (p, c) = (parent.clone(), child.clone());
+    let pkg = std::thread::spawn(move || block_on(hub_pkg.accept_package_async(vec![p, c])));
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while !hub.tentative_commit_parked.load(Ordering::Acquire) {
+        assert!(Instant::now() < deadline, "the package did not commit");
+        std::thread::yield_now();
+    }
+    hub.note_mock_now(start + 11);
+    hub.pause_after_tentative_commit
+        .store(false, Ordering::Release);
+    pkg.join().unwrap().expect("the package enters");
+    assert_eq!(hub.accept_time(&parent.compute_wtxid()), Some(start + 10));
+    assert_eq!(hub.accept_time(&child.compute_wtxid()), Some(start + 10));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// A broadcast whose tx a package already removed waits for that admit to
 /// settle. The conflicts are not back yet, so re-admitting in that window
 /// would take their inputs and drop the restore.
@@ -5657,7 +5747,11 @@ fn submit_package_rpc_admits_cpfp_below_minrelay() {
     let at = hub
         .accept_time(&poor.compute_wtxid())
         .expect("package-admitted parent has an accept time");
-    assert!(hub.accept_time(&sponsored.compute_wtxid()).is_some());
+    assert_eq!(
+        hub.accept_time(&sponsored.compute_wtxid()),
+        Some(at),
+        "package members share one accept time"
+    );
     assert!(!hub.tx_inv_due(&poor.compute_wtxid()));
     hub.note_mock_now(at.saturating_add(30));
     assert!(hub.tx_inv_due(&poor.compute_wtxid()));
@@ -7206,7 +7300,7 @@ fn api_admits_wait_on_their_script_lane() {
                 .map(|r| r.unwrap().map(|_| ())),
             tokio::time::timeout(Duration::from_secs(10), package)
                 .await
-                .map(|r| r.unwrap().map(|_| ())),
+                .map(|r| r.unwrap().map(|_| ()).map_err(|r| r.error)),
             tokio::time::timeout(Duration::from_secs(10), member)
                 .await
                 .map(|r| r.unwrap().map(|_| ())),

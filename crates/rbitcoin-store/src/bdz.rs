@@ -351,16 +351,17 @@ impl BdzMphf {
         if modulus == 0 {
             return Err(StoreError::Corrupt("bdz mphf: assigned modulus"));
         }
-        let mut seen = vec![false; modulus as usize];
+        let mut seen = vec![0u64; (modulus as usize).div_ceil(64)];
         for &v in values {
             if v >= modulus {
                 return Err(StoreError::Corrupt("bdz mphf: assigned value"));
             }
-            if seen[v as usize] {
+            if bit_get(&seen, v) {
                 return Err(StoreError::Corrupt("bdz mphf: assigned duplicate"));
             }
-            seen[v as usize] = true;
+            occ_set(&mut seen, v);
         }
+        drop(seen);
         Self::build_from_ranks(keys, values, modulus)
     }
 
@@ -1133,12 +1134,15 @@ impl PeelScratch {
     #[doc(hidden)]
     pub fn prepare(&mut self, m: usize, n: usize) {
         self.deg.clear();
+        self.deg.reserve_exact(m);
         self.deg.resize(m, 0);
         self.xor_e.clear();
+        self.xor_e.reserve_exact(m);
         self.xor_e.resize(m, 0);
         self.q.clear();
+        self.q.reserve_exact(m);
         self.order.clear();
-        self.order.reserve(n);
+        self.order.reserve_exact(n);
     }
 }
 
@@ -1204,18 +1208,18 @@ pub fn assign_g(
     order: &[(u32, u32)],
 ) -> Vec<u32> {
     let mut g = vec![0u32; m as usize];
-    let mut assigned = vec![false; m as usize];
+    let mut assigned = vec![0u64; (m as usize).div_ceil(64)];
     for &(ei, v) in order.iter().rev() {
         let h = hash3(keys[ei as usize], seed, m);
         let mut s = 0u32;
         for u in h {
-            if assigned[u as usize] {
+            if bit_get(&assigned, u) {
                 s = s.wrapping_add(g[u as usize]);
             }
         }
         let rank = ranks[ei as usize];
         g[v as usize] = (rank + modulus - (s % modulus)) % modulus;
-        assigned[v as usize] = true;
+        occ_set(&mut assigned, v);
     }
     g
 }
@@ -1238,7 +1242,6 @@ pub fn assign_compact(
     order: &[(u32, u32)],
 ) -> (Vec<u32>, Box<[u64]>) {
     let mut g = vec![0u32; m as usize];
-    let mut assigned = vec![false; m as usize];
     let mut occ = vec![0u64; (m as usize).div_ceil(64)];
     let part = m / 3;
     for &(ei, v) in order.iter().rev() {
@@ -1252,15 +1255,19 @@ pub fn assign_compact(
         };
         let mut s = 0u32;
         for u in h {
-            if assigned[u as usize] {
+            if bit_get(&occ, u) {
                 s = s.wrapping_add(g[u as usize]);
             }
         }
         g[v as usize] = (i + 3 - (s % 3)) % 3;
-        assigned[v as usize] = true;
         occ_set(&mut occ, v);
     }
     (g, occ.into_boxed_slice())
+}
+
+#[inline]
+fn bit_get(bits: &[u64], v: u32) -> bool {
+    bits[(v / 64) as usize] & (1u64 << (v % 64)) != 0
 }
 
 #[doc(hidden)]

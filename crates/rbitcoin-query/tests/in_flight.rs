@@ -465,3 +465,82 @@ fn the_estimate_and_the_maps_past_it_count_each_entry_once() {
     let est = m.size_snapshot().2;
     assert_eq!(est + m.map_bytes_past_estimate(), payload + m.map_bytes());
 }
+
+#[test]
+fn prune_and_drop_shrink_oversized_creates_and_out_window() {
+    let mut m = InFlight::new();
+    let mut next_id = 1u64;
+    for h in 1u32..=20 {
+        let batch: Vec<(Fk, CreatePin)> = (0..1_000)
+            .map(|_| {
+                let id = next_id;
+                next_id += 1;
+                (Fk(id), pin(id))
+            })
+            .collect();
+        m.note_pins(batch.iter().map(|(fk, p)| (*fk, p)), Some(h));
+    }
+    let peak_map = m.map_bytes();
+    assert!(
+        peak_map > 1_000_000,
+        "peak map bytes should exceed 1 MiB: {peak_map}"
+    );
+
+    m.prune_below_height(Some(20));
+    assert_eq!(m.entry_count(), 1_000);
+    let after_prune = m.map_bytes();
+    assert!(
+        after_prune < peak_map / 2,
+        "prune must shrink oversized tables: peak={peak_map} after={after_prune}"
+    );
+    for id in 19_001u64..=20_000 {
+        let p = m.get_out(id).expect("surviving pin");
+        assert_eq!(m.get_create_fk(&p.tx().txid), Some(Fk(id)));
+    }
+    let surviving_payload: u64 = (19_001u64..=20_000)
+        .map(|id| rbitcoin_query::archive::create_pin_approx_bytes(m.get_out(id).unwrap()) as u64)
+        .sum();
+    assert_eq!(
+        m.size_snapshot().2 + m.map_bytes_past_estimate(),
+        surviving_payload + m.map_bytes()
+    );
+
+    for h in 21u32..=40 {
+        let batch: Vec<(Fk, CreatePin)> = (0..1_000)
+            .map(|_| {
+                let id = next_id;
+                next_id += 1;
+                (Fk(id), pin(id))
+            })
+            .collect();
+        m.note_pins(batch.iter().map(|(fk, p)| (*fk, p)), Some(h));
+    }
+    let second_peak = m.map_bytes();
+    m.drop_from_height(21);
+    assert_eq!(m.entry_count(), 1_000);
+    let after_drop = m.map_bytes();
+    assert!(
+        after_drop < second_peak / 2,
+        "drop_from_height must shrink oversized tables: peak={second_peak} after={after_drop}"
+    );
+}
+
+/// Two creates 100k ids apart: the out window spans the gap while the creates
+/// map stays tiny, so only the window's own shrink can meet the bound.
+#[test]
+fn prune_and_drop_shrink_a_sparse_out_window() {
+    for prune in [true, false] {
+        let mut m = InFlight::new();
+        m.note_pins([(Fk(1), &pin(1))], Some(1));
+        m.note_pins([(Fk(100_000), &pin(100_000))], Some(2));
+        let peak = m.map_bytes();
+        if prune {
+            m.prune_below_height(Some(2));
+        } else {
+            m.drop_from_height(2);
+        }
+        assert_eq!(m.entry_count(), 1);
+        let after = m.map_bytes();
+        assert!(after < peak / 4, "prune={prune} peak={peak} after={after}");
+    }
+}

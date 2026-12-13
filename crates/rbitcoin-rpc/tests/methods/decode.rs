@@ -334,27 +334,37 @@ fn decodescript_wraps_only_where_core_does() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// Core 31.3 `decoderawtransaction`: a null tx, a spend, and a coinbase with
+/// version `0xffffffff`.
+const CORE_DECODERAWTRANSACTION: &str = r#"[
+ ["0000000000005d002aab",
+  {"txid": "4b1f6a515e9e1fe748c14b2efb88d93cfc796e9cf66e424a3ac2beb997602332",
+   "hash": "4b1f6a515e9e1fe748c14b2efb88d93cfc796e9cf66e424a3ac2beb997602332",
+   "version": 0, "size": 10, "vsize": 10, "weight": 40, "locktime": 2871656541,
+   "vin": [], "vout": []}],
+ ["020000000100010000000000000000000000000000000000000000000000000000000000000000000000000000800100000000000000000000000000",
+  {"txid": "f6d2359c5de2d904e10517d23e7c8210cca71076071bbf46de9fbd5f6233dbf1",
+   "hash": "f6d2359c5de2d904e10517d23e7c8210cca71076071bbf46de9fbd5f6233dbf1",
+   "version": 2, "size": 60, "vsize": 60, "weight": 240, "locktime": 0,
+   "vin": [{"txid": "0000000000000000000000000000000000000000000000000000000000000100",
+            "vout": 0, "scriptSig": {"asm": "", "hex": ""}, "sequence": 2147483648}],
+   "vout": [{"value": 0.00000000, "n": 0,
+             "scriptPubKey": {"asm": "", "desc": "raw()#58lrscpx", "hex": "", "type": "nonstandard"}}]}],
+ ["ffffffff010000000000000000000000000000000000000000000000000000000000000000ffffffff00ffffffff0100000000000000000000000000",
+  {"txid": "214cc1f3ad6402be3cac88f4720eda5c3bf2efc4823711e855507ace53ac4bd6",
+   "hash": "214cc1f3ad6402be3cac88f4720eda5c3bf2efc4823711e855507ace53ac4bd6",
+   "version": 4294967295, "size": 60, "vsize": 60, "weight": 240, "locktime": 0,
+   "vin": [{"coinbase": "", "sequence": 4294967295}],
+   "vout": [{"value": 0.00000000, "n": 0,
+             "scriptPubKey": {"asm": "", "desc": "raw()#58lrscpx", "hex": "", "type": "nonstandard"}}]}]
+]"#;
+
 #[test]
-fn decoderawtransaction_prints_tx_version_unsigned() {
-    use bitcoin::absolute::LockTime;
-    use bitcoin::transaction::Version;
-    use bitcoin::{Amount, OutPoint, Sequence, TxIn, TxOut, Witness};
+fn decoderawtransaction_objects_match_core() {
+    let rows: Vec<(String, Value)> = serde_json::from_str(CORE_DECODERAWTRANSACTION).unwrap();
     let (ctx, dir) = ctx_empty();
-    let tx = Transaction {
-        version: Version::non_standard(-1),
-        lock_time: LockTime::ZERO,
-        input: vec![TxIn {
-            previous_output: OutPoint::null(),
-            script_sig: ScriptBuf::new(),
-            sequence: Sequence::MAX,
-            witness: Witness::new(),
-        }],
-        output: vec![TxOut {
-            value: Amount::ZERO,
-            script_pubkey: ScriptBuf::new(),
-        }],
-    };
-    let got = decode_tx(&ctx, &serialize_hex(&tx));
-    assert_eq!(got["version"], json!(4294967295u32), "{got}");
+    for (hex, want) in &rows {
+        assert_eq!(&decode_tx(&ctx, hex), want, "{hex}");
+    }
     let _ = std::fs::remove_dir_all(&dir);
 }

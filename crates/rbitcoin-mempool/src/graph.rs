@@ -84,6 +84,9 @@ pub struct TxEntry {
     /// The `mempool_sequence` this entry's insert took. 0 for a record
     /// loaded at open.
     pub seq: u64,
+    /// Core entry `height`: the tip height the admit's commit checked
+    /// against. A record loaded at open takes the tip at open.
+    pub height: u32,
     /// In-mempool parents (txids this tx spends).
     pub parents: BTreeSet<Txid>,
     /// In-mempool children.

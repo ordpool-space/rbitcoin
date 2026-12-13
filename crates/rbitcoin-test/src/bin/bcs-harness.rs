@@ -16,7 +16,8 @@
 //! `overflow` are Core's `SetCompact` conditions, computed here from `bits`:
 //! rbitcoin's decode has no such flags, and what it makes of those `bits`
 //! shows in `target`, `work` and `pow_check`. `signet_check` is
-//! `validate_signet_block_solution`, as block confirm calls it.
+//! `validate_signet_block_solution`, the same check block confirm runs with
+//! the txids it already has.
 //! `network_params` reads `ChainParams::for_network`, `magic_for_params` and
 //! the default port, and finds a network's script flag exceptions by asking
 //! `ScriptVerifyFlags::for_block` about each exception hash rbitcoin knows.
@@ -138,6 +139,8 @@ fn consensus_flags(v: &Value) -> Result<ScriptVerifyFlags, Fail> {
         bip66_active: false,
         bip16_active: false,
         taproot_active: false,
+        p2mr_active: false,
+        checkshrincs_active: false,
         minimal_if: false,
         nullfail: false,
         low_s: false,
@@ -159,6 +162,10 @@ fn consensus_flags(v: &Value) -> Result<ScriptVerifyFlags, Fail> {
             Some("CHECKSEQUENCEVERIFY") => f.bip112_active = true,
             Some("WITNESS") => f.witness_active = true,
             Some("TAPROOT") => f.taproot_active = true,
+            // The drafts, under the names of the reference branch of Core
+            // (rbitcoin-org/bitcoin `p2mr-checkshrincs`).
+            Some("P2MR") => f.p2mr_active = true,
+            Some("CHECKSHRINCS") => f.checkshrincs_active = true,
             _ => return Err(bad(format!("unknown flag {name}"))),
         }
     }
@@ -262,7 +269,7 @@ fn sighash_taproot(req: &Value) -> Resp {
         None => None,
         Some(l) => {
             let raw: [u8; 32] = l.try_into().map_err(|_| bad("leaf_hash is not 32 bytes"))?;
-            Some((TapLeafHash::from_byte_array(raw), codesep))
+            Some((TapLeafHash::from_byte_array(raw), codesep, 0))
         }
     };
     let Ok(ty) = TapSighashType::from_consensus_u8(hash_type) else {

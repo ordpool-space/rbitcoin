@@ -304,6 +304,56 @@ fn seednodes_are_off_under_connect() {
     assert!(!seednodes_allowed(&listen), "a --connect hostname pins too");
 }
 
+/// `--seed-node` looks up a hostname. A bare name takes the chain port. An
+/// IP literal does not go through DNS. Under `--proxy` the name is kept for
+/// the proxy, which is the same pin as `--connect`.
+#[test]
+fn seednode_hostname_resolves_with_the_default_port() {
+    let network = rbitcoin_primitives::Network::Regtest;
+    let addr = resolve_seednode("localhost", network, false).expect("localhost is a seednode");
+    let sock = addr.socket_addr().expect("looked-up socket");
+    assert!(sock.ip().is_loopback(), "{sock}");
+    assert_eq!(sock.port(), network.default_p2p_port());
+
+    let literal = resolve_seednode("127.0.0.1", network, false).expect("ip literal");
+    assert_eq!(
+        literal.socket_addr().expect("literal socket").port(),
+        network.default_p2p_port()
+    );
+
+    let proxied = resolve_seednode("seed.invalid:18333", network, true).expect("proxy seednode");
+    assert!(proxied.socket_addr().is_none(), "{proxied}");
+    assert_eq!(proxied.to_string(), "seed.invalid:18333");
+}
+
+/// An empty book dials the looked-up `--seed-node` hostname.
+#[tokio::test]
+async fn hostname_seednode_is_dialed_from_an_empty_book() {
+    let dir = rbitcoin_store::testutil::TempDir::new().unwrap();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let mut cfg = tiny_regtest(dir.path());
+    cfg.apply_kv("milestone", "0").unwrap();
+    cfg.apply_kv("listen", "0").unwrap();
+    cfg.apply_kv("max_inbound", "0").unwrap();
+    cfg.apply_kv("seed_node", &format!("localhost:{port}"))
+        .unwrap();
+    cfg.listen.use_seeds = false;
+    cfg.max_run_secs = Some(2);
+    cfg.validate().unwrap();
+
+    let accepted = tokio::spawn(async move { listener.accept().await.unwrap().1 });
+    tokio::time::timeout(Duration::from_secs(45), run_p2p(cfg))
+        .await
+        .expect("seednode run must stop")
+        .unwrap();
+    let peer = tokio::time::timeout(Duration::from_secs(1), accepted)
+        .await
+        .expect("hostname seednode must dial")
+        .unwrap();
+    assert!(peer.ip().is_loopback(), "{peer}");
+}
+
 /// An empty address book dials the operator onion seednode through SOCKS.
 /// The 10s wait before a populated book falls back is
 /// [`seednode_delay_elapsed`], not a second live run.

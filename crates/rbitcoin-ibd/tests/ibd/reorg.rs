@@ -1322,6 +1322,43 @@ fn side_headers(hub: &ChainHub, chain: &[BlockHash], from: u32, n: u32, t: u32) 
     out
 }
 
+/// A stored side header whose `bits` decode to a zero target carries
+/// all-ones work. Ranking a path through it after an ordinary header
+/// saturates instead of wrapping (or panicking in a debug build).
+#[test]
+fn a_zero_target_header_saturates_path_work() {
+    let (_dir, hub) = tmp_hub();
+    let t = 1_500_099_900;
+    let chain = confirmed_chain(&hub, 2, t);
+    let side = side_headers(&hub, &chain, 0, 1, t + 1);
+    let (side_fk, rec) = hub
+        .query
+        .get_header_by_hash(side[0].as_byte_array())
+        .unwrap()
+        .unwrap();
+    let mut bad = rbitcoin_store::HeaderRecord {
+        prev_fk: side_fk,
+        bits: 0,
+        ..rec.clone()
+    };
+    bad.hash = rbitcoin_store::block_header_hash(
+        bad.version,
+        &rec.hash,
+        &bad.merkle_root,
+        bad.timestamp,
+        bad.bits,
+        bad.nonce,
+    );
+    hub.query.put_header(&bad).unwrap();
+    let bad = BlockHash::from_byte_array(bad.hash);
+    let none = std::collections::HashSet::new();
+    let mut cap = || REWIND_MAX_DEPTH;
+    assert_eq!(
+        select_heavier_path(&hub, &[bad], &none, 4, &mut cap, Pick::MostWork).unwrap(),
+        Some((vec![side[0], bad], REWIND_MAX_DEPTH))
+    );
+}
+
 /// One pass under `shared` with a walk of 3 sees the 2-header `shallow`
 /// fork but not `deep`, then a missed exploration clears both tips. The
 /// coordinator's next off-lock turn must end on the fork with the most

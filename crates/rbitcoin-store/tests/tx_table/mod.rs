@@ -1,5 +1,11 @@
 //! Tx table unit tests.
+mod bounds;
+mod cold_create;
+mod head_bounds;
+mod open_pins;
+mod pin_stems;
 mod publish;
+mod spend_pins;
 
 use rbitcoin_primitives::{read_uleb128, write_uleb128, Fk};
 use rbitcoin_store::address_head::HeadLayout;

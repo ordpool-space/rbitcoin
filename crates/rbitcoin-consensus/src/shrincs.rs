@@ -1,5 +1,10 @@
 //! SHRINCS signature verification, as specified by the draft BIP in
 //! `SHRINCS/shrincs-bip` at `820831a` (`SHRINCS.md`, `impl/shrincs.py`).
+//! Later commits up to `5a6878a` change only how signers grind; the
+//! vectors of Core's reference branch check the verifier against it. The
+//! SHRINCS BIP as submitted (bitcoin/bips#2407, version 0.2.0, commit
+//! `7bfbd44`), the pin of the OP_CHECKSHRINCS draft, keeps the same
+//! `shrincs_verify` and adds only signer checks.
 //!
 //! A 48-byte public key `pk_seed ‖ sl_root ‖ sf_root` commits to two signers.
 //! `sf_root` is a stateful FXMSS tree of WOTS+C leaves. `sl_root` is a
@@ -23,7 +28,8 @@ const PUBKEY_SIZE: usize = 3 * N;
 const CHAIN_LAST: u32 = 15;
 const CONTEXT_MAX: usize = 255;
 
-const STATELESS_INDICATOR: u8 = 255;
+/// The indicator byte of a stateless signature; any other is stateful.
+pub(crate) const STATELESS_INDICATOR: u8 = 255;
 const FXMSS_HEIGHT: usize = 255;
 const FXMSS_INDEX_BITS: usize = 64;
 const WOTS_C_CHAIN_COUNT: usize = 32;
@@ -77,6 +83,23 @@ pub enum Reject {
     Root,
 }
 
+/// The length of a signature whose first byte is `indicator`: 255 is a
+/// stateless signature, any other value the height of the stateful leaf
+/// that signed. OP_CHECKSHRINCS uses it to tell a hash type byte from the
+/// signature.
+pub const fn signature_size(indicator: u8) -> usize {
+    if indicator == STATELESS_INDICATOR {
+        return 1 + SPHX_SIGNATURE_SIZE;
+    }
+    let depth = FXMSS_HEIGHT - indicator as usize;
+    let index_bits = if depth < FXMSS_INDEX_BITS {
+        depth
+    } else {
+        FXMSS_INDEX_BITS
+    };
+    1 + N + index_bits.div_ceil(8) + WOTS_C_SIGNATURE_SIZE + depth * N
+}
+
 /// `shrincs_verify`: `Ok` iff `signature` is a stateful or stateless
 /// SHRINCS signature on `message` and `ctx` under `pubkey`.
 pub fn verify(pubkey: &[u8], message: &[u8], ctx: &[u8], signature: &[u8]) -> Result<(), Reject> {
@@ -91,6 +114,9 @@ pub fn verify(pubkey: &[u8], message: &[u8], ctx: &[u8], signature: &[u8]) -> Re
     let key = Keyed::new(pk_seed);
     let bound = BoundMessage { ctx, message };
     match signature.split_first() {
+        Some((&indicator, _)) if signature.len() != signature_size(indicator) => {
+            Err(Reject::SignatureLength)
+        }
         None => Err(Reject::SignatureLength),
         Some((&STATELESS_INDICATOR, rest)) => key.verify_stateless(sl_root, sf_root, bound, rest),
         Some((&leaf_height, rest)) => {
@@ -220,9 +246,6 @@ impl<'a> Keyed<'a> {
     ) -> Result<(), Reject> {
         let depth = FXMSS_HEIGHT - usize::from(leaf_height);
         let index_size = depth.min(FXMSS_INDEX_BITS).div_ceil(8);
-        if signature.len() != N + index_size + WOTS_C_SIGNATURE_SIZE + depth * N {
-            return Err(Reject::SignatureLength);
-        }
         let (r, rest) = signature.split_at(N);
         let (index_bytes, rest) = rest.split_at(index_size);
         let (wots, path) = rest.split_at(WOTS_C_SIGNATURE_SIZE);
@@ -283,9 +306,6 @@ impl<'a> Keyed<'a> {
         bound: BoundMessage,
         signature: &[u8],
     ) -> Result<(), Reject> {
-        if signature.len() != SPHX_SIGNATURE_SIZE {
-            return Err(Reject::SignatureLength);
-        }
         let (r, rest) = signature.split_at(N);
         let (fors, hypertree) = rest.split_at(FORS_SIGNATURE_SIZE);
         let mut inner = Sha256Engine::new();

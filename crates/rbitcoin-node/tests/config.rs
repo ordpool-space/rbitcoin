@@ -840,6 +840,44 @@ fn conf_keys_parse_and_error_paths() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// The SHRINCSnet settings of `docs/operator/operations.md`, as a node reads
+/// them: PortlandHODL's post-quantum signet. Its challenge and 150-second
+/// blocks give its message start, `p2mr@1850` turns on P2MR and
+/// OP_CHECKSHRINCS* at the height where SHRINCSnet turns on HashCover, and
+/// its seed is a `connect=` host, which catch-up dials. A `seed_node=` alone
+/// would leave a fresh node with no catch-up target.
+#[test]
+fn shrincsnet_settings_from_the_operator_docs() {
+    let doc = std::fs::read_to_string(
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../docs/operator/operations.md"),
+    )
+    .unwrap();
+    let section = &doc[doc.find("### SHRINCSnet").expect("SHRINCSnet section")..];
+    let block = section
+        .split("```")
+        .nth(1)
+        .expect("SHRINCSnet settings block");
+    let dir = std::env::temp_dir().join(format!("rbitcoin-shrincsnet-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let conf = dir.join("bitcoin.conf");
+    std::fs::write(&conf, block).unwrap();
+    let mut cfg = NodeConfig::default().with_datadir(dir.join("data"));
+    cfg.merge_conf_file(&conf).unwrap();
+    cfg.validate().unwrap();
+    let p = cfg.chain_params().unwrap();
+    assert_eq!(p.btc.pow_target_spacing, 150);
+    let challenge = p.signet_challenge.as_ref().unwrap();
+    assert_eq!(
+        rbitcoin_consensus::signet_magic(challenge.as_script()),
+        [0x2d, 0xae, 0x4e, 0x98]
+    );
+    assert!(!p.p2mr_active_at(1849));
+    assert!(p.p2mr_active_at(1850));
+    assert_eq!(cfg.listen.connect_dns, ["shrincsnet.com:38333"]);
+    assert!(cfg.listen.has_pinned_connect());
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 #[test]
 fn testactivationheight_csv_overlay_on_chain_params() {
     let mut cfg = NodeConfig::default();

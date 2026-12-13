@@ -285,7 +285,7 @@ fn load_publishes_the_pins_after_a_prune_and_a_clear() {
     st.pins = &METER;
     let p = test_pin(42);
     st.in_flight.note_pins([(Fk(42), &p)], Some(1));
-    st.drop_inflight_below(Some(100), &hub, &ConfirmQueueDepths::new());
+    st.drop_inflight_below(Some(100), Some(100), &hub, &ConfirmQueueDepths::new());
     let published = (
         st.in_flight.size_snapshot().2,
         st.in_flight.map_bytes_past_estimate(),
@@ -296,6 +296,105 @@ fn load_publishes_the_pins_after_a_prune_and_a_clear() {
     st.in_flight.note_pins([(Fk(43), &test_pin(43))], Some(2));
     st.clear_all(&hub);
     assert_eq!(METER.load(), (0, 0));
+}
+
+/// Load keeps packs inside a newly grown retain window (`<= hi`), never prunes
+/// above the lookup wave's floor when `InflightRetain` shrinks, and publishes
+/// the updated retain window for subsequent lookup waves.
+#[test]
+fn drop_inflight_below_prunes_at_wave_floor_and_publishes_next_retain_extra() {
+    use rbitcoin_ibd::ibd::confirm::{ConfirmQueueDepths, LoadAheadState};
+    use std::sync::atomic::Ordering;
+
+    let (_dir, hub) = rbitcoin_net::chain::tiny_regtest_hub_labeled("retain-publish");
+    hub.ensure_genesis().unwrap();
+    let mut st = LoadAheadState::new(&hub);
+    for (id, h) in [(10u64, 10u32), (50, 50), (90, 90), (120, 120)] {
+        let p = test_pin(id);
+        st.in_flight.note_pins([(Fk(id), &p)], Some(h));
+    }
+
+    // Retain grows 0 -> 64 at drain/floor 100, so packs >= 36 stay instead of
+    // being evicted prematurely while height 10 (< 36) is pruned.
+    st.drop_inflight_below(Some(100), Some(100), &hub, &ConfirmQueueDepths::new());
+    assert!(st.in_flight.get_out(10).is_none());
+    assert!(st.in_flight.get_out(50).is_some());
+    assert!(st.in_flight.get_out(90).is_some());
+    assert!(st.in_flight.get_out(120).is_some());
+    assert_eq!(
+        st.retain_extra.load(Ordering::Acquire),
+        INFLIGHT_RETAIN_STEP,
+        "load publishes the stepped retain window for subsequent waves"
+    );
+
+    // Even when the governor shrinks `extra` (128 -> 64, desired = 208 - 64 = 144),
+    // a wave already carrying floor 80 keeps every pack >= 80 (`min(144, 80) = 80`)
+    // so queued waves stay matched to in-flight.
+    st.retain.extra = INFLIGHT_RETAIN_STEP * 2;
+    st.retain_extra
+        .store(INFLIGHT_RETAIN_STEP * 2, Ordering::Release);
+    st.in_flight.approx_bytes = INFLIGHT_RETAIN_OWNED_LIMIT + 1;
+    st.drop_inflight_below(Some(208), Some(80), &hub, &ConfirmQueueDepths::new());
+    assert!(st.in_flight.get_out(50).is_none());
+    assert!(st.in_flight.get_out(90).is_some());
+    assert!(st.in_flight.get_out(120).is_some());
+    assert_eq!(
+        st.retain_extra.load(Ordering::Acquire),
+        INFLIGHT_RETAIN_STEP,
+        "governor steps down for later waves without breaking queued waves"
+    );
+}
+
+/// Wave 1 with drain 1000 grows `extra` to one step (64) and prunes at 936,
+/// leaving pack 950 resident. A second under-allowance drop while drain stays
+/// at 1000 must leave `extra` at 64 (not ratchet to 128), and a later higher
+/// drain must slide the prune height up.
+#[test]
+fn second_under_allowance_drop_at_same_floor_does_not_ratchet_retain() {
+    use rbitcoin_ibd::ibd::confirm::{ConfirmQueueDepths, LoadAheadState};
+    use std::sync::atomic::Ordering;
+
+    let (_dir, hub) = rbitcoin_net::chain::tiny_regtest_hub_labeled("retain-no-ratchet");
+    hub.ensure_genesis().unwrap();
+    let mut st = LoadAheadState::new(&hub);
+    for (id, h) in [(900u64, 900u32), (950, 950), (1020, 1020), (1100, 1100)] {
+        let p = test_pin(id);
+        st.in_flight.note_pins([(Fk(id), &p)], Some(h));
+    }
+
+    st.drop_inflight_below(Some(1000), Some(1000), &hub, &ConfirmQueueDepths::new());
+    assert!(st.in_flight.get_out(900).is_none());
+    assert!(st.in_flight.get_out(950).is_some());
+    assert_eq!(
+        st.retain_extra.load(Ordering::Acquire),
+        INFLIGHT_RETAIN_STEP
+    );
+
+    // Lookup clamps `max(1000, 1000 - 64) = 1000` while drain has not moved.
+    // `would_drop` checks `1000 - 64 = 936`, so pack 950 does not ratchet `extra`.
+    st.drop_inflight_below(Some(1000), Some(1000), &hub, &ConfirmQueueDepths::new());
+    assert_eq!(
+        st.retain_extra.load(Ordering::Acquire),
+        INFLIGHT_RETAIN_STEP,
+        "second drop at unchanged drain/floor must not ratchet extra"
+    );
+    assert!(st.in_flight.get_out(950).is_some());
+
+    // Once drain advances to 1150 (floor = 1086) at the allowance, prune slides
+    // up to 1086 and drops packs 950 and 1020 while keeping 1100.
+    st.in_flight.approx_bytes = INFLIGHT_RETAIN_OWNED_LIMIT;
+    let queues = ConfirmQueueDepths::new();
+    let room = INFLIGHT_RETAIN_OWNED_LIMIT
+        .saturating_sub(rbitcoin_ibd::ibd::confirm::AccountedHeap::from_hub(&hub, 0, 0, 0).bytes());
+    st.in_flight.approx_bytes = room;
+    st.drop_inflight_below(Some(1150), Some(1086), &hub, &queues);
+    assert_eq!(
+        st.retain_extra.load(Ordering::Acquire),
+        INFLIGHT_RETAIN_STEP
+    );
+    assert!(st.in_flight.get_out(950).is_none());
+    assert!(st.in_flight.get_out(1020).is_none());
+    assert!(st.in_flight.get_out(1100).is_some());
 }
 
 /// Drain can lead fence; tip prune must still keep the unconfirmed height.
@@ -399,6 +498,7 @@ fn split_wave_into_load_batches_is_eight_by_8000() {
         items: vec![],
         parent_ids: None,
         drop_inflight_below: None,
+        drop_inflight_floor: None,
         epoch: 0,
         gen: 0,
     }
@@ -481,26 +581,32 @@ fn last_sent_load_batch_carries_wave_drain_fence() {
     let parts = split_wave_into_load_batches_kind(&[1, 1, 1, 1, 1], &[], 2, 2);
     assert_eq!(parts, vec![2, 2, 1]);
     let empty_ids = BatchParentIds::default();
-    let batches = load_batches_from_wave(&items, &parts, 14, &empty_ids, Some(40));
+    let batches = load_batches_from_wave(&items, &parts, 14, &empty_ids, Some(40), Some(30));
     assert_eq!(batches.len(), 3);
     assert!(batches[0].drop_inflight_below.is_none());
+    assert!(batches[0].drop_inflight_floor.is_none());
     assert!(batches[1].drop_inflight_below.is_none());
+    assert!(batches[1].drop_inflight_floor.is_none());
     assert_eq!(batches[2].drop_inflight_below, Some(40));
+    assert_eq!(batches[2].drop_inflight_floor, Some(30));
     assert_eq!(batches[0].items.len(), 2);
     assert_eq!(batches[2].items.len(), 1);
     assert!(batches.iter().all(|b| b.parent_ids.is_some()));
 
-    let truncated = load_batches_from_wave(&items, &parts, 2, &empty_ids, Some(7));
+    let truncated = load_batches_from_wave(&items, &parts, 2, &empty_ids, Some(7), Some(5));
     assert_eq!(truncated.len(), 2, "remaining loadq slots cap sent batches");
     assert!(truncated[0].drop_inflight_below.is_none());
+    assert!(truncated[0].drop_inflight_floor.is_none());
     assert_eq!(
         truncated[1].drop_inflight_below,
         Some(7),
         "last sent batch of a truncated wave still carries the snapshot"
     );
+    assert_eq!(truncated[1].drop_inflight_floor, Some(5));
 
-    let unmarked = load_batches_from_wave(&items, &parts, 14, &empty_ids, None);
+    let unmarked = load_batches_from_wave(&items, &parts, 14, &empty_ids, None, None);
     assert!(unmarked.last().unwrap().drop_inflight_below.is_none());
+    assert!(unmarked.last().unwrap().drop_inflight_floor.is_none());
 }
 
 #[test]
@@ -544,6 +650,7 @@ fn load_recv_is_lookup_order() {
         items: vec![mk(1), mk(2)],
         parent_ids: None,
         drop_inflight_below: None,
+        drop_inflight_floor: None,
         epoch: 0,
         gen: 0,
     })
@@ -552,6 +659,7 @@ fn load_recv_is_lookup_order() {
         items: vec![mk(3)],
         parent_ids: None,
         drop_inflight_below: Some(7),
+        drop_inflight_floor: None,
         epoch: 0,
         gen: 0,
     })
@@ -584,6 +692,7 @@ fn load_stamp_items_keep_pres() {
         )],
         parent_ids: None,
         drop_inflight_below: None,
+        drop_inflight_floor: None,
         epoch: 0,
         gen: 0,
     };
@@ -606,6 +715,7 @@ fn lookup_blocks_when_loadq_full() {
             items: vec![],
             parent_ids: None,
             drop_inflight_below: None,
+            drop_inflight_floor: None,
             epoch: 0,
             gen: 0,
         })
@@ -616,6 +726,7 @@ fn lookup_blocks_when_loadq_full() {
             items: vec![],
             parent_ids: None,
             drop_inflight_below: None,
+            drop_inflight_floor: None,
             epoch: 0,
             gen: 0,
         })
@@ -627,6 +738,7 @@ fn lookup_blocks_when_loadq_full() {
         items: vec![],
         parent_ids: None,
         drop_inflight_below: None,
+        drop_inflight_floor: None,
         epoch: 0,
         gen: 0,
     })
@@ -4057,5 +4169,65 @@ fn write_batch_is_stale_on_height_or_epoch() {
     assert!(
         write_batch_is_stale_plan(&hub, &feed, 1),
         "tip+1 claimed before clear is stale"
+    );
+}
+
+/// The confirm write hands a finished batch to [`DropThread`] and moves on.
+/// Every value is freed on the other thread, and all of them are gone once
+/// the handle is dropped. One value waits behind the one being freed, and
+/// the hand-off of a third does not return until the first is freed.
+#[test]
+fn a_handed_over_value_is_freed_on_the_drop_thread() {
+    use rbitcoin_ibd::ibd::confirm::DropThread;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::mpsc;
+    use std::thread::{self, ThreadId};
+    use std::time::{Duration, Instant};
+
+    struct Tell {
+        first: bool,
+        handed: Arc<AtomicUsize>,
+        seen: mpsc::Sender<(ThreadId, usize)>,
+    }
+    impl Drop for Tell {
+        fn drop(&mut self) {
+            // The first value holds the drop thread until the second
+            // hand-over returns, which the slot allows. Then it gives the
+            // sender time to hand over a third. A blocked sender cannot be
+            // seen, so that part waits for the return that must not come.
+            for (nth, wait) in [
+                (2, Duration::from_secs(10)),
+                (3, Duration::from_millis(100)),
+            ] {
+                let until = Instant::now() + wait;
+                while self.first
+                    && self.handed.load(Ordering::SeqCst) < nth
+                    && Instant::now() < until
+                {
+                    thread::sleep(Duration::from_millis(1));
+                }
+            }
+            let handed = self.handed.load(Ordering::SeqCst);
+            let _ = self.seen.send((thread::current().id(), handed));
+        }
+    }
+    let (seen, rx) = mpsc::channel();
+    let handed = Arc::new(AtomicUsize::new(0));
+    let freed = DropThread::spawn();
+    for nth in 1..=3 {
+        freed.free(Tell {
+            first: nth == 1,
+            handed: handed.clone(),
+            seen: seen.clone(),
+        });
+        handed.store(nth, Ordering::SeqCst);
+    }
+    drop(freed);
+    let got: Vec<(ThreadId, usize)> = rx.try_iter().collect();
+    assert_eq!(got.len(), 3);
+    assert!(got.iter().all(|(id, _)| *id != thread::current().id()));
+    assert_eq!(
+        got[0].1, 2,
+        "while the first was being freed, the second hand-over returned and the third did not"
     );
 }

@@ -193,6 +193,9 @@ pub struct AcceptResult {
     /// Accept times of [`Self::replaced_txs`], so a rollback restores each
     /// with its own time.
     pub replaced_accept_secs: std::collections::HashMap<Txid, u64>,
+    /// Entry heights of [`Self::replaced_txs`]. A rollback puts them in
+    /// [`ActiveMempool::kept_heights`], so each victim keeps its height.
+    pub replaced_heights: std::collections::HashMap<Txid, u32>,
     /// Replaced txids that were trust-marked. Rollback puts the mark back
     /// before those bodies are re-admitted.
     pub replaced_trust: Vec<Txid>,
@@ -610,6 +613,9 @@ pub struct PreparedAdmit {
     pub sibling_eviction: SiblingEviction,
     /// From [`PrepareOpts::tested`]. The plan after script sees them too.
     pub tested: Option<Arc<TestedMembers>>,
+    /// Tip height of the latest structural check. The commit stores it on
+    /// the graph entry, so the entry reports the tip its admit checked.
+    entry_height: u32,
 }
 
 impl PreparedAdmit {
@@ -620,6 +626,7 @@ impl PreparedAdmit {
         tx: &Transaction,
         tip: ChainTipCtx,
     ) -> Result<(), AcceptError> {
+        self.entry_height = tip.height;
         match check_mempool_structural(tx, &self.chain_coins, tip) {
             Ok(()) => {
                 self.trust_structural = None;
@@ -821,6 +828,10 @@ pub struct ActiveMempool {
     pub undone_replacements: Vec<Transaction>,
     /// Accept times of `undone_replacements`, read before their slots died.
     pub undone_accept_secs: std::collections::HashMap<Txid, u64>,
+    /// Entry heights of replaced txs a failed commit or a rollback is
+    /// putting back. The restore's commit takes it instead of its checked
+    /// tip. A restore that fails drops it.
+    pub kept_heights: std::collections::HashMap<Txid, u32>,
     /// `setmocktime` seconds, shared with the hub's clock (0 = wall).
     pub node_clock: Arc<AtomicU64>,
     /// Accept times of the records loaded at open, until the hub takes them.
@@ -865,6 +876,14 @@ impl ActiveMempool {
     /// after the first call; the hub indexes them for expiry and RPC.
     pub fn take_loaded_accept_times(&mut self) -> Vec<(Txid, Wtxid, u64)> {
         std::mem::take(&mut self.loaded_accept)
+    }
+
+    /// Records loaded at open take the tip height at open, as Core's
+    /// `mempool.dat` load does. The store does not keep a height.
+    pub fn stamp_loaded_height(&mut self, height: u32) {
+        for e in self.graph.entries.values_mut() {
+            e.height = height;
+        }
     }
 
     /// Evictions from a commit that returned `Err`. Empty after a success.
@@ -1024,7 +1043,7 @@ impl ActiveMempool {
             store.abandon_live()?;
         }
         let loaded = store.load_live_txs()?;
-        let ingested = Self::ingest_loaded(loaded, |_| 0);
+        let ingested = Self::ingest_loaded(loaded, |_| (0, 0));
         store.set_live_count(ingested.graph.len() as u32);
         Ok(Self {
             store,
@@ -1045,6 +1064,7 @@ impl ActiveMempool {
             last_evicted: Vec::new(),
             undone_replacements: Vec::new(),
             undone_accept_secs: std::collections::HashMap::new(),
+            kept_heights: std::collections::HashMap::new(),
             node_clock: Arc::new(AtomicU64::new(0)),
             loaded_accept: ingested.accept_secs,
             trust_kept: ingested.trust_kept,
@@ -1197,9 +1217,10 @@ impl ActiveMempool {
         // the wrong slot.
         let loaded = self.store.load_live_txs()?;
         let live = loaded.len() as u32;
-        // The same entries in new slots: each keeps the sequence its insert took.
-        let live_seq = |txid: &Txid| self.graph.get(txid).map_or(0, |e| e.seq);
-        let mut ingested = Self::ingest_loaded(loaded, live_seq);
+        // The same entries in new slots: each keeps the sequence its insert
+        // took and its height.
+        let kept = |txid: &Txid| self.graph.get(txid).map_or((0, 0), |e| (e.seq, e.height));
+        let mut ingested = Self::ingest_loaded(loaded, kept);
         ingested
             .graph
             .set_cluster_limits(self.cluster_count_overlay, self.cluster_size_kvb_overlay);
@@ -1222,11 +1243,11 @@ impl ActiveMempool {
     }
 
     #[doc(hidden)]
-    /// `seq_of` gives each entry the sequence its insert took: 0 at open,
-    /// the live entry's own across a compact.
+    /// `kept` gives each entry the sequence its insert took and its height:
+    /// 0 at open, the live entry's own across a compact.
     pub fn ingest_loaded(
         loaded: Vec<crate::store::LiveTx>,
-        seq_of: impl Fn(&Txid) -> u64,
+        kept: impl Fn(&Txid) -> (u64, u32),
     ) -> IngestedLive {
         let mut graph = TxGraph::new();
         let mut bodies = std::collections::HashMap::new();
@@ -1240,6 +1261,7 @@ impl ActiveMempool {
                 trust_kept.insert(p.txid);
             }
             accept_secs.push((p.txid, p.wtxid, p.accept_secs));
+            let (seq, height) = kept(&p.txid);
             let tx = Arc::new(p.tx);
             let entry = TxEntry {
                 txid: p.txid,
@@ -1250,7 +1272,8 @@ impl ActiveMempool {
                 // [`ActiveMempool::recompute_missing_sigops`]. MAX never fits a block.
                 sigop_cost: p.sigop_cost.unwrap_or(u64::MAX),
                 slot: live.slot,
-                seq: seq_of(&p.txid),
+                seq,
+                height,
                 parents: BTreeSet::new(),
                 children: BTreeSet::new(),
             };
@@ -1563,6 +1586,7 @@ impl ActiveMempool {
             waive,
             sibling_eviction,
             tested,
+            entry_height: tip.height,
         };
         // Core checks the cluster limits in PreChecks and runs
         // `ReplacementChecks` right after it, both before scripts. A
@@ -1787,7 +1811,11 @@ impl ActiveMempool {
 
         let mut replaced_scripthashes: Vec<[u8; 32]> = Vec::new();
         let mut replaced_txs: Vec<Transaction> = Vec::new();
+        let mut replaced_heights = std::collections::HashMap::new();
         for c in &conflict_set {
+            if let Some(e) = self.graph.get(c) {
+                replaced_heights.insert(*c, e.height);
+            }
             if let Some(at) = self
                 .graph
                 .get(c)
@@ -1828,7 +1856,7 @@ impl ActiveMempool {
         let mut evicted = match self.ensure_free_slot(Some(txid)) {
             Ok(evicted) => evicted,
             Err(e) => {
-                self.abandon_commit(txid, began, admitted, kept_conflicts);
+                self.abandon_commit(txid, began, admitted, kept_conflicts, replaced_heights);
                 return Err(e);
             }
         };
@@ -1851,7 +1879,7 @@ impl ActiveMempool {
             Ok(slot) => slot,
             Err(e) => {
                 self.last_evicted = evicted;
-                self.abandon_commit(txid, began, admitted, kept_conflicts);
+                self.abandon_commit(txid, began, admitted, kept_conflicts, replaced_heights);
                 return Err(e.into());
             }
         };
@@ -1868,6 +1896,7 @@ impl ActiveMempool {
             sigop_cost: prep.sigop_cost,
             slot,
             seq: self.sequence.next(),
+            height: self.kept_heights.remove(&txid).unwrap_or(prep.entry_height),
             parents: BTreeSet::new(),
             children: BTreeSet::new(),
         };
@@ -1882,7 +1911,7 @@ impl ActiveMempool {
                 Ok(more) => evicted.extend(more),
                 Err(e) => {
                     self.last_evicted = evicted;
-                    self.abandon_commit(txid, began, admitted, kept_conflicts);
+                    self.abandon_commit(txid, began, admitted, kept_conflicts, replaced_heights);
                     return Err(e);
                 }
             }
@@ -1891,7 +1920,7 @@ impl ActiveMempool {
         // A lone protected tx stays.
         if trim && !self.graph.contains(&txid) {
             self.last_evicted = evicted;
-            self.abandon_commit(txid, began, admitted, kept_conflicts);
+            self.abandon_commit(txid, began, admitted, kept_conflicts, replaced_heights);
             return Err(AcceptError::Policy("mempool full"));
         }
         if prep.trust_structural.is_some() || prep.trust_warn.is_some() || prep.keep_mark {
@@ -1930,6 +1959,7 @@ impl ActiveMempool {
             replaced_scripthashes,
             replaced_txs,
             replaced_accept_secs,
+            replaced_heights,
             replaced_trust: kept_conflicts,
             evicted,
         })
@@ -1946,8 +1976,10 @@ impl ActiveMempool {
         began: u64,
         admitted: Option<u64>,
         kept_trust: Vec<Txid>,
+        kept_heights: std::collections::HashMap<Txid, u32>,
     ) {
         self.trust_kept.extend(kept_trust);
+        self.kept_heights.extend(kept_heights);
         let until = admitted.unwrap_or(self.sequence.next());
         self.sequence.note_replacer_gone(by, began..until);
         if let Some(seq) = admitted {
@@ -1987,6 +2019,7 @@ impl ActiveMempool {
             replaced_scripthashes: Vec::new(),
             replaced_txs: Vec::new(),
             replaced_accept_secs: std::collections::HashMap::new(),
+            replaced_heights: std::collections::HashMap::new(),
             replaced_trust: Vec::new(),
             evicted: Vec::new(),
         })
@@ -2666,6 +2699,9 @@ impl ActiveMempool {
         for id in accepted.iter().flat_map(|r| r.replaced_trust.iter()) {
             self.trust_kept.insert(*id);
         }
+        for r in accepted {
+            self.kept_heights.extend(&r.replaced_heights);
+        }
         for r in accepted.iter().rev() {
             let _ = self.unlink_tree(&r.txid, Removal::Undo);
         }
@@ -2770,6 +2806,7 @@ impl ActiveMempool {
                         noted.extend(self.restore_conflicts(utxos, tip, orphans));
                     }
                     let id = victims[i].compute_txid();
+                    self.kept_heights.remove(&id);
                     if !self.graph.contains(&id) {
                         self.trust_kept.remove(&id);
                     }

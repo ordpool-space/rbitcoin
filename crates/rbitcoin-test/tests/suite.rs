@@ -1,6 +1,7 @@
 rbitcoin_store::skip_flushes_before_main!();
 
 mod asmap_journey;
+mod bcs_harness;
 mod consensus_rules;
 mod core_analogs;
 mod cross_surface;

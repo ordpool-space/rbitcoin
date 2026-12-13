@@ -2020,25 +2020,34 @@ pub fn decode_package_tx_hex(hex: &str) -> Result<Transaction, Value> {
     })
 }
 
+/// Core `TxToUniv` `include_hex`: `decoderawtransaction` omits the top-level
+/// `hex`, the other verbose tx objects print it.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum TxHex {
+    Print,
+    Omit,
+}
+
 pub fn tx_to_json(
     tx: &Transaction,
     txid: Option<&[u8; 32]>,
     extra: Option<Value>,
     network: BtcNetwork,
+    hex: TxHex,
 ) -> Value {
-    let raw = bitcoin::consensus::encode::serialize(tx);
+    let raw = rbitcoin_consensus::wire::encode_tx(tx);
+    let weight = tx.base_size() * (bitcoin::constants::WITNESS_SCALE_FACTOR - 1) + raw.len();
     let txid_bytes = match txid {
         Some(id) => *id,
         None => tx.compute_txid().to_byte_array(),
     };
     let txid_hex = hash_hex_display(&txid_bytes);
     let mut vin = Vec::new();
-    for (i, inp) in tx.input.iter().enumerate() {
+    for inp in &tx.input {
         let mut row = if tx.is_coinbase() {
             json!({
                 "coinbase": rbitcoin_primitives::hex_encode(inp.script_sig.as_bytes() ),
                 "sequence": inp.sequence.to_consensus_u32(),
-                "n": i,
             })
         } else {
             json!({
@@ -2049,7 +2058,6 @@ pub fn tx_to_json(
                     "hex": rbitcoin_primitives::hex_encode(inp.script_sig.as_bytes() ),
                 },
                 "sequence": inp.sequence.to_consensus_u32(),
-                "n": i,
             })
         };
         // Core keeps a segwit coinbase's witness reserved value here too.
@@ -2080,13 +2088,15 @@ pub fn tx_to_json(
         "hash": hash_hex_display(bitcoin::hashes::sha256d::Hash::hash(&raw).as_byte_array()),
         "version": tx.version.0 as u32,
         "size": raw.len(),
-        "vsize": tx.vsize(),
-        "weight": tx.weight().to_wu(),
+        "vsize": rbitcoin_consensus::policy::vbytes_ceil(weight as u64),
+        "weight": weight,
         "locktime": tx.lock_time.to_consensus_u32(),
         "vin": vin,
         "vout": vout,
-        "hex": rbitcoin_primitives::hex_encode(&raw),
     });
+    if hex == TxHex::Print {
+        obj["hex"] = json!(rbitcoin_primitives::hex_encode(&raw));
+    }
     if let Some(Value::Object(m)) = extra {
         if let Some(o) = obj.as_object_mut() {
             for (k, v) in m {

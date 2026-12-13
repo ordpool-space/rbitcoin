@@ -2,7 +2,6 @@
 
 use std::borrow::Cow;
 
-use bitcoin::hashes::Hash;
 use bitcoin::script::{Instruction, Script};
 use bitcoin::sighash::SighashCache;
 use bitcoin::Transaction;
@@ -46,10 +45,9 @@ pub fn verify(
         )?;
     }
     // Raw hashtype byte (may be 0 — must not normalize to SIGHASH_ALL).
-    let sighash = cache
-        .legacy_signature_hash(input_index.get(), script_code, sighash_ty)
-        .map_err(|_| ConsensusError::Script("p2pkh sighash".into()))?;
-    if crypto::verify_ecdsa(sighash.to_byte_array(), &sig, &pubkey) {
+    let sighash = crypto::legacy_signature_hash(cache, input_index.get(), script_code, sighash_ty)
+        .ok_or_else(|| ConsensusError::Script("p2pkh sighash".into()))?;
+    if crypto::verify_ecdsa(sighash, &sig, &pubkey) {
         Ok(())
     } else {
         Err(ConsensusError::Script("p2pkh ecdsa".into()))

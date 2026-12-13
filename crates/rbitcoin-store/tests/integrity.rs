@@ -1450,26 +1450,39 @@ fn class_a_sync_in_flight_does_not_pass_a_latched_failure() {
     let write = rbitcoin_store::ClassCWrite::for_test();
     connect_coinbase(&s, &write, 0, Fk::NULL, [0u8; 32]);
     // The pre-check walks the files in order: hold the first caller on the
-    // last one, and fail the second on the first, which the first has passed.
+    // last one, and fail the second on the first.
     let last = CLASS_A_FILES[CLASS_A_FILES.len() - 1].1(&s);
     let first = CLASS_A_FILES[0].1(&s);
     let hold = Duration::from_millis(400);
-    let start = Instant::now();
     rbitcoin_store::io_handle::arm_sync_delay(last, hold);
+    let (entered, in_seal) = std::sync::mpsc::channel();
     let (a_ok, b_ok, b_done) = std::thread::scope(|sc| {
-        let a = sc.spawn(|| s.txs.sync_class_a_data().is_ok());
-        std::thread::sleep(Duration::from_millis(100));
-        rbitcoin_store::io_handle::arm_fail_sync(first, 1);
+        let a = sc.spawn(|| {
+            // A holds the latch and has not walked the files yet. Its walk
+            // takes the one skip on the first file, so only B's sync fails.
+            // The start is stamped here, before A walks to the held file,
+            // so B's wait is measured over the whole hold.
+            rbitcoin_store::testutil::set_before_class_a_seal(Some(Box::new(move |_| {
+                let start = Instant::now();
+                rbitcoin_store::io_handle::arm_fail_sync_after(first, 1, 1);
+                entered.send(start).unwrap();
+            })));
+            s.txs.sync_class_a_data().is_ok()
+        });
+        // The hook is the only sender: a sync that never runs it would leave
+        // a plain recv blocked and the scope unable to join A.
+        let start = in_seal
+            .recv_timeout(Duration::from_secs(10))
+            .expect("the held sync never reached its seal");
         let b_ok = s.txs.sync_class_a_data().is_ok();
+        // Before the join, which waits out A's hold whatever B did.
         let b_done = start.elapsed();
         (a.join().unwrap(), b_ok, b_done)
     });
     assert!(!b_ok, "the armed sync did not fail");
-    // A succeeded only if its sync ran before the failure: the failing
-    // caller then returned after A's held sync, not during it. (If A started
-    // late, the failure latched first and A refused.)
+    assert!(a_ok, "the held sync refused: the failure latched before it");
     assert!(
-        !a_ok || b_done >= hold,
+        b_done >= hold,
         "a sync in flight succeeded while another failed beside it ({b_done:?})"
     );
     let _ = std::fs::remove_dir_all(&dir);

@@ -1942,7 +1942,7 @@ fn ibd_bad_prev_fork() {
         "confirm cancelled",
     ] {
         hub.query.set_lookup_taken_hi(Some(t + 2));
-        hub.query.set_lookup_started_hi(Some(t + 2));
+        hub.query.set_lookup_started_hi(hub.query.lookup_taken_gen(), Some(t + 2));
         apply_confirm_reject(&mut st, t + 2, h(0x5a), err, q, Some(&hub));
         assert_eq!(hub.query.lookup_taken_hi(), Some(t + 2), "{err}");
         assert_eq!(hub.query.lookup_started_hi(), Some(t + 2), "{err}");
@@ -1951,7 +1951,8 @@ fn ibd_bad_prev_fork() {
     st.record_height(h(0x5b), t + 2);
     let feed = ConfirmFeed::new();
     hub.query.set_lookup_taken_hi(Some(t + 2));
-    hub.query.set_lookup_started_hi(Some(t + 2));
+    hub.query
+        .set_lookup_started_hi(hub.query.lookup_taken_gen(), Some(t + 2));
     apply_confirm_reject_class(
         &mut st,
         t + 2,
@@ -1970,7 +1971,8 @@ fn ibd_bad_prev_fork() {
     assert_eq!(hub.query.lookup_started_hi(), Some(t + 2));
     assert!(st.halt.is_none());
     hub.query.set_lookup_taken_hi(None);
-    hub.query.set_lookup_started_hi(None);
+    hub.query
+        .set_lookup_started_hi(hub.query.lookup_taken_gen(), None);
 
     // Bad-prev forks. The node confirmed a loser at tip+1; the winner W at
     // tip+1 and its child E at tip+2 are headers. E's reject rewinds the hub

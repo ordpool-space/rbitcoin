@@ -305,6 +305,8 @@ fn script_row_job(
             bip66_active: flags.dersig,
             bip16_active: flags.p2sh,
             taproot_active: flags.taproot,
+            p2mr_active: false,
+            checkshrincs_active: false,
             minimal_if: flags.minimal_if,
             nullfail: flags.nullfail,
             low_s: flags.low_s,

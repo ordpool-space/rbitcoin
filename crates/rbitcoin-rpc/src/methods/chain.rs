@@ -732,14 +732,11 @@ pub fn off_chain_header(
             }
             fill_mtp_below(ctx, &mut times, h.0)?;
             let height = h.0.saturating_add(works.len() as u32);
-            let extra = sum_header_work(works);
-            let cw = match ctx.chain.as_ref() {
-                Some(hub) => hub
-                    .work_through_height(h.0)
-                    .map(|w| w + extra)
-                    .unwrap_or(extra),
-                None => extra,
-            };
+            let active = ctx
+                .chain
+                .as_ref()
+                .and_then(|hub| hub.work_through_height(h.0).ok());
+            let cw = sum_header_work(works.into_iter().chain(active));
             return Ok(Some(off_chain_done(
                 rec,
                 header_fk,
@@ -850,8 +847,10 @@ pub fn work_from_bits(bits: u32) -> bitcoin::Work {
     .work()
 }
 
+/// Chainwork sum that saturates to all-ones. A corrupted stored header can
+/// carry all-ones work, and `Work`'s `+` wraps in a release build.
 #[doc(hidden)]
-pub fn sum_header_work(works: Vec<bitcoin::Work>) -> bitcoin::Work {
+pub fn sum_header_work(works: impl IntoIterator<Item = bitcoin::Work>) -> bitcoin::Work {
     rbitcoin_net::sum_work(works.into_iter()).unwrap_or(bitcoin::Work::from_be_bytes([0xff; 32]))
 }
 
@@ -1163,9 +1162,15 @@ pub fn getblock_tx_json(
                 None => None,
             };
             let Some((fee, prevouts)) = row else {
-                return Ok(tx_to_json(tx, None, None, net));
+                return Ok(tx_to_json(tx, None, None, net, TxHex::Print));
             };
-            let mut obj = tx_to_json(tx, None, Some(json!({ "fee": sat_btc_json(fee) })), net);
+            let mut obj = tx_to_json(
+                tx,
+                None,
+                Some(json!({ "fee": sat_btc_json(fee) })),
+                net,
+                TxHex::Print,
+            );
             if verbosity >= 3 {
                 insert_vin_prevouts(&mut obj, &prevouts);
             }
@@ -1924,15 +1929,21 @@ pub fn buried_row(height: u32, at: u32) -> Value {
 }
 
 /// Buried deployments from the node's `ChainParams` (overlay heights included).
+/// P2MR (draft) has a row only where it has a height (regtest, or a `p2mr@H`
+/// overlay): Core leaves out a deployment that is not enabled.
 pub fn buried_deployments(params: &rbitcoin_consensus::ChainParams, at: u32) -> Value {
-    json!({
+    let mut rows = json!({
         "bip34": buried_row(params.btc.bip34_height, at),
         "bip66": buried_row(params.btc.bip66_height, at),
         "bip65": buried_row(params.btc.bip65_height, at),
         "csv": buried_row(params.csv_height(), at),
         "segwit": buried_row(params.segwit_height(), at),
         "taproot": buried_row(params.taproot_height(), at),
-    })
+    });
+    if params.p2mr_height() != u32::MAX {
+        rows["p2mr"] = buried_row(params.p2mr_height(), at);
+    }
+    rows
 }
 
 pub fn getdeploymentinfo(ctx: &RpcContext, params: &RpcParams) -> Result<Value, Value> {

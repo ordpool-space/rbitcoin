@@ -290,7 +290,7 @@ Electrum `testmempoolaccept` and Esplora `POST /txs/test` use the same walk.
 | server.ping / donation_address / peers.subscribe | done | `donation_address` is `""`; `peers.subscribe` is `[]`. |
 | JSON-RPC batch | done | A line holding a JSON array is a JSON-RPC 2.0 batch. Details follow. |
 | blockchain.tweaks.subscribe | done | `blockchain.tweaks.subscribe` streams tweak heights. Details follow. |
-| headers / block headers | done | Tip push on subscribe |
+| headers / block headers | done | Tip push on subscribe. `blockchain.block.header` and `blockchain.block.headers` refuse a non-zero `cp_height`: checkpoint proofs (`branch`, `root`) are not served. |
 | scripthash history / balance / listunspent | done | `blockchain.scripthash.get_history`, `blockchain.scripthash.get_balance` and `blockchain.scripthash.listunspent` serve scripthash rows. Details follow. |
 | scripthash.get_mempool / subscribe | done | `blockchain.scripthash.get_mempool`, `blockchain.scripthash.subscribe` and `blockchain.scripthash.unsubscribe` serve mempool rows and status. Details follow. |
 | transaction.get / get_merkle | done | `blockchain.transaction.get` and `blockchain.transaction.get_merkle` serve transaction rows. Details follow. |
@@ -444,6 +444,10 @@ A refused tx's error message carries the reason `sendrawtransaction` gives (`min
 A malformed request is still 1.
 The `-27` test needs the tx index, as RPC's does.
 `broadcast_package` wraps `accept_package` (Electrum **1.6**; P2P BIP331 still Q-48).
+Without `verbose`, it answers the 1.6 dictionary: `{"success": true}`, or `{"success": false, "errors": [{"txid", "error"}]}` for a refused package.
+A refusal names the member whose own admit failed, and every member when the package fails as a whole.
+A malformed request, an over-size package, and a node with no mempool are still JSON-RPC errors.
+With `verbose`, a refusal is still the daemon error, and the accepted result is keyed by txid with `allowed`, not Core's `submitpackage` object.
 
 ### transaction.testmempoolaccept
 

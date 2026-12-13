@@ -1,5 +1,5 @@
 use bitcoin::hex::FromHex;
-use rbitcoin_consensus::shrincs::{verify, Reject};
+use rbitcoin_consensus::shrincs::{signature_size, verify, Reject};
 
 struct Vector {
     pubkey: Vec<u8>,
@@ -188,4 +188,54 @@ fn shrincs_binds_each_path_to_the_other_root() {
     };
     assert_eq!(flip(&stateful_shallow(), SL_ROOT), Err(Reject::Grind));
     assert_eq!(flip(&stateless(), SF_ROOT), Err(Reject::Root));
+}
+
+/// Lengths from the reference (shrincs-bip `5a6878a`), on both sides of each
+/// change in the width of the leaf index: 255 is stateless, and any other
+/// indicator is the height of the stateful leaf.
+#[test]
+fn shrincs_signature_size_follows_the_indicator() {
+    let table = [
+        (255, 5777),
+        (254, 548),
+        (247, 660),
+        (246, 677),
+        (239, 789),
+        (238, 806),
+        (191, 1563),
+        (190, 1579),
+        (1, 4603),
+        (0, 4619),
+    ];
+    for (indicator, size) in table {
+        assert_eq!(signature_size(indicator), size, "indicator {indicator}");
+    }
+    for v in upstream().into_iter().chain(interop()) {
+        assert_eq!(signature_size(v.signature[0]), v.signature.len());
+    }
+}
+
+/// The vectors that Bitcoin Core's reference branch checks its verifier
+/// with (`src/test/data/shrincs_vectors.json`): valid and invalid
+/// signatures at the pin the draft BIPs name.
+#[test]
+fn shrincs_matches_the_core_reference_vectors() {
+    let vectors: Vec<serde_json::Value> =
+        serde_json::from_str(include_str!("fixtures/shrincs/core_vectors.json")).expect("json");
+    assert_eq!(vectors.len(), 41);
+    for v in &vectors {
+        let field = |name: &str| hex(v[name].as_str().expect("hex field"));
+        let got = verify(
+            &field("pubkey"),
+            &field("msg"),
+            &field("ctx"),
+            &field("sig"),
+        );
+        let comment = v["comment"].as_str().expect("comment");
+        assert_eq!(
+            got.is_ok(),
+            v["valid"].as_bool().expect("valid"),
+            "{comment}: {got:?}"
+        );
+    }
 }

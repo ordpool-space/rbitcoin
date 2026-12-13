@@ -32,8 +32,13 @@ pub fn group_assigned_pairs(pairs: &mut [(u64, u32)]) -> Result<AssignedKeys, St
         modulus = modulus.max(rel);
     }
     pairs.sort_unstable_by(|a, b| a.0.cmp(&b.0).then(a.1.cmp(&b.1)));
-    let mut keys = Vec::new();
-    let mut values = Vec::new();
+    let unique = if pairs.is_empty() {
+        0
+    } else {
+        1 + pairs.windows(2).filter(|w| w[0].0 != w[1].0).count()
+    };
+    let mut keys = Vec::with_capacity(unique);
+    let mut values = Vec::with_capacity(unique);
     let mut mlt = HashMap::new();
     let mut i = 0usize;
     while i < pairs.len() {
@@ -53,8 +58,6 @@ pub fn group_assigned_pairs(pairs: &mut [(u64, u32)]) -> Result<AssignedKeys, St
         }
         i = j;
     }
-    keys.shrink_to_fit();
-    values.shrink_to_fit();
     Ok(AssignedKeys {
         keys,
         values,
@@ -93,25 +96,33 @@ impl TxHeadMphf {
         let mut owned = pairs.to_vec();
         let grouped = group_assigned_pairs(&mut owned)?;
         drop(owned);
-        Self::write_grouped(base, grouped)
+        Self::write_parts(
+            base.as_ref(),
+            &grouped.keys,
+            &grouped.values,
+            &grouped.mlt,
+            grouped.modulus,
+        )
     }
 
-    pub fn write_grouped(
-        base: impl AsRef<Path>,
-        grouped: AssignedKeys,
+    pub(crate) fn write_parts(
+        base: &Path,
+        keys: &[u64],
+        values: &[u32],
+        mlt: &HashMap<u32, Vec<u32>>,
+        modulus: u32,
     ) -> Result<Self, StoreError> {
-        let base = base.as_ref();
         if let Some(parent) = base.parent() {
             let _ = std::fs::create_dir_all(parent);
         }
-        let mphf = BdzMphf::build_assigned(&grouped.keys, &grouped.values, grouped.modulus)?;
+        let mphf = BdzMphf::build_assigned(keys, values, modulus)?;
         mphf.write_packed_to(&mphf_path(base))?;
         drop(mphf);
         let rp = rel_path(base);
         if rp.is_file() {
             let _ = std::fs::remove_file(&rp);
         }
-        write_mlt(&mlt_path(base), &grouped.mlt)?;
+        write_mlt(&mlt_path(base), mlt)?;
         Self::open(base)
     }
 

@@ -45,7 +45,8 @@
 //!   waves have nothing left to claim. The publisher does not `wait_done`
 //!   until both waves have finished executing.
 //! - **write** = Class A + ensure + structural + class_c + spend
-//!   + `pins=` / `head_sub=` / `drain_join=` / `dequeue=` / `idx_put=`.
+//!   + `pins=` / `head_sub=` / `drain_join=` / `dequeue=` / `free_wait=` /
+//!     `idx_put=`.
 //!     `other=` is write-thread work minus that inventory.
 //!
 //! **Inventory:** write-stage names live on [`WriteStageSample`]. A new counter
@@ -114,6 +115,11 @@ pub struct WriteStageSample {
     /// Body-queue dequeue after confirm (`dequeue=`)
     pub dequeue_ms: u64,
     pub dequeue_ns: u64,
+    /// Hand-off of the written batch to `ibd-confirm-drop`, which parks on
+    /// a full slot. It is the free itself if that thread did not start
+    /// (`free_wait=`)
+    pub free_wait_ms: u64,
+    pub free_wait_ns: u64,
     /// Live filter and tweak put (`idx_put=`)
     pub idx_put_ms: u64,
     pub idx_put_ns: u64,
@@ -162,6 +168,7 @@ impl WriteStageSample {
         ),
         ("drain_join", |s| s.drain_join_ms, |s| s.drain_join_ns),
         ("dequeue", |s| s.dequeue_ms, |s| s.dequeue_ns),
+        ("free_wait", |s| s.free_wait_ms, |s| s.free_wait_ns),
         ("idx_put", |s| s.idx_put_ms, |s| s.idx_put_ns),
     ];
 }
@@ -904,6 +911,7 @@ pub fn sample(
     let drain_join_ns = w.write_drain_join_ns;
     let tip_flush_wait_ns = w.write_tip_flush_wait_ns;
     let dequeue_ns = w.write_dequeue_ns;
+    let free_wait_ns = w.write_free_wait_ns;
     let pins_take_ns = w.write_plan_take_ns;
     let pins_map_ns = w.write_create_map_ns;
     let head_sub_ns = w.write_head_sub_ns;
@@ -1001,6 +1009,8 @@ pub fn sample(
             drain_join_ns,
             dequeue_ms: ns_ms(dequeue_ns),
             dequeue_ns,
+            free_wait_ms: ns_ms(free_wait_ns),
+            free_wait_ns,
             idx_put_ms: ns_ms(idx_put_ns),
             idx_put_ns,
         },

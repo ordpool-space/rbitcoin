@@ -353,6 +353,22 @@ fn decode_rpc_subset() {
     assert!(anchor.get("witness_version").is_none(), "{anchor}");
     assert!(anchor.get("witness_program").is_none(), "{anchor}");
 
+    let v16 = "bcrt1sx6p8njlx7h9mc2agz4yg82dzne23050ncq72cneeecez2pst8mahn8xecsf8g6hzx94420";
+    let program =
+        "368279cbe6f5cbbc2ba8154883a9a29e5517d1f3c03cac4f39ce3225060b3efb799cd9c412746ae2";
+    let unknown = dispatch(&ctx, "validateaddress", vec![json!(v16)]).unwrap();
+    assert_eq!(
+        unknown,
+        json!({
+            "isvalid": true,
+            "address": v16,
+            "scriptPubKey": format!("6028{program}"),
+            "iswitness": true,
+            "witness_version": 16,
+            "witness_program": program,
+        })
+    );
+
     let still_never = dispatch(&ctx, "createrawtransaction", vec![]).unwrap_err();
     assert_eq!(still_never["code"], ERR_METHOD_NOT_FOUND);
 }
@@ -2906,6 +2922,45 @@ fn stale_block_v1_carries_size_fields() {
             assert_eq!(stale[field], active[field], "v{verbosity} {field}");
         }
     }
+}
+
+/// A stored header whose `bits` decode to a zero target carries all-ones
+/// work, as a corrupted record can. Chainwork through it saturates like
+/// `sum_header_work` instead of wrapping (or panicking in a debug build):
+/// on a side branch, and on the active chain, where the cold chain-work
+/// prefix is the first sum to reach it.
+#[test]
+fn corrupt_header_chainwork_saturates() {
+    let (ctx, _dir, hub) = ctx_regtest_hub();
+    let mined = dispatch(&ctx, "generate", vec![json!(3)]).unwrap();
+    let (parent_fk, parent) = ctx.query.header_at_height(Height(1)).unwrap().unwrap();
+    let mut bad = rbitcoin_store::HeaderRecord {
+        prev_fk: parent_fk,
+        bits: 0,
+        ..parent.clone()
+    };
+    bad.hash = wire_header_from_record(&bad, parent.hash)
+        .block_hash()
+        .to_byte_array();
+    let bad_fk = ctx.query.put_header(&bad).unwrap();
+    let saturated = json!("ff".repeat(32));
+    let bad_hex = BlockHash::from_byte_array(bad.hash).to_string();
+    let header = dispatch(&ctx, "getblockheader", vec![json!(bad_hex)]).unwrap();
+    assert_eq!(header["chainwork"], saturated, "{header}");
+    ctx.query
+        .store()
+        .confirmed
+        .set(&rbitcoin_store::ClassCWrite::for_test(), Height(2), bad_fk)
+        .unwrap();
+    hub.test_clear_chain_work_prefix();
+    let start = mined[0].as_str().unwrap();
+    let (status, body) = rest_text(&ctx, &format!("/rest/headers/2/{start}.json"), "");
+    assert_eq!(status, axum::http::StatusCode::OK, "{body}");
+    let rows: Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(rows[1]["hash"], json!(bad_hex), "{body}");
+    assert_eq!(rows[1]["chainwork"], saturated, "{body}");
+    let above = dispatch(&ctx, "getblockheader", vec![mined[2].clone()]).unwrap();
+    assert_eq!(above["chainwork"], saturated, "{above}");
 }
 
 /// Core `mediantime` on an inactive header is the median of that header and
@@ -9289,6 +9344,63 @@ fn sendraw_of_a_member_answers_after_the_failed_package() {
         .as_ref()
         .unwrap()
         .contains(&parent.compute_txid()));
+}
+
+/// Core stamps an entry's height under the lock that admits it. A block
+/// that connects after `submitpackage` commits the parent, and before the
+/// package indexes it, does not move the parent's height; in that window
+/// the entry already reports it.
+#[test]
+fn entry_height_is_the_commit_tip_across_a_block() {
+    let (ctx, _dir, _hub) = ctx_from_mature_pad(300_000_000);
+    let (addr, _) = p2wpkh_regtest();
+    let (parent_hex, parent) =
+        mature_coinbase_spend_hex(&ctx, generated_coinbase_value(&ctx, 1) - 1_000);
+    let child = child_of(&parent, 2_000);
+    let child_hex = rbitcoin_primitives::hex_encode(bitcoin::consensus::encode::serialize(&child));
+    let pid = json!(hash_hex_display(&parent.compute_txid().to_byte_array()));
+    let cid = json!(hash_hex_display(&child.compute_txid().to_byte_array()));
+    let admitted_at = dispatch(&ctx, "getblockcount", vec![]).unwrap();
+    let ctx = Arc::new(ctx);
+    let mp = Arc::clone(ctx.mempool.as_ref().unwrap());
+    mp.pause_after_tentative_commit
+        .store(true, Ordering::Release);
+    tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()
+        .unwrap()
+        .block_on(async move {
+            let ctx_op = Arc::clone(&ctx);
+            let op = tokio::spawn(async move {
+                let params = vec![json!([parent_hex, child_hex])];
+                dispatch_tip_connect(&ctx_op, "submitpackage", RpcParams::positional(params)).await
+            });
+            let deadline = Instant::now() + Duration::from_secs(10);
+            while !mp.contains(&parent.compute_txid())
+                || !mp.tentative_commit_parked.load(Ordering::Acquire)
+            {
+                assert!(Instant::now() < deadline, "submitpackage did not park");
+                tokio::task::yield_now().await;
+            }
+            let entry = dispatch(&ctx, "getmempoolentry", vec![pid.clone()]).unwrap();
+            assert_eq!(entry["height"], admitted_at, "committed, not yet indexed");
+            let empty = RpcParams::positional(vec![json!(addr), json!([])]);
+            dispatch_tip_connect(&ctx, "generateblock", empty)
+                .await
+                .unwrap();
+            let now = dispatch(&ctx, "getblockcount", vec![]).unwrap();
+            assert_eq!(now, admitted_at.as_u64().unwrap() + 1);
+            mp.pause_after_tentative_commit
+                .store(false, Ordering::Release);
+            op.await
+                .expect("join submitpackage")
+                .expect("the package is accepted");
+            for (id, height) in [(pid, admitted_at.clone()), (cid, now)] {
+                let entry = dispatch(&ctx, "getmempoolentry", vec![id]).unwrap();
+                assert_eq!(entry["height"], height, "the tip its own commit saw");
+            }
+        });
 }
 
 /// A package that fails takes back its parent and every spender of it. A

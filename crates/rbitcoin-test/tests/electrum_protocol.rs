@@ -2164,7 +2164,14 @@ async fn electrum_leftover_mempool_does_not_double_count() {
     )
     .await;
     assert_eq!(
-        pkg_miss["error"]["message"], "bad-txns-inputs-missingorspent",
+        pkg_miss["result"],
+        json!({
+            "success": false,
+            "errors": [{
+                "txid": miss.compute_txid().to_string(),
+                "error": "bad-txns-inputs-missingorspent",
+            }],
+        }),
         "invalid package with hub: {pkg_miss}"
     );
 
@@ -2215,6 +2222,17 @@ async fn electrum_leftover_mempool_does_not_double_count() {
     assert_eq!(
         pkg_bad_version["error"]["message"], "version",
         "{pkg_bad_version}"
+    );
+    let quiet_bad_version = rpc(
+        &mut stream,
+        63,
+        "blockchain.transaction.broadcast_package",
+        json!([[bad_version_hex]]),
+    )
+    .await;
+    assert_eq!(
+        quiet_bad_version["result"]["errors"][0]["error"], "version",
+        "{quiet_bad_version}"
     );
     let mut pkg_over_max = pkg.clone();
     pkg_over_max.output[0].value = Amount::from_sat(1);
@@ -2278,6 +2296,25 @@ async fn electrum_leftover_mempool_does_not_double_count() {
         }],
     };
     let pkg2_hex = bitcoin::consensus::encode::serialize_hex(&pkg2);
+    let child_refused = rpc(
+        &mut stream,
+        13,
+        "blockchain.transaction.broadcast_package",
+        json!([[pkg2_hex.clone(), miss_hex]]),
+    )
+    .await;
+    assert_eq!(
+        child_refused["result"],
+        json!({
+            "success": false,
+            "errors": [{
+                "txid": miss.compute_txid().to_string(),
+                "error": "bad-txns-inputs-missingorspent",
+            }],
+        }),
+        "the refusal names the member that failed: {child_refused}"
+    );
+    assert!(!mp.contains(&pkg2.compute_txid()), "{child_refused}");
     let packed2 = rpc(
         &mut stream,
         10,
@@ -2286,8 +2323,8 @@ async fn electrum_leftover_mempool_does_not_double_count() {
     )
     .await;
     assert_eq!(
-        packed2["result"].as_str(),
-        Some("success"),
+        packed2["result"],
+        json!({"success": true}),
         "non-verbose package: {packed2}"
     );
 

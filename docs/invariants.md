@@ -147,29 +147,37 @@ repair (`scripts/repair-idx-double-append.py`) does not apply to schema 22.
 
 In-flight is the only RAM `txid → create_fk` cache for **planned** creates
 (plus `CreatePin` outs). Archived parents ride the load-batch skeleton.
-Lookup snapshots drain+fence **before** TipOnly and rides that height on
-the last load batch of the wave. Load drops map rows with pack height
-below the snapshot **after** that batch's in-flight read. Stamp skips
+Lookup snapshots drain+fence **before** TipOnly and rides both that height
+and the wave's monotone prune floor (drain+fence lowered by load's published
+retain window) on the last load batch of the wave. Load steps the retain
+window against `drain - extra` and drops map rows with pack height below
+`min(floor, drain - extra)` **after** that batch's in-flight read. Stamp skips
 `body_range` when in-flight still has outs (n−1); pin needs those outs.
 Skeleton / leftover TipOnly is the home once the pack is gone.
 Last-write identity and write-phase reject of an out-of-order in-flight
 bind: [`errata.md`](./errata.md).
 
-Equality (`pack height == snapshot`) keeps the row. Disconnect drops
+Equality (`pack height == prune height`) keeps the row. Disconnect drops
 packs at/above the leaving **pack** height **before** the next bind.
 
 Lookup keeps the txids of the blocks it has decoded above its last
-drain+fence snapshot (`UndrainedCreates`, one set on the lookup thread). A
+monotone prune floor (`drain_and_fence_hi` lowered by load's published
+retain window; `UndrainedCreates`, one set on the lookup thread). A
 prev txid in that set is left out of the wave's TipOnly need. The set is
 not a `txid → create_fk` cache and it binds nothing. Load binds the parent
-from in-flight, which holds every pack at or above the same snapshot. The
-wave marks the heights its own snapshot has reached dead before it reads,
-so a create load may have dropped is always read. Every re-arm changes the
-generation. Load clears in-flight on that change and the set empties on
-it. A height decoded again replaces itself and every height above it. The
-set is a fixed table of 40-bit txid tags, hashed under a random key of its
-own, so two txids can share a slot: a prev that does is left out though
-lookup recorded no create of it.
+from in-flight, which holds every pack at or above the same prune floor
+passed on the wave's last load batch and steps the retain window for
+subsequent waves. The wave marks the heights its own floor has reached dead
+before it reads, so a create load may have dropped is always read. Heights
+already archived on disk (`header_has_class_a_body`) are forgotten from the
+set after the wave's kind probe so later spends still read their `create.loc`
+range from `tx.head` (load keeps archived packs creates-only, with no
+`CreatePin`). Every
+re-arm changes the generation. Load clears in-flight on that change and the
+set empties and resets its floor on it. A height decoded again replaces
+itself and every height above it. The set is a fixed table of 40-bit txid
+tags, hashed under a random key of its own, so two txids can share a slot:
+a prev that does is left out though lookup recorded no create of it.
 
 A key lookup left out binds from in-flight, to the create load itself
 planned for that txid. If in-flight does not hold it, load reads that key
