@@ -1124,6 +1124,11 @@ pub struct MempoolPerfSample {
     pub get_coin_create_mtp: u64,
 }
 
+/// How long a pool loaded from disk holds `/readyz` while it waits for its
+/// first check against the followed peer (`--peer-mempool-sync`). A peer
+/// that never completes the check does not keep the node unready.
+pub const PEER_CHECK_MAX_SECS: u64 = 15 * 60;
+
 /// Core default `-mempoolexpiry` (336 hours) in seconds.
 #[doc(hidden)]
 pub const DEFAULT_MEMPOOL_EXPIRY_SECS: u64 = 336 * 3600;
@@ -1602,6 +1607,11 @@ pub struct MempoolHub {
     pub dir: PathBuf,
     /// Local txs not yet requested by a peer, plus getdatas that beat the note.
     pub unbroadcast: Mutex<Unbroadcast>,
+    /// The pool loaded txs from disk and no liveness sweep of the followed
+    /// peer has finished since (`--peer-mempool-sync`).
+    peer_check_pending: AtomicBool,
+    /// Node second after which a pending check no longer holds readiness.
+    peer_check_until: AtomicU64,
     /// Core `ReattemptInitialBroadcast`: node second of the next pass. `0`
     /// schedules the first one.
     unbroadcast_reattempt_at: AtomicU64,
@@ -2193,6 +2203,8 @@ impl MempoolHub {
             meter_get_coin: AtomicU64::new(0),
             meter_get_coin_create_mtp: AtomicU64::new(0),
             sh_index: Mutex::new(MempoolShIndex::new()),
+            peer_check_pending: AtomicBool::new(false),
+            peer_check_until: AtomicU64::new(0),
             unbroadcast: Mutex::new(Unbroadcast {
                 live: unbroadcast,
                 early: HashSet::new(),
@@ -2262,6 +2274,13 @@ impl MempoolHub {
         // Stored accept times feed expiry and `getmempoolentry.time`. A loaded
         // tx is not queued for INV. Like Core's load, it takes a fresh entry
         // sequence, so a peer cannot getdata it before an INV.
+        if !loaded.is_empty() {
+            hub.peer_check_until.store(
+                hub.relay_now_secs().saturating_add(PEER_CHECK_MAX_SECS),
+                Ordering::Relaxed,
+            );
+            hub.peer_check_pending.store(true, Ordering::Release);
+        }
         for (txid, wtxid, at) in loaded {
             if hub.contains(&txid) {
                 let seq = hub.next_relay_seq.fetch_add(1, Ordering::Relaxed);
@@ -2799,6 +2818,73 @@ impl MempoolHub {
 
     #[doc(hidden)]
     pub fn remove_expired_roots(&self, roots: &[Txid]) -> usize {
+        self.remove_roots_with(roots, RemovalReason::Expiry)
+    }
+
+    /// Drop txs the followed peer no longer has, with their in-mempool
+    /// descendants, as Core's removals there take descendants along.
+    pub fn remove_peer_dropped(&self, roots: &[Txid]) -> usize {
+        self.remove_roots_with(roots, RemovalReason::PeerDropped)
+    }
+
+    /// Live txs a `mempool` reply should have listed and did not: accepted
+    /// at or before `max_at`, not in `listed` (wtxids when `by_wtxid`, else
+    /// txids), paying at least the feefilter the peer was sent (Core leaves
+    /// a tx below it out of the reply, `src/net_processing.cpp:5742-5745`,
+    /// v30.2), and not a locally submitted tx no peer has asked for yet.
+    /// The fee check uses Core's sigop-adjusted size
+    /// (`GetVirtualTransactionSize`, 20 bytes per sigop); it only spares
+    /// asks, the caller removes nothing on this list alone.
+    pub fn liveness_candidates(
+        &self,
+        max_at: u64,
+        listed: &HashSet<[u8; 32]>,
+        by_wtxid: bool,
+        filter_sat_kvb: i64,
+    ) -> Vec<(Txid, Wtxid)> {
+        let unbroadcast = self.unbroadcast.lock().unwrap().live.clone();
+        let order: Vec<(Txid, Wtxid)> = {
+            let ix = self.relay_index.lock().unwrap();
+            ix.expiry_order
+                .iter()
+                .take_while(|(&(at, _), _)| at <= max_at)
+                .map(|(&(_, w), t)| (*t, w))
+                .collect()
+        };
+        let filter = u64::try_from(filter_sat_kvb).unwrap_or(0);
+        let g = self.lock_read();
+        order
+            .into_iter()
+            .filter(|(t, w)| {
+                let key = if by_wtxid {
+                    w.to_byte_array()
+                } else {
+                    t.to_byte_array()
+                };
+                !listed.contains(&key) && !unbroadcast.contains(t)
+            })
+            .filter(|(t, _)| {
+                g.graph.get(t).is_some_and(|e| {
+                    let vsize = e.weight.max(e.sigop_cost.saturating_mul(20)).div_ceil(4);
+                    e.fee_sat.saturating_mul(1000) >= filter.saturating_mul(vsize)
+                })
+            })
+            .collect()
+    }
+
+    /// The loaded pool has not been checked against the followed peer yet,
+    /// and [`PEER_CHECK_MAX_SECS`] since the open have not passed.
+    pub fn peer_check_pending(&self) -> bool {
+        self.peer_check_pending.load(Ordering::Acquire)
+            && self.relay_now_secs() < self.peer_check_until.load(Ordering::Relaxed)
+    }
+
+    /// A full liveness sweep of the followed peer finished.
+    pub fn note_peer_check_done(&self) {
+        self.peer_check_pending.store(false, Ordering::Release);
+    }
+
+    fn remove_roots_with(&self, roots: &[Txid], reason: RemovalReason) -> usize {
         if roots.is_empty() {
             return 0;
         }
@@ -2828,7 +2914,7 @@ impl MempoolHub {
                     n += 1;
                 }
             }
-            let _ = g.remove_live_txids(&present, Removal::Committed(RemovalReason::Expiry));
+            let _ = g.remove_live_txids(&present, Removal::Committed(reason));
             for t in &present {
                 if !g.graph.contains(t) {
                     self.unindex_txid(t);
