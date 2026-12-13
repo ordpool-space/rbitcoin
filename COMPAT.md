@@ -149,11 +149,15 @@ bounded by the cap and answers whatever its count.
 
 `--sh-totals` (default **off**) keeps the chain stats of scripts above the cap, so Esplora
 `/address/:address` and `/scripthash/:hash` answer them (same body as an uncapped join) instead of
-**503**. A script is seeded once from the full join (under `--heavy-sh-creates`) when first asked
-for, then moved per connected and disconnected block. A read at most 8 blocks from the kept height
+**503**. No request computes them: the first read of a script without kept totals queues it and
+is **503** `scripthash totals not yet kept, seeding` with `Retry-After: 60` (also when the queue of
+64 scripts is full). One background thread seeds the queue at the spend-index backfill's read
+budget, from the full join with the cap lifted, so it needs
+`--sh-spend-index` and a complete spend history (until then **503** `scripthash spend index:
+building`). The kept totals then move per connected and disconnected block. A read at most 8 blocks from the kept height
 (write-behind lag, a short `?asof=`) adds or subtracts those blocks; a farther view takes the join.
 Its `mempool_stats` count the confirmed coins a pooled tx spends from that tx's prevouts. At most
-4096 scripts are kept; beyond that the stats are refused as before. Electrum stays capped; `/utxo`
+4096 scripts are kept; beyond that the stats are refused with the cap's 503. Electrum stays capped; `/utxo`
 answers above the cap only from the spend index (see `--sh-spend-index`).
 
 `--heavy-sh-creates N` (default **10000**; **0** = off) runs unpaged joins with

@@ -3351,13 +3351,15 @@ impl Query {
     }
 
     /// [`Self::sh_utxos_limit`] before the list is read, from the kept
-    /// totals ([`Self::sh_totals_stats`], which seeds them once): a script
+    /// totals ([`Self::sh_totals_stats`], which queues the seed of a script
+    /// without them): a script
     /// above `--max-sh-creates` whose confirmed unspent outputs at `view`,
     /// funded less spent, are more than the limit. electrs refuses on the
     /// confirmed set before it lays the mempool over it
     /// (`src/new_index/schema.rs` `utxo_delta`), so no overlay changes this
     /// answer, and it comes before the read budget of a list that would
-    /// never be served. Without kept totals the list decides.
+    /// never be served. Without kept totals, or while they are seeded, the
+    /// list decides.
     pub fn sh_utxos_limit_from_totals(
         &self,
         scripthash: &[u8; 32],
@@ -3367,8 +3369,10 @@ impl Query {
         if !self.sh_creates_over_cap(self.scripthash_create_count(scripthash)?) {
             return Ok(());
         }
-        let Some(stats) = self.sh_totals_stats(scripthash, view)? else {
-            return Ok(());
+        let stats = match self.sh_totals_stats(scripthash, view) {
+            Ok(Some(stats)) => stats,
+            Ok(None) | Err(StoreError::ShTotalsSeeding) => return Ok(()),
+            Err(e) => return Err(e),
         };
         let n = stats.funded_txo_count.saturating_sub(stats.spent_txo_count) as usize;
         if n > limit as usize {
@@ -3389,8 +3393,8 @@ impl Query {
     /// Confirmed chain_stats for Esplora address/scripthash routes.
     ///
     /// The kept totals when `--sh-totals` holds them for this script
-    /// (`sh_totals_stats`), else one expand+spend join (same walk as
-    /// history / balance / listunspent).
+    /// (`sh_totals_stats`, which refuses while they are seeded), else one
+    /// expand+spend join (same walk as history / balance / listunspent).
     pub fn scripthash_chain_stats(
         &self,
         scripthash: &[u8; 32],

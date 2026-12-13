@@ -180,6 +180,7 @@ impl Chain {
         let q = Query::open_or_create_tiny(dir.path()).unwrap();
         q.set_genesis_coinbase_txid(genesis);
         q.set_max_sh_creates(cap);
+        q.set_sh_spend_index(true).unwrap();
         q.set_sh_totals(true);
         Self {
             _dir: dir,
@@ -291,11 +292,39 @@ fn cap_refusal(c: &Chain, sh: &[u8; 32]) -> String {
     c.q.scripthash_chain_stats(sh).unwrap_err().to_string()
 }
 
+/// A read of `sh` at `view` that queues its seed: the refusal's text, and
+/// no record kept.
+fn queued(c: &Chain, sh: &[u8; 32], view: &rbitcoin_query::ChainView) {
+    let err = c.q.scripthash_chain_stats_in(sh, view).unwrap_err();
+    assert_eq!(err.to_string(), rbitcoin_store::error::SH_TOTALS_SEEDING);
+    assert!(
+        !c.q.sh_totals.snapshot().records.contains_key(sh),
+        "no read seeds"
+    );
+}
+
+/// [`queued`] at the pinned scripthash view.
+fn queued_at_tip(c: &Chain, sh: &[u8; 32]) {
+    let view = c.q.pin_sh_chain_view().unwrap().expect("sh view");
+    queued(c, sh, &view);
+}
+
+/// Run the background seed until the queue is empty.
+fn seed_queue(c: &Chain) {
+    while c
+        .q
+        .sh_totals_seed_next(Default::default(), &mut Free(false))
+        .unwrap()
+        .is_some()
+    {}
+}
+
 /// With `--sh-totals`, stats of a script above `--max-sh-creates` are the
-/// full join's, seeded once and then kept per block: later reads, the
-/// blocks the write-behind applies, a disconnect and its replacement, and
-/// an `asof` view below the kept height all match the lifted join without
-/// running it again. Off, the same read is refused.
+/// full join's, seeded once by the background seed and then kept per
+/// block: later reads, the blocks the write-behind applies, a disconnect
+/// and its replacement, and an `asof` view below the kept height all match
+/// the lifted join without running it again. Off, the same read is
+/// refused.
 #[test]
 fn kept_totals_follow_the_chain_without_a_join() {
     let sh = script_hash(A);
@@ -305,9 +334,12 @@ fn kept_totals_follow_the_chain_without_a_join() {
         "scripthash join exceeds --max-sh-creates (3 creates, cap 2)",
         "totals off: refused"
     );
+    track(&c, 2);
     c.q.set_sh_totals(true);
     let want = c.lifted(&sh);
-    assert_eq!(c.joined(&sh), want, "first read seeds from the join");
+    queued_at_tip(&c, &sh);
+    seed_queue(&c);
+    assert_eq!(c.joined(&sh), want, "the seed is the join's");
     let kept = c.q.sh_totals.snapshot();
     assert_eq!(kept.through.map(|t| t.0), Some(3));
     assert_eq!(kept.records.get(&sh), Some(&want));
@@ -372,7 +404,10 @@ fn under_cap_script_keeps_the_join() {
 fn kept_totals_reload_and_replay() {
     let sh = script_hash(A);
     let (c, genesis, _coin) = over_cap_chain("sh-totals-reload");
+    track(&c, 2);
     c.q.set_sh_totals(true);
+    queued_at_tip(&c, &sh);
+    seed_queue(&c);
     let want = c.joined(&sh);
     // The next block's sync writes the seeded record.
     let mut c = c;
@@ -406,12 +441,15 @@ fn kept_totals_reload_and_replay() {
     let c = c.reopen(genesis);
     assert!(c.q.sh_totals.snapshot().records.is_empty(), "other block");
     assert!(!path.exists(), "dropped file");
+    queued_at_tip(&c, &sh);
+    seed_queue(&c);
     assert_eq!(c.joined(&sh), c.lifted(&sh), "seeded again");
 }
 
-/// A seed taken at a view below the kept height answers that view and is
-/// stored moved up to the kept height: the next read at the tip matches the
-/// lifted join there without a join.
+/// A read at a view below the kept height queues the seed. The seed is
+/// kept at the kept height, matches the lifted join there without a join,
+/// and the same view below it is then answered from the kept totals moved
+/// down to it.
 #[test]
 fn seed_below_the_kept_height_is_stored_at_it() {
     let sh = script_hash(A);
@@ -420,18 +458,21 @@ fn seed_below_the_kept_height_is_stored_at_it() {
         let cb = c.coinbase(&[(v, A)]);
         c.block(&[cb], 0);
     }
+    track(&c, 2);
     c.q.set_sh_totals(true);
     let at3 = c.view_at(3);
+    queued(&c, &sh, &at3);
+    seed_queue(&c);
+    let kept = c.q.sh_totals.snapshot();
+    assert_eq!(kept.through.map(|t| t.0), Some(5));
+    assert_eq!(kept.records.get(&sh), Some(&c.lifted(&sh)), "kept at 5");
+    #[cfg(debug_assertions)]
+    assert_eq!(c.posting_loads(|| c.joined(&sh)), (c.lifted(&sh), 0));
     assert_eq!(
         c.q.scripthash_chain_stats_in(&sh, &at3).unwrap(),
         c.lifted_at(&sh, &at3),
-        "the seed answers its own view"
+        "the kept totals moved down to the read's view"
     );
-    let kept = c.q.sh_totals.snapshot();
-    assert_eq!(kept.through.map(|t| t.0), Some(5));
-    assert_eq!(kept.records.get(&sh), Some(&c.lifted(&sh)), "moved to 5");
-    #[cfg(debug_assertions)]
-    assert_eq!(c.posting_loads(|| c.joined(&sh)), (c.lifted(&sh), 0));
 }
 
 /// A view more than `SH_TOTALS_MAX_GAP` blocks from the kept height takes
@@ -440,7 +481,10 @@ fn seed_below_the_kept_height_is_stored_at_it() {
 fn far_view_takes_the_join() {
     let sh = script_hash(A);
     let (mut c, _genesis, _coin) = over_cap_chain("sh-totals-far-view");
+    track(&c, 2);
     c.q.set_sh_totals(true);
+    queued_at_tip(&c, &sh);
+    seed_queue(&c);
     assert_eq!(c.joined(&sh), c.lifted(&sh));
     for _ in 0..=rbitcoin_query::sh_totals::SH_TOTALS_MAX_GAP {
         let cb = c.coinbase(&[(1, C)]);
@@ -461,8 +505,11 @@ fn far_view_takes_the_join() {
 fn replaced_view_takes_the_join() {
     let sh = script_hash(A);
     let (mut c, _genesis, _coin) = over_cap_chain("sh-totals-replaced-view");
+    track(&c, 2);
     c.q.set_sh_totals(true);
     let stale = c.view_at(3);
+    queued(&c, &sh, &stale);
+    seed_queue(&c);
     assert_eq!(
         c.q.scripthash_chain_stats_in(&sh, &stale).unwrap(),
         c.lifted(&sh)
@@ -499,9 +546,16 @@ fn several_outputs_to_one_script_in_one_tx_count_each() {
     };
     assert_eq!(c.summed(&sh), before);
     assert_eq!(c.lifted(&sh), before);
+    track(&c, 2);
     c.q.set_sh_totals(true);
-    assert_eq!(c.joined(&sh), before, "seed");
-    assert_eq!(c.q.sh_totals.snapshot().records.get(&sh), Some(&before));
+    queued_at_tip(&c, &sh);
+    seed_queue(&c);
+    assert_eq!(
+        c.q.sh_totals.snapshot().records.get(&sh),
+        Some(&before),
+        "seed"
+    );
+    assert_eq!(c.joined(&sh), before);
 
     let cb2 = c.coinbase(&[(1, C)]);
     let t = c.spend(&[(cb_txid, 3)], &[(546, A), (100, B), (546, A), (546, A)]);
@@ -521,4 +575,127 @@ fn several_outputs_to_one_script_in_one_tx_count_each() {
         "kept"
     );
     assert_eq!(c.joined(&sh), after);
+}
+
+/// A pacer without a clock or read counters that never sleeps, cancelled
+/// when `stop` is set.
+struct Free(bool);
+
+impl rbitcoin_query::sh_spend_backfill::ShSpendPacer for Free {
+    fn io(&mut self) -> Option<rbitcoin_query::sh_spend_backfill::ProcIo> {
+        None
+    }
+    fn elapsed(&mut self) -> std::time::Duration {
+        std::time::Duration::ZERO
+    }
+    fn sleep(&mut self, _: std::time::Duration) {}
+    fn cancelled(&self) -> bool {
+        self.0
+    }
+}
+
+/// Turn the spend index on with `cap` as `--max-sh-creates` and its
+/// threshold, track every script above it and fill their histories.
+fn track(c: &Chain, cap: u32) {
+    use rbitcoin_query::sh_spend_backfill::ShSpendBackfillThrottle;
+    c.q.set_max_sh_creates(cap);
+    c.q.set_sh_spend_index(true).unwrap();
+    let stop = std::sync::atomic::AtomicBool::new(false);
+    c.q.sh_spend_activate(ShSpendBackfillThrottle::default(), &stop)
+        .unwrap()
+        .expect("scan ran");
+    fill(c);
+}
+
+/// A history round on the per-script path.
+fn fill(c: &Chain) {
+    c.q.sh_spend_backfill_round_on(
+        Default::default(),
+        &mut || Box::new(Free(false)),
+        Some(rbitcoin_query::sh_spend_index::ShSpendHistoryPath::PerScript),
+    );
+}
+
+fn fold_at(c: &Chain, sh: &[u8; 32], view: &rbitcoin_query::ChainView) -> ScriptHashChainStats {
+    c.q.sh_totals_fold(sh, view, Default::default(), &mut Free(false))
+        .unwrap()
+        .expect("not cancelled")
+}
+
+fn fold(c: &Chain, sh: &[u8; 32]) -> ScriptHashChainStats {
+    let view = c.q.pin_sh_chain_view().unwrap().expect("sh view");
+    fold_at(c, sh, &view)
+}
+
+/// A fold stops when its pacer is cancelled, and refuses a script whose
+/// spend history is not complete.
+#[test]
+fn the_fold_stops_when_cancelled_and_needs_the_history() {
+    let (c, _genesis, _coin) = over_cap_chain("sh-totals-fold-cancel");
+    let sh = script_hash(A);
+    let view = c.q.pin_sh_chain_view().unwrap().expect("sh view");
+    c.q.set_sh_spend_index(true).unwrap();
+    let err =
+        c.q.sh_totals_fold(&sh, &view, Default::default(), &mut Free(false))
+            .unwrap_err();
+    assert_eq!(err.to_string(), "scripthash spend index: building");
+    track(&c, 2);
+    assert_eq!(
+        c.q.sh_totals_fold(&sh, &view, Default::default(), &mut Free(true))
+            .unwrap(),
+        None
+    );
+    assert_eq!(fold(&c, &sh), c.lifted(&sh));
+}
+
+/// With `--sh-totals`, a read of a script above the cap whose spend
+/// history is not complete is `scripthash spend index: building`, queues
+/// nothing and runs no join. Once the history is filled the read queues
+/// the script and is `scripthash totals not yet kept, seeding`, and the
+/// background seed keeps what the lifted join gives.
+#[test]
+fn reads_queue_and_the_seeder_seeds() {
+    use rbitcoin_query::sh_spend_backfill::ShSpendBackfillThrottle;
+    let (c, _genesis, _coin) = over_cap_chain("sh-totals-queue");
+    let sh = script_hash(A);
+    c.q.set_sh_spend_index(true).unwrap();
+    let stop = std::sync::atomic::AtomicBool::new(false);
+    c.q.sh_spend_activate(ShSpendBackfillThrottle::default(), &stop)
+        .unwrap()
+        .expect("scan ran");
+    c.q.set_sh_totals(true);
+    let read = |c: &Chain| c.q.scripthash_chain_stats(&sh).unwrap_err().to_string();
+    #[cfg(debug_assertions)]
+    assert_eq!(
+        c.posting_loads(|| read(&c)),
+        ("scripthash spend index: building".to_string(), 0)
+    );
+    #[cfg(not(debug_assertions))]
+    assert_eq!(read(&c), "scripthash spend index: building");
+    assert_eq!(c.q.sh_totals.seeds_pending(), 0);
+    fill(&c);
+    #[cfg(debug_assertions)]
+    assert_eq!(
+        c.posting_loads(|| read(&c)),
+        ("scripthash totals not yet kept, seeding".to_string(), 0)
+    );
+    #[cfg(not(debug_assertions))]
+    assert_eq!(read(&c), "scripthash totals not yet kept, seeding");
+    assert_eq!(read(&c), "scripthash totals not yet kept, seeding");
+    assert_eq!(c.q.sh_totals.seeds_pending(), 1);
+    assert_eq!(
+        c.q.sh_totals_seed_next(Default::default(), &mut Free(false))
+            .unwrap(),
+        Some(sh)
+    );
+    assert_eq!(c.q.sh_totals.seeds_pending(), 0);
+    let want = c.lifted(&sh);
+    assert_eq!(c.q.sh_totals.snapshot().records.get(&sh), Some(&want));
+    assert_eq!(c.joined(&sh), want);
+    assert_eq!(
+        c.q.sh_totals_seed_next(Default::default(), &mut Free(false))
+            .unwrap(),
+        None,
+        "empty queue"
+    );
 }

@@ -13,16 +13,26 @@
 //! With `--sh-totals` ([`Query::set_sh_totals`]) the node keeps the chain
 //! stats of scripts above `--max-sh-creates` ([`ShTotals`]), so Esplora
 //! answers their `/address` and `/scripthash` stats instead of refusing the
-//! join. A script's totals are seeded once from the full join when it is
-//! first asked for, then moved by each block's rows: the write-behind adds a
-//! block when it applies it, a disconnect subtracts it. A read whose view is
-//! a few blocks from the kept height adds or subtracts those blocks' rows
-//! for its one script.
+//! join. A script's totals are seeded once, then moved by each block's
+//! rows: the write-behind adds a block when it applies it, a disconnect
+//! subtracts it. A read whose view is a few blocks from the kept height adds
+//! or subtracts those blocks' rows for its one script.
+//!
+//! No read seeds. A read of a script without kept totals queues it
+//! ([`ShTotals`], at most [`SH_TOTALS_SEED_QUEUE`] scripts, each once) and is
+//! refused with [`StoreError::ShTotalsSeeding`]; one background thread seeds
+//! the queue ([`Query::sh_totals_seed_next`]) at the read budget of the
+//! spend-index backfill. A request that gives up therefore leaves no work
+//! running on its behalf beyond the one queued seed.
 
 use super::*;
 use crate::scripthash::{lift_max_sh_creates, ScriptHashChainStats, ShJoinNeed};
+use crate::sh_spend_backfill::{throttle_wait, ShSpendBackfillThrottle, ShSpendPacer};
+use rbitcoin_store::error::ShSpendRefusal;
 use rbitcoin_store::script_hash;
-use std::sync::RwLock;
+use std::collections::VecDeque;
+use std::sync::{Condvar, Mutex, RwLock};
+use std::time::Duration;
 
 /// Kept totals file next to the scripthash head.
 pub const SH_TOTALS_NAME: &str = "scripthash.totals";
@@ -40,6 +50,10 @@ pub const SH_TOTALS_MAX_KEYS: usize = 4096;
 /// the write-behind lag at the tip and a short `?asof=`. A farther view
 /// takes the join.
 pub const SH_TOTALS_MAX_GAP: u32 = 8;
+/// Scripts waiting for the background seed, counting the one being
+/// seeded. A read of a script that finds the queue full is refused as one
+/// that queued it, and queues it on a later read.
+pub const SH_TOTALS_SEED_QUEUE: usize = 64;
 
 /// Height and hash of one best-chain block.
 pub type ShTotalsThrough = (u32, [u8; 32]);
@@ -125,6 +139,16 @@ pub struct ShTotals {
     enabled: AtomicBool,
     state: RwLock<ShTotalsState>,
     dirty: AtomicBool,
+    seeds: Mutex<ShSeedQueue>,
+    seeds_ready: Condvar,
+}
+
+/// Scripts waiting for the background seed, oldest first. `members` holds
+/// the queued scripts and the one being seeded, so neither is queued twice.
+#[derive(Default)]
+struct ShSeedQueue {
+    order: VecDeque<[u8; 32]>,
+    members: HashSet<[u8; 32]>,
 }
 
 impl ShTotals {
@@ -139,6 +163,53 @@ impl ShTotals {
     /// A copy of the kept totals.
     pub fn snapshot(&self) -> ShTotalsState {
         self.read().clone()
+    }
+
+    fn seeds(&self) -> std::sync::MutexGuard<'_, ShSeedQueue> {
+        self.seeds.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Queue `sh` for the background seed. `false` when the queue is full;
+    /// a script already queued or being seeded stays where it is.
+    pub fn queue_seed(&self, sh: &[u8; 32]) -> bool {
+        let mut q = self.seeds();
+        if q.members.contains(sh) {
+            return true;
+        }
+        if q.members.len() >= SH_TOTALS_SEED_QUEUE {
+            return false;
+        }
+        q.members.insert(*sh);
+        q.order.push_back(*sh);
+        self.seeds_ready.notify_all();
+        true
+    }
+
+    /// Scripts queued or being seeded.
+    pub fn seeds_pending(&self) -> usize {
+        self.seeds().members.len()
+    }
+
+    /// Wait up to `d` for a queued script. `true` when one is queued.
+    pub fn wait_for_seed(&self, d: Duration) -> bool {
+        let q = self.seeds();
+        if !q.order.is_empty() {
+            return true;
+        }
+        let (q, _) = self
+            .seeds_ready
+            .wait_timeout(q, d)
+            .unwrap_or_else(|e| e.into_inner());
+        !q.order.is_empty()
+    }
+
+    /// The oldest queued script. It stays a member until [`Self::seed_done`].
+    fn take_seed(&self) -> Option<[u8; 32]> {
+        self.seeds().order.pop_front()
+    }
+
+    fn seed_done(&self, sh: &[u8; 32]) {
+        self.seeds().members.remove(sh);
     }
 
     /// Height and hash of the kept totals, and the scripts they hold.
@@ -536,12 +607,26 @@ impl Query {
         from: (u32, [u8; 32]),
         to: (u32, [u8; 32]),
     ) -> Result<Option<ScriptHashChainStats>, QueryError> {
+        self.shift_sh_stats_within(sh, stats, from, to, SH_TOTALS_MAX_GAP)
+    }
+
+    /// [`Self::shift_sh_stats`] for ends at most `max_gap` blocks apart. A
+    /// seed reads for as long as its read budget makes it, so the blocks
+    /// applied meanwhile are not bounded by [`SH_TOTALS_MAX_GAP`].
+    fn shift_sh_stats_within(
+        &self,
+        sh: &[u8; 32],
+        stats: ScriptHashChainStats,
+        from: (u32, [u8; 32]),
+        to: (u32, [u8; 32]),
+        max_gap: u32,
+    ) -> Result<Option<ScriptHashChainStats>, QueryError> {
         let (lo, hi, undo) = if to.0 >= from.0 {
             (from.0, to.0, false)
         } else {
             (to.0, from.0, true)
         };
-        if hi - lo > SH_TOTALS_MAX_GAP {
+        if hi - lo > max_gap {
             return Ok(None);
         }
         let mut out = stats;
@@ -566,14 +651,16 @@ impl Query {
         Ok(Some(out))
     }
 
-    /// Chain stats of `sh` as of `view` from the kept totals, seeding them
-    /// for a script the join refuses above `--max-sh-creates`. `None` sends
+    /// Chain stats of `sh` as of `view` from the kept totals. `None` sends
     /// the caller to the join: totals off, a script at or under the cap and
-    /// not kept, a view too far from the kept height, or a full set.
+    /// not kept, a view too far from the kept height, a full set, or the
+    /// spend index off.
     ///
-    /// The seed is the full join with the cap lifted, under the heavy turn
-    /// as any join that size. It is moved to the kept height and stored
-    /// only if that height did not move meanwhile and `view` is still live.
+    /// A script above the cap without kept totals is never joined here.
+    /// With a complete spend history it is queued for the background seed
+    /// and the read is [`StoreError::ShTotalsSeeding`]; without one it is
+    /// [`StoreError::ShSpendUnavailable`] with
+    /// [`ShSpendRefusal::Building`].
     #[doc(hidden)]
     pub fn sh_totals_stats(
         &self,
@@ -607,23 +694,102 @@ impl Query {
         {
             return Ok(None);
         }
+        match self.sh_spend.history_complete(sh) {
+            None => Ok(None),
+            Some(false) => Err(StoreError::ShSpendUnavailable(ShSpendRefusal::Building)),
+            Some(true) => {
+                self.sh_totals.queue_seed(sh);
+                Err(StoreError::ShTotalsSeeding)
+            }
+        }
+    }
+
+    /// Seed the oldest queued script ([`ShTotals::queue_seed`]). `None`
+    /// with an empty queue. The script leaves the queue whatever the
+    /// outcome; a read that finds it still unkept queues it again.
+    pub fn sh_totals_seed_next(
+        &self,
+        throttle: ShSpendBackfillThrottle,
+        pacer: &mut dyn ShSpendPacer,
+    ) -> Result<Option<[u8; 32]>, QueryError> {
+        let Some(sh) = self.sh_totals.take_seed() else {
+            return Ok(None);
+        };
+        let res = self.sh_totals_seed(&sh, throttle, pacer);
+        self.sh_totals.seed_done(&sh);
+        res.map(|()| Some(sh))
+    }
+
+    /// Seed the kept totals of `sh`: its chain stats at the pinned
+    /// scripthash view, moved to the kept height and stored only if both
+    /// blocks are still on the best chain, the kept height did not change
+    /// meanwhile, and the set has room. Nothing for a script already kept,
+    /// without a complete spend history, or with totals off.
+    fn sh_totals_seed(
+        &self,
+        sh: &[u8; 32],
+        throttle: ShSpendBackfillThrottle,
+        pacer: &mut dyn ShSpendPacer,
+    ) -> Result<(), QueryError> {
+        if !self.sh_totals_enabled() || self.sh_spend.history_complete(sh) != Some(true) {
+            return Ok(());
+        }
+        let Some(view) = self.pin_sh_chain_view()? else {
+            return Ok(());
+        };
+        if self.anchor_sh_totals()?.is_none() || self.sh_totals.read().records.contains_key(sh) {
+            return Ok(());
+        }
+        let Some(stats) = self.sh_totals_fold(sh, &view, throttle, pacer)? else {
+            return Ok(());
+        };
+        let Some(through) = self.sh_totals.read().through else {
+            return Ok(());
+        };
+        let at = (view.height.0, view.hash);
+        let Some(seed) = self.shift_sh_stats_within(sh, stats, at, through, u32::MAX)? else {
+            return Ok(());
+        };
+        let mut s = self.sh_totals.write();
+        if s.through == Some(through) && s.records.len() < SH_TOTALS_MAX_KEYS {
+            s.records.insert(*sh, seed);
+            self.sh_totals.dirty.store(true, AtomicOrdering::SeqCst);
+        }
+        Ok(())
+    }
+
+    /// Chain stats of `sh` at `view`: the full join with the cap lifted,
+    /// paced afterwards to the read budget. Needs a complete spend history
+    /// ([`ShSpendRefusal::Building`] otherwise). `None` when `pacer` is
+    /// cancelled.
+    #[doc(hidden)]
+    pub fn sh_totals_fold(
+        &self,
+        sh: &[u8; 32],
+        view: &ChainView,
+        throttle: ShSpendBackfillThrottle,
+        pacer: &mut dyn ShSpendPacer,
+    ) -> Result<Option<ScriptHashChainStats>, QueryError> {
+        if self.sh_spend.history_complete(sh) != Some(true) {
+            return Err(StoreError::ShSpendUnavailable(ShSpendRefusal::Building));
+        }
+        if pacer.cancelled() {
+            return Ok(None);
+        }
+        let start = pacer.io();
         let joined = {
             let _lift = lift_max_sh_creates();
             self.sh_join(sh, ShJoinNeed::CHAIN_STATS, None, view)?
         };
         let stats = self.chain_stats_from_joined(&joined)?;
-        let Some(through) = self.sh_totals.read().through else {
-            return Ok(Some(stats));
+        drop(joined);
+        let read = match (start, pacer.io()) {
+            (Some(a), Some(b)) => b.since(a).read_bytes,
+            _ => 0,
         };
-        if let Some(seed) = self.shift_sh_stats(sh, stats.clone(), at, through)? {
-            let mut s = self.sh_totals.write();
-            if s.through == Some(through)
-                && s.records.len() < SH_TOTALS_MAX_KEYS
-                && view.still_live(self)?
-            {
-                s.records.insert(*sh, seed);
-                self.sh_totals.dirty.store(true, AtomicOrdering::SeqCst);
-            }
+        let wait = throttle_wait(read, pacer.elapsed(), throttle.read_kib_s) + throttle.pause;
+        if !wait.is_zero() {
+            pacer.sleep(wait);
         }
         Ok(Some(stats))
     }

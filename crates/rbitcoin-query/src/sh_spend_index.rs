@@ -800,6 +800,14 @@ impl ShSpendIndex {
         self.keys_read().clone()
     }
 
+    /// Whether `scripthash` is tracked with a complete history, read under
+    /// the lock without a copy of the keys. `None` while the index is off.
+    pub fn history_complete(&self, scripthash: &[u8; 32]) -> Option<bool> {
+        self.keys_read()
+            .as_ref()
+            .map(|k| k.keys.contains_key(scripthash) && k.history_done.contains(scripthash))
+    }
+
     /// The number of tracked scripts, read under the lock without a copy
     /// of the keys; 0 with the index off.
     pub fn tracked_len(&self) -> usize {

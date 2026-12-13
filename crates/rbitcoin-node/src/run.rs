@@ -1369,6 +1369,7 @@ pub async fn run_p2p(config: NodeConfig) -> Result<(), NodeError> {
                     );
                     let _probes = spawn_sh_spend_probes(&node.hub.query, &config, &shutdown.flag);
                     let _scan = spawn_sh_spend_scan(&node.hub.query, &config, &shutdown.flag);
+                    let _seeder = spawn_sh_totals_seeder(&node.hub.query, &config, &shutdown.flag);
                 }
                 Err(e) => shutdown.fail(e),
             }
@@ -3155,6 +3156,58 @@ pub fn spawn_sh_spend_scan(
         Err(e) => {
             warn!("sh-spend-index: scan spawn: {e}");
             None
+        }
+    }
+}
+
+/// `--sh-totals`: the one thread that seeds kept totals, at the
+/// backfill's read budget, one queued script at a time until `stop`. Reads
+/// only queue scripts ([`rbitcoin_query::sh_totals::ShTotals::queue_seed`]).
+/// No thread without the flag. A failed seed is logged and the thread
+/// goes on with the next script.
+pub fn spawn_sh_totals_seeder(
+    query: &Arc<Query>,
+    config: &NodeConfig,
+    stop: &Arc<AtomicBool>,
+) -> Option<std::thread::JoinHandle<()>> {
+    if !config.sh_totals {
+        return None;
+    }
+    let (query, stop) = (Arc::clone(query), Arc::clone(stop));
+    let throttle = config.sh_spend_backfill_throttle;
+    let spawned = std::thread::Builder::new()
+        .name("sh-totals-seed".into())
+        .spawn(move || sh_totals_seed_loop(&query, throttle, &stop));
+    match spawned {
+        Ok(handle) => Some(handle),
+        Err(e) => {
+            warn!("sh-totals: seeder spawn: {e}");
+            None
+        }
+    }
+}
+
+/// Seed queued scripts until `stop`, waking at least every 500 ms to see
+/// it.
+pub fn sh_totals_seed_loop(
+    query: &Query,
+    throttle: rbitcoin_query::sh_spend_backfill::ShSpendBackfillThrottle,
+    stop: &AtomicBool,
+) {
+    while !stop.load(Ordering::Relaxed) {
+        if !query.sh_totals.wait_for_seed(Duration::from_millis(500)) {
+            continue;
+        }
+        let mut pacer = rbitcoin_query::sh_spend_backfill::ProcPacer::new(stop);
+        let t0 = Instant::now();
+        match query.sh_totals_seed_next(throttle, &mut pacer) {
+            Ok(Some(sh)) => info!(
+                "sh-totals: seed pass done scripthash={} elapsed_ms={}",
+                rbitcoin_primitives::hex_encode(sh),
+                t0.elapsed().as_millis()
+            ),
+            Ok(None) => {}
+            Err(e) => warn!("sh-totals: seed failed ({e})"),
         }
     }
 }
