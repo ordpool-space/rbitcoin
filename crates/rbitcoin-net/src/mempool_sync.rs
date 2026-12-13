@@ -22,10 +22,11 @@ use crate::error::NetError;
 use crate::peers::LivePeer;
 use crate::send_queue::PeerOutTx;
 use crate::tx_relay::parent_req::MAX_PARENT_ANN_PER_PEER;
+use crate::tx_relay::MempoolHub;
 use bitcoin::hashes::Hash;
 use bitcoin::p2p::message::NetworkMessage;
 use bitcoin::p2p::message_blockdata::Inventory;
-use std::collections::VecDeque;
+use std::collections::{HashSet, VecDeque};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Mutex;
 
@@ -451,101 +452,159 @@ pub(crate) fn queue_liveness_getdata(hub: &ChainHub, s: &LivePeer, out_tx: &Peer
     let mut l = s.mempool_sync.liveness();
     if l.listing.is_none() && l.next_sweep_at == 0 {
         // The request `maybe_queue_mempool_request` just sent.
-        l.listing = Some((now, std::collections::HashSet::new()));
-        l.next_sweep_at = now.saturating_add(LIVENESS_SWEEP_SECS);
+        l.open_listing(now);
     }
-    if !l.outstanding.is_empty() {
-        if now.saturating_sub(l.sent_at) < LIVENESS_REPLY_TIMEOUT_SECS {
-            return;
-        }
-        l.outstanding.clear();
+    if l.awaiting_reply(now) {
+        return;
     }
-    let reply_in = l
-        .listing
-        .as_ref()
-        .is_some_and(|(at, _)| now.saturating_sub(*at) >= LIVENESS_REPLY_WAIT_SECS);
-    if reply_in && s.mempool_sync.backlog().is_empty() {
-        if let Some((at, seen)) = l.listing.take() {
-            let found = mp.liveness_candidates(
-                at.saturating_sub(1),
-                &seen,
-                by_wtxid,
-                s.sent_feefilter_sat_kvb(),
-            );
-            rbitcoin_log::info!(
-                "p2p: mempool reply of peer={} listed {} txs; {} pooled txs not listed",
-                s.id,
-                seen.len(),
-                found.len()
-            );
-            l.candidates = found.into();
-            l.settling = true;
-            l.asked = 0;
-            l.removed = 0;
-        }
+    if s.mempool_sync.backlog().is_empty() {
+        l.compare_reply(mp, s, now, by_wtxid);
     }
-    if l.settling && l.candidates.is_empty() && l.outstanding.is_empty() && l.strikes.is_empty() {
-        l.settling = false;
-        rbitcoin_log::info!(
-            "p2p: mempool check against peer={} done: asked {} removed {}",
-            s.id,
-            l.asked,
-            l.removed
-        );
-        mp.note_peer_check_done();
-    }
+    l.settle_if_done(mp, s);
     if now < l.next_batch_at {
         return;
     }
-    let mut want: Vec<(bitcoin::Txid, bitcoin::Wtxid)> = Vec::new();
-    let due: Vec<bitcoin::Txid> = l
-        .strikes
-        .iter()
-        .filter(|(_, at)| now.saturating_sub(**at) >= LIVENESS_RECHECK_SECS)
-        .map(|(t, _)| *t)
-        .take(LIVENESS_BATCH)
-        .collect();
-    for txid in due {
-        match mp.wtxid_of(&txid) {
-            Some(w) => want.push((txid, w)),
-            None => {
-                l.strikes.remove(&txid);
-            }
-        }
-    }
-    while want.len() < LIVENESS_BATCH {
-        let Some((txid, wtxid)) = l.candidates.pop_front() else {
-            break;
-        };
-        if l.strikes.contains_key(&txid) || !mp.contains(&txid) {
-            continue;
-        }
-        want.push((txid, wtxid));
-    }
+    let want = l.next_batch(mp, now);
     if want.is_empty() {
-        if l.listing.is_none() && !l.settling && now >= l.next_sweep_at {
-            l.listing = Some((now, std::collections::HashSet::new()));
-            l.next_sweep_at = now.saturating_add(LIVENESS_SWEEP_SECS);
-            drop(l);
+        let sweep = l.listing.is_none() && !l.settling && now >= l.next_sweep_at;
+        if sweep {
+            l.open_listing(now);
+        }
+        drop(l);
+        if sweep {
             let _ = out_tx.send(NetworkMessage::MemPool);
         }
         return;
     }
-    l.asked = l.asked.saturating_add(want.len() as u64);
-    let mut inv = Vec::with_capacity(want.len());
-    for (txid, wtxid) in want {
-        if by_wtxid {
-            l.outstanding.insert(wtxid.to_byte_array(), txid);
-            inv.push(Inventory::WTx(wtxid));
-        } else {
-            l.outstanding.insert(txid.to_byte_array(), txid);
-            inv.push(Inventory::WitnessTransaction(txid));
-        }
-    }
-    l.sent_at = now;
-    l.next_batch_at = now.saturating_add(LIVENESS_BATCH_GAP_SECS);
+    let inv = l.record_asks(want, now, by_wtxid);
     drop(l);
     let _ = out_tx.send(NetworkMessage::GetData(inv));
+}
+
+impl Liveness {
+    /// Start collecting the reply to a `mempool` request sent at `now`.
+    fn open_listing(&mut self, now: u64) {
+        self.listing = Some((now, HashSet::new()));
+        self.next_sweep_at = now.saturating_add(LIVENESS_SWEEP_SECS);
+    }
+
+    /// A batch is still unanswered and has not timed out. A timed-out
+    /// batch is forgotten: its txs stay candidates of the next comparison.
+    fn awaiting_reply(&mut self, now: u64) -> bool {
+        if self.outstanding.is_empty() {
+            return false;
+        }
+        if now.saturating_sub(self.sent_at) < LIVENESS_REPLY_TIMEOUT_SECS {
+            return true;
+        }
+        self.outstanding.clear();
+        false
+    }
+
+    /// Once [`LIVENESS_REPLY_WAIT_SECS`] have passed since the request,
+    /// turn the pooled txs the reply did not list into candidates.
+    fn compare_reply(&mut self, mp: &MempoolHub, s: &LivePeer, now: u64, by_wtxid: bool) {
+        let reply_in = self
+            .listing
+            .as_ref()
+            .is_some_and(|(at, _)| now.saturating_sub(*at) >= LIVENESS_REPLY_WAIT_SECS);
+        if !reply_in {
+            return;
+        }
+        let Some((at, seen)) = self.listing.take() else {
+            return;
+        };
+        let found = mp.liveness_candidates(
+            at.saturating_sub(1),
+            &seen,
+            by_wtxid,
+            s.sent_feefilter_sat_kvb(),
+        );
+        rbitcoin_log::info!(
+            "p2p: mempool reply of peer={} listed {} txs; {} pooled txs not listed",
+            s.id,
+            seen.len(),
+            found.len()
+        );
+        self.candidates = found.into();
+        self.settling = true;
+        self.asked = 0;
+        self.removed = 0;
+    }
+
+    /// A comparison with nothing left to ask or answer is done.
+    fn settle_if_done(&mut self, mp: &MempoolHub, s: &LivePeer) {
+        if !self.settling
+            || !self.candidates.is_empty()
+            || !self.outstanding.is_empty()
+            || !self.strikes.is_empty()
+        {
+            return;
+        }
+        self.settling = false;
+        rbitcoin_log::info!(
+            "p2p: mempool check against peer={} done: asked {} removed {}",
+            s.id,
+            self.asked,
+            self.removed
+        );
+        mp.note_peer_check_done();
+    }
+
+    /// Up to [`LIVENESS_BATCH`] txs to ask: struck txs due for their second
+    /// ask first, then candidates still pooled and not struck.
+    fn next_batch(&mut self, mp: &MempoolHub, now: u64) -> Vec<(bitcoin::Txid, bitcoin::Wtxid)> {
+        let mut want = Vec::new();
+        let due: Vec<bitcoin::Txid> = self
+            .strikes
+            .iter()
+            .filter(|(_, at)| now.saturating_sub(**at) >= LIVENESS_RECHECK_SECS)
+            .map(|(t, _)| *t)
+            .take(LIVENESS_BATCH)
+            .collect();
+        for txid in due {
+            match mp.wtxid_of(&txid) {
+                Some(w) => want.push((txid, w)),
+                None => {
+                    self.strikes.remove(&txid);
+                }
+            }
+        }
+        while want.len() < LIVENESS_BATCH {
+            let Some((txid, wtxid)) = self.candidates.pop_front() else {
+                break;
+            };
+            if self.strikes.contains_key(&txid) || !mp.contains(&txid) {
+                continue;
+            }
+            want.push((txid, wtxid));
+        }
+        want
+    }
+
+    /// Mark `want` outstanding and build its `getdata`, by wtxid when the
+    /// peer relays by wtxid.
+    fn record_asks(
+        &mut self,
+        want: Vec<(bitcoin::Txid, bitcoin::Wtxid)>,
+        now: u64,
+        by_wtxid: bool,
+    ) -> Vec<Inventory> {
+        self.asked = self.asked.saturating_add(want.len() as u64);
+        let mut inv = Vec::with_capacity(want.len());
+        for (txid, wtxid) in want {
+            if by_wtxid {
+                self.outstanding.insert(wtxid.to_byte_array(), txid);
+                inv.push(Inventory::WTx(wtxid));
+            } else {
+                self.outstanding.insert(txid.to_byte_array(), txid);
+                inv.push(Inventory::WitnessTransaction(txid));
+            }
+        }
+        self.sent_at = now;
+        self.next_batch_at = now.saturating_add(LIVENESS_BATCH_GAP_SECS);
+        inv
+    }
 }
 
 /// `notfound` items that answer a liveness batch. A first one strikes the
