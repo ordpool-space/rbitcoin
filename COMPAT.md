@@ -727,8 +727,9 @@ This row covers stats + `/utxo` + `/txs` + `/txs/mempool` + `/txs/chain[/:last_s
 `?after_txid=` on `/txs` and `/txs/summary` skips through that tx (mempool then chain).
 Unknown or unparseable → **422** `after_txid not found`.
 A mempool-only cursor past the first 50 mempool rows returns the confirmed page.
+Page sizes are mempool/electrs': `/txs` holds 50 txs, the mempool ones first and the newest confirmed ones filling the rest; `/txs/chain` holds 25; `/txs/mempool` holds 50. `?max_txs=` lowers each and is ignored when it is not a count, as electrs' `capped_max_txs`.
 `POST /addresses/txs` and `POST /scripthashes/txs` (and `/txs/summary`) take a JSON array (max **300**; over → **422** `body too long`).
-Unique scripts join once per request and merge newest-first into one page of 25 confirmed rows (mempool rows stay in front on `/txs`, up to 50 per page merged from each script's first 50; continuing through mempool rows beyond 50 requires passing the 50th mempool txid as `?after_txid=`, since a confirmed cursor advances only the confirmed page).
+Unique scripts join once per request and merge newest-first into one page of 50 rows on `/txs`, the mempool rows in front and confirmed rows filling the rest (mempool rows merged from each script's first 50; continuing through mempool rows beyond 50 requires passing the 50th mempool txid as `?after_txid=`, since a confirmed cursor advances only the confirmed page).
 A later page walks past each script's first 25.
 Unix/loopback `X-Rbitcoin-Client`: last-1 GET join + last-bulk POST (16 MiB packed/client), 30s idle, 256 clients, singleflight on the same `(client, sh)`.
 Public TCP ignores the header (stack-local join).

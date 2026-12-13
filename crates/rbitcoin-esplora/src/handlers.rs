@@ -37,9 +37,30 @@ use std::time::{Duration, Instant};
 
 #[doc(hidden)]
 pub const MULTI_ADDRESS_LIMIT: usize = 300;
-/// Esplora mempool history on `/txs` and `/txs/mempool`.
+/// Esplora mempool history on `/txs` and `/txs/mempool`, and the whole
+/// `/txs` page: mempool/electrs `rest_default_max_mempool_txs`
+/// (`src/config.rs:247-256` at e55bd2a).
 #[doc(hidden)]
 pub const MEMPOOL_TX_PAGE: usize = 50;
+/// Esplora `/txs/chain` page: mempool/electrs
+/// `rest_default_chain_txs_per_page` (`src/config.rs:247-256` at e55bd2a).
+#[doc(hidden)]
+pub const CHAIN_TX_PAGE: usize = 25;
+
+/// `?max_txs` as mempool/electrs reads it (`capped_max_txs`,
+/// `src/rest.rs:77-82` at e55bd2a): a value that parses as a count lowers
+/// `page`, anything else leaves it.
+#[doc(hidden)]
+pub fn capped_max_txs(raw: Option<&str>, page: usize) -> usize {
+    raw.and_then(|v| v.parse::<usize>().ok())
+        .map_or(page, |n| n.min(page))
+}
+
+/// `?max_txs` on the `/txs/chain` and `/txs/mempool` routes.
+#[derive(Deserialize, Default, Clone)]
+pub struct MaxTxsQuery {
+    pub max_txs: Option<String>,
+}
 
 #[doc(hidden)]
 pub type JoinBag = HashMap<[u8; 32], Arc<ShJoinSlot>>;
@@ -1644,31 +1665,39 @@ pub async fn scripthash_txs_chain(
     State(st): State<AppState>,
     Path(sh_hex): Path<String>,
     AsOf(asof): AsOf,
+    AxumQuery(m): AxumQuery<MaxTxsQuery>,
     JoinClient(client): JoinClient,
 ) -> Response {
-    spawn_join(move || chain_page(&st, &sh_hex, None, asof, client.as_deref())).await
+    let max = capped_max_txs(m.max_txs.as_deref(), CHAIN_TX_PAGE);
+    spawn_join(move || chain_page(&st, &sh_hex, None, asof, max, client.as_deref())).await
 }
 
 pub async fn scripthash_txs_chain_cursor(
     State(st): State<AppState>,
     Path((sh_hex, last)): Path<(String, String)>,
     AsOf(asof): AsOf,
+    AxumQuery(m): AxumQuery<MaxTxsQuery>,
     JoinClient(client): JoinClient,
 ) -> Response {
     let Ok(after) = parse_hash32(&last) else {
         return not_found();
     };
-    spawn_join(move || chain_page(&st, &sh_hex, Some(after), asof, client.as_deref())).await
+    let max = capped_max_txs(m.max_txs.as_deref(), CHAIN_TX_PAGE);
+    spawn_join(move || chain_page(&st, &sh_hex, Some(after), asof, max, client.as_deref())).await
 }
 
 pub async fn address_txs_chain(
     State(st): State<AppState>,
     Path(addr_s): Path<String>,
     AsOf(asof): AsOf,
+    AxumQuery(m): AxumQuery<MaxTxsQuery>,
     JoinClient(client): JoinClient,
 ) -> Response {
+    let max = capped_max_txs(m.max_txs.as_deref(), CHAIN_TX_PAGE);
     match resolve_address_sh(&addr_s, st.network) {
-        Ok(sh) => spawn_join(move || chain_page_sh(&st, &sh, None, asof, client.as_deref())).await,
+        Ok(sh) => {
+            spawn_join(move || chain_page_sh(&st, &sh, None, asof, max, client.as_deref())).await
+        }
         Err(_) => not_found(),
     }
 }
@@ -1677,20 +1706,23 @@ pub async fn address_txs_chain_cursor(
     State(st): State<AppState>,
     Path((addr_s, last)): Path<(String, String)>,
     AsOf(asof): AsOf,
+    AxumQuery(m): AxumQuery<MaxTxsQuery>,
     JoinClient(client): JoinClient,
 ) -> Response {
     let Ok(after) = parse_hash32(&last) else {
         return not_found();
     };
+    let max = capped_max_txs(m.max_txs.as_deref(), CHAIN_TX_PAGE);
     match resolve_address_sh(&addr_s, st.network) {
         Ok(sh) => {
-            spawn_join(move || chain_page_sh(&st, &sh, Some(after), asof, client.as_deref())).await
+            spawn_join(move || chain_page_sh(&st, &sh, Some(after), asof, max, client.as_deref()))
+                .await
         }
         Err(_) => not_found(),
     }
 }
 
-/// Combined `/scripthash/:h/txs` = mempool (cap 50) + first chain page.
+/// Combined `/scripthash/:h/txs`: [`combined_txs`].
 pub async fn scripthash_txs(
     State(st): State<AppState>,
     Path(sh_hex): Path<String>,
@@ -1701,11 +1733,12 @@ pub async fn scripthash_txs(
     let Ok(sh) = parse_scripthash(&sh_hex) else {
         return not_found();
     };
+    let max = capped_max_txs(q.max_txs.as_deref(), MEMPOOL_TX_PAGE);
     let after = match parse_after_txid_query(q) {
         Ok(v) => v,
         Err(r) => return r,
     };
-    spawn_join(move || combined_txs(&st, &sh, asof, after, client.as_deref())).await
+    spawn_join(move || combined_txs(&st, &sh, asof, after, max, client.as_deref())).await
 }
 
 pub async fn address_txs(
@@ -1715,12 +1748,15 @@ pub async fn address_txs(
     AxumQuery(q): AxumQuery<AfterTxidQuery>,
     JoinClient(client): JoinClient,
 ) -> Response {
+    let max = capped_max_txs(q.max_txs.as_deref(), MEMPOOL_TX_PAGE);
     let after = match parse_after_txid_query(q) {
         Ok(v) => v,
         Err(r) => return r,
     };
     match resolve_address_sh(&addr_s, st.network) {
-        Ok(sh) => spawn_join(move || combined_txs(&st, &sh, asof, after, client.as_deref())).await,
+        Ok(sh) => {
+            spawn_join(move || combined_txs(&st, &sh, asof, after, max, client.as_deref())).await
+        }
         Err(_) => not_found(),
     }
 }
@@ -1731,12 +1767,13 @@ pub fn chain_page(
     sh_hex: &str,
     after: Option<[u8; 32]>,
     asof: Option<[u8; 32]>,
+    max_txs: usize,
     client: Option<&str>,
 ) -> Response {
     let Ok(sh) = parse_scripthash(sh_hex) else {
         return not_found();
     };
-    chain_page_sh(st, &sh, after, asof, client)
+    chain_page_sh(st, &sh, after, asof, max_txs, client)
 }
 
 pub async fn scripthash_txs_summary(
@@ -1904,15 +1941,19 @@ pub fn summaries_json(
     Ok(Value::Array(out))
 }
 
+/// `/txs/chain`: up to `max_txs` confirmed txs, newest first
+/// (mempool/electrs `src/rest.rs:1162` at e55bd2a).
 #[doc(hidden)]
 pub fn chain_page_sh(
     st: &AppState,
     sh: &[u8; 32],
     after: Option<[u8; 32]>,
     asof: Option<[u8; 32]>,
+    max_txs: usize,
     client: Option<&str>,
 ) -> Response {
-    let filter = HistoryFilter::esplora_chain_page(after);
+    let mut filter = HistoryFilter::esplora_chain_page(after);
+    filter.limit = Some(max_txs);
     let (page, view) = match sh_at_view(
         st,
         sh,
@@ -1937,12 +1978,16 @@ pub fn chain_page_sh(
     }
 }
 
+/// `/txs`: up to `max_txs` txs, the script's mempool txs first and
+/// confirmed txs, newest first, filling the rest (mempool/electrs
+/// `src/rest.rs:978-1021` at e55bd2a).
 #[doc(hidden)]
 pub fn combined_txs(
     st: &AppState,
     sh: &[u8; 32],
     asof: Option<[u8; 32]>,
     after: Option<[u8; 32]>,
+    max_txs: usize,
     client: Option<&str>,
 ) -> Response {
     if let Some(id) = after {
@@ -1958,7 +2003,7 @@ pub fn combined_txs(
     // that page is not a chain cursor. A tx in the pool for some other script
     // must not restart this script's first page.
     let mempool = if asof.is_none() {
-        match mempool_page_json(st, sh, after) {
+        match mempool_page_json(st, sh, after, max_txs) {
             Ok(page) => page,
             Err(e) => return store_err(e),
         }
@@ -1981,7 +2026,12 @@ pub fn combined_txs(
         },
         MempoolPage::Absent => after,
     };
-    let filter = HistoryFilter::esplora_chain_page(chain_after);
+    let fill = max_txs.saturating_sub(out.len());
+    if fill == 0 {
+        return json_reply_here(out);
+    }
+    let mut filter = HistoryFilter::esplora_chain_page(chain_after);
+    filter.limit = Some(fill);
     let (page, view) = match sh_at_view(
         st,
         sh,
@@ -2316,11 +2366,15 @@ fn sh_bulk_at_view<T: serde::Serialize>(
     }
 }
 
+/// Multi-script `/txs`: up to `max_txs` txs, the scripts' mempool txs
+/// first and confirmed txs filling the rest (mempool/electrs
+/// `src/rest.rs:1077-1119` at e55bd2a).
 #[doc(hidden)]
 pub fn multi_txs(
     st: &AppState,
     scripts: Vec<[u8; 32]>,
     after: Option<[u8; 32]>,
+    max_txs: usize,
     client: Option<&str>,
 ) -> Response {
     if let Some(id) = after {
@@ -2331,7 +2385,10 @@ pub fn multi_txs(
         }
     }
     let mempool = match collect_multi_mempool(st, &scripts, after) {
-        Ok(page) => page,
+        Ok(mut page) => {
+            page.entries.truncate(max_txs);
+            page
+        }
         Err(e) => return store_err(e),
     };
     sh_bulk_at_view(
@@ -2343,7 +2400,17 @@ pub fn multi_txs(
                 (None, Some(id)) if tx_confirmed_at_view(&st.query, &id, view)? => Some(id),
                 _ => None,
             };
-            let filter = multi_page_filter(chain_after, scripts.len());
+            let mut rows = if chain_after.is_none() {
+                build_multi_mempool_rows(st, &mempool.entries, Some(view))?
+            } else {
+                Vec::new()
+            };
+            let fill = max_txs.saturating_sub(rows.len());
+            if fill == 0 {
+                return Ok(BulkPage::Rows(rows));
+            }
+            let mut filter = multi_page_filter(chain_after, scripts.len());
+            filter.limit = Some(fill);
             let chain_items = match collect_bulk_pages(
                 &st.query,
                 &scripts,
@@ -2356,11 +2423,6 @@ pub fn multi_txs(
                 BulkPage::Rows(items) => items,
                 BulkPage::CursorMissing => return Ok(BulkPage::CursorMissing),
                 BulkPage::Stale => return Ok(BulkPage::Stale),
-            };
-            let mut rows = if chain_after.is_none() {
-                build_multi_mempool_rows(st, &mempool.entries, Some(view))?
-            } else {
-                Vec::new()
             };
             let chain = history_items_to_tx_json(&st.query, &chain_items, st.network, view)?;
             rows.extend(chain);
@@ -2424,6 +2486,7 @@ pub fn post_multi_body(
     summary: bool,
     client: Option<String>,
 ) -> Response {
+    let max = capped_max_txs(q.max_txs.as_deref(), MEMPOOL_TX_PAGE);
     let after = match parse_after_txid_query(q) {
         Ok(v) => v,
         Err(r) => return r,
@@ -2439,7 +2502,7 @@ pub fn post_multi_body(
     if summary {
         multi_summary(&st, scripts, after, client)
     } else {
-        multi_txs(&st, scripts, after, client)
+        multi_txs(&st, scripts, after, max, client)
     }
 }
 
@@ -2881,19 +2944,23 @@ fn mempool_removed_sync(st: &AppState) -> Response {
 pub async fn scripthash_txs_mempool(
     State(st): State<AppState>,
     Path(sh_hex): Path<String>,
+    AxumQuery(m): AxumQuery<MaxTxsQuery>,
 ) -> Response {
     let Ok(sh) = parse_scripthash(&sh_hex) else {
         return not_found();
     };
-    spawn_join(move || mempool_txs_for_sh(&st, &sh)).await
+    let max = capped_max_txs(m.max_txs.as_deref(), MEMPOOL_TX_PAGE);
+    spawn_join(move || mempool_txs_for_sh(&st, &sh, max)).await
 }
 
 pub async fn address_txs_mempool(
     State(st): State<AppState>,
     Path(addr_s): Path<String>,
+    AxumQuery(m): AxumQuery<MaxTxsQuery>,
 ) -> Response {
+    let max = capped_max_txs(m.max_txs.as_deref(), MEMPOOL_TX_PAGE);
     match resolve_address_sh(&addr_s, st.network) {
-        Ok(sh) => spawn_join(move || mempool_txs_for_sh(&st, &sh)).await,
+        Ok(sh) => spawn_join(move || mempool_txs_for_sh(&st, &sh, max)).await,
         Err(_) => not_found(),
     }
 }
@@ -2902,8 +2969,9 @@ pub async fn address_txs_mempool(
 pub fn mempool_txs_json(
     st: &AppState,
     sh: &[u8; 32],
+    max_txs: usize,
 ) -> Result<Vec<Value>, rbitcoin_query::QueryError> {
-    Ok(match mempool_page_json(st, sh, None)? {
+    Ok(match mempool_page_json(st, sh, None, max_txs)? {
         MempoolPage::OnPage(rows) => rows,
         MempoolPage::Absent | MempoolPage::PastPage => Vec::new(),
     })
@@ -2945,6 +3013,7 @@ pub fn mempool_page_json(
     st: &AppState,
     sh: &[u8; 32],
     after: Option<[u8; 32]>,
+    max_txs: usize,
 ) -> Result<MempoolPage, rbitcoin_query::QueryError> {
     let Some(mp) = st.mempool.as_ref() else {
         return Ok(MempoolPage::Absent);
@@ -2962,6 +3031,7 @@ pub fn mempool_page_json(
         };
         rows.drain(..=i);
     }
+    rows.truncate(max_txs);
     let mut out = Vec::new();
     for (txid, fee) in rows {
         push_mempool_tx_json(st, mp, txid, fee, None, &mut out)?;
@@ -3017,9 +3087,11 @@ pub fn push_mempool_tx_json(
     Ok(())
 }
 
+/// `/txs/mempool`: up to `max_txs` of the script's mempool txs
+/// (mempool/electrs `src/rest.rs:1327` at e55bd2a).
 #[doc(hidden)]
-pub fn mempool_txs_for_sh(st: &AppState, sh: &[u8; 32]) -> Response {
-    match mempool_txs_json(st, sh) {
+pub fn mempool_txs_for_sh(st: &AppState, sh: &[u8; 32], max_txs: usize) -> Response {
+    match mempool_txs_json(st, sh, max_txs) {
         Ok(rows) => json_reply_here(rows),
         Err(e) => store_err(e),
     }
@@ -3028,6 +3100,8 @@ pub fn mempool_txs_for_sh(st: &AppState, sh: &[u8; 32]) -> Response {
 #[derive(Deserialize, Default, Clone)]
 pub struct AfterTxidQuery {
     pub after_txid: Option<String>,
+    /// Read by the `/txs` routes only ([`capped_max_txs`]).
+    pub max_txs: Option<String>,
 }
 
 #[doc(hidden)]

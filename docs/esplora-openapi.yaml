@@ -581,11 +581,12 @@ paths:
   /address/{address}/txs:
     get:
       tags: [addresses]
-      summary: Mempool txs (up to 50) then the first 25 confirmed, newest first
-      description: With `?asof=`, only the confirmed page as of that block (no mempool rows).
+      summary: Up to 50 txs, mempool txs first, then the newest confirmed filling the rest
+      description: With `?asof=`, only the confirmed page as of that block (no mempool rows), up to 50.
       parameters:
         - { $ref: "#/components/parameters/Address" }
         - { $ref: "#/components/parameters/AfterTxid" }
+        - { $ref: "#/components/parameters/MaxTxs" }
         - { $ref: "#/components/parameters/AsOf" }
       responses:
         "200": { $ref: "#/components/responses/TxList" }
@@ -595,11 +596,12 @@ paths:
   /scripthash/{scripthash}/txs:
     get:
       tags: [addresses]
-      summary: Mempool txs (up to 50) then the first 25 confirmed, newest first
-      description: With `?asof=`, only the confirmed page as of that block (no mempool rows).
+      summary: Up to 50 txs, mempool txs first, then the newest confirmed filling the rest
+      description: With `?asof=`, only the confirmed page as of that block (no mempool rows), up to 50.
       parameters:
         - { $ref: "#/components/parameters/Scripthash" }
         - { $ref: "#/components/parameters/AfterTxid" }
+        - { $ref: "#/components/parameters/MaxTxs" }
         - { $ref: "#/components/parameters/AsOf" }
       responses:
         "200": { $ref: "#/components/responses/TxList" }
@@ -612,6 +614,7 @@ paths:
       summary: 25 confirmed txs, newest first
       parameters:
         - { $ref: "#/components/parameters/Address" }
+        - { $ref: "#/components/parameters/MaxTxs" }
         - { $ref: "#/components/parameters/AsOf" }
       responses:
         "200": { $ref: "#/components/responses/TxList" }
@@ -625,6 +628,7 @@ paths:
       parameters:
         - { $ref: "#/components/parameters/Address" }
         - { $ref: "#/components/parameters/LastSeenTxid" }
+        - { $ref: "#/components/parameters/MaxTxs" }
         - { $ref: "#/components/parameters/AsOf" }
       responses:
         "200": { $ref: "#/components/responses/TxList" }
@@ -637,6 +641,7 @@ paths:
       summary: 25 confirmed txs, newest first
       parameters:
         - { $ref: "#/components/parameters/Scripthash" }
+        - { $ref: "#/components/parameters/MaxTxs" }
         - { $ref: "#/components/parameters/AsOf" }
       responses:
         "200": { $ref: "#/components/responses/TxList" }
@@ -650,6 +655,7 @@ paths:
       parameters:
         - { $ref: "#/components/parameters/Scripthash" }
         - { $ref: "#/components/parameters/LastSeenTxid" }
+        - { $ref: "#/components/parameters/MaxTxs" }
         - { $ref: "#/components/parameters/AsOf" }
       responses:
         "200": { $ref: "#/components/responses/TxList" }
@@ -664,7 +670,7 @@ paths:
         Does **not** accept `?asof=` (404). A bad address is 404 `Not Found`.
         A valid address with nothing in the mempool is 200 `[]`.
         These responses are not chain-tip stamped.
-      parameters: [{ $ref: "#/components/parameters/Address" }]
+      parameters: [{ $ref: "#/components/parameters/Address" }, { $ref: "#/components/parameters/MaxTxs" }]
       responses:
         "200": { $ref: "#/components/responses/MempoolTxList" }
         "404": { $ref: "#/components/responses/NotFound" }
@@ -677,7 +683,7 @@ paths:
         Does **not** accept `?asof=` (404). Bad hex is 404 `Not Found`.
         A valid scripthash with nothing in the mempool is 200 `[]`.
         These responses are not chain-tip stamped.
-      parameters: [{ $ref: "#/components/parameters/Scripthash" }]
+      parameters: [{ $ref: "#/components/parameters/Scripthash" }, { $ref: "#/components/parameters/MaxTxs" }]
       responses:
         "200": { $ref: "#/components/responses/MempoolTxList" }
         "404": { $ref: "#/components/responses/NotFound" }
@@ -746,12 +752,12 @@ paths:
       tags: [addresses]
       summary: Merged tx page for several addresses
       description: |
-        Mempool rows first (up to 50 per page merged from each script's first
-        50), then one merged page of 25 confirmed rows, newest first. Continuing
+        Up to 50 rows: mempool rows first (merged from each script's first 50),
+        then merged confirmed rows, newest first, filling the rest. Continuing
         through mempool rows beyond 50 requires passing the 50th mempool txid as
         `?after_txid=` (a confirmed cursor skips mempool rows). Does **not**
         accept `?asof=` (404).
-      parameters: [{ $ref: "#/components/parameters/AfterTxid" }, { $ref: "#/components/parameters/ClientHeader" }]
+      parameters: [{ $ref: "#/components/parameters/AfterTxid" }, { $ref: "#/components/parameters/MaxTxs" }, { $ref: "#/components/parameters/ClientHeader" }]
       requestBody: { $ref: "#/components/requestBodies/AddressArray" }
       responses:
         "200": { $ref: "#/components/responses/TxList" }
@@ -776,12 +782,12 @@ paths:
       tags: [addresses]
       summary: Merged tx page for several scripthashes
       description: |
-        Mempool rows first (up to 50 per page merged from each script's first
-        50), then one merged page of 25 confirmed rows, newest first. Continuing
+        Up to 50 rows: mempool rows first (merged from each script's first 50),
+        then merged confirmed rows, newest first, filling the rest. Continuing
         through mempool rows beyond 50 requires passing the 50th mempool txid as
         `?after_txid=` (a confirmed cursor skips mempool rows). Does **not**
         accept `?asof=` (404).
-      parameters: [{ $ref: "#/components/parameters/AfterTxid" }, { $ref: "#/components/parameters/ClientHeader" }]
+      parameters: [{ $ref: "#/components/parameters/AfterTxid" }, { $ref: "#/components/parameters/MaxTxs" }, { $ref: "#/components/parameters/ClientHeader" }]
       requestBody: { $ref: "#/components/requestBodies/ScripthashArray" }
       responses:
         "200": { $ref: "#/components/responses/TxList" }
@@ -1245,6 +1251,15 @@ components:
       schema: { $ref: "#/components/schemas/Scripthash" }
     LastSeenTxid:
       { name: last_seen_txid, in: path, required: true, schema: { $ref: "#/components/schemas/Hash" } }
+    MaxTxs:
+      name: max_txs
+      in: query
+      required: false
+      description: |
+        Lowers the page: 50 on `/txs` and `/txs/mempool`, 25 on `/txs/chain`.
+        A larger value keeps the page; a value that is not a count is ignored
+        (mempool/electrs `capped_max_txs`).
+      schema: { type: integer, minimum: 0 }
     AfterTxid:
       name: after_txid
       in: query

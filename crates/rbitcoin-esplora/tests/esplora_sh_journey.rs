@@ -168,9 +168,11 @@ async fn post_wallet_rows(
     body: &[u8],
     after: Option<&str>,
 ) -> Vec<Value> {
+    // 25-row pages, the confirmed window these walks are written for. The
+    // 50-row default is pinned by `txs_pages_fill_like_electrs`.
     let uri = match after {
-        Some(id) => format!("{path}?after_txid={id}"),
-        None => path.to_string(),
+        Some(id) => format!("{path}?max_txs=25&after_txid={id}"),
+        None => format!("{path}?max_txs=25"),
     };
     let req = axum::http::Request::builder()
         .method("POST")
