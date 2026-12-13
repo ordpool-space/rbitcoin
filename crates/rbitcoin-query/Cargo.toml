@@ -38,5 +38,9 @@ path = "tests/suite.rs"
 name = "take_queued_batch"
 path = "tests/take_queued_batch.rs"
 
+[[test]]
+name = "sh_totals_peak"
+path = "tests/sh_totals_peak.rs"
+
 [lints]
 workspace = true

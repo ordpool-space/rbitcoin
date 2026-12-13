@@ -26,11 +26,13 @@
 //! running on its behalf beyond the one queued seed.
 
 use super::*;
-use crate::scripthash::{lift_max_sh_creates, ScriptHashChainStats, ShJoinNeed};
+use crate::scripthash::{ScriptHashChainStats, ShJoinNeed};
 use crate::sh_spend_backfill::{throttle_wait, ShSpendBackfillThrottle, ShSpendPacer};
+use crate::sh_spend_index::{sh_spend_history_key, sh_spend_live_key};
+use crate::sh_spend_reader::SH_SPEND_READER_MAX_GAP;
 use rbitcoin_store::error::ShSpendRefusal;
 use rbitcoin_store::script_hash;
-use std::collections::VecDeque;
+use std::collections::{BTreeMap, VecDeque};
 use std::sync::{Condvar, Mutex, RwLock};
 use std::time::Duration;
 
@@ -50,10 +52,61 @@ pub const SH_TOTALS_MAX_KEYS: usize = 4096;
 /// the write-behind lag at the tip and a short `?asof=`. A farther view
 /// takes the join.
 pub const SH_TOTALS_MAX_GAP: u32 = 8;
+/// Fks a seed asks for per list read, and transactions it decodes at once.
+/// A list read returns whole list pages, and a transaction is decoded
+/// whole, so the seed holds one list page of fks and at most this many
+/// transactions' outputs, whatever the script's history.
+pub const SH_TOTALS_FOLD_WINDOW: usize = 16;
 /// Scripts waiting for the background seed, counting the one being
 /// seeded. A read of a script that finds the queue full is refused as one
 /// that queued it, and queues it on a later read.
 pub const SH_TOTALS_SEED_QUEUE: usize = 64;
+
+/// One side of [`Query::sh_totals_fold`]: transaction fks still to merge,
+/// ascending, each once, and where the next list read starts.
+#[derive(Default)]
+struct FoldSide {
+    pending: VecDeque<u64>,
+    lo: u64,
+    done: bool,
+}
+
+impl FoldSide {
+    /// Move past a list read that returned `fks`: fewer than
+    /// [`SH_TOTALS_FOLD_WINDOW`] means none is left above the last.
+    fn advance(&mut self, fks: &[Fk]) {
+        match fks.last() {
+            Some(last) if fks.len() >= SH_TOTALS_FOLD_WINDOW => self.lo = last.0.saturating_add(1),
+            _ => self.done = true,
+        }
+    }
+}
+
+/// The running sums of [`Query::sh_totals_fold`] and its pacing.
+struct ShFold<'v> {
+    sh: [u8; 32],
+    view: &'v ChainView,
+    throttle: ShSpendBackfillThrottle,
+    start: Option<crate::sh_spend_backfill::ProcIo>,
+    stats: ScriptHashChainStats,
+    tx_count: u64,
+}
+
+impl ShFold<'_> {
+    /// Sleep until the reads since the fold began fit the read budget, then
+    /// for the fixed pause.
+    fn pace(&self, pacer: &mut dyn ShSpendPacer) {
+        let read = match (self.start, pacer.io()) {
+            (Some(a), Some(b)) => b.since(a).read_bytes,
+            _ => 0,
+        };
+        let wait =
+            throttle_wait(read, pacer.elapsed(), self.throttle.read_kib_s) + self.throttle.pause;
+        if !wait.is_zero() {
+            pacer.sleep(wait);
+        }
+    }
+}
 
 /// Height and hash of one best-chain block.
 pub type ShTotalsThrough = (u32, [u8; 32]);
@@ -758,10 +811,29 @@ impl Query {
         Ok(())
     }
 
-    /// Chain stats of `sh` at `view`: the full join with the cap lifted,
-    /// paced afterwards to the read budget. Needs a complete spend history
-    /// ([`ShSpendRefusal::Building`] otherwise). `None` when `pacer` is
+    /// Chain stats of `sh` at `view`, folded from its creates and its spend
+    /// lists a window at a time, so the memory it holds is bounded by
+    /// [`SH_TOTALS_FOLD_WINDOW`] and not by the script's history. Paced to
+    /// the read budget after every window. `None` when `pacer` is
     /// cancelled.
+    ///
+    /// Funded counts and sums come from the creates, read with
+    /// [`ScriptHashTable::create_fks_from`] and expanded to the outputs
+    /// paying `sh` exactly, so a create of another script with the same
+    /// head word adds nothing. Spent counts and sums come from the spending
+    /// transactions in the spend index (history, live list, and the blocks
+    /// above its applied height up to `view`): each input of a spender
+    /// confirmed-strong at `view` whose output pays `sh`. `tx_count` is the
+    /// union of the funding and the spending transactions, counted by
+    /// merging the two ascending fk streams. The same stats as
+    /// [`Query::chain_stats_from_joined`] of the full join.
+    ///
+    /// Needs a complete spend history ([`ShSpendRefusal::Building`]
+    /// otherwise) and a view at most [`SH_SPEND_READER_MAX_GAP`] blocks
+    /// above the index's applied height ([`ShSpendRefusal::ViewAhead`]). A
+    /// view a disconnect took out meanwhile is [`StoreError::Stale`].
+    ///
+    /// [`ScriptHashTable::create_fks_from`]: rbitcoin_store::scripthash::ScriptHashTable::create_fks_from
     #[doc(hidden)]
     pub fn sh_totals_fold(
         &self,
@@ -773,25 +845,171 @@ impl Query {
         if self.sh_spend.history_complete(sh) != Some(true) {
             return Err(StoreError::ShSpendUnavailable(ShSpendRefusal::Building));
         }
-        if pacer.cancelled() {
-            return Ok(None);
-        }
-        let start = pacer.io();
-        let joined = {
-            let _lift = lift_max_sh_creates();
-            self.sh_join(sh, ShJoinNeed::CHAIN_STATS, None, view)?
+        let Some(applied) = self.sh_spend.applied_height() else {
+            return Err(StoreError::ShSpendUnavailable(ShSpendRefusal::Building));
         };
-        let stats = self.chain_stats_from_joined(&joined)?;
-        drop(joined);
-        let read = match (start, pacer.io()) {
-            (Some(a), Some(b)) => b.since(a).read_bytes,
-            _ => 0,
-        };
-        let wait = throttle_wait(read, pacer.elapsed(), throttle.read_kib_s) + throttle.pause;
-        if !wait.is_zero() {
-            pacer.sleep(wait);
+        if view.height.0 > applied.saturating_add(SH_SPEND_READER_MAX_GAP) {
+            return Err(StoreError::ShSpendUnavailable(ShSpendRefusal::ViewAhead));
         }
+        let mut gap = Vec::new();
+        for h in applied.saturating_add(1)..=view.height.0 {
+            let Some((header_fk, _)) = self.header_at_height(Height(h))? else {
+                return Err(StoreError::Stale("chain view moved"));
+            };
+            let Some(fks) = self.header_tx_fks(header_fk, None)? else {
+                return Err(StoreError::Stale("chain view moved"));
+            };
+            if let Some(rows) = self.sh_block_rows(&fks, |k| k == sh)?.get(sh) {
+                gap.extend(rows.spends.iter().map(|s| s.spender_fk));
+            }
+        }
+        let genesis = self.genesis_coinbase_fk()?;
+        let keys = (sh_spend_history_key(sh), sh_spend_live_key(sh));
+        let mut fold = ShFold {
+            sh: *sh,
+            view,
+            throttle,
+            start: pacer.io(),
+            stats: ScriptHashChainStats::default(),
+            tx_count: 0,
+        };
+        let (mut creates, mut spends) = (FoldSide::default(), FoldSide::default());
+        loop {
+            if creates.pending.is_empty() && !creates.done {
+                if !self.fold_creates(&mut fold, &mut creates, genesis, pacer)? {
+                    return Ok(None);
+                }
+                continue;
+            }
+            if spends.pending.is_empty() && !spends.done {
+                if !self.fold_spends(&mut fold, &mut spends, &keys, &gap, pacer)? {
+                    return Ok(None);
+                }
+                continue;
+            }
+            let next = match (creates.pending.front(), spends.pending.front()) {
+                (None, None) => break,
+                (Some(&c), Some(&s)) => c.min(s),
+                (Some(&c), None) => c,
+                (None, Some(&s)) => s,
+            };
+            for side in [&mut creates, &mut spends] {
+                if side.pending.front() == Some(&next) {
+                    side.pending.pop_front();
+                }
+            }
+            fold.tx_count = fold.tx_count.saturating_add(1);
+        }
+        if !view.still_live(self)? {
+            return Err(StoreError::Stale("chain view moved"));
+        }
+        let mut stats = fold.stats;
+        stats.tx_count = u32::try_from(fold.tx_count).unwrap_or(u32::MAX);
         Ok(Some(stats))
+    }
+
+    /// Read the next window of `sh`'s creates, add the outputs paying it to
+    /// the funded counts and queue their transactions on `side`. `false`
+    /// when cancelled.
+    fn fold_creates(
+        &self,
+        fold: &mut ShFold<'_>,
+        side: &mut FoldSide,
+        genesis: Option<Fk>,
+        pacer: &mut dyn ShSpendPacer,
+    ) -> Result<bool, QueryError> {
+        let fks = self.stable_sh_create_fks_from(&fold.sh, side.lo, SH_TOTALS_FOLD_WINDOW)?;
+        side.advance(&fks);
+        let mut wave = Vec::with_capacity(SH_TOTALS_FOLD_WINDOW);
+        for chunk in fks.chunks(SH_TOTALS_FOLD_WINDOW) {
+            if pacer.cancelled() {
+                return Ok(false);
+            }
+            wave.clear();
+            for &fk in chunk {
+                if Some(fk) != genesis && self.confirmed_strong_in(fk, fold.view)? {
+                    wave.push(fk);
+                }
+            }
+            for out in self.expand_create_fks_wave(&fold.sh, &wave, ShJoinNeed::BALANCE)? {
+                if side.pending.back() != Some(&out.create_tx_fk.0) {
+                    side.pending.push_back(out.create_tx_fk.0);
+                }
+                if out.unspendable {
+                    continue;
+                }
+                let st = &mut fold.stats;
+                st.funded_txo_count = st.funded_txo_count.saturating_add(1);
+                st.funded_txo_sum = st.funded_txo_sum.saturating_add(out.value);
+            }
+            fold.pace(pacer);
+        }
+        Ok(true)
+    }
+
+    /// Read the next window of `sh`'s spending transactions (history, live
+    /// list and `gap`), add each input spending an output of `sh` to the
+    /// spent counts and queue the spenders on `side`. `false` when
+    /// cancelled.
+    fn fold_spends(
+        &self,
+        fold: &mut ShFold<'_>,
+        side: &mut FoldSide,
+        (history_key, live_key): &([u8; 32], [u8; 32]),
+        gap: &[Fk],
+        pacer: &mut dyn ShSpendPacer,
+    ) -> Result<bool, QueryError> {
+        let n = SH_TOTALS_FOLD_WINDOW;
+        let (history, live) = {
+            let guard = self.sh_spend.table_read();
+            let Some(table) = guard.as_ref() else {
+                return Err(StoreError::ShSpendUnavailable(ShSpendRefusal::Building));
+            };
+            (
+                table.create_fks_from(history_key, side.lo, n)?,
+                table.create_fks_from(live_key, side.lo, n)?,
+            )
+        };
+        let gap: Vec<Fk> = gap.iter().copied().filter(|f| f.0 >= side.lo).collect();
+        let fks =
+            crate::scripthash::merge_from(n, vec![(history, false), (live, false), (gap, true)]);
+        side.advance(&fks);
+        for (i, spender) in fks.into_iter().enumerate() {
+            if i % n == 0 && i > 0 {
+                fold.pace(pacer);
+            }
+            if pacer.cancelled() {
+                return Ok(false);
+            }
+            if !self.confirmed_strong_in(spender, fold.view)? {
+                continue;
+            }
+            let mut by_parent: BTreeMap<u64, Vec<u32>> = BTreeMap::new();
+            for (parent, vout) in self.tx_prevouts_for_fk(spender)? {
+                if !parent.is_null() {
+                    by_parent.entry(parent.0).or_default().push(vout);
+                }
+            }
+            let mut spends = false;
+            for (parent, mut vouts) in by_parent {
+                vouts.sort_unstable();
+                vouts.dedup();
+                for (_, o) in self.tx_outputs_at_fk(Fk(parent), &vouts)? {
+                    if script_hash(&o.script) != fold.sh {
+                        continue;
+                    }
+                    spends = true;
+                    let st = &mut fold.stats;
+                    st.spent_txo_count = st.spent_txo_count.saturating_add(1);
+                    st.spent_txo_sum = st.spent_txo_sum.saturating_add(o.value as i64);
+                }
+            }
+            if spends {
+                side.pending.push_back(spender.0);
+            }
+        }
+        fold.pace(pacer);
+        Ok(true)
     }
 
     /// The join for `sh` would refuse above `--max-sh-creates` and the kept

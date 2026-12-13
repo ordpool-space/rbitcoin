@@ -2000,7 +2000,7 @@ impl Query {
     }
 
     /// [`Self::stable_sh_create_fks_before`] from fk `lo` up.
-    fn stable_sh_create_fks_from(
+    pub(crate) fn stable_sh_create_fks_from(
         &self,
         scripthash: &[u8; 32],
         lo: u64,

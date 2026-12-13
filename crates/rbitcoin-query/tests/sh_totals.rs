@@ -89,6 +89,13 @@ impl Chain {
 
     /// Connect `txs` on the tip.
     fn block(&mut self, txs: &[TxApply], nonce: u32) {
+        self.block_unapplied(txs, nonce);
+        self.q.apply_sh_pending().unwrap();
+    }
+
+    /// A block on the tip that the scripthash view holds before the
+    /// write-behind applies it.
+    fn block_unapplied(&mut self, txs: &[TxApply], nonce: u32) {
         let (h, prev_fk, prev_hash) = match self.tip {
             None => (0, Fk::NULL, None),
             Some((h, fk, hash)) => (h + 1, fk, Some(hash)),
@@ -97,7 +104,6 @@ impl Chain {
         self.q.commit_class_a_only(&header, txs).unwrap();
         let hfk = self.q.confirm_block(Height(h), &header.hash).unwrap();
         self.tip = Some((h, hfk, header.hash));
-        self.q.apply_sh_pending().unwrap();
     }
 
     fn disconnect(&mut self) {
@@ -625,6 +631,137 @@ fn fold_at(c: &Chain, sh: &[u8; 32], view: &rbitcoin_query::ChainView) -> Script
 fn fold(c: &Chain, sh: &[u8; 32]) -> ScriptHashChainStats {
     let view = c.q.pin_sh_chain_view().unwrap().expect("sh view");
     fold_at(c, sh, &view)
+}
+
+/// The fold of the creates and the spend lists equals the full join for
+/// every tracked script, with spends in the history list, in the live
+/// list and in a block above the index's applied height: a coin spent long
+/// after its create, a tx that spends and pays the same script, a tx with
+/// several outputs to one script, a tx spending two outputs of one script,
+/// a tx spending outputs of two scripts,
+/// a spend in the same block as its create, unspendable outputs, the
+/// genesis coinbase, and a disconnect with its replacement. At an older
+/// view it equals the join at that view.
+#[test]
+fn the_fold_equals_the_join() {
+    let mut c = Chain::new("sh-totals-fold-join");
+    let g = c.coinbase(&[(50, A)]);
+    c.q.set_genesis_coinbase_txid(g.tx.txid);
+    c.block(&[g], 0);
+    let cb1 = c.coinbase(&[(50, A), (0, U)]);
+    let cb1_txid = cb1.tx.txid;
+    c.block(&[cb1], 0);
+    let cb2 = c.coinbase(&[(30, B), (0, U), (11, A), (12, A)]);
+    let cb2_txid = cb2.tx.txid;
+    c.block(&[cb2], 0);
+    // Spends A and pays A (change) and B.
+    let cb3 = c.coinbase(&[(1, C)]);
+    let t3 = c.spend(&[(cb1_txid, 0)], &[(20, A), (25, B)]);
+    let t3_txid = t3.tx.txid;
+    c.block(&[cb3, t3], 0);
+    track(&c, 1);
+
+    // Live list: a pay of A spent in its own block, and a tx spending two
+    // outputs of A at once.
+    let cb4 = c.coinbase(&[(7, A), (1, C)]);
+    let cb4_txid = cb4.tx.txid;
+    let pay = c.spend(&[(t3_txid, 1)], &[(24, A)]);
+    let same = c.spend(&[(pay.tx.txid, 0)], &[(23, C)]);
+    c.block(&[cb4, pay, same], 0);
+    let cb5 = c.coinbase(&[(1, C)]);
+    let both = c.spend(&[(cb2_txid, 2), (cb2_txid, 3)], &[(22, B), (1, A)]);
+    c.block(&[cb5, both], 0);
+    let cb6 = c.coinbase(&[(1, C)]);
+    let t6 = c.spend(&[(cb2_txid, 0), (cb4_txid, 0)], &[(36, C)]);
+    c.block(&[cb6, t6], 0);
+    c.disconnect();
+    let cb6b = c.coinbase(&[(2, B)]);
+    // Spends a coin of A and one of B together.
+    let t6b = c.spend(&[(cb4_txid, 0), (cb2_txid, 0)], &[(6, A)]);
+    c.block(&[cb6b, t6b], 9);
+    fill(&c);
+
+    let keys: Vec<[u8; 32]> = [A, B, C, U].iter().map(|s| script_hash(s)).collect();
+    for sh in &keys {
+        assert_eq!(c.q.sh_spend.history_complete(sh), Some(true));
+        assert_eq!(fold(&c, sh), c.lifted(sh));
+    }
+    let a = fold(&c, &keys[0]);
+    assert_eq!(
+        (a.funded_txo_count, a.spent_txo_count, a.spent_txo_sum),
+        (8, 5, 50 + 24 + 11 + 12 + 7),
+        "genesis left out; same-block spend and the two-output spend counted"
+    );
+    let u = fold(&c, &keys[3]);
+    assert_eq!(
+        (u.tx_count, u.funded_txo_count, u.funded_txo_sum),
+        (2, 0, 0),
+        "unspendable outputs: history, no coins"
+    );
+    for h in 3..=5 {
+        let view = c.view_at(h);
+        for sh in &keys {
+            assert_eq!(fold_at(&c, sh, &view), c.lifted_at(sh, &view), "view {h}");
+        }
+    }
+}
+
+/// Blocks the scripthash view holds before the write-behind applies their
+/// spends to the lists are read from the blocks: a pay of A spent in its
+/// own block, a spend of a coin from below the gap, and a tx spending two
+/// coins of A in the top block all count, and the fold equals the join. A view more than `SH_SPEND_READER_MAX_GAP` blocks
+/// above the applied height is refused until the lists catch up.
+#[test]
+fn the_fold_reads_the_blocks_above_the_applied_height() {
+    use rbitcoin_query::sh_spend_reader::SH_SPEND_READER_MAX_GAP;
+    let (mut c, _genesis, coin) = over_cap_chain("sh-totals-fold-gap");
+    let sh = script_hash(A);
+    track(&c, 2);
+    let applied = c.q.sh_spend.applied_height().expect("applied");
+    let cb1 = c.coinbase(&[(5, A), (6, A), (7, C)]);
+    let cb1_txid = cb1.tx.txid;
+    c.block_unapplied(&[cb1], 0);
+    let cb2 = c.coinbase(&[(1, C)]);
+    let pay = c.spend(&[(cb1_txid, 2)], &[(1, A)]);
+    let same = c.spend(&[(pay.tx.txid, 0)], &[(1, C)]);
+    c.block_unapplied(&[cb2, pay, same], 0);
+    let cb3 = c.coinbase(&[(1, C)]);
+    let old = c.spend(&[(coin, 0)], &[(29, B)]);
+    let both = c.spend(&[(cb1_txid, 0), (cb1_txid, 1)], &[(11, B)]);
+    c.block_unapplied(&[cb3, old, both], 0);
+    assert_eq!(
+        c.q.sh_spend.applied_height(),
+        Some(applied),
+        "nothing applied"
+    );
+    let view = c.q.pin_sh_chain_view().unwrap().expect("sh view");
+    assert_eq!(view.height.0, applied + 3, "the view holds the gap");
+    let got = fold(&c, &sh);
+    assert_eq!(got, c.lifted(&sh));
+    assert_eq!(
+        (got.spent_txo_count, got.spent_txo_sum),
+        (4, 1 + 30 + 5 + 6),
+        "the same-block pay, the old coin and the two-output spend, all in the gap"
+    );
+    while c.q.pin_sh_chain_view().unwrap().expect("sh view").height.0
+        <= applied + SH_SPEND_READER_MAX_GAP
+    {
+        let cb = c.coinbase(&[(1, C)]);
+        c.block_unapplied(&[cb], 0);
+    }
+    assert_eq!(
+        c.q.sh_totals_fold(
+            &sh,
+            &c.q.pin_sh_chain_view().unwrap().expect("sh view"),
+            Default::default(),
+            &mut Free(false)
+        )
+        .unwrap_err()
+        .to_string(),
+        "scripthash spend index: view too far ahead"
+    );
+    c.q.apply_sh_pending().unwrap();
+    assert_eq!(fold(&c, &sh), c.lifted(&sh), "caught up");
 }
 
 /// A fold stops when its pacer is cancelled, and refuses a script whose

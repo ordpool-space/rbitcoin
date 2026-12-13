@@ -152,7 +152,7 @@ bounded by the cap and answers whatever its count.
 **503**. No request computes them: the first read of a script without kept totals queues it and
 is **503** `scripthash totals not yet kept, seeding` with `Retry-After: 60` (also when the queue of
 64 scripts is full). One background thread seeds the queue at the spend-index backfill's read
-budget, from the full join with the cap lifted, so it needs
+budget, from the script's creates and its spend lists a window at a time, so it needs
 `--sh-spend-index` and a complete spend history (until then **503** `scripthash spend index:
 building`). The kept totals then move per connected and disconnected block. A read at most 8 blocks from the kept height
 (write-behind lag, a short `?asof=`) adds or subtracts those blocks; a farther view takes the join.

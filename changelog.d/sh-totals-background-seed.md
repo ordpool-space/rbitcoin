@@ -9,3 +9,7 @@ Changed
   kept only if its block is still on the best chain. A script whose spend
   history is not complete answers `scripthash spend index: building` and
   is never joined. Kept totals need `--sh-spend-index`.
+- **A totals seed holds memory bounded by a window of the script's
+  creates.** It folds the creates and the spend index's spending
+  transactions a window at a time, so its peak does not grow with the
+  script's history.

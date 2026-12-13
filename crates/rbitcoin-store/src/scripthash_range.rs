@@ -45,22 +45,28 @@ enum Walk<T> {
 impl<'a> Chain<'a> {
     fn page(&mut self, off: u64) -> Result<&Page, StoreError> {
         if !self.pages.contains_key(&off) {
-            let mut buf = [0u8; SH_PAGE_SIZE];
-            read_sh_page_bytes(self.body, off, &mut buf)?;
-            let mut fks = Vec::new();
-            let next = sh_page_decode_slice_into(&buf, &mut fks)?;
-            for w in fks.windows(2) {
-                if w[1].0 <= w[0].0 {
-                    return Err(StoreError::Corrupt(
-                        "invariant: scripthash page create_fks not strictly increasing",
-                    ));
-                }
-            }
-            self.pages.insert(off, Page { next, fks });
+            let page = self.read_page(off)?;
+            self.pages.insert(off, page);
         }
         self.pages
             .get(&off)
             .ok_or(StoreError::Corrupt("scripthash range page cache"))
+    }
+
+    /// The page at `off`, decoded, without keeping it.
+    fn read_page(&self, off: u64) -> Result<Page, StoreError> {
+        let mut buf = [0u8; SH_PAGE_SIZE];
+        read_sh_page_bytes(self.body, off, &mut buf)?;
+        let mut fks = Vec::new();
+        let next = sh_page_decode_slice_into(&buf, &mut fks)?;
+        for w in fks.windows(2) {
+            if w[1].0 <= w[0].0 {
+                return Err(StoreError::Corrupt(
+                    "invariant: scripthash page create_fks not strictly increasing",
+                ));
+            }
+        }
+        Ok(Page { next, fks })
     }
 
     fn off(&self, i: u64) -> u64 {
@@ -69,49 +75,68 @@ impl<'a> Chain<'a> {
 
     /// Page `i` of the extent, when it links as an extent page: to the next
     /// page before the last one, and the last one to the tail or the end.
-    fn extent_page(&mut self, i: u64) -> Result<Option<Vec<Fk>>, StoreError> {
+    /// Read without keeping it, so a walk over a long extent holds one page
+    /// at a time.
+    fn extent_page(&self, i: u64) -> Result<Option<Vec<Fk>>, StoreError> {
+        Ok(self.extent_page_read(i)?.map(|page| page.fks))
+    }
+
+    /// [`Self::extent_page`] with the page's link.
+    fn extent_page_read(&self, i: u64) -> Result<Option<Page>, StoreError> {
         let off = self.off(i);
-        let (last_page, tail, n) = (self.last_page, self.tail, self.n);
-        let page = self.page(off)?;
-        let links = if i + 1 < n {
+        let page = match self.pages.get(&off) {
+            Some(page) => Page {
+                next: page.next,
+                fks: page.fks.clone(),
+            },
+            None => self.read_page(off)?,
+        };
+        let links = if i + 1 < self.n {
             page.next == off + SH_PAGE_SIZE as u64
-        } else if off == last_page {
+        } else if off == self.last_page {
             page.next == 0
         } else {
-            page.next == tail && tail != 0
+            page.next == self.tail && self.tail != 0
         };
         if !links || page.fks.is_empty() {
             return Ok(None);
         }
-        Ok(Some(page.fks.clone()))
+        Ok(Some(page))
     }
 
     /// The highest extent page whose first fk satisfies `below`, by binary
-    /// search over first fks; `None` when page 0's does not.
+    /// search over first fks; `None` when page 0's does not. Only the page
+    /// found is kept, for the walk that starts there; the other probes are
+    /// dropped as they are read.
     fn search(&mut self, below: impl Fn(u64) -> bool) -> Result<Walk<Option<u64>>, StoreError> {
-        let Some(first) = self.extent_page(0)? else {
+        let Some(first) = self.extent_page_read(0)? else {
             return Ok(Walk::Whole);
         };
-        if !below(first[0].0) {
+        if !below(first.fks[0].0) {
             return Ok(Walk::Done(None));
         }
         let (mut lo, mut hi) = (0u64, self.n - 1);
+        let mut found = first;
         while lo < hi {
             let mid = lo + (hi - lo).div_ceil(2);
-            let Some(fks) = self.extent_page(mid)? else {
+            let Some(page) = self.extent_page_read(mid)? else {
                 return Ok(Walk::Whole);
             };
-            if below(fks[0].0) {
+            if below(page.fks[0].0) {
                 lo = mid;
+                found = page;
             } else {
                 hi = mid - 1;
             }
         }
+        let off = self.off(lo);
+        self.pages.insert(off, found);
         Ok(Walk::Done(Some(lo)))
     }
 
     /// The linked pages after the extent, in chain order, each passed to
-    /// `keep` until it returns false.
+    /// `keep` until it returns false. A page not already kept is read
+    /// without keeping it, so the walk holds one page at a time.
     fn tail_pages(&mut self, mut keep: impl FnMut(&[Fk]) -> bool) -> Result<Walk<()>, StoreError> {
         let mut off = self.tail;
         let mut guard = 0u32;
@@ -120,8 +145,13 @@ impl<'a> Chain<'a> {
             if guard > SH_PAGE_CHAIN_MAX {
                 return Err(StoreError::Corrupt("scripthash page chain cycle"));
             }
-            let page = self.page(off)?;
-            let (next, fks) = (page.next, page.fks.clone());
+            let Page { next, fks } = match self.pages.get(&off) {
+                Some(page) => Page {
+                    next: page.next,
+                    fks: page.fks.clone(),
+                },
+                None => self.read_page(off)?,
+            };
             if (next == 0) != (off == self.last_page) {
                 return Ok(Walk::Whole);
             }
