@@ -800,6 +800,12 @@ impl ShSpendIndex {
         self.keys_read().clone()
     }
 
+    /// The number of tracked scripts, read under the lock without a copy
+    /// of the keys; 0 with the index off.
+    pub fn tracked_len(&self) -> usize {
+        self.keys_read().as_ref().map_or(0, |k| k.keys.len())
+    }
+
     /// See the `applied` field: the height through which the lists are
     /// complete.
     pub fn applied_height(&self) -> Option<u32> {

@@ -193,3 +193,57 @@ fn a_stopped_sibling_sweep_goes_on_where_it_stopped() {
     assert_eq!(sweep.creates, at.last_fk - 4, "only the rest is read");
     assert!(live(&q, Q).is_some(), "Q tracked by the sweep");
 }
+
+/// Tracked scripts added to the keys file for the sweep's allocation test.
+const SWEEP_ALLOC_EXTRA: u32 = 40_000;
+
+/// The bytes a round asks for whose sweep reads `chunk` creates per chunk
+/// and tracks nothing: a sweep set pending again after the first one
+/// tracked Q, over `SWEEP_ALLOC_EXTRA` more tracked scripts. Also the
+/// sweep's creates.
+fn sweep_round_asks(label: &str, chunk: u64) -> (u64, u64) {
+    let dir = v2_without_sibling(label);
+    let path = dir.path().join(SH_SPEND_KEYS_NAME);
+    let q = reopen(dir.path());
+    let stop = AtomicBool::new(false);
+    q.sh_spend_activate(ShSpendBackfillThrottle::default(), &stop)
+        .unwrap()
+        .expect("scan ran");
+    assert_eq!(round(&q).sweep.expect("the sweep ran").tracked, 1);
+    assert!(round(&q).sweep.is_none());
+    drop(q);
+    let mut keys = ShSpendKeys::decode(&std::fs::read(&path).unwrap()).unwrap();
+    assert!(keys.keys.contains_key(&script_hash(Q)));
+    keys.sibling_sweep = Some(ShSpendSweepAt::default());
+    for i in 0..SWEEP_ALLOC_EXTRA {
+        let mut sh = [0xee; 32];
+        sh[..4].copy_from_slice(&i.to_le_bytes());
+        keys.keys.insert(sh, 0);
+        keys.history_done.insert(sh);
+    }
+    std::fs::write(&path, keys.encode()).unwrap();
+    let q = reopen(dir.path());
+    q.sh_spend_activate(ShSpendBackfillThrottle::default(), &stop)
+        .unwrap();
+    q.set_sh_spend_pass_sizes(chunk, 0);
+    let (r, asked) = crate::alloc_count::asked_by(|| round(&q));
+    let sweep = r.sweep.expect("the sweep ran");
+    assert!(sweep.done && sweep.tracked == 0, "{sweep:?}");
+    (asked.bytes, sweep.creates)
+}
+
+/// A sweep chunk counts the tracked scripts without a copy of the keys:
+/// the same sweep read one create per chunk asks for less than one more
+/// copy of the keys than read in one chunk, whatever the chunk count.
+#[test]
+fn a_sibling_sweep_chunk_does_not_copy_the_tracked_keys() {
+    let (one, creates) = sweep_round_asks("shsb-sweep-alloc-1", 1);
+    let (all, _) = sweep_round_asks("shsb-sweep-alloc-all", 1 << 20);
+    assert!(creates >= 16, "{creates} chunks of one create");
+    // A copy of the keys holds at least each tracked scripthash.
+    let per_copy = u64::from(SWEEP_ALLOC_EXTRA) * 32;
+    assert!(
+        one.saturating_sub(all) < per_copy,
+        "{creates} chunks asked {one} bytes, one chunk {all}; one key copy is at least {per_copy}"
+    );
+}

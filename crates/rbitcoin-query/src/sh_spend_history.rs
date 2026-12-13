@@ -779,10 +779,9 @@ impl Query {
         let first = at.next_fk.max(1);
         let last = (first + chunk - 1).min(at.last_fk);
         let siblings = self.sh_spend_sweep_chunk(tags, first, last)?;
-        let tracked = |q: &Self| q.sh_spend.snapshot().map_or(0, |k| k.keys.len());
-        let before = tracked(self);
+        let before = self.sh_spend.tracked_len();
         self.sh_spend_track_siblings(&siblings)?;
-        run.tracked += tracked(self).saturating_sub(before) as u64;
+        run.tracked += self.sh_spend.tracked_len().saturating_sub(before) as u64;
         run.creates += last - first + 1;
         at.next_fk = last + 1;
         *chunks += 1;
