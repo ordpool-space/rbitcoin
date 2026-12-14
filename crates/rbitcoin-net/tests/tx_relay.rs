@@ -10322,3 +10322,121 @@ fn trusted_spend_of_a_skipped_script_stays_out_of_its_scripthash_view() {
     let _ = std::fs::remove_dir_all(&mp);
     let _ = std::fs::remove_dir_all(&store);
 }
+
+/// A trust-marked tx's confirmed prevouts are read from the store at open
+/// (`collect_tx_scripthashes`). After a power loss drops the head's unsynced
+/// slot pages, the head lookup misses a parent that `txid.body` still holds
+/// on the connected chain. The rebuild finds it there, so the marked tx's
+/// ordinary spend stays in its scripthash view.
+#[test]
+fn open_indexes_a_marked_spend_whose_confirmed_parent_the_head_lost() {
+    use rbitcoin_consensus::{ChainParams, Milestone};
+    use rbitcoin_query::accept_and_connect_block;
+    use rbitcoin_store::script_hash;
+
+    let (store, q, cbs) = copy_maturity_pad(3);
+    let tip_h = q.tip_height().expect("tip").0;
+    let rec = q
+        .get_header(q.tip_header_fk().unwrap().expect("tip header"))
+        .unwrap();
+    let spk = ScriptBuf::from_bytes(vec![0x51]);
+    // `OP_RESERVED` fails the spend's script check, so only the trusted
+    // session admits it, and that sets the trust mark.
+    let faulting = ScriptBuf::from_bytes(vec![0x50]);
+    let mut parent = spend_true(cbs[0], 1_000, spk.clone());
+    let total = parent.output[0].value.to_sat();
+    parent.output = vec![
+        TxOut {
+            value: Amount::from_sat(total - 5_000),
+            script_pubkey: spk.clone(),
+        },
+        TxOut {
+            value: Amount::from_sat(5_000),
+            script_pubkey: faulting,
+        },
+    ];
+    let block = rbitcoin_consensus::mine_regtest_paying(
+        bitcoin::BlockHash::from_byte_array(rec.hash),
+        rec.timestamp + 600,
+        tip_h + 1,
+        spk.clone(),
+        vec![parent.clone()],
+    );
+    accept_and_connect_block(
+        &q,
+        &ChainParams::regtest(),
+        Height(tip_h + 1),
+        &block,
+        Milestone::NONE,
+    )
+    .expect("confirm the parent");
+
+    let to = ScriptBuf::from_bytes(vec![0x52]);
+    let mut spend = spend_vout(
+        OutPoint {
+            txid: parent.compute_txid(),
+            vout: 1,
+        },
+        0,
+    );
+    let mut ordinary = spend.input[0].clone();
+    ordinary.previous_output.vout = 0;
+    spend.input.push(ordinary);
+    spend.output[0] = TxOut {
+        value: Amount::from_sat(total - 2_000),
+        script_pubkey: to.clone(),
+    };
+    let txid = spend.compute_txid();
+    let mp = tmp();
+    {
+        let hub = MempoolHub::open(&mp, Arc::clone(&q)).unwrap();
+        hub.set_relay_enabled(true);
+        q.set_trust_peer(true);
+        let session = 13u64;
+        hub.set_trusted_session(Some(session));
+        hub.admit_from(&spend, TxOrigin::Relay(Some(session)))
+            .expect("script fault from the trusted session is applied");
+        assert!(hub.lock_read().trust_kept.contains(&txid));
+        hub.flush().expect("shutdown flush");
+    }
+    q.flush().unwrap();
+    drop(Arc::into_inner(q).expect("the test holds the only query"));
+    rbitcoin_store::testutil::drop_unsynced_tx_head_pages(&store);
+    let q = Arc::new(Query::open_or_create_tiny(&store).expect("reopen after the power loss"));
+    assert!(
+        q.store()
+            .get_fk_by_txid_batch(&[parent.compute_txid().to_byte_array()])
+            .unwrap()[0]
+            .1
+            .is_none(),
+        "the head lost the confirmed parent"
+    );
+
+    // A flag-off open discards the marked txs.
+    q.set_trust_peer(true);
+    let hub = MempoolHub::open(&mp, Arc::clone(&q)).unwrap();
+    assert!(
+        hub.lock_read().trust_kept.contains(&txid),
+        "the mark is saved"
+    );
+    let rows = |s: &ScriptBuf| -> Vec<[u8; 32]> {
+        hub.scripthash_mempool(&script_hash(s.as_bytes()))
+            .iter()
+            .map(|r| r.txid)
+            .collect()
+    };
+    assert_eq!(
+        rows(&to),
+        vec![txid.to_byte_array()],
+        "the output stays indexed"
+    );
+    assert_eq!(
+        rows(&spk),
+        vec![txid.to_byte_array()],
+        "the ordinary spend of the parent the head lost stays indexed"
+    );
+    drop(hub);
+    drop(q);
+    let _ = std::fs::remove_dir_all(&mp);
+    let _ = std::fs::remove_dir_all(&store);
+}

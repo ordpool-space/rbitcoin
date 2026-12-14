@@ -2364,6 +2364,12 @@ impl MempoolHub {
     /// prevout with no row (unknown txid, or a vout past the outputs), a
     /// parent whose read fails, or a prevout whose script no scripthash view
     /// lists ([`rbitcoin_query::scripthash::electrs_skips_script`]) gets none.
+    ///
+    /// After a power loss `tx.head` can miss a connected create that
+    /// `txid.body` still holds. A txid the head lookup misses is read from
+    /// the unsynced head tail of `txid.body`, as [`Self::chain_create_fks`]
+    /// reads it, so the index keeps the spend of such a parent. That scan
+    /// runs once per call, and only when a lookup missed.
     #[doc(hidden)]
     pub fn batch_fill_script_hashes(&self, ops: &[OutPoint]) -> HashMap<OutPoint, [u8; 32]> {
         use rbitcoin_store::script_hash;
@@ -2379,11 +2385,27 @@ impl MempoolHub {
                 .push(op.vout);
         }
         let txids: Vec<[u8; 32]> = by_txid.keys().copied().collect();
-        let Ok(hits) = self.query.store().get_fk_by_txid_batch(&txids) else {
+        let store = self.query.store();
+        // Read before the head read, so it bounds what that read probed.
+        let unsynced_from = store.head_unsynced_first_fk();
+        let Ok(rows) = store.get_fk_by_txid_batch(&txids) else {
             return out;
         };
-        for (tid, row) in hits {
-            let Some((fk, _pair)) = row else { continue };
+        let mut hits: Vec<([u8; 32], Fk)> = Vec::with_capacity(txids.len());
+        let mut lost: Vec<[u8; 32]> = Vec::new();
+        for (tid, row) in rows {
+            match row {
+                Some((fk, _pair)) => hits.push((tid, fk)),
+                None => lost.push(tid),
+            }
+        }
+        if !lost.is_empty() {
+            lost.sort_unstable();
+            if let Ok(found) = store.connected_in_unsynced_head(unsynced_from, &lost, || false) {
+                hits.extend(found);
+            }
+        }
+        for (tid, fk) in hits {
             let Some(vouts) = by_txid.get(&tid) else {
                 continue;
             };
