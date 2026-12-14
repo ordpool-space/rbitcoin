@@ -2911,13 +2911,9 @@ impl Query {
             }
             at.ok_or(StoreError::Corrupt("invariant: SH row past the total"))?
         } else {
-            let cp = self.sh_rows_start(scripthash, view, row)?.unwrap_or(
-                crate::sh_rows::ShRowsCheckpoint {
-                    height: 0,
-                    rows_below: 0,
-                    prev_hash: [0; 32],
-                },
-            );
+            let cp = self
+                .sh_rows_start(scripthash, view, row)?
+                .unwrap_or_default();
             self.reader_row_in(scripthash, view, reader, cp, row)?
                 .ok_or(StoreError::Corrupt("invariant: SH row past the total"))?
         };

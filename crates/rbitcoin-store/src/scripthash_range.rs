@@ -344,3 +344,291 @@ fn from_on(chain: &mut Chain<'_>, lo: u64, n: usize) -> Result<Walk<Vec<Fk>>, St
     }
     Ok(Walk::Done(out))
 }
+
+/// One interior page of an extent list, so a range read can start at that
+/// page instead of at the list's first linked page. An interior page (one
+/// with a next page) changes only when its list is rewritten: an append
+/// writes the last page, and an unlink rewrites the page that keeps its
+/// last fks and frees the pages after it. A hint applies while the page at
+/// `page` still has this extent base, a next page, and exactly these first
+/// fk, last fk and fk count; a page freed and taken by another list does
+/// not pass that.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ShPageHint {
+    pub extent_base: u64,
+    pub page: u64,
+    pub first_fk: u64,
+    pub last_fk: u64,
+    pub n_fks: u16,
+}
+
+thread_local! {
+    static HINTED_READS: std::cell::Cell<(u64, u64)> = const { std::cell::Cell::new((0, 0)) };
+}
+
+/// Range reads on this thread that started at a hint's page: oldest-first
+/// reads ([`ScriptHashTable::create_fks_from_hint`]) and newest-first reads
+/// ([`ScriptHashTable::create_fks_between_hint`]).
+#[doc(hidden)]
+pub fn hinted_reads() -> (u64, u64) {
+    HINTED_READS.with(std::cell::Cell::get)
+}
+
+fn note_hinted(from: bool) {
+    HINTED_READS.with(|c| {
+        let (f, b) = c.get();
+        c.set(if from {
+            (f.saturating_add(1), b)
+        } else {
+            (f, b.saturating_add(1))
+        });
+    });
+}
+
+impl ShPageHint {
+    /// Bytes of [`Self::encode`].
+    pub const LEN: usize = 8 * 4 + 2;
+
+    pub fn encode(&self, out: &mut Vec<u8>) {
+        for v in [self.extent_base, self.page, self.first_fk, self.last_fk] {
+            out.extend_from_slice(&v.to_le_bytes());
+        }
+        out.extend_from_slice(&self.n_fks.to_le_bytes());
+    }
+
+    /// `None` unless `b` is exactly [`Self::LEN`] bytes.
+    pub fn decode(b: &[u8]) -> Option<Self> {
+        if b.len() != Self::LEN {
+            return None;
+        }
+        let u = |i: usize| {
+            b.get(i..i + 8)
+                .and_then(|s| s.try_into().ok())
+                .map(u64::from_le_bytes)
+        };
+        Some(Self {
+            extent_base: u(0)?,
+            page: u(8)?,
+            first_fk: u(16)?,
+            last_fk: u(24)?,
+            n_fks: u16::from_le_bytes(b.get(32..34)?.try_into().ok()?),
+        })
+    }
+
+    fn of(base: u64, page: u64, p: &Page) -> Option<Self> {
+        let (first, last) = (p.fks.first()?, p.fks.last()?);
+        if p.next == 0 {
+            return None;
+        }
+        Some(Self {
+            extent_base: base,
+            page,
+            first_fk: first.0,
+            last_fk: last.0,
+            n_fks: u16::try_from(p.fks.len()).ok()?,
+        })
+    }
+}
+
+impl Chain<'_> {
+    /// The page `hint` names, when it applies to this chain.
+    fn hinted(&self, hint: &ShPageHint) -> Result<Option<Page>, StoreError> {
+        if hint.page == 0
+            || hint.extent_base != self.base
+            || hint.page.saturating_add(SH_PAGE_SIZE as u64) > self.body.logical_len()
+        {
+            return Ok(None);
+        }
+        let page = self.read_page(hint.page)?;
+        Ok((ShPageHint::of(self.base, hint.page, &page) == Some(*hint)).then_some(page))
+    }
+
+    /// `start` and the pages after it in chain order, each passed to `keep`
+    /// until it returns false, one page held at a time.
+    fn pages_from(
+        &self,
+        start: Page,
+        mut keep: impl FnMut(&[Fk]) -> bool,
+    ) -> Result<(), StoreError> {
+        let mut page = start;
+        let mut guard = 0u32;
+        while keep(&page.fks) && page.next != 0 {
+            guard = guard.saturating_add(1);
+            if guard > SH_PAGE_CHAIN_MAX {
+                return Err(StoreError::Corrupt("scripthash page chain cycle"));
+            }
+            page = self.read_page(page.next)?;
+        }
+        Ok(())
+    }
+}
+
+impl ScriptHashTable {
+    fn hint_chain(&self, scripthash: &[u8; 32]) -> Result<Option<Chain<'_>>, StoreError> {
+        let Some((val, home)) = self.locate_head(scripthash)? else {
+            return Ok(None);
+        };
+        extent_chain(self.body_for(scripthash, KeyHome::from(home)), &val)
+    }
+
+    /// The last interior page of `scripthash`'s list whose fks are all below
+    /// `at`. The walk starts at `from`'s page when that hint applies and
+    /// lies below `at`; else at the first linked page when that does; else
+    /// at the extent page the binary search finds. `None` for a list that
+    /// is not an extent chain, or with no such page.
+    pub fn page_hint(
+        &self,
+        scripthash: &[u8; 32],
+        at: u64,
+        from: Option<ShPageHint>,
+    ) -> Result<Option<ShPageHint>, StoreError> {
+        let Some(mut chain) = self.hint_chain(scripthash)? else {
+            return Ok(None);
+        };
+        let base = chain.base;
+        let below = |off: u64, p: &Page| ShPageHint::of(base, off, p).filter(|h| h.last_fk < at);
+        let mut start = None;
+        if let Some(h) = from.filter(|h| h.last_fk < at) {
+            start = chain.hinted(&h)?.map(|p| (h, p));
+        }
+        if start.is_none() && chain.tail != 0 {
+            let tail = chain.read_page(chain.tail)?;
+            start = below(chain.tail, &tail).map(|h| (h, tail));
+        }
+        if start.is_none() {
+            if let Walk::Done(Some(i)) = chain.search(|f| f < at)? {
+                for j in [Some(i), i.checked_sub(1)].into_iter().flatten() {
+                    let off = chain.off(j);
+                    let p = chain.read_page(off)?;
+                    if let Some(h) = below(off, &p) {
+                        start = Some((h, p));
+                        break;
+                    }
+                }
+            }
+        }
+        let Some((mut hint, mut page)) = start else {
+            return Ok(None);
+        };
+        let mut guard = 0u32;
+        loop {
+            let next = chain.read_page(page.next)?;
+            let Some(h) = below(page.next, &next) else {
+                break;
+            };
+            guard = guard.saturating_add(1);
+            if guard > SH_PAGE_CHAIN_MAX {
+                return Err(StoreError::Corrupt("scripthash page chain cycle"));
+            }
+            hint = h;
+            page = next;
+        }
+        Ok(Some(hint))
+    }
+
+    /// [`Self::create_fks_from`] read from `hint`'s page on. `None` when
+    /// the hint does not apply or its first fk is above `lo`.
+    pub fn create_fks_from_hint(
+        &self,
+        scripthash: &[u8; 32],
+        lo: u64,
+        n: usize,
+        hint: &ShPageHint,
+    ) -> Result<Option<Vec<Fk>>, StoreError> {
+        if hint.first_fk > lo {
+            return Ok(None);
+        }
+        let Some(chain) = self.hint_chain(scripthash)? else {
+            return Ok(None);
+        };
+        let Some(page) = chain.hinted(hint)? else {
+            return Ok(None);
+        };
+        note_hinted(true);
+        let mut out: Vec<Fk> = Vec::new();
+        chain.pages_from(page, |fks| {
+            out.extend(fks.iter().copied().filter(|f| f.0 >= lo));
+            out.len() < n
+        })?;
+        Ok(Some(out))
+    }
+
+    /// The fks of `scripthash` from `hint`'s first fk up to below `hi`, the
+    /// newest `n` of them (or all), oldest first, read from `hint`'s page
+    /// on. `None` when the hint does not apply or its first fk is not below
+    /// `hi`.
+    pub fn create_fks_between_hint(
+        &self,
+        scripthash: &[u8; 32],
+        hi: u64,
+        n: usize,
+        hint: &ShPageHint,
+    ) -> Result<Option<Vec<Fk>>, StoreError> {
+        if hint.first_fk >= hi {
+            return Ok(None);
+        }
+        let Some(chain) = self.hint_chain(scripthash)? else {
+            return Ok(None);
+        };
+        let Some(page) = chain.hinted(hint)? else {
+            return Ok(None);
+        };
+        note_hinted(false);
+        let mut out: Vec<Fk> = Vec::new();
+        chain.pages_from(page, |fks| {
+            out.extend(fks.iter().copied().filter(|f| f.0 < hi));
+            fks.last().is_some_and(|f| f.0 < hi)
+        })?;
+        let skip = out.len().saturating_sub(n);
+        Ok(Some(out.split_off(skip)))
+    }
+
+    /// [`Self::create_fks_from`], read from the last page of `hints`
+    /// wholly below `lo` when it applies. `hints` ascend.
+    pub fn create_fks_from_hints(
+        &self,
+        scripthash: &[u8; 32],
+        lo: u64,
+        n: usize,
+        hints: &[ShPageHint],
+    ) -> Result<Vec<Fk>, StoreError> {
+        let i = hints.partition_point(|h| h.last_fk < lo);
+        if let Some(h) = i.checked_sub(1).and_then(|i| hints.get(i)) {
+            if let Some(v) = self.create_fks_from_hint(scripthash, lo, n, h)? {
+                return Ok(v);
+            }
+        }
+        self.create_fks_from(scripthash, lo, n)
+    }
+
+    /// [`Self::create_fks_before`], read from each page of `hints` below
+    /// `hi` down, newest first, until `n` are read, the rest from the
+    /// list's start. `hints` ascend.
+    pub fn create_fks_before_hints(
+        &self,
+        scripthash: &[u8; 32],
+        hi: u64,
+        n: usize,
+        hints: &[ShPageHint],
+    ) -> Result<Vec<Fk>, StoreError> {
+        let mut out: Vec<Fk> = Vec::new();
+        let mut hi = hi;
+        let mut i = hints.partition_point(|h| h.first_fk < hi);
+        while let Some(h) = i.checked_sub(1).and_then(|j| hints.get(j)) {
+            let need = n.saturating_sub(out.len());
+            let Some(mut got) = self.create_fks_between_hint(scripthash, hi, need, h)? else {
+                break;
+            };
+            got.append(&mut out);
+            out = got;
+            if out.len() >= n {
+                return Ok(out);
+            }
+            hi = h.first_fk;
+            i -= 1;
+        }
+        let mut got = self.create_fks_before(scripthash, hi, n.saturating_sub(out.len()))?;
+        got.append(&mut out);
+        Ok(got)
+    }
+}

@@ -13,20 +13,32 @@
 //!
 //! What a checkpoint cannot shorten is one height: a walk still counts
 //! every row of the height that holds the row asked for.
+//!
+//! A checkpoint also names, for each of the script's lists (creates,
+//! spend history, live spends), an interior page wholly below the
+//! checkpoint's first fk ([`ShPageHint`]). A list read with a bound starts
+//! at the nearest such page below the bound, so the pages it reads do not
+//! grow with the bound's position in the list's linked pages.
 
 use super::*;
 use crate::scripthash::FkWalk;
 use crate::sh_spend_index::{sh_spend_history_key, sh_spend_live_key};
 use crate::sh_unspent::SH_UNSPENT_ANCHOR_DEPTH;
 use bitcoin::hashes::{sha256, Hash};
+use rbitcoin_store::scripthash_range::ShPageHint;
 use std::sync::Mutex;
 
 /// Directory of the row checkpoint files, next to the scripthash head.
 /// One file per script, named by its scripthash in hex.
 pub const SH_ROWS_DIR: &str = "scripthash.rows";
-const SH_ROWS_MAGIC: &[u8; 8] = b"SHROWS01";
-/// Checkpoint: height, rows below it, hash of the block below it.
-const SH_ROWS_RECORD_LEN: usize = 4 + 8 + 32;
+const SH_ROWS_MAGIC: &[u8; 8] = b"SHROWS02";
+/// Lists a checkpoint names a page of: creates, spend history, live spends.
+pub const SH_ROWS_LISTS: usize = 3;
+/// A list's page in a checkpoint: a present flag and the hint.
+const SH_ROWS_HINT_LEN: usize = 1 + ShPageHint::LEN;
+/// Checkpoint: height, rows below it, hash of the block below it, and a
+/// page of each list.
+const SH_ROWS_RECORD_LEN: usize = 4 + 8 + 32 + SH_ROWS_LISTS * SH_ROWS_HINT_LEN;
 /// Trailer: SHA-256 of everything before it.
 const SH_ROWS_SUM_LEN: usize = 32;
 /// Rows between two checkpoints, at least: a checkpoint goes at the first
@@ -36,12 +48,23 @@ pub const SH_ROWS_EVERY: u64 = 4096;
 const SH_ROWS_WINDOW: usize = 4096;
 
 /// The rows of a script below `height`: `rows_below`, as of the best chain
-/// whose block at `height - 1` is `prev_hash`.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+/// whose block at `height - 1` is `prev_hash`; and of each list (creates,
+/// spend history, live spends) the last interior page wholly below the
+/// first fk at `height`, where the list has one.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct ShRowsCheckpoint {
     pub height: u32,
     pub rows_below: u64,
     pub prev_hash: [u8; 32],
+    pub pages: [Option<ShPageHint>; SH_ROWS_LISTS],
+}
+
+/// A list of a script, by its place in [`ShRowsCheckpoint::pages`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ShRowsList {
+    Creates = 0,
+    History = 1,
+    Live = 2,
 }
 
 /// A script's checkpoints, ascending, as written to its file.
@@ -53,6 +76,15 @@ pub fn sh_rows_encode(cps: &[ShRowsCheckpoint]) -> Vec<u8> {
         buf.extend_from_slice(&cp.height.to_le_bytes());
         buf.extend_from_slice(&cp.rows_below.to_le_bytes());
         buf.extend_from_slice(&cp.prev_hash);
+        for page in &cp.pages {
+            match page {
+                Some(h) => {
+                    buf.push(1);
+                    h.encode(&mut buf);
+                }
+                None => buf.extend_from_slice(&[0; SH_ROWS_HINT_LEN]),
+            }
+        }
     }
     let sum = sha256::Hash::hash(&buf).to_byte_array();
     buf.extend_from_slice(&sum);
@@ -76,10 +108,21 @@ pub fn sh_rows_decode(buf: &[u8]) -> Option<Vec<ShRowsCheckpoint>> {
     }
     let mut cps: Vec<ShRowsCheckpoint> = Vec::with_capacity(n);
     for r in records.as_chunks::<SH_ROWS_RECORD_LEN>().0 {
+        let mut pages = [None; SH_ROWS_LISTS];
+        for (k, page) in pages.iter_mut().enumerate() {
+            let at = 44 + k * SH_ROWS_HINT_LEN;
+            let b = r.get(at..at + SH_ROWS_HINT_LEN)?;
+            *page = match b.first()? {
+                0 => None,
+                1 => Some(ShPageHint::decode(b.get(1..)?)?),
+                _ => return None,
+            };
+        }
         let cp = ShRowsCheckpoint {
             height: u32::from_le_bytes(r.get(..4)?.try_into().ok()?),
             rows_below: u64::from_le_bytes(r.get(4..12)?.try_into().ok()?),
             prev_hash: r.get(12..44)?.try_into().ok()?,
+            pages,
         };
         if cps
             .last()
@@ -172,6 +215,21 @@ impl Query {
             return None;
         }
         self.sh_rows.kept().get(sh).cloned()
+    }
+
+    /// The pages the checkpoints of `sh` name in `list`, ascending; empty
+    /// without `--sh-unspent` or a file.
+    pub(crate) fn sh_rows_hints(&self, sh: &[u8; 32], list: ShRowsList) -> Vec<ShPageHint> {
+        let Some(cps) = self.sh_rows_checkpoints(sh) else {
+            return Vec::new();
+        };
+        let mut out: Vec<ShPageHint> = Vec::new();
+        for h in cps.iter().filter_map(|cp| cp.pages[list as usize]) {
+            if out.last().is_none_or(|l| l.last_fk < h.first_fk) {
+                out.push(h);
+            }
+        }
+        out
     }
 
     /// Remove the checkpoints of `sh`.
@@ -273,7 +331,7 @@ impl Query {
             }
             if spenders.needs_fill() {
                 spenders.fill_with(SH_ROWS_WINDOW, &mut |b, n| {
-                    self.sh_spend_window(&keys, &gap, b, n)
+                    self.sh_spend_window(sh, &keys, &gap, b, n)
                 })?;
                 if !step()? {
                     return Ok(false);
@@ -300,10 +358,12 @@ impl Query {
                     let Some((_, rec)) = self.header_at_height(Height(h - 1))? else {
                         return Err(StoreError::Stale("chain view moved"));
                     };
+                    let pages = self.sh_rows_pages(sh, &keys, h, cps.last())?;
                     cps.push(ShRowsCheckpoint {
                         height: h,
                         rows_below: rows,
                         prev_hash: rec.hash,
+                        pages,
                     });
                     last_rows = rows;
                 }
@@ -322,6 +382,55 @@ impl Query {
         );
         self.keep_sh_rows(sh, cps)?;
         Ok(true)
+    }
+
+    /// Of each list of `sh`, the last interior page wholly below the first
+    /// fk at `height`, walked on from `prev`'s pages.
+    fn sh_rows_pages(
+        &self,
+        sh: &[u8; 32],
+        (history, live): &([u8; 32], [u8; 32]),
+        height: u32,
+        prev: Option<&ShRowsCheckpoint>,
+    ) -> Result<[Option<ShPageHint>; SH_ROWS_LISTS], QueryError> {
+        let at = self.first_fk_at(height)?;
+        let from = |l: ShRowsList| prev.and_then(|p| p.pages[l as usize]);
+        let creates = self
+            .store
+            .scripthash
+            .page_hint(sh, at, from(ShRowsList::Creates))?;
+        let guard = self.sh_spend.table_read();
+        let Some(table) = guard.as_ref() else {
+            return Ok([creates, None, None]);
+        };
+        Ok([
+            creates,
+            table.page_hint(history, at, from(ShRowsList::History))?,
+            table.page_hint(live, at, from(ShRowsList::Live))?,
+        ])
+    }
+
+    /// [`Self::sh_rows_pages`] searched afresh, for a test to compare a
+    /// checkpoint's pages with.
+    #[doc(hidden)]
+    pub fn sh_rows_fresh_pages(
+        &self,
+        sh: &[u8; 32],
+        height: u32,
+    ) -> Result<[Option<ShPageHint>; SH_ROWS_LISTS], QueryError> {
+        let keys = (sh_spend_history_key(sh), sh_spend_live_key(sh));
+        self.sh_rows_pages(sh, &keys, height, None)
+    }
+
+    /// Keep `cps` as the checkpoints of `sh`, for a test that changes what
+    /// they name.
+    #[doc(hidden)]
+    pub fn set_sh_rows_checkpoints(
+        &self,
+        sh: &[u8; 32],
+        cps: Vec<ShRowsCheckpoint>,
+    ) -> Result<(), QueryError> {
+        self.keep_sh_rows(sh, cps)
     }
 
     /// The first fk of the block at `height` on the best chain.

@@ -1034,7 +1034,7 @@ impl Query {
         pacer: &mut dyn ShSpendPacer,
     ) -> Result<bool, QueryError> {
         let n = SH_TOTALS_FOLD_WINDOW;
-        let fks = self.sh_spend_window(&(*history_key, *live_key), gap, side.lo, n)?;
+        let fks = self.sh_spend_window(&fold.sh, &(*history_key, *live_key), gap, side.lo, n)?;
         side.advance(&fks, n);
         for (i, spender) in fks.into_iter().enumerate() {
             if i % n == 0 && i > 0 {
@@ -1080,19 +1080,25 @@ impl Query {
     /// when there are fewer.
     pub(crate) fn sh_spend_window(
         &self,
+        sh: &[u8; 32],
         (history_key, live_key): &([u8; 32], [u8; 32]),
         gap: &[Fk],
         lo: u64,
         n: usize,
     ) -> Result<Vec<Fk>, QueryError> {
+        use crate::sh_rows::ShRowsList;
+        let hints = [
+            self.sh_rows_hints(sh, ShRowsList::History),
+            self.sh_rows_hints(sh, ShRowsList::Live),
+        ];
         let (history, live) = {
             let guard = self.sh_spend.table_read();
             let Some(table) = guard.as_ref() else {
                 return Err(StoreError::ShSpendUnavailable(ShSpendRefusal::Building));
             };
             (
-                table.create_fks_from(history_key, lo, n)?,
-                table.create_fks_from(live_key, lo, n)?,
+                table.create_fks_from_hints(history_key, lo, n, &hints[0])?,
+                table.create_fks_from_hints(live_key, lo, n, &hints[1])?,
             )
         };
         let gap: Vec<Fk> = gap.iter().copied().filter(|f| f.0 >= lo).collect();

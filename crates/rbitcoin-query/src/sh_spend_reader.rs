@@ -235,6 +235,9 @@ pub struct ShSpendReader {
     pub listed: u64,
     history_key: [u8; 32],
     live_key: [u8; 32],
+    /// Pages of the history and live lists named by the script's row
+    /// checkpoints, ascending.
+    hints: [Vec<rbitcoin_store::scripthash_range::ShPageHint>; 2],
     /// The spend index's applied height when the lists were read.
     pub applied: u32,
     /// Creates plus history and live entries, counted before the lists are
@@ -428,6 +431,10 @@ impl Query {
             listed: entries - u64::from(creates),
             history_key,
             live_key,
+            hints: [
+                self.sh_rows_hints(scripthash, crate::sh_rows::ShRowsList::History),
+                self.sh_rows_hints(scripthash, crate::sh_rows::ShRowsList::Live),
+            ],
             applied,
             entries,
             budget,
@@ -455,8 +462,8 @@ impl Query {
                 ));
             };
             (
-                table.create_fks_before(&reader.history_key, hi, n)?,
-                table.create_fks_before(&reader.live_key, hi, n)?,
+                table.create_fks_before_hints(&reader.history_key, hi, n, &reader.hints[0])?,
+                table.create_fks_before_hints(&reader.live_key, hi, n, &reader.hints[1])?,
             )
         };
         reader.budget.check()?;
@@ -484,8 +491,8 @@ impl Query {
                 ));
             };
             (
-                table.create_fks_from(&reader.history_key, lo, n)?,
-                table.create_fks_from(&reader.live_key, lo, n)?,
+                table.create_fks_from_hints(&reader.history_key, lo, n, &reader.hints[0])?,
+                table.create_fks_from_hints(&reader.live_key, lo, n, &reader.hints[1])?,
             )
         };
         reader.budget.check()?;

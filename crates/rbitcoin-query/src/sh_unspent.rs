@@ -657,7 +657,7 @@ impl Query {
                 continue;
             }
             if spends.pending.is_empty() && !spends.done {
-                let fks = self.sh_spend_window(&keys, &gap, spends.lo, SH_UNSPENT_WINDOW)?;
+                let fks = self.sh_spend_window(sh, &keys, &gap, spends.lo, SH_UNSPENT_WINDOW)?;
                 spends.take_below(fks, SH_UNSPENT_WINDOW, hi);
                 if !step()? {
                     return Ok(None);

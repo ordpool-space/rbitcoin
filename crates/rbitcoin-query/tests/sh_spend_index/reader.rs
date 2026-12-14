@@ -1593,7 +1593,8 @@ fn row_checkpoints_start_the_offset_walk_near_its_row() {
 }
 
 /// A checkpoint file decodes only from its own whole bytes, with its
-/// checkpoints ascending in height and rows.
+/// checkpoints ascending in height and rows, and keeps the pages each
+/// checkpoint names.
 #[test]
 fn a_checkpoint_file_decodes_only_from_its_own_whole_bytes() {
     use rbitcoin_query::sh_rows::{sh_rows_decode, sh_rows_encode, ShRowsCheckpoint};
@@ -1601,8 +1602,20 @@ fn a_checkpoint_file_decodes_only_from_its_own_whole_bytes() {
         height,
         rows_below,
         prev_hash: [height as u8; 32],
+        ..Default::default()
     };
-    let cps = vec![cp(3, 4), cp(5, 9), cp(9, 13)];
+    let page = |n: u64| rbitcoin_store::scripthash_range::ShPageHint {
+        extent_base: n,
+        page: n + 1,
+        first_fk: n + 2,
+        last_fk: n + 3,
+        n_fks: n as u16 + 4,
+    };
+    let paged = ShRowsCheckpoint {
+        pages: [Some(page(10)), None, Some(page(20))],
+        ..cp(5, 9)
+    };
+    let cps = vec![cp(3, 4), paged, cp(9, 13)];
     let bytes = sh_rows_encode(&cps);
     assert_eq!(sh_rows_decode(&bytes), Some(cps.clone()));
     assert_eq!(sh_rows_decode(&sh_rows_encode(&[])), Some(Vec::new()));
@@ -1685,4 +1698,125 @@ fn row_checkpoints_shorten_the_walk_of_a_deep_offset() {
         seed_rows(&q);
         assert_eq!(q.sh_rows_checkpoints(&sh).expect("kept"), cps);
     }
+}
+
+/// A checkpoint names, of each list of a script, the last interior page
+/// wholly below the first fk at its height, as a fresh search finds it;
+/// and a deep offset page in both orders starts its list reads at those
+/// pages, with the same rows as without checkpoints, where without them
+/// no read starts at a named page. Each list alone carries its reads to
+/// its pages: with only its pages kept, the page's reads still start at
+/// one, and so does the seed's walk of the spend lists. 16000 creates
+/// and 16000 spenders, 800 to a block, fill several pages per list.
+#[test]
+fn row_checkpoints_name_list_pages_and_reads_start_there() {
+    use rbitcoin_store::scripthash_range::hinted_reads;
+    let (_dir, q) = new_query("shsr-rows-hints");
+    let mut g = Gen::default();
+    large_script(&q, &mut g, 16_000, 800);
+    for _ in 0..7 {
+        quiet(&q, &mut g);
+    }
+    q.set_max_sh_creates(200);
+    q.set_sh_unspent(true, u64::MAX);
+    q.sh_rows.set_every(500);
+    seed_rows(&q);
+    let sh = script_hash(A);
+    let cps = q.sh_rows_checkpoints(&sh).expect("kept");
+    let mut named = [0usize; 3];
+    for cp in cps.iter() {
+        let fresh = q.sh_rows_fresh_pages(&sh, cp.height).unwrap();
+        assert_eq!(cp.pages, fresh, "height {}", cp.height);
+        for (k, p) in fresh.iter().enumerate() {
+            named[k] += usize::from(p.is_some());
+        }
+    }
+    assert!(named.iter().all(|n| *n >= 2), "pages named {named:?}");
+    let rows = joined_all(&q, A).len();
+    for order in [HistoryOrder::HeightAsc, HistoryOrder::NewestFirst] {
+        for offset in [rows / 2, rows - 30] {
+            let want = offset_page(&q, offset, order, 25, false);
+            let r0 = hinted_reads();
+            assert_eq!(
+                offset_page(&q, offset, order, 25, true),
+                want,
+                "{order:?} {offset}"
+            );
+            let r1 = hinted_reads();
+            assert!(
+                r1.0 > r0.0,
+                "{order:?} {offset}: no oldest-first read at a page"
+            );
+            if order == HistoryOrder::NewestFirst && offset == rows / 2 {
+                assert!(r1.1 > r0.1, "{offset}: no newest-first read at a page");
+            }
+        }
+    }
+    for k in 0..3 {
+        let only: Vec<_> = cps
+            .iter()
+            .map(|cp| {
+                let mut cp = *cp;
+                for (j, p) in cp.pages.iter_mut().enumerate() {
+                    if j != k {
+                        *p = None;
+                    }
+                }
+                cp
+            })
+            .collect();
+        q.set_sh_rows_checkpoints(&sh, only).unwrap();
+        // Oldest first the rows are the creates, then the spenders the
+        // backfill put in the history list, then the live list's: a row
+        // inside list `k`'s span.
+        let row = [rows / 4, rows * 11 / 16, rows * 15 / 16][k];
+        for order in [HistoryOrder::HeightAsc, HistoryOrder::NewestFirst] {
+            let offset = match order {
+                HistoryOrder::HeightAsc => row,
+                _ => rows - 1 - row,
+            };
+            let want = offset_page(&q, offset, order, 25, false);
+            let r0 = hinted_reads();
+            assert_eq!(offset_page(&q, offset, order, 25, true), want);
+            let r1 = hinted_reads();
+            assert!(
+                r1.0 > r0.0,
+                "list {k} {order:?}: no oldest-first read at a page"
+            );
+            if order == HistoryOrder::NewestFirst {
+                assert!(r1.1 > r0.1, "list {k}: no newest-first read at a page");
+            }
+        }
+    }
+    // The seed moves the checkpoints on from the last one, reading the
+    // spend lists from their pages too.
+    for k in [1, 2] {
+        let one: Vec<_> = cps
+            .iter()
+            .map(|cp| {
+                let mut cp = *cp;
+                for (j, p) in cp.pages.iter_mut().enumerate() {
+                    if j != k {
+                        *p = None;
+                    }
+                }
+                cp
+            })
+            .collect();
+        q.set_sh_rows_checkpoints(&sh, one).unwrap();
+        quiet(&q, &mut g);
+        let r0 = hinted_reads();
+        seed_rows(&q);
+        assert!(
+            hinted_reads().0 > r0.0,
+            "the seed read list {k} not from a page"
+        );
+    }
+    q.drop_sh_rows(&sh);
+    let r0 = hinted_reads();
+    for order in [HistoryOrder::HeightAsc, HistoryOrder::NewestFirst] {
+        let want = offset_page(&q, rows / 2, order, 25, false);
+        assert_eq!(offset_page(&q, rows / 2, order, 25, true), want);
+    }
+    assert_eq!(hinted_reads(), r0);
 }

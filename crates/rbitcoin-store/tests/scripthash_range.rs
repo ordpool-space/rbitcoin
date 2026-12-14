@@ -166,3 +166,205 @@ fn a_deep_bound_reads_a_few_pages_not_the_list() {
     assert!(newest_pages < whole_pages / 4, "newest read {newest_pages}");
     assert!(whole_pages > 4 * (search + 6), "whole list {whole_pages}");
 }
+
+/// A list of 20000 fks sealed as an extent, then grown by 200000 fks
+/// appended in turns with a second list in the same shard, so its new
+/// pages link after the extent instead of growing it. Returns the key
+/// and the list.
+fn linked_list(t: &ScriptHashTable, tag: u8) -> ([u8; 32], Vec<Fk>) {
+    let mut sh = [0u8; 32];
+    sh[0] = 0x21;
+    sh[1] = tag;
+    let mut other = sh;
+    other[2] ^= 0x0f;
+    let mut all: Vec<Fk> = (1..=20_000u64).map(|i| Fk(i * 3)).collect();
+    let mut session = t.pack_shard_session(0).unwrap();
+    push_chain(&mut session, sh, &all);
+    push_chain(&mut session, other, &all);
+    seal_session(t, 0, session);
+    for k in 0..100u64 {
+        for (key, list) in [(sh, true), (other, false)] {
+            let recs: Vec<_> = (0..2_000u64)
+                .map(|i| Fk(100_000 + (k * 2_000 + i) * 3))
+                .inspect(|f| {
+                    if list {
+                        all.push(*f);
+                    }
+                })
+                .map(|f| ScriptHashRecord::from_fk(key, f))
+                .collect();
+            t.put_create_batch_append(&recs).unwrap();
+        }
+    }
+    assert_eq!(t.create_fks(&sh).unwrap(), all);
+    (sh, all)
+}
+
+/// A page hint in the linked pages starts a read at its page: the same fks
+/// as the read from the list's start, in a few pages wherever the page
+/// lies, where the read from the start walks the linked pages before it.
+/// A hint walked on from an earlier one is the one found afresh, and names
+/// an interior page wholly below its bound. A hint from another extent
+/// base, whose page no longer holds its first fk, last fk and count, or
+/// above the bound does not apply.
+#[test]
+fn a_page_hint_starts_a_read_at_its_page() {
+    use rbitcoin_store::scripthash_range::ShPageHint;
+    let dir = tmp();
+    let t = ScriptHashTable::create_tiny(&dir).unwrap();
+    let (sh, all) = linked_list(&t, 0x60);
+    let (base, n_ext, last_page) = extent_meta(&t, &sh);
+    assert!(
+        last_page != base + (n_ext - 1) * SH_PAGE_SIZE as u64,
+        "the list has linked pages after the extent"
+    );
+    let pages = |f: &dyn Fn() -> Vec<Fk>| {
+        let r0 = rbitcoin_store::read_count::now();
+        let got = f();
+        (got, rbitcoin_store::read_count::now().since(r0).pages)
+    };
+    let mut earlier: Option<ShPageHint> = None;
+    for pct in [5usize, 50, 90, 99] {
+        let p = all[all.len() * pct / 100].0;
+        let h = t.page_hint(&sh, p, None).unwrap().expect("hint");
+        assert!(h.last_fk < p, "{pct}%: {h:?}");
+        assert_eq!(
+            ShPageHint::decode(&{
+                let mut b = Vec::new();
+                h.encode(&mut b);
+                b
+            }),
+            Some(h)
+        );
+        if let Some(e) = earlier {
+            assert_eq!(t.page_hint(&sh, p, Some(e)).unwrap(), Some(h), "{pct}%");
+        }
+        earlier = Some(h);
+        let from: Vec<Fk> = all.iter().copied().filter(|f| f.0 >= p).take(25).collect();
+        let (got, hinted) = pages(&|| t.create_fks_from_hint(&sh, p, 25, &h).unwrap().unwrap());
+        assert_eq!(got[..25], from[..], "{pct}%");
+        let (_, plain) = pages(&|| t.create_fks_from(&sh, p, 25).unwrap());
+        assert!(hinted <= 7, "{pct}%: hinted read {hinted} pages");
+        if pct >= 50 {
+            assert!(plain > 4 * hinted, "{pct}%: plain {plain}, hinted {hinted}");
+        }
+        let below: Vec<Fk> = all
+            .iter()
+            .copied()
+            .filter(|f| f.0 >= h.first_fk && f.0 <= p)
+            .collect();
+        let want = &below[below.len().saturating_sub(25)..];
+        let (got, between) = pages(&|| {
+            t.create_fks_between_hint(&sh, p + 1, 25, &h)
+                .unwrap()
+                .unwrap()
+        });
+        assert_eq!(got, want, "{pct}%");
+        assert!(between <= 7, "{pct}%: between read {between} pages");
+    }
+    let h = earlier.expect("hint");
+    let lo = all.last().unwrap().0;
+    let moved = ShPageHint {
+        extent_base: h.extent_base + SH_PAGE_SIZE as u64,
+        ..h
+    };
+    let shifted = ShPageHint {
+        first_fk: h.first_fk + 3,
+        ..h
+    };
+    let longer = ShPageHint {
+        last_fk: h.last_fk + 3,
+        ..h
+    };
+    let fewer = ShPageHint {
+        n_fks: h.n_fks - 1,
+        ..h
+    };
+    for bad in [moved, shifted, longer, fewer, ShPageHint::default()] {
+        assert_eq!(
+            t.create_fks_from_hint(&sh, lo, 5, &bad).unwrap(),
+            None,
+            "{bad:?}"
+        );
+        assert_eq!(
+            t.create_fks_between_hint(&sh, lo, 5, &bad).unwrap(),
+            None,
+            "{bad:?}"
+        );
+    }
+    assert_eq!(
+        t.create_fks_from_hint(&sh, h.first_fk - 1, 5, &h).unwrap(),
+        None
+    );
+    assert_eq!(
+        t.create_fks_between_hint(&sh, h.first_fk, 5, &h).unwrap(),
+        None
+    );
+    assert_eq!(
+        t.page_hint(&sh, 0, None).unwrap(),
+        None,
+        "no fk at or below 0"
+    );
+}
+
+/// Reads from a list of hints, one about every 5 % of a list in linked
+/// pages, give what the plain reads give, for small and for large `n` and
+/// every bound; a small read takes the pages from the hint below its bound to
+/// the bound (a 5 % spacing here), wherever the bound lies, in both orders,
+/// where the plain read walks the linked pages before it.
+#[test]
+fn reads_from_hints_match_the_plain_reads_in_a_few_pages() {
+    let dir = tmp();
+    let t = ScriptHashTable::create_tiny(&dir).unwrap();
+    let (sh, all) = linked_list(&t, 0x70);
+    let mut hints = Vec::new();
+    for pct in (5..100).step_by(5) {
+        let at = all[all.len() * pct / 100].0;
+        let h = t
+            .page_hint(&sh, at, hints.last().copied())
+            .unwrap()
+            .expect("hint");
+        if hints.last() != Some(&h) {
+            hints.push(h);
+        }
+    }
+    assert!(hints.len() >= 15, "{} hints", hints.len());
+    let pages = |f: &dyn Fn() -> Vec<Fk>| {
+        let r0 = rbitcoin_store::read_count::now();
+        let got = f();
+        (got, rbitcoin_store::read_count::now().since(r0).pages)
+    };
+    for b in bounds(&all) {
+        for n in [1, 25, 5_000] {
+            assert_eq!(
+                t.create_fks_from_hints(&sh, b, n, &hints).unwrap(),
+                t.create_fks_from(&sh, b, n).unwrap(),
+                "from {b} n={n}"
+            );
+            let before = t.create_fks_before_hints(&sh, b, n, &hints).unwrap();
+            let below: Vec<Fk> = all.iter().copied().filter(|f| f.0 < b).collect();
+            assert!(before.len() >= n.min(below.len()), "before {b} n={n}");
+            assert_eq!(
+                before,
+                below[below.len() - before.len()..],
+                "before {b} n={n}"
+            );
+        }
+    }
+    let r0 = rbitcoin_store::scripthash_range::hinted_reads();
+    for pct in [10usize, 50, 90, 99] {
+        let b = all[all.len() * pct / 100].0;
+        let (_, from) = pages(&|| t.create_fks_from_hints(&sh, b, 25, &hints).unwrap());
+        let (_, before) = pages(&|| t.create_fks_before_hints(&sh, b, 25, &hints).unwrap());
+        let (_, plain) = pages(&|| t.create_fks_before(&sh, b, 25).unwrap());
+        assert!(
+            from <= 10 && before <= 10,
+            "{pct}%: from {from}, before {before} pages"
+        );
+        if pct >= 50 {
+            assert!(plain > 3 * before, "{pct}%: plain {plain}, hinted {before}");
+        }
+    }
+    let r1 = rbitcoin_store::scripthash_range::hinted_reads();
+    assert_eq!((r1.0 - r0.0, r1.1 - r0.1), (4, 4));
+}
