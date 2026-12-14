@@ -1552,6 +1552,17 @@ async fn internal_sh_spend_index_shows_the_spend_index_state() {
     let got: Value = serde_json::from_str(&body).unwrap();
     assert_eq!(got, sh_spend_status_json(Some(status)));
     assert_eq!(got["scan_done"], true, "{got}");
+    assert_eq!(got["unspent_sets"], Value::Null, "no --sh-unspent: {got}");
+    q.set_sh_unspent(true, u64::MAX);
+    let (st, body) = http_get_unix(&sock, "/internal/sh-spend-index").await;
+    assert_eq!(st, 200, "{body}");
+    let got: Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(
+        got["unspent_sets"],
+        serde_json::json!({"seeded": 0, "tracked": got["tracked"], "bytes": 0}),
+        "{got}"
+    );
+    q.set_sh_unspent(false, u64::MAX);
     assert!(got.get("unresolved_total").is_none(), "{got}");
     let tcp_cfg =
         EsploraConfig::with_network("127.0.0.1:0".parse().unwrap(), bitcoin::Network::Regtest);

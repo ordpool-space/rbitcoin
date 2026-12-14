@@ -134,20 +134,26 @@ their bound is on entries, not pages: at most `N * 3 * 10 / 13` creates plus spe
 (23076 at the default cap). Above it `/utxo` and the stats stay 503 `scripthash spend index: page read budget exceeded`,
 before the lists are read.
 
-`--sh-unspent` (default **off**, needs `--sh-spend-index`) answers `/utxo` of such a script from a kept
-unspent set instead, so its cost is bounded by the unspent outputs and the blocks since the set's
-anchor, not by the script's history. Each set holds the script's unspent outputs as of a block 6
-below the scripthash view (file `store/scripthash.unspent/<scripthash>`); a read adds the creates
-and spending transactions above that block, under the same 8-block gap, within a reader page's
-budget of `--max-sh-creates × 3` store pages, and lays the mempool over it as above. No request
-computes a set: a script without one, whose anchor block left the best chain, or whose blocks
-above the anchor read more than that budget is queued and is **503** `scripthash totals not yet
-kept, seeding` with `Retry-After: 60`; one background thread seeds the queue at the spend-index
-backfill's read budget, from the existing set when its anchor is still on the best chain. A view
-below the anchor (`?asof=`) takes the join. The set counts the unspent outputs at each point of
-the history as electrs' cache does (`ordpool-space/ordpool-electrs@9267405`,
+`--sh-unspent` (default **off**, needs `--sh-spend-index`) answers `/utxo` of such a script from
+kept unspent sets instead, so its cost is bounded by the unspent outputs and the blocks since a
+set's anchor, not by the script's history. Each tracked script has two sets, its unspent outputs
+as of the block 6 and the block 144 below the scripthash view (files
+`store/scripthash.unspent/<scripthash>` and `<scripthash>.deep`). A read starts from the 6-deep
+set, or from the 144-deep one when a reorg took the 6-deep set's block out of the best chain or the
+view (`?asof=`) is below it, adds the creates and spending transactions above that block under the
+same 8-block gap, and lays the mempool over it as above. When neither set's block is on the best
+chain at or below the view, the read folds the script's whole history. One background thread
+seeds both sets of every tracked script at the spend-index backfill's read budget, and moves a set
+forward once its anchor is more than 144 blocks behind; `unspent_sets` in `/internal/sh-spend-index`
+and the health `/progress` counts the tracked scripts with both sets (`seeded`, `tracked`) and the
+bytes they take. Only a script without either set, before its first seed, is **503** `scripthash
+totals not yet kept, seeding` with `Retry-After: 60`, and is queued first. A read that folds the
+whole history, adds blocks that read more than a reader page's budget of `--max-sh-creates × 3`
+store pages, or starts from a set of more than `--heavy-sh-creates` outputs waits for the node's
+heavy turn and holds it until its answer is written. The set counts the unspent outputs at each
+point of the history as electrs' cache does (`ordpool-space/ordpool-electrs@9267405`,
 `src/new_index/schema.rs:917-1022`): once it holds more than `--utxos-limit` the set is kept as a
-marker and `/utxo` is the **400** above, checked again 144 blocks later. At most 4096 sets and
+marker and `/utxo` is the **400** above, seeded again 144 blocks later. At most 65536 set files and
 `--sh-unspent-max-bytes` bytes (default 2147483648) are kept; a new set removes the least recently
 read ones. A script that has more than `--max-sh-creates` outputs paying it but no more creates is
 not served from a set: its `/utxo` stays the cap's 503.

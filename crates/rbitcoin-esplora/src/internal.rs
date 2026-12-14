@@ -749,8 +749,10 @@ fn outspends_pinned(query: &rbitcoin_query::Query) {
 
 /// The spend index's state as JSON: `null` without `--sh-spend-index`, else
 /// `ready`, `phase`, `scan_done`, `tracked`, `history_done`,
-/// `history_pending`, `done`, `total`, `percent`, `eta_secs` and
-/// `disabled_reason`. The health `/progress` route carries the same object.
+/// `history_pending`, `done`, `total`, `percent`, `eta_secs`,
+/// `disabled_reason` and `unspent_sets` (`seeded`, `tracked` and `bytes` of
+/// the kept unspent sets, `null` without `--sh-unspent`). The health
+/// `/progress` route carries the same object.
 pub fn sh_spend_status_json(
     status: Option<rbitcoin_query::sh_spend_index::ShSpendStatus>,
 ) -> serde_json::Value {
@@ -776,6 +778,11 @@ pub fn sh_spend_status_json(
         "percent": percent,
         "eta_secs": s.eta.map(|d| d.as_secs()),
         "disabled_reason": s.disabled_reason,
+        "unspent_sets": s.unspent_sets.map(|u| serde_json::json!({
+            "seeded": u.seeded,
+            "tracked": u.tracked,
+            "bytes": u.bytes,
+        })),
     })
 }
 

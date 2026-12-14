@@ -243,6 +243,7 @@ fn progress_body_carries_the_spend_index_state() {
             total: Some(3),
             eta: Some(Duration::from_secs(20)),
             disabled_reason: None,
+            unspent_sets: None,
         }),
     );
     assert_eq!(
@@ -259,6 +260,7 @@ fn progress_body_carries_the_spend_index_state() {
             "percent": 33.33,
             "eta_secs": 20,
             "disabled_reason": null,
+            "unspent_sets": null,
         })
     );
 }
