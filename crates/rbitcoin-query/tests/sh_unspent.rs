@@ -682,6 +682,40 @@ fn the_read_keeps_the_budget_the_turn_and_the_limit() {
     );
 }
 
+/// A fold past `--utxos-limit` stops adding coins at the limit: a block
+/// after the anchor that pays A many outputs is refused as too many while
+/// the fold holds at most the limit and one coin, not the block's outputs.
+#[test]
+fn a_fold_past_the_limit_holds_at_most_the_limit_and_one() {
+    let (mut c, _) = busy_chain("sh-unspent-fold-limit");
+    let sh = script_hash(A);
+    c.q.set_sh_unspent(true, u64::MAX);
+    quiet_blocks(&mut c, 6);
+    c.q.sh_unspent.queue_seed(&sh);
+    seed_queue(&c);
+    let kept =
+        c.q.sh_unspent_load(&sh, S)
+            .unwrap()
+            .expect("kept")
+            .coins
+            .len();
+    let outs: Vec<(i64, &[u8])> = (0..40).map(|_| (1, A)).collect();
+    let cb = c.coinbase(&outs);
+    c.block(&[cb], 0);
+    let limit = kept + 2;
+    c.q.set_utxos_limit(limit as u32);
+    rbitcoin_query::sh_unspent::take_sh_unspent_fold_most_coins();
+    assert_eq!(
+        kept_read(&c, &sh, &tip_view(&c), None),
+        Err(format!(
+            "Too many unspent transaction outputs (>{limit}). Contact support to raise limits."
+        ))
+    );
+    let most = rbitcoin_query::sh_unspent::take_sh_unspent_fold_most_coins();
+    assert!(most > kept, "the fold ran: {most}");
+    assert!(most <= limit + 1, "{most} coins held, limit {limit}");
+}
+
 /// The kept set answers only where it applies: `--sh-unspent` off, a
 /// thread without the reader (Electrum), a script at or below the cap all
 /// leave the read to the join. A script whose history is not complete is

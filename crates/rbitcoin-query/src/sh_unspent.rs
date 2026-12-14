@@ -51,6 +51,26 @@ pub const SH_UNSPENT_DEEP_ANCHOR_DEPTH: u32 = 144;
 /// The background seed moves a set forward once its anchor is more than
 /// this many blocks below its depth; a read adds the blocks in between.
 pub const SH_UNSPENT_REFRESH_LAG: u32 = 144;
+
+#[cfg(debug_assertions)]
+thread_local! {
+    static FOLD_MOST_COINS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// The most coins a kept-set fold on this thread held at once since the
+/// last call, which resets it.
+#[cfg(debug_assertions)]
+#[doc(hidden)]
+pub fn take_sh_unspent_fold_most_coins() -> usize {
+    FOLD_MOST_COINS.with(|c| c.replace(0))
+}
+
+fn note_fold_coins(n: usize) {
+    #[cfg(debug_assertions)]
+    FOLD_MOST_COINS.with(|c| c.set(c.get().max(n)));
+    #[cfg(not(debug_assertions))]
+    let _ = n;
+}
 /// Fks per list read of a fold.
 const SH_UNSPENT_WINDOW: usize = 4096;
 /// A set that grew past `--utxos-limit` is seeded again once the view is
@@ -641,6 +661,7 @@ impl Query {
         let (mut creates, mut spends) = (FoldSide::from(lo), FoldSide::from(lo));
         let mut entries = 0u64;
         loop {
+            note_fold_coins(coins.len());
             if coins.len() > limit {
                 return Ok(Some(ShUnspentFolded {
                     coins: Vec::new(),
@@ -676,7 +697,7 @@ impl Query {
                         creates.pending.pop_front();
                     }
                     entries += run.len() as u64;
-                    self.fold_unspent_creates(sh, &run, genesis, view, &mut coins)?;
+                    self.fold_unspent_creates(sh, &run, genesis, view, limit, &mut coins)?;
                 }
                 _ => {
                     let Some(s) = spends.pending.pop_front() else {
@@ -703,12 +724,15 @@ impl Query {
 
     /// Add the coins of `sh` that the creates in `run` confirmed-strong at
     /// `view` pay (the genesis coinbase's never: it is unspendable).
+    /// Stops adding once `coins` holds more than `limit`: the fold then
+    /// ends with `too_many`, so it never holds more than `limit` + 1 coins.
     fn fold_unspent_creates(
         &self,
         sh: &[u8; 32],
         run: &[Fk],
         genesis: Option<Fk>,
         view: &ChainView,
+        limit: usize,
         coins: &mut BTreeMap<(u64, u32), ScriptHashUtxo>,
     ) -> Result<(), QueryError> {
         let mut wave = Vec::with_capacity(run.len());
@@ -736,6 +760,9 @@ impl Query {
             by_fk.insert(fk.0, txid);
         }
         for out in self.expand_create_fks_waved_uncounted(sh, &wave, ShJoinNeed::BALANCE)? {
+            if coins.len() > limit {
+                break;
+            }
             if out.unspendable {
                 continue;
             }
