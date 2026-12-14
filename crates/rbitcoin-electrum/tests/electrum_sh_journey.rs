@@ -1239,6 +1239,23 @@ async fn unconfirmed_until_sh_visible() {
         -(SUBSIDY as i64) - FEE_CHILD as i64,
         "a covered parent still in the pool must not be counted twice: {ids_child:?} {stats_child:?}"
     );
+    // The pooled txs of the script the view does not cover are `pay` (it
+    // spends `cbs[2]`) and the child. The covered parent is no mempool
+    // funding, and its coin is spent once, by the child.
+    assert_eq!(
+        (
+            stats_child.tx_count,
+            stats_child.funded_txo_count,
+            stats_child.funded_txo_sum
+        ),
+        (2, 1, child_value as i64),
+        "{stats_child:?}"
+    );
+    assert_eq!(
+        (stats_child.spent_txo_count, stats_child.spent_txo_sum),
+        (2, (SUBSIDY + SUBSIDY - FEE_B) as i64),
+        "{stats_child:?}"
+    );
 
     handle.shutdown().await;
 }
