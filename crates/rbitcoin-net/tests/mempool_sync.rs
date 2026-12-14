@@ -793,7 +793,7 @@ fn coin_hub(
 }
 
 /// Write `txs` as the saved pool of `hub`, each with its accept second,
-/// then open and attach it as a restart does.
+/// then open it on the pool clock `now` and attach it as a restart does.
 fn load_pool(
     dir: &rbitcoin_query::testutil::TempDir,
     hub: &ChainHub,
@@ -827,8 +827,15 @@ fn load_pool(
         }
         pool.flush().unwrap();
     }
-    let mp = MempoolHub::open(dir.join("mp"), Arc::clone(&hub.query)).unwrap();
-    mp.mock_now.store(now, std::sync::atomic::Ordering::Relaxed);
+    let mp = MempoolHub::open_with_weight_persist_and_sigop_reserve(
+        dir.join("mp"),
+        Arc::clone(&hub.query),
+        rbitcoin_mempool::DEFAULT_MAX_MEMPOOL_WEIGHT,
+        true,
+        None,
+        now,
+    )
+    .unwrap();
     mp.set_relay_enabled(true);
     assert!(hub.attach_mempool(mp).is_ok());
     let mp = hub.mempool().unwrap();
@@ -850,14 +857,9 @@ fn wtx(tx: &bitcoin::Transaction) -> [u8; 32] {
     tx.compute_wtxid().to_byte_array()
 }
 
-/// The wall clock: a pool opens against it, before a test mocks the hub's
-/// clock, and drops what is already past expiry.
-fn wall_secs() -> u64 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .unwrap()
-        .as_secs()
-}
+/// Pool clock second a loaded pool opens at. Any second works: the pool
+/// opens on it ([`load_pool`]) and never reads the wall clock.
+const POOL_T0: u64 = 1_700_000_000;
 
 fn set_now(mp: &MempoolHub, now: u64) {
     mp.mock_now.store(now, std::sync::atomic::Ordering::Relaxed);
@@ -876,7 +878,7 @@ fn set_now(mp: &MempoolHub, now: u64) {
 #[tokio::test]
 async fn loaded_tx_the_peer_no_longer_has_leaves_after_two_notfounds() {
     use rbitcoin_net::mempool_sync::{LIVENESS_RECHECK_SECS, LIVENESS_REPLY_WAIT_SECS};
-    let now0 = wall_secs();
+    let now0 = POOL_T0;
     let old = now0 - 10_000;
     let mut now = now0;
     let (dir, hub, coins) = coin_hub("mempool-liveness", 4);
@@ -993,11 +995,30 @@ async fn loaded_tx_the_peer_no_longer_has_leaves_after_two_notfounds() {
     );
 }
 
+/// The readiness hold of a loaded pool starts at the open on the clock the
+/// pool is opened with, and ends [`PEER_CHECK_MAX_SECS`] later to the
+/// second, however far that clock is from the wall clock.
+///
+/// [`PEER_CHECK_MAX_SECS`]: rbitcoin_net::tx_relay::PEER_CHECK_MAX_SECS
+#[test]
+fn loaded_pool_hold_runs_on_the_clock_it_opens_with() {
+    use rbitcoin_net::tx_relay::PEER_CHECK_MAX_SECS;
+    let (dir, hub, coins) = coin_hub("mempool-hold-clock", 1);
+    let tx = pool_tx(coins[0]);
+    load_pool(&dir, &hub, &[(&tx, POOL_T0 - 10_000)], POOL_T0);
+    let mp = Arc::clone(hub.mempool().unwrap());
+    assert!(hub.mempool_peer_check_pending(), "held at the open");
+    set_now(&mp, POOL_T0 + PEER_CHECK_MAX_SECS - 1);
+    assert!(hub.mempool_peer_check_pending(), "held to the last second");
+    set_now(&mp, POOL_T0 + PEER_CHECK_MAX_SECS);
+    assert!(!hub.mempool_peer_check_pending(), "released at the bound");
+}
+
 /// With a second peer that relays transactions, a `notfound` from one says
 /// nothing about the pool, so nothing is asked.
 #[tokio::test]
 async fn no_liveness_asks_with_a_second_tx_source() {
-    let now0 = wall_secs();
+    let now0 = POOL_T0;
     let old = now0 - 10_000;
     let mut now = now0;
     let (dir, hub, coins) = coin_hub("mempool-liveness-two", 1);
@@ -1020,11 +1041,10 @@ async fn no_liveness_asks_with_a_second_tx_source() {
     assert!(asked(&drain(&mut rx)).is_empty());
     assert!(hub.mempool_peer_check_pending());
     // An unchecked pool holds readiness only for a bounded time, counted
-    // from the open on the wall clock (a minute either side of the bound
-    // covers the seconds the open itself takes).
-    set_now(&mp, now0 + rbitcoin_net::tx_relay::PEER_CHECK_MAX_SECS - 60);
+    // from the open on the pool clock.
+    set_now(&mp, now0 + rbitcoin_net::tx_relay::PEER_CHECK_MAX_SECS - 1);
     assert!(hub.mempool_peer_check_pending());
-    set_now(&mp, now0 + rbitcoin_net::tx_relay::PEER_CHECK_MAX_SECS + 60);
+    set_now(&mp, now0 + rbitcoin_net::tx_relay::PEER_CHECK_MAX_SECS);
     assert!(!hub.mempool_peer_check_pending());
     hub.set_peer_mempool_sync(false);
     set_now(&mp, now0);
@@ -1086,7 +1106,7 @@ async fn ask_twice(
 #[tokio::test]
 async fn notfound_removes_only_from_a_trusted_sole_source() {
     use rbitcoin_net::mempool_sync::{LIVENESS_RECHECK_SECS, LIVENESS_REPLY_WAIT_SECS};
-    let now0 = wall_secs();
+    let now0 = POOL_T0;
     let old = now0 - 10_000;
     let mut now = now0;
     let (dir, hub, coins) = coin_hub("mempool-liveness-trust", 3);

@@ -2095,17 +2095,29 @@ impl MempoolHub {
         max_weight_wu: u64,
         persist: bool,
     ) -> Result<Arc<Self>, String> {
-        Self::open_with_weight_persist_and_sigop_reserve(dir, query, max_weight_wu, persist, None)
+        Self::open_with_weight_persist_and_sigop_reserve(
+            dir,
+            query,
+            max_weight_wu,
+            persist,
+            None,
+            0,
+        )
     }
 
     /// Open with a configured reserve applied before migrated entries are
     /// recomputed, so admission and template selection share the same budget.
+    /// `mock_now` is the node's mock time (`--mock-time`, 0 = wall clock),
+    /// in force from the open on: the load reads the clock (the
+    /// [`PEER_CHECK_MAX_SECS`] hold starts at the open), so a mock set
+    /// after the open would leave that read on the wall clock.
     pub fn open_with_weight_persist_and_sigop_reserve(
         dir: impl AsRef<Path>,
         query: Arc<Query>,
         max_weight_wu: u64,
         persist: bool,
         reserved_sigops: Option<u64>,
+        mock_now: u64,
     ) -> Result<Arc<Self>, String> {
         let dir_buf = dir.as_ref().to_path_buf();
         let mut mp = ActiveMempool::open_with_limit_persist(dir.as_ref(), max_weight_wu, persist)
@@ -2208,7 +2220,7 @@ impl MempoolHub {
             relay_index: Mutex::new(RelayIndex::default()),
             next_relay_seq: AtomicU64::new(1),
             immediate_relay: AtomicBool::new(false),
-            mock_now: Arc::new(AtomicU64::new(0)),
+            mock_now: Arc::new(AtomicU64::new(mock_now)),
             next_accept_gen: AtomicU64::new(1),
             expiry_secs: AtomicU64::new(DEFAULT_MEMPOOL_EXPIRY_SECS),
             min_relay_sat_kvb: AtomicU64::new(

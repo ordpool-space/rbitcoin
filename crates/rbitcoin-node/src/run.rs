@@ -820,6 +820,9 @@ pub async fn run_p2p(config: NodeConfig) -> Result<(), NodeError> {
     let immediate_relay = config.trusted;
     let hub = Arc::clone(&node.hub);
     let enforce_bip54 = hub.params.enforce_bip54;
+    // The pool runs on the node clock from its open on (`--mock-time`).
+    let mock_now =
+        u64::try_from(hub.clock.mock.load(std::sync::atomic::Ordering::SeqCst)).unwrap_or(0);
     let (mempool, mp_gen, mp_live) = tokio::task::spawn_blocking(move || {
         let _g = BlockingRegion::enter();
         let mp = MempoolHub::open_with_weight_persist_and_sigop_reserve(
@@ -828,6 +831,7 @@ pub async fn run_p2p(config: NodeConfig) -> Result<(), NodeError> {
             max_weight,
             persist,
             block_reserved_sigops,
+            mock_now,
         )?;
         mp.set_cluster_limits(cluster_count, cluster_kvb);
         mp.set_enforce_bip54(enforce_bip54);

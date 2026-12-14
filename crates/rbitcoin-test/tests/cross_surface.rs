@@ -1691,6 +1691,78 @@ async fn fee_history_backfills_from_the_chain_when_relay_starts() {
     }
 }
 
+/// `--mock-time` sets the clock the mempool runs on from its open: a tx
+/// accepted right after startup carries the mocked second as its entry
+/// time, not the wall clock's.
+#[tokio::test(flavor = "multi_thread")]
+async fn mock_time_reaches_the_mempool_from_its_open() {
+    let td = TestDatadir::new().unwrap();
+    let params = ChainParams::regtest();
+    let genesis = bitcoin::blockdata::constants::genesis_block(bitcoin::Network::Regtest);
+    let cbs = {
+        let q = Query::open_or_create_tiny(td.store_path()).unwrap();
+        accept_and_connect_block(&q, &params, Height::GENESIS, &genesis, Milestone::NONE).unwrap();
+        let (_tip, _time, cbs) = pad_empty_from(
+            &q,
+            &params,
+            genesis.block_hash(),
+            genesis.header.time,
+            1,
+            101,
+            1,
+        );
+        q.flush().unwrap();
+        cbs
+    };
+    // A second years from the wall clock and past every padded block.
+    let mock = i64::from(genesis.header.time) + 1_000_000;
+    let unbound: SocketAddr = "127.0.0.1:0".parse().unwrap();
+    let mut cfg = NodeConfig::default()
+        .with_datadir(td.path())
+        .with_network(Network::Regtest)
+        .with_tiny_heads()
+        .with_p2p_listen(unbound);
+    cfg.listen.use_seeds = false;
+    cfg.listen.connect.clear();
+    cfg.rpc.listen = Some(unbound);
+    cfg.mock_time = Some(mock);
+    rbitcoin_test::jsonrpc::write_rpc_token(&td.path());
+    cfg.max_run_secs = Some(60);
+    let node = tokio::spawn(run_p2p(cfg));
+    let rpc_addr = published_listener(&td.path(), "rpc").await;
+    wait_listeners(&[rpc_addr]).await;
+    let mined = jsonrpc(rpc_addr, "generate", json!([1])).await;
+    assert!(mined["result"].is_array(), "{mined}");
+    wait_relay_enabled(rpc_addr).await;
+
+    let tx = acs_spend(
+        cbs[0],
+        50_0000_0000,
+        1_000,
+        ScriptBuf::from_bytes(vec![0x51]),
+    );
+    let sent = jsonrpc(rpc_addr, "sendrawtransaction", json!([encode_tx(&tx)])).await;
+    assert!(sent["error"].is_null(), "{sent}");
+    let entry = jsonrpc(
+        rpc_addr,
+        "getmempoolentry",
+        json!([tx.compute_txid().to_string()]),
+    )
+    .await;
+    assert_eq!(
+        entry["result"]["time"].as_i64(),
+        Some(mock),
+        "entry time is the mocked second: {entry}"
+    );
+
+    let _ = jsonrpc(rpc_addr, "stop", json!([])).await;
+    let stopped = tokio::time::timeout(Duration::from_secs(15), node).await;
+    assert!(
+        matches!(stopped, Ok(Ok(Ok(())))),
+        "run_p2p did not stop cleanly"
+    );
+}
+
 /// A client lists the pool over RPC at S1 and S2. Each txid that left in
 /// between has its row on `GET /mempool/removed`, numbered in `[S1, S2)`.
 /// One session causes every reason: a replacement, a block, a block's

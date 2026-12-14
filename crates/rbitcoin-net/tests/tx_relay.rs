@@ -3971,6 +3971,7 @@ fn startup_recomputes_unknown_sigops_with_configured_reserve() {
         rbitcoin_mempool::DEFAULT_MAX_MEMPOOL_WEIGHT,
         true,
         Some(0),
+        0,
     )
     .unwrap();
     let budget = hub.template_budget(0);
