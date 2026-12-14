@@ -682,6 +682,46 @@ fn the_read_keeps_the_budget_the_turn_and_the_limit() {
     );
 }
 
+/// A transaction that spends coins of A and pays A applies its spends
+/// first, as electrs orders a transaction's spending rows before its
+/// funding rows: with the limit at the set after the transaction, both the
+/// read folding over it and a seed past it answer the set, though the
+/// set with the payments added before the spends would be over the limit.
+#[test]
+fn a_transaction_spends_before_it_pays_against_the_limit() {
+    let (mut c, coins) = busy_chain("sh-unspent-spend-first");
+    let sh = script_hash(A);
+    c.q.set_sh_unspent(true, u64::MAX);
+    quiet_blocks(&mut c, 6);
+    let view = tip_view(&c);
+    let before = lifted_list(&c, &sh, &view).len();
+    // The most A held at once in busy_chain's history, after its fourth
+    // transaction of block 7; the limit stays at or above it.
+    let limit = before + 2;
+    c.q.set_utxos_limit(limit as u32);
+    c.q.sh_unspent.queue_seed(&sh);
+    seed_queue(&c);
+    let kept = c.q.sh_unspent_load(&sh, S).unwrap().expect("kept");
+    assert!(!kept.too_many);
+    assert_eq!(kept.coins.len(), before);
+    let cb = c.coinbase(&[(1, C)]);
+    let outs: Vec<(i64, &[u8])> = (0..5).map(|_| (1, A)).collect();
+    let swap = c.spend(&[(coins[0], 0), (coins[1], 0), (coins[2], 0)], &outs);
+    c.block(&[cb, swap], 0);
+    let view = tip_view(&c);
+    let want = lifted_list(&c, &sh, &view);
+    assert_eq!(want.len(), limit, "the set after the transaction");
+    assert_eq!(kept_read(&c, &sh, &view, None), Ok(Some(want)), "read");
+    quiet_blocks(&mut c, SH_UNSPENT_ANCHOR_DEPTH + 1);
+    c.q.drop_sh_unspent(&sh);
+    c.q.sh_unspent.queue_seed(&sh);
+    seed_queue(&c);
+    let set = c.q.sh_unspent_load(&sh, S).unwrap().expect("kept");
+    assert!(!set.too_many, "seed");
+    let anchor = c.view_at(set.anchor.0);
+    assert_eq!(set.coins, lifted_coins(&c, &sh, &anchor));
+}
+
 /// A fold past `--utxos-limit` stops adding coins at the limit: a block
 /// after the anchor that pays A many outputs is refused as too many while
 /// the fold holds at most the limit and one coin, not the block's outputs.

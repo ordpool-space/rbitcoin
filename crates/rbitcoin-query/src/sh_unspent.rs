@@ -632,7 +632,8 @@ impl Query {
     /// below fk `lo`, with the creates and spending transactions from `lo`
     /// (and below `hi`, when given) applied in fk order. Fks ascend with
     /// height on the best chain, so a create below `lo` that is unspent at
-    /// `view` was unspent at that block and is in `base`. Each list read
+    /// `view` was unspent at that block and is in `base`; a transaction's
+    /// spends apply before its payments. Each list read
     /// is a window of [`SH_UNSPENT_WINDOW`]; after it `step` runs, and a
     /// `false` from it ends the fold with `None`. Stops with `too_many`
     /// once the set holds more than `--utxos-limit` outputs.
@@ -685,12 +686,15 @@ impl Query {
                 }
                 continue;
             }
+            // A transaction's spends come before its payments, as electrs
+            // orders a transaction's spending rows before its funding rows
+            // and refuses once the set is over the limit after any row.
             let next_spend = spends.pending.front().copied();
             match creates.pending.front() {
-                Some(&c) if next_spend.is_none_or(|s| c <= s) => {
+                Some(&c) if next_spend.is_none_or(|s| c < s) => {
                     let mut run = Vec::new();
                     while let Some(&c) = creates.pending.front() {
-                        if next_spend.is_some_and(|s| c > s) {
+                        if next_spend.is_some_and(|s| c >= s) {
                             break;
                         }
                         run.push(Fk(c));
