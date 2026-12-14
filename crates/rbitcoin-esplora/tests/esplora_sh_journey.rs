@@ -1102,7 +1102,8 @@ async fn limit_and_order_walk_the_whole_history_in_both_directions() {
 /// page is the `limit` rows after `offset` of the whole history, and past
 /// the end it is empty. An `offset` that is not a decimal integer from 0
 /// to the bound at the node's `--max-sh-creates` is 400 naming the bound,
-/// and one beside a path cursor is 400.
+/// and one beside a path cursor is 400. With `--sh-unspent` the bound is
+/// `u64::MAX`, and an offset past the end is `[]`.
 #[tokio::test]
 async fn offset_pages_are_the_slices_of_the_whole_history_in_both_orders() {
     let (addr, spk) = regtest_p2wpkh();
@@ -1159,6 +1160,29 @@ async fn offset_pages_are_the_slices_of_the_whole_history_in_both_orders() {
             (400, "offset does not combine with a cursor"),
             "{r}/{last}?offset=1"
         );
+    }
+
+    // With `--sh-unspent` any u64 offset is a page: past the last row it
+    // is `[]`, in both orders.
+    q.set_sh_unspent(true, u64::MAX);
+    let range = format!("offset must be an integer from 0 to {}", u64::MAX);
+    for r in &routes {
+        for order in ["desc", "asc"] {
+            for off in [max + 1, 10 * max, u64::MAX] {
+                let path = format!("{r}?order={order}&offset={off}");
+                let (st, body) = http_get(a, &path).await;
+                assert_eq!((st, body.as_str()), (200, "[]"), "{path}");
+            }
+            let path = format!("{r}?order={order}&offset=2&limit=3");
+            let (st, body) = http_get(a, &path).await;
+            assert_eq!(st, 200, "{path}: {body}");
+            let want = if order == "desc" { &newest_first } else { &oldest_first };
+            assert_eq!(page_txids(&body), want[2..5].to_vec(), "{path}");
+        }
+        for bad in ["-1", "abc", "18446744073709551616"] {
+            let (st, body) = http_get(a, &format!("{r}?offset={bad}")).await;
+            assert_eq!((st, body.as_str()), (400, range.as_str()), "{r}?offset={bad}");
+        }
     }
     handle.shutdown().await;
     let _ = std::fs::remove_dir_all(&dir);

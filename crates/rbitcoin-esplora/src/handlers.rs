@@ -3228,9 +3228,12 @@ pub struct OffsetQuery {
 }
 
 /// The rows `/txs/chain` skips before its page: 400 for an `offset` that
-/// is not a decimal integer from 0 to
+/// is not a decimal integer from 0 to the bound, and for an `offset` beside
+/// a cursor. Without `--sh-unspent` the bound is
 /// [`rbitcoin_query::sh_spend_reader::sh_history_offset_max`] at the
-/// node's `--max-sh-creates`, and for an `offset` beside a cursor.
+/// node's `--max-sh-creates`. With it the bound is `u64::MAX`: the row
+/// checkpoints start the skip near its row, an offset past the last row
+/// answers `[]`, and the reader's page budget bounds what a skip reads.
 #[allow(clippy::result_large_err)] // axum Response
 #[doc(hidden)]
 pub fn parse_chain_offset(st: &AppState, q: &OffsetQuery, cursor: bool) -> Result<usize, Response> {
@@ -3244,7 +3247,11 @@ pub fn parse_chain_offset(st: &AppState, q: &OffsetQuery, cursor: bool) -> Resul
         )
             .into_response());
     }
-    let max = rbitcoin_query::sh_spend_reader::sh_history_offset_max(st.query.max_sh_creates());
+    let max = if st.query.sh_unspent_enabled() {
+        u64::MAX
+    } else {
+        rbitcoin_query::sh_spend_reader::sh_history_offset_max(st.query.max_sh_creates())
+    };
     match s.parse::<u64>() {
         Ok(n) if n <= max && s.bytes().all(|b| b.is_ascii_digit()) => {
             Ok(usize::try_from(n).unwrap_or(usize::MAX))
