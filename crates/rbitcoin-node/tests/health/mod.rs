@@ -238,6 +238,22 @@ fn progress_body_shapes() {
     assert_eq!(body["eta_secs"], serde_json::Value::Null);
 }
 
+/// `/progress` lists each peer that refused our `mempool` request with the
+/// seconds until it is asked again.
+#[test]
+fn progress_body_lists_peers_that_refuse_mempool() {
+    let mut none = progress_body(Phase::Following, None, None);
+    with_peer_mempool_sync_off(&mut none, &[]);
+    assert_eq!(none["peer_mempool_sync_off"], serde_json::json!([]));
+    let mut one = progress_body(Phase::Following, None, None);
+    let addr: SocketAddr = "127.0.0.1:8333".parse().unwrap();
+    with_peer_mempool_sync_off(&mut one, &[(addr, 120)]);
+    assert_eq!(
+        one["peer_mempool_sync_off"],
+        serde_json::json!([{ "addr": "127.0.0.1:8333", "retry_in_secs": 120 }])
+    );
+}
+
 /// `/progress` carries `sh_spend_index`: `null` without the index, else the
 /// object of the Esplora `/internal/sh-spend-index` route.
 #[test]

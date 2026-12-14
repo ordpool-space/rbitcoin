@@ -445,7 +445,33 @@ pub async fn progress_json(State(health): State<Health>) -> axum::Json<serde_jso
         .get()
         .and_then(|hub| hub.query.sh_spend_status());
     with_sh_spend_index(&mut body, sh_spend);
+    let refusals = health.status.chain.get().map_or_else(Vec::new, |hub| {
+        hub.mempool().map_or_else(Vec::new, |mp| {
+            hub.mempool_refusals().snapshot(mp.relay_now_secs())
+        })
+    });
+    with_peer_mempool_sync_off(&mut body, &refusals);
     axum::Json(body)
+}
+
+/// Add `peer_mempool_sync_off` to a `/progress` body: each peer that closed
+/// the connection on our `mempool` request, with the seconds until it is
+/// asked again (`--peer-mempool-sync`). Empty when none refused.
+#[doc(hidden)]
+pub fn with_peer_mempool_sync_off(
+    body: &mut serde_json::Value,
+    refusals: &[(std::net::SocketAddr, u64)],
+) {
+    if let Some(map) = body.as_object_mut() {
+        let list: Vec<serde_json::Value> = refusals
+            .iter()
+            .map(|(addr, secs)| serde_json::json!({ "addr": addr.to_string(), "retry_in_secs": secs }))
+            .collect();
+        map.insert(
+            "peer_mempool_sync_off".into(),
+            serde_json::Value::Array(list),
+        );
+    }
 }
 
 /// Add `sh_spend_index` to a `/progress` body: the object of the Esplora

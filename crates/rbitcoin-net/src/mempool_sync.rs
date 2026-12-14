@@ -26,8 +26,9 @@ use crate::tx_relay::MempoolHub;
 use bitcoin::hashes::Hash;
 use bitcoin::p2p::message::NetworkMessage;
 use bitcoin::p2p::message_blockdata::Inventory;
-use std::collections::{HashSet, VecDeque};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::collections::{HashMap, HashSet, VecDeque};
+use std::net::SocketAddr;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Mutex;
 
 /// Core's default `-maxmempool` in MB (`DEFAULT_MAX_MEMPOOL_SIZE_MB`,
@@ -76,6 +77,11 @@ const _: () = assert!(std::mem::size_of::<WaitingAnn>() == 33);
 #[derive(Default)]
 pub struct PeerMempoolSync {
     sent: AtomicBool,
+    /// Node seconds of the first `mempool` request on this session (0
+    /// before it).
+    requested_at: AtomicU64,
+    /// The peer has announced a tx since that request.
+    replied: AtomicBool,
     backlog: Mutex<Backlog>,
     liveness: Mutex<Liveness>,
 }
@@ -105,6 +111,74 @@ pub const LIVENESS_BATCH_GAP_SECS: u64 = 1;
 pub const LIVENESS_SWEEP_SECS: u64 = 600;
 /// A batch with no answer by then is dropped without a strike.
 pub const LIVENESS_REPLY_TIMEOUT_SECS: u64 = 60;
+/// Wait before the first retry of `mempool` to a peer that closed the
+/// connection on it. Each further refusal doubles the wait, up to
+/// [`MEMPOOL_REFUSAL_MAX_WAIT_SECS`].
+pub const MEMPOOL_REFUSAL_FIRST_WAIT_SECS: u64 = 60;
+/// Longest wait between two `mempool` requests to a refusing peer.
+pub const MEMPOOL_REFUSAL_MAX_WAIT_SECS: u64 = 3600;
+
+/// Peers, by address, that closed the connection on our `mempool` request
+/// before announcing a tx. Core does that when it neither advertises
+/// `NODE_BLOOM` nor grants us the `mempool` permission
+/// (`src/net_processing.cpp:4704-4715`, v30.2). Our `--connect` redial
+/// reconnects at once, so the next session would ask again and be closed
+/// again. A refusing address gets no `mempool` request, and so no pool
+/// check, until its wait has passed; the wait doubles with every refusal,
+/// and an announced tx after a request clears the entry.
+#[derive(Default)]
+pub struct MempoolRefusals {
+    by_addr: Mutex<HashMap<SocketAddr, Refusal>>,
+}
+
+#[derive(Clone, Copy)]
+struct Refusal {
+    retry_at: u64,
+    wait: u64,
+}
+
+impl MempoolRefusals {
+    fn lock(&self) -> std::sync::MutexGuard<'_, HashMap<SocketAddr, Refusal>> {
+        self.by_addr.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// `addr` refused and its wait has not passed at `now`.
+    pub fn holds_off(&self, addr: SocketAddr, now: u64) -> bool {
+        self.lock().get(&addr).is_some_and(|r| now < r.retry_at)
+    }
+
+    /// Record a refusal at `now`; returns the wait before the next request.
+    fn note_refused(&self, addr: SocketAddr, now: u64) -> u64 {
+        let mut g = self.lock();
+        let wait = g.get(&addr).map_or(MEMPOOL_REFUSAL_FIRST_WAIT_SECS, |r| {
+            r.wait.saturating_mul(2).min(MEMPOOL_REFUSAL_MAX_WAIT_SECS)
+        });
+        g.insert(
+            addr,
+            Refusal {
+                retry_at: now.saturating_add(wait),
+                wait,
+            },
+        );
+        wait
+    }
+
+    fn clear(&self, addr: SocketAddr) {
+        self.lock().remove(&addr);
+    }
+
+    /// Each refusing address with the seconds left of its wait at `now`
+    /// (0 once the next session may ask again), ordered by address.
+    pub fn snapshot(&self, now: u64) -> Vec<(SocketAddr, u64)> {
+        let mut out: Vec<(SocketAddr, u64)> = self
+            .lock()
+            .iter()
+            .map(|(a, r)| (*a, r.retry_at.saturating_sub(now)))
+            .collect();
+        out.sort_unstable();
+        out
+    }
+}
 
 /// Per-session check of the pool against the peer it follows: the reply to
 /// each `mempool` request lists the peer's pool; a pooled tx older than the
@@ -228,9 +302,19 @@ pub(crate) fn maybe_queue_mempool_request(hub: &ChainHub, out_tx: &PeerOutTx, s:
     if !wants_peer_mempool(hub, s) {
         return;
     }
+    let Some(mp) = hub.mempool() else {
+        return;
+    };
+    let now = mp.relay_now_secs();
+    if hub.mempool_refusals().holds_off(s.addr, now) {
+        return;
+    }
     if s.mempool_sync.sent.swap(true, Ordering::AcqRel) {
         return;
     }
+    s.mempool_sync
+        .requested_at
+        .store(now.max(1), Ordering::Release);
     if out_tx.send(NetworkMessage::MemPool).is_ok() {
         rbitcoin_log::info!("p2p: mempool request sent to peer={}", s.id);
     }
@@ -368,8 +452,21 @@ fn follows_peer(hub: &ChainHub, s: &LivePeer) -> bool {
 }
 
 /// Note the tx hashes an `inv` from this session lists while a `mempool`
-/// listing is open.
-pub(crate) fn note_listed(s: &LivePeer, items: &[Inventory]) {
+/// listing is open. The first tx announced after our request shows the peer
+/// answers it, so its address leaves [`MempoolRefusals`].
+pub(crate) fn note_listed(hub: &ChainHub, s: &LivePeer, items: &[Inventory]) {
+    if s.mempool_sync.sent()
+        && !s.mempool_sync.replied.load(Ordering::Acquire)
+        && items.iter().any(|i| {
+            matches!(
+                i,
+                Inventory::WTx(_) | Inventory::Transaction(_) | Inventory::WitnessTransaction(_)
+            )
+        })
+        && !s.mempool_sync.replied.swap(true, Ordering::AcqRel)
+    {
+        hub.mempool_refusals().clear(s.addr);
+    }
     let mut l = s.mempool_sync.liveness();
     let Some((_, seen)) = l.listing.as_mut() else {
         return;
@@ -385,6 +482,30 @@ pub(crate) fn note_listed(s: &LivePeer, items: &[Inventory]) {
             _ => {}
         }
     }
+}
+
+/// The peer of session `s` closed the connection. When that came within
+/// [`LIVENESS_REPLY_WAIT_SECS`] of our first `mempool` request and before
+/// the peer announced any tx, the peer refused the request: its address
+/// gets no request until the wait [`MempoolRefusals`] sets has passed.
+pub fn note_closed_by_peer(hub: &ChainHub, s: &LivePeer) {
+    let at = s.mempool_sync.requested_at.load(Ordering::Acquire);
+    if at == 0 || s.mempool_sync.replied.load(Ordering::Acquire) {
+        return;
+    }
+    let Some(mp) = hub.mempool() else {
+        return;
+    };
+    let now = mp.relay_now_secs();
+    if now.saturating_sub(at) >= LIVENESS_REPLY_WAIT_SECS {
+        return;
+    }
+    let wait = hub.mempool_refusals().note_refused(s.addr, now);
+    rbitcoin_log::warn!(
+        "peer mempool sync off for {}: peer disconnects on MEMPOOL, needs whitelist mempool permission or NODE_BLOOM (retry in {} s)",
+        s.addr,
+        wait
+    );
 }
 
 /// Run `job` on the blocking pool when the hub is shared (a live node),

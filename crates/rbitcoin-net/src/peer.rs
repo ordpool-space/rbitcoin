@@ -2855,6 +2855,10 @@ pub async fn peer_session_with(
                         // Any socket Io means the peer is gone — exit cleanly so
                         // unregister runs inside the Core disconnect_nodes 5s wait.
                         Err(NetError::Io(_)) => {
+                            // Read before the drain, which requests the
+                            // disconnect itself.
+                            let asked_to_stop =
+                                session.as_ref().is_some_and(|s| s.disconnect_requested());
                             apply_queued_decodes(
                                 &mut decode_q,
                                 hub.as_ref(),
@@ -2865,6 +2869,12 @@ pub async fn peer_session_with(
                                 &peer_s,
                             )
                             .await?;
+                            // A disconnect we asked for also ends in a
+                            // socket error; only one we did not ask for is
+                            // the peer's.
+                            if let Some(s) = session.as_deref().filter(|_| !asked_to_stop) {
+                                crate::mempool_sync::note_closed_by_peer(hub.as_ref(), s);
+                            }
                             return Ok(());
                         }
                         Err(NetError::Protocol("peer misbehavior threshold")) => {
@@ -6065,7 +6075,7 @@ pub async fn on_inv(
         return Ok(());
     }
     if let Some(s) = session {
-        crate::mempool_sync::note_listed(s, items);
+        crate::mempool_sync::note_listed(hub, s, items);
     }
     let collected = collect_inv_items(hub, session, items);
     if let Some(mp) = hub.mempool() {
