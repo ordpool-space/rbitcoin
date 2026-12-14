@@ -775,6 +775,9 @@ pub async fn run_p2p(config: NodeConfig) -> Result<(), NodeError> {
     }
     if let Some(t) = config.mock_time {
         node.hub.clock.set_mock(t);
+        // The peer table keeps its own clock (`PeerHub::now_secs`, read by
+        // the ban list among others); it runs on the mock from startup too.
+        node.peers.set_mock_now(u64::try_from(t).unwrap_or(0));
     }
     if let Some(h) = node.hub.query.tip_height() {
         if let Ok(Some((_, rec))) = node.hub.query.header_at_height(h) {
