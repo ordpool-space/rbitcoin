@@ -1342,6 +1342,65 @@ fn mempool_stats_over_the_cap_read_the_spenders_prevouts() {
     assert_eq!(stats(&q).unwrap(), walked);
 }
 
+/// Above `--max-sh-creates` with `--sh-totals`, a pooled spend of a coin
+/// whose parent is still in the pool but already in a block the view covers
+/// counts once, as it does with no cap: the coin is confirmed at the view.
+#[test]
+fn mempool_stats_over_the_cap_count_a_spend_of_a_covered_pooled_parent() {
+    const FEE: u64 = 1_000;
+    let (dir, q) = tmp_store();
+    let params = ChainParams::regtest();
+    let genesis = bitcoin::blockdata::constants::genesis_block(bitcoin::Network::Regtest);
+    accept_and_connect_block(&q, &params, Height::GENESIS, &genesis, Milestone::NONE).unwrap();
+    let maturity = params.coinbase_maturity();
+    let (tip, tip_time, cbs) = rbitcoin_query::pad_empty_from(
+        &q,
+        &params,
+        genesis.block_hash(),
+        genesis.header.time,
+        1,
+        maturity + 1,
+        1,
+    );
+    let q = Arc::new(q);
+    let hub = MempoolHub::open(dir.join("mempool"), Arc::clone(&q)).unwrap();
+    hub.set_relay_enabled(true);
+    let parent = spend_coinbase(cbs[0], FEE);
+    let parent_id = parent.compute_txid();
+    hub.admit(&parent).expect("accept parent");
+    let block = rbitcoin_consensus::mine_regtest_paying(
+        tip,
+        tip_time + 600,
+        maturity + 2,
+        ScriptBuf::from_bytes(vec![0x51]),
+        vec![parent.clone()],
+    );
+    accept_and_connect_block(&q, &params, Height(maturity + 2), &block, Milestone::NONE).unwrap();
+    let sh = rbitcoin_store::script_hash(&[rbitcoin_primitives::OP_TRUE]);
+    assert!(
+        hub.scripthash_mempool(&sh)
+            .iter()
+            .any(|row| row.txid == parent_id.to_byte_array()),
+        "the covered parent stays in the pool when connect does not strip"
+    );
+    let child = tx_spending(parent_id, parent.output[0].value.to_sat() - FEE, &[0x51]);
+    hub.admit(&child)
+        .expect("accept spend of a covered parent that is still in the pool");
+    let stats =
+        |q: &Query| rbitcoin_electrum::scripthash_mempool_stats_slot(q, &hub, &sh, &mut None);
+
+    q.set_max_sh_creates(0);
+    let walked = stats(&q).unwrap();
+    assert_eq!(
+        (walked.spent_txo_count, walked.spent_txo_sum),
+        (1, parent.output[0].value.to_sat() as i64),
+        "{walked:?}"
+    );
+    q.set_max_sh_creates(2);
+    q.set_sh_totals(true);
+    assert_eq!(stats(&q).unwrap(), walked);
+}
+
 /// A heavy join waiting for the node's one heavy turn holds neither a
 /// blocking-pool thread nor a store-read permit, so with one of each a light
 /// read from another client still answers. The heavy join answers once the
