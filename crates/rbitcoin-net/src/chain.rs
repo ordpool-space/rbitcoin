@@ -1336,14 +1336,14 @@ impl ChainHub {
     /// (`--peer-mempool-sync`). Off by default: Core
     /// disconnects a requester that has neither the `mempool` permission
     /// nor our `NODE_BLOOM`.
+    pub fn set_peer_mempool_sync(&self, on: bool) {
+        self.peer_mempool_sync.store(on, Ordering::Relaxed);
+    }
+
     /// With `--peer-mempool-sync`, the pool loaded from disk is not yet
     /// checked against the peer it follows.
     pub fn mempool_peer_check_pending(&self) -> bool {
         self.peer_mempool_sync() && self.mempool().is_some_and(|m| m.peer_check_pending())
-    }
-
-    pub fn set_peer_mempool_sync(&self, on: bool) {
-        self.peer_mempool_sync.store(on, Ordering::Relaxed);
     }
 
     pub(crate) fn peer_mempool_sync(&self) -> bool {
