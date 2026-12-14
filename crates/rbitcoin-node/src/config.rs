@@ -546,6 +546,12 @@ pub struct NodeConfig {
     /// the request-timeout grace (>= 1). Default
     /// [`rbitcoin_esplora::DEFAULT_MIN_DRAIN_RATE`].
     pub esplora_min_drain_rate: u64,
+    /// Esplora reply budget across the listener, in bytes
+    /// (`--esplora-reply-bytes`). Default
+    /// [`rbitcoin_esplora::ESPLORA_REPLY_BYTES`]; with Esplora on, it has to
+    /// hold one `/utxo` answer at `--utxos-limit`
+    /// ([`rbitcoin_esplora::check_reply_bytes`]).
+    pub esplora_reply_bytes: usize,
     /// `--store-read-budget`. `None` is omitted. `Some(0)` uses the formula.
     /// `Some(n)` with `n >= 1` is that many API store reads.
     pub store_read_budget: Option<usize>,
@@ -740,6 +746,7 @@ impl Default for NodeConfig {
             ),
             esplora_max_inflight: rbitcoin_electrum::DEFAULT_MAX_CONNECTIONS,
             esplora_min_drain_rate: rbitcoin_esplora::DEFAULT_MIN_DRAIN_RATE,
+            esplora_reply_bytes: rbitcoin_esplora::ESPLORA_REPLY_BYTES,
             store_read_budget: None,
             esplora_block_template: false,
             metrics: false,
@@ -1043,6 +1050,7 @@ impl NodeConfig {
             ));
         }
         self.validate_sh_spend_backfill()?;
+        self.validate_esplora_reply_bytes()?;
         self.validate_only_net()?;
         self.validate_trust_peer()?;
         self.validate_hidden_inbound()?;
@@ -1050,6 +1058,16 @@ impl NodeConfig {
         self.validate_fixed_tor_bind()?;
         self.validate_wallet_overlays()?;
         self.validate_rpc_cookie()
+    }
+
+    /// With Esplora on, the reply budget holds one `/utxo` answer at
+    /// `--utxos-limit`; else every such answer would be 503 for good.
+    fn validate_esplora_reply_bytes(&self) -> Result<(), NodeError> {
+        if self.listen.esplora.is_none() {
+            return Ok(());
+        }
+        rbitcoin_esplora::check_reply_bytes(self.esplora_reply_bytes, self.utxos_limit)
+            .map_err(NodeError::Config)
     }
 
     /// A spend backfill probe ranks the keys above `--max-sh-creates` in
@@ -1945,6 +1963,11 @@ impl NodeConfig {
                     ));
                 }
                 self.esplora_min_drain_rate = n;
+            }
+            "esplora_reply_bytes" => {
+                self.esplora_reply_bytes = val
+                    .parse()
+                    .map_err(|e| NodeError::Config(format!("conf esplora_reply_bytes: {e}")))?;
             }
             "esplora_block_template" => {
                 self.esplora_block_template = conf_bool("esplora_block_template", val)?
