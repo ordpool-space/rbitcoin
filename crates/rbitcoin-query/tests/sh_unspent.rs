@@ -800,6 +800,79 @@ fn a_transaction_spends_before_it_pays_against_the_limit() {
     assert_eq!(set.coins, lifted_coins(&c, &sh, &anchor));
 }
 
+/// The kept read of `sh` at `view` holding at most `ceiling` coins, with
+/// the page budget lifted.
+fn within(
+    c: &Chain,
+    sh: &[u8; 32],
+    view: &rbitcoin_query::ChainView,
+    ceiling: usize,
+) -> Result<Vec<ScriptHashUtxo>, usize> {
+    let _allow = rbitcoin_query::sh_spend_reader::allow_sh_spend_reader();
+    let _budget = rbitcoin_query::sh_spend_reader::set_sh_spend_reader_page_budget(u64::MAX);
+    c.q.sh_unspent_listunspent_within(sh, view, ceiling)
+        .unwrap()
+        .expect("kept read")
+}
+
+/// A kept read holds at most its ceiling and one more coin: a set above
+/// the ceiling is not decoded and asks for its count when it is the
+/// answer, else for `--utxos-limit`; a fold that grows past the ceiling
+/// (40 outputs paid to A, 39 of them spent in the next block) stops one
+/// past it and asks for `--utxos-limit`, though its answer would fit. With
+/// that ceiling the read answers.
+#[test]
+fn a_kept_read_holds_at_most_its_ceiling_and_one() {
+    use rbitcoin_query::sh_unspent::{
+        take_sh_unspent_fold_most_coins, take_sh_unspent_set_decodes,
+    };
+    let (mut c, _) = busy_chain("sh-unspent-ceiling");
+    let sh = script_hash(A);
+    c.q.set_sh_unspent(true, u64::MAX);
+    quiet_blocks(&mut c, SH_UNSPENT_DEEP_ANCHOR_DEPTH + 1);
+    c.q.sh_unspent.queue_seed(&sh);
+    seed_queue(&c);
+    let set = c.q.sh_unspent_load(&sh, S).unwrap().expect("kept");
+    let kept = set.coins.len();
+    let limit = c.q.utxos_limit() as usize;
+    let at_anchor = c.view_at(set.anchor.0);
+    take_sh_unspent_set_decodes();
+    assert_eq!(
+        within(&c, &sh, &at_anchor, kept - 1),
+        Err(kept),
+        "the set is the answer"
+    );
+    assert_eq!(
+        within(&c, &sh, &tip_view(&c), kept - 1),
+        Err(limit),
+        "a fold follows"
+    );
+    assert_eq!(take_sh_unspent_set_decodes(), 0);
+    assert_eq!(
+        within(&c, &sh, &at_anchor, kept),
+        Ok(lifted_list(&c, &sh, &at_anchor))
+    );
+
+    let outs: Vec<(i64, &[u8])> = (0..40).map(|_| (1, A)).collect();
+    let pay = c.coinbase(&outs);
+    let paid = pay.tx.txid;
+    c.block(&[pay], 0);
+    let cb = c.coinbase(&[(1, C)]);
+    let ins: Vec<([u8; 32], u32)> = (0..39).map(|v| (paid, v)).collect();
+    let spend = c.spend(&ins, &[(1, C)]);
+    c.block(&[cb, spend], 0);
+    let view = tip_view(&c);
+    let want = lifted_list(&c, &sh, &view);
+    assert_eq!(want.len(), kept + 1);
+    let ceiling = kept + 5;
+    take_sh_unspent_fold_most_coins();
+    assert_eq!(within(&c, &sh, &view, ceiling), Err(limit));
+    let most = take_sh_unspent_fold_most_coins();
+    assert!(most > kept, "the fold ran: {most}");
+    assert!(most <= ceiling + 1, "{most} coins held, ceiling {ceiling}");
+    assert_eq!(within(&c, &sh, &view, limit), Ok(want));
+}
+
 /// A fold past `--utxos-limit` stops adding coins at the limit: a block
 /// after the anchor that pays A many outputs is refused as too many while
 /// the fold holds at most the limit and one coin, not the block's outputs.

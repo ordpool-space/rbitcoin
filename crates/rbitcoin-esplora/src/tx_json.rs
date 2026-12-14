@@ -235,13 +235,18 @@ pub fn utxo_status_by_height_with(
 }
 
 /// The most bytes a `/utxo` reply of `rows` rows holds at once, from the
-/// read of its list to the end of its encode: the list
-/// ([`utxo_list_bytes_bound`]), the height map
-/// ([`utxo_height_map_bound`]) and the body ([`utxo_body_len_bound`]).
+/// read of its list to the end of its encode: a kept set's read
+/// ([`rbitcoin_query::sh_unspent::sh_unspent_read_bytes_bound`]), which
+/// ends with the list, or the list ([`utxo_list_bytes_bound`]), the
+/// height map ([`utxo_height_map_bound`]) and the body
+/// ([`utxo_body_len_bound`]).
 pub fn utxo_hold_bound(rows: usize) -> usize {
-    utxo_list_bytes_bound(rows)
+    let reply = utxo_list_bytes_bound(rows)
         .saturating_add(utxo_height_map_bound(rows))
-        .saturating_add(utxo_body_len_bound(rows))
+        .saturating_add(utxo_body_len_bound(rows));
+    reply.max(rbitcoin_query::sh_unspent::sh_unspent_read_bytes_bound(
+        rows,
+    ))
 }
 
 /// The most bytes a list of `rows` [`ScriptHashUtxo`] holds while it is

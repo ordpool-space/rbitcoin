@@ -153,6 +153,7 @@ fn a_utxo_body_encodes_without_a_tree_of_its_rows() {
         "capacity={capacity} charged={charged}"
     );
     a_utxo_reply_holds_at_most_its_hold_bound();
+    a_kept_read_holds_at_most_its_bound();
 }
 
 /// What a `/utxo` reply holds from its read to the end of its encode: the
@@ -230,5 +231,153 @@ fn a_utxo_reply_holds_at_most_its_hold_bound() {
             peak <= bound as u64,
             "rows={rows} peak={peak} bound={bound}"
         );
+    }
+}
+
+/// A kept set's read of at most `rows` coins holds at most
+/// `sh_unspent_read_bytes_bound(rows)`, which the reply's hold bound
+/// covers, and each step at most its own part of it: the load its file
+/// beside its decoded coins, and its path, which a load of no coins holds
+/// too; the fold's tree, built from the decoded set,
+/// grown one past the ceiling and shrunk by spends, at most
+/// `sh_unspent_coins_bytes_bound` of the coins it holds, whatever order
+/// they come in, also with every node down to the fewest entries std
+/// keeps; the answer taken from the tree its own coins.
+fn a_kept_read_holds_at_most_its_bound() {
+    use rbitcoin_query::sh_unspent::{
+        sh_unspent_coins_bytes_bound, sh_unspent_load_bytes_bound, sh_unspent_read_bytes_bound,
+        ShUnspentCoins, ShUnspentDepth, ShUnspentSet,
+    };
+    let dir = rbitcoin_query::testutil::TempDir::labeled("esplora-kept-peak").unwrap();
+    let q = Query::open_or_create_tiny(dir.path()).unwrap();
+    q.set_sh_unspent(true, u64::MAX);
+    let coin = |i: u32| {
+        let mut tx_hash = [0u8; 32];
+        tx_hash[..4].copy_from_slice(&i.to_le_bytes());
+        ScriptHashUtxo {
+            tx_hash,
+            tx_pos: i % 3,
+            height: i64::from(i),
+            value: 1_000 + i64::from(i),
+            create_tx_fk: Fk(u64::from(i) + 1),
+        }
+    };
+    let row = std::mem::size_of::<ScriptHashUtxo>() as u64;
+    // A permutation of 0..n: multiplying by a step coprime to n.
+    let shuffled = |n: u32| -> Vec<u32> {
+        let step = (2..n.max(2)).rev().find(|s| gcd(*s, n) == 1).unwrap_or(1);
+        (0..n)
+            .map(|i| (i as u64 * step as u64 % n as u64) as u32)
+            .collect()
+    };
+    // The load also holds the set's path, whatever its coins: what a load
+    // of no coins holds above the bound of no coins.
+    let empty = [0xee; 32];
+    let none = ShUnspentSet {
+        anchor: (1, [1; 32]),
+        too_many: false,
+        coins: Vec::new(),
+    };
+    q.keep_sh_unspent(&empty, ShUnspentDepth::Shallow, &none)
+        .unwrap();
+    let (_, path) = peak_by(|| q.sh_unspent_load(&empty, ShUnspentDepth::Shallow).unwrap());
+    let path = path.saturating_sub(sh_unspent_load_bytes_bound(0) as u64);
+    for rows in [1usize, 3, 4, 7, 100, 20_000] {
+        let n = rows as u32;
+        let key = [rows as u8; 32];
+        let set = ShUnspentSet {
+            anchor: (1, [1; 32]),
+            too_many: false,
+            coins: (0..n).map(coin).collect(),
+        };
+        q.keep_sh_unspent(&key, ShUnspentDepth::Shallow, &set)
+            .unwrap();
+        drop(set);
+        q.set_utxos_limit(n);
+        let bound = sh_unspent_read_bytes_bound(rows);
+        assert!(rbitcoin_esplora::tx_json::utxo_hold_bound(rows) >= bound);
+        let load = || {
+            q.sh_unspent_load(&key, ShUnspentDepth::Shallow)
+                .unwrap()
+                .expect("kept")
+        };
+        // The read as a whole: grown one past the ceiling, then spent from
+        // the oldest.
+        let (list, peak) = peak_by(|| {
+            let mut coins = ShUnspentCoins::from_base(load().coins);
+            coins.insert(coin(n));
+            for i in 0..n / 2 {
+                coins.remove(u64::from(i) + 1, i % 3);
+            }
+            coins.into_list()
+        });
+        assert_eq!(list.len(), rows + 1 - rows / 2);
+        drop(list);
+        assert!(
+            peak <= bound as u64,
+            "rows={rows}: peak={peak} bound={bound}"
+        );
+        // Each step.
+        let (set, load_peak) = peak_by(load);
+        let load_bound = sh_unspent_load_bytes_bound(rows) as u64 + path;
+        assert!(
+            load_peak <= load_bound,
+            "rows={rows}: load {load_peak} > {load_bound}"
+        );
+        let (mut coins, build) = peak_by(|| ShUnspentCoins::from_base(set.coins));
+        let tree = |len: usize| sh_unspent_coins_bytes_bound(len) as u64;
+        assert!(
+            build <= tree(rows),
+            "rows={rows}: build {build} > {}",
+            tree(rows)
+        );
+        coins.insert(coin(n));
+        let (list, answer) = peak_by(|| coins.into_list());
+        assert_eq!(list.len(), rows + 1);
+        assert!(
+            answer <= (rows as u64 + 1) * row,
+            "rows={rows}: answer {answer}"
+        );
+        drop(list);
+        // The tree alone, in ascending, descending and shuffled order; then
+        // one coin in seven taken out. Filled in ascending order, std
+        // splits a full leaf into six coins, one up to the parent and the
+        // rest, so its leaves hold coins 7k to 7k + 5: taking 7k out leaves
+        // each at the fewest entries std keeps, without merging them.
+        let orders: [Vec<u32>; 3] = [(0..=n).collect(), (0..=n).rev().collect(), shuffled(n + 1)];
+        for order in orders {
+            let start = HELD.load(Ordering::Relaxed);
+            let (mut coins, peak) = peak_by(|| {
+                let mut coins = ShUnspentCoins::from_base(Vec::new());
+                for i in &order {
+                    coins.insert(coin(*i));
+                }
+                coins
+            });
+            assert_eq!(coins.len(), rows + 1);
+            assert!(peak <= tree(rows + 1), "rows={rows}: tree peak={peak}");
+            for i in (0..=n).step_by(7) {
+                coins.remove(u64::from(i) + 1, i % 3);
+            }
+            let held = (HELD.load(Ordering::Relaxed) - start) as u64;
+            assert!(
+                held <= tree(coins.len()),
+                "rows={rows}: {held} held for {} coins > {}",
+                coins.len(),
+                tree(coins.len())
+            );
+        }
+        eprintln!(
+            "kept read rows={rows}: peak={peak} bound={bound} load={load_peak} path={path} build={build} tree bound={}",
+            tree(rows + 1)
+        );
+    }
+}
+
+fn gcd(a: u32, b: u32) -> u32 {
+    if b == 0 {
+        a
+    } else {
+        gcd(b, a % b)
     }
 }

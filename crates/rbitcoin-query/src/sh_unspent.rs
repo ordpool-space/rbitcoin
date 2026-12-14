@@ -405,6 +405,24 @@ impl Query {
         sh: &[u8; 32],
         depth: ShUnspentDepth,
     ) -> Result<Option<ShUnspentSet>, QueryError> {
+        match self.sh_unspent_load_within(sh, depth, u64::MAX)? {
+            None => Ok(None),
+            Some(Ok(set)) => Ok(Some(set)),
+            Some(Err(_)) => Err(StoreError::Corrupt(
+                "invariant: SH unspent set above u64::MAX",
+            )),
+        }
+    }
+
+    /// [`Self::sh_unspent_load`], with a set of more than `max_coins` coins
+    /// (and at most `--utxos-limit`) not read: `Err` with its anchor and
+    /// its count.
+    fn sh_unspent_load_within(
+        &self,
+        sh: &[u8; 32],
+        depth: ShUnspentDepth,
+        max_coins: u64,
+    ) -> Result<Option<ShUnspentLoad>, QueryError> {
         {
             let mut k = self.sh_unspent.kept();
             k.tick += 1;
@@ -434,11 +452,14 @@ impl Query {
             // Over the limit at its anchor, where electrs refuses: a marker,
             // without reading the coins.
             Some(h) if !h.too_many && h.coins > u64::from(self.utxos_limit()) => {
-                return Ok(Some(ShUnspentSet {
+                return Ok(Some(Ok(ShUnspentSet {
                     anchor: h.anchor,
                     too_many: true,
                     coins: Vec::new(),
-                }));
+                })));
+            }
+            Some(h) if !h.too_many && h.coins > max_coins => {
+                return Ok(Some(Err((h.anchor, h.coins))));
             }
             Some(_) => {
                 std::io::Read::read_to_end(&mut file, &mut buf)
@@ -449,7 +470,7 @@ impl Query {
             None => None,
         };
         match set {
-            Some(set) => Ok(Some(set)),
+            Some(set) => Ok(Some(Ok(set))),
             None => {
                 rbitcoin_log::warn!("sh-unspent: {} does not decode, dropped", path.display());
                 let _ = std::fs::remove_file(&path);
@@ -641,6 +662,10 @@ impl Query {
     }
 }
 
+/// A kept set, or the anchor and coin count of one not read
+/// ([`Query::sh_unspent_load_within`]).
+type ShUnspentLoad = Result<ShUnspentSet, ((u32, [u8; 32]), u64)>;
+
 /// The header of a set file: what it says before its checksum is checked.
 struct ShUnspentHead {
     anchor: (u32, [u8; 32]),
@@ -695,6 +720,95 @@ pub struct ShUnspentFolded {
     pub entries: u64,
     /// The set grew past `--utxos-limit`; the fold stopped there.
     pub too_many: bool,
+    /// The set grew past the fold's ceiling, at most `--utxos-limit`; the
+    /// fold stopped there. `coins` is empty then.
+    pub over_ceiling: bool,
+}
+
+/// The coins of a fold, by create fk and vout.
+#[doc(hidden)]
+pub struct ShUnspentCoins(BTreeMap<(u64, u32), ScriptHashUtxo>);
+
+impl ShUnspentCoins {
+    /// Built by inserting one coin at a time, so beside `base` it holds
+    /// only its tree ([`sh_unspent_coins_bytes_bound`]): `collect` into a
+    /// `BTreeMap` first copies the coins into a list and sorts it.
+    pub fn from_base(base: Vec<ScriptHashUtxo>) -> Self {
+        let mut coins = Self(BTreeMap::new());
+        for c in base {
+            coins.insert(c);
+        }
+        coins
+    }
+
+    pub fn insert(&mut self, c: ScriptHashUtxo) {
+        self.0.insert((c.create_tx_fk.0, c.tx_pos), c);
+    }
+
+    pub fn remove(&mut self, create_fk: u64, vout: u32) {
+        self.0.remove(&(create_fk, vout));
+    }
+
+    pub fn len(&self) -> usize {
+        self.0.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+
+    /// In create fk, then vout order.
+    pub fn into_list(self) -> Vec<ScriptHashUtxo> {
+        self.0.into_values().collect()
+    }
+}
+
+/// The most bytes [`ShUnspentCoins`] of at most `entries` coins holds.
+/// std's `BTreeMap` (`library/alloc/src/collections/btree/node.rs`) has
+/// `B = 6`: a node holds at most `2B - 1 = 11` entries, and every node
+/// but the root at least `B - 1 = 5`, after every insert and every remove.
+/// A leaf holds its parent pointer, its index in the parent and its length
+/// (two `u16`) beside its keys and values; an internal node holds `2B`
+/// child pointers beside a leaf. `entries` coins take at most
+/// `entries / 5 + 1` nodes, each at most an internal node.
+pub fn sh_unspent_coins_bytes_bound(entries: usize) -> usize {
+    const CAPACITY: usize = 11;
+    const MIN_LEN: usize = 5;
+    use std::mem::{align_of, size_of};
+    if entries == 0 {
+        return 0;
+    }
+    type Key = (u64, u32);
+    let align = align_of::<Key>()
+        .max(align_of::<ScriptHashUtxo>())
+        .max(align_of::<usize>());
+    let leaf = (size_of::<usize>()
+        + 2 * size_of::<u16>()
+        + CAPACITY * (size_of::<Key>() + size_of::<ScriptHashUtxo>()))
+    .next_multiple_of(align);
+    let internal = leaf + (CAPACITY + 1) * size_of::<usize>();
+    (entries / MIN_LEN + 1).saturating_mul(internal)
+}
+
+/// The most bytes a kept set of `rows` coins holds while it loads: its
+/// file beside its decoded coins.
+pub fn sh_unspent_load_bytes_bound(rows: usize) -> usize {
+    (SH_UNSPENT_HEAD_LEN + SH_UNSPENT_SUM_LEN)
+        .saturating_add(rows.saturating_mul(SH_UNSPENT_RECORD_LEN))
+        .saturating_add(rows.saturating_mul(std::mem::size_of::<ScriptHashUtxo>()))
+}
+
+/// The most bytes a kept-set read of a script whose set, fold and answer
+/// hold at most `rows` coins holds for them at once: the load
+/// ([`sh_unspent_load_bytes_bound`]), or the fold's tree of `rows + 1`
+/// coins (it stops one past its ceiling) beside the decoded set it is
+/// built from or beside the answer taken from it, the answer the larger.
+pub fn sh_unspent_read_bytes_bound(rows: usize) -> usize {
+    let tree = sh_unspent_coins_bytes_bound(rows.saturating_add(1));
+    let answer = rows
+        .saturating_add(1)
+        .saturating_mul(std::mem::size_of::<ScriptHashUtxo>());
+    sh_unspent_load_bytes_bound(rows).max(tree.saturating_add(answer))
 }
 
 impl Query {
@@ -719,16 +833,15 @@ impl Query {
         lo: u64,
         hi: Option<u64>,
         view: &ChainView,
+        ceiling: usize,
         step: &mut dyn FnMut() -> Result<bool, QueryError>,
     ) -> Result<Option<ShUnspentFolded>, QueryError> {
         let gap = self.sh_spend_fold_gap(sh, view)?;
         let genesis = self.genesis_coinbase_fk()?;
         let keys = (sh_spend_history_key(sh), sh_spend_live_key(sh));
         let limit = self.utxos_limit() as usize;
-        let mut coins: BTreeMap<(u64, u32), ScriptHashUtxo> = base
-            .into_iter()
-            .map(|c| ((c.create_tx_fk.0, c.tx_pos), c))
-            .collect();
+        let stop = limit.min(ceiling);
+        let mut coins = ShUnspentCoins::from_base(base);
         let (mut creates, mut spends) = (FoldSide::from(lo), FoldSide::from(lo));
         let mut entries = 0u64;
         loop {
@@ -738,6 +851,15 @@ impl Query {
                     coins: Vec::new(),
                     entries,
                     too_many: true,
+                    over_ceiling: false,
+                }));
+            }
+            if coins.len() > ceiling {
+                return Ok(Some(ShUnspentFolded {
+                    coins: Vec::new(),
+                    entries,
+                    too_many: false,
+                    over_ceiling: true,
                 }));
             }
             if creates.pending.is_empty() && !creates.done {
@@ -771,7 +893,7 @@ impl Query {
                         creates.pending.pop_front();
                     }
                     entries += run.len() as u64;
-                    self.fold_unspent_creates(sh, &run, genesis, view, limit, &mut coins)?;
+                    self.fold_unspent_creates(sh, &run, genesis, view, stop, &mut coins)?;
                 }
                 _ => {
                     let Some(s) = spends.pending.pop_front() else {
@@ -780,7 +902,7 @@ impl Query {
                     entries += 1;
                     if self.confirmed_strong_in(Fk(s), view)? {
                         for (parent, vout) in self.tx_prevouts_for_fk(Fk(s))? {
-                            coins.remove(&(parent.0, vout));
+                            coins.remove(parent.0, vout);
                         }
                     }
                 }
@@ -790,24 +912,26 @@ impl Query {
             return Err(StoreError::Stale("chain view moved"));
         }
         Ok(Some(ShUnspentFolded {
-            coins: coins.into_values().collect(),
+            coins: coins.into_list(),
             entries,
             too_many: false,
+            over_ceiling: false,
         }))
     }
 
     /// Add the coins of `sh` that the creates in `run` confirmed-strong at
     /// `view` pay (the genesis coinbase's never: it is unspendable).
-    /// Stops adding once `coins` holds more than `limit`: the fold then
-    /// ends with `too_many`, so it never holds more than `limit` + 1 coins.
+    /// Stops adding once `coins` holds more than `stop`: the fold then ends
+    /// with `too_many` or `over_ceiling`, so it never holds more than
+    /// `stop` + 1 coins.
     fn fold_unspent_creates(
         &self,
         sh: &[u8; 32],
         run: &[Fk],
         genesis: Option<Fk>,
         view: &ChainView,
-        limit: usize,
-        coins: &mut BTreeMap<(u64, u32), ScriptHashUtxo>,
+        stop: usize,
+        coins: &mut ShUnspentCoins,
     ) -> Result<(), QueryError> {
         let mut wave = Vec::with_capacity(run.len());
         for &fk in run {
@@ -834,7 +958,7 @@ impl Query {
             by_fk.insert(fk.0, txid);
         }
         for out in self.expand_create_fks_waved_uncounted(sh, &wave, ShJoinNeed::BALANCE)? {
-            if coins.len() > limit {
+            if coins.len() > stop {
                 break;
             }
             if out.unspendable {
@@ -843,16 +967,13 @@ impl Query {
             let Some(&tx_hash) = by_fk.get(&out.create_tx_fk.0) else {
                 return Err(StoreError::Corrupt("invariant: SH create identity miss"));
             };
-            coins.insert(
-                (out.create_tx_fk.0, out.vout),
-                ScriptHashUtxo {
-                    tx_hash,
-                    tx_pos: out.vout,
-                    height: i64::from(out.create_height),
-                    value: out.value,
-                    create_tx_fk: out.create_tx_fk,
-                },
-            );
+            coins.insert(ScriptHashUtxo {
+                tx_hash,
+                tx_pos: out.vout,
+                height: i64::from(out.create_height),
+                value: out.value,
+                create_tx_fk: out.create_tx_fk,
+            });
         }
         Ok(())
     }
@@ -951,6 +1072,7 @@ impl Query {
                 coins,
                 entries: 0,
                 too_many: false,
+                over_ceiling: false,
             },
             Some(lo) => {
                 let hi = if target < view.height.0 {
@@ -958,7 +1080,9 @@ impl Query {
                 } else {
                     None
                 };
-                let Some(folded) = self.sh_unspent_fold(sh, coins, lo, hi, view, step)? else {
+                let Some(folded) =
+                    self.sh_unspent_fold(sh, coins, lo, hi, view, usize::MAX, step)?
+                else {
                     return Ok(None);
                 };
                 rbitcoin_log::info!(
@@ -1024,6 +1148,27 @@ impl Query {
         sh: &[u8; 32],
         view: &ChainView,
     ) -> Result<Option<Vec<ScriptHashUtxo>>, QueryError> {
+        match self.sh_unspent_listunspent_within(sh, view, usize::MAX)? {
+            None => Ok(None),
+            Some(Ok(list)) => Ok(Some(list)),
+            Some(Err(_)) => Err(StoreError::Corrupt(
+                "invariant: SH unspent read past usize::MAX",
+            )),
+        }
+    }
+
+    /// [`Self::sh_unspent_listunspent`] holding at most `ceiling` coins
+    /// (beside the one past it that stops the fold), within
+    /// [`sh_unspent_read_bytes_bound`] of `ceiling`. A read that would hold
+    /// more is `Err` with the rows a read needs room for: the set's count
+    /// when it is the answer, else `--utxos-limit`, as the fold may hold
+    /// any count up to it before the answer.
+    pub fn sh_unspent_listunspent_within(
+        &self,
+        sh: &[u8; 32],
+        view: &ChainView,
+        ceiling: usize,
+    ) -> Result<Option<Result<Vec<ScriptHashUtxo>, usize>>, QueryError> {
         if !self.sh_unspent_enabled() || !crate::sh_spend_reader::sh_spend_reader_allowed() {
             return Ok(None);
         }
@@ -1036,23 +1181,37 @@ impl Query {
         if self.sh_unspent.unkeepable(sh) {
             return Err(StoreError::ShSpendUnavailable(ShSpendRefusal::PageBudget));
         }
+        let limit = self.utxos_limit();
         let mut kept = false;
         let mut base = None;
         for depth in ShUnspentDepth::ALL {
-            let Some(set) = self.sh_unspent_load(sh, depth)? else {
+            let Some(set) = self.sh_unspent_load_within(sh, depth, ceiling as u64)? else {
                 continue;
             };
             kept = true;
-            if set.anchor.0 <= view.height.0 && self.sh_unspent_anchor_live(set.anchor)? {
-                base = Some(set);
-                break;
+            match set {
+                Ok(set) => {
+                    if set.anchor.0 <= view.height.0 && self.sh_unspent_anchor_live(set.anchor)? {
+                        base = Some(set);
+                        break;
+                    }
+                }
+                Err((anchor, coins)) => {
+                    if anchor.0 <= view.height.0 && self.sh_unspent_anchor_live(anchor)? {
+                        let need = if anchor.0 == view.height.0 {
+                            usize::try_from(coins).unwrap_or(usize::MAX)
+                        } else {
+                            limit as usize
+                        };
+                        return Ok(Some(Err(need)));
+                    }
+                }
             }
         }
         if !kept {
             self.sh_unspent.queue_seed(sh);
             return Err(StoreError::ShTotalsSeeding);
         }
-        let limit = self.utxos_limit();
         let too_many = StoreError::TooManyUtxos {
             utxos: (limit as usize).saturating_add(1),
             limit,
@@ -1089,29 +1248,33 @@ impl Query {
                         crate::sh_spend_reader::sh_spend_reader_page_limit(self.max_sh_creates())
                     },
                 };
-                let folded = match self.sh_unspent_fold(sh, coins, lo, None, view, &mut || {
-                    budget.check().map(|()| true)
-                }) {
-                    Ok(Some(folded)) => folded,
-                    Ok(None) => {
-                        return Err(StoreError::Corrupt("invariant: SH unspent read stopped"));
-                    }
-                    Err(StoreError::ShSpendUnavailable(ShSpendRefusal::PageBudget)) => {
-                        self.sh_unspent.queue_seed(sh);
-                        self.require_heavy_turn()?;
-                        return Err(StoreError::Corrupt(
-                            "invariant: SH unspent budget with the heavy turn held",
-                        ));
-                    }
-                    Err(e) => return Err(e),
-                };
+                let folded =
+                    match self.sh_unspent_fold(sh, coins, lo, None, view, ceiling, &mut || {
+                        budget.check().map(|()| true)
+                    }) {
+                        Ok(Some(folded)) => folded,
+                        Ok(None) => {
+                            return Err(StoreError::Corrupt("invariant: SH unspent read stopped"));
+                        }
+                        Err(StoreError::ShSpendUnavailable(ShSpendRefusal::PageBudget)) => {
+                            self.sh_unspent.queue_seed(sh);
+                            self.require_heavy_turn()?;
+                            return Err(StoreError::Corrupt(
+                                "invariant: SH unspent budget with the heavy turn held",
+                            ));
+                        }
+                        Err(e) => return Err(e),
+                    };
                 if folded.too_many {
                     return Err(too_many);
+                }
+                if folded.over_ceiling {
+                    return Ok(Some(Err(limit as usize)));
                 }
                 folded.coins
             }
         };
         crate::scripthash::sort_listunspent(&mut coins);
-        Ok(Some(coins))
+        Ok(Some(Ok(coins)))
     }
 }

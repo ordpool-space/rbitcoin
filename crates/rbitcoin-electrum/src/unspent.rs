@@ -58,8 +58,10 @@ pub fn scripthash_utxos_limited_slot_in(
     ceiling: usize,
     settled: impl FnOnce() -> Result<(), QueryError>,
 ) -> Result<Result<Vec<ScriptHashUtxo>, usize>, QueryError> {
-    let mut out = match query.sh_unspent_listunspent(sh, view)? {
-        Some(kept) => kept,
+    let mut out = match query.sh_unspent_listunspent_within(sh, view, ceiling)? {
+        Some(Ok(kept)) => kept,
+        // At most `--utxos-limit`: a kept set above it is too many.
+        Some(Err(n)) => return Ok(Err(n)),
         None => match query.scripthash_listunspent_slot_in_within(sh, slot, view, ceiling)? {
             Ok(list) => list,
             Err(n) => {
