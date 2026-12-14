@@ -1941,3 +1941,29 @@ fn a_page_freed_by_a_reorg_is_not_read_from() {
     reorg_below_the_history(&q, &mut g, true);
     assert_offsets_with_checkpoints_are_join(&q);
 }
+
+/// After a reorg below the history whose blocks do not come back, the
+/// seed advances from the last checkpoint still on the best chain, not
+/// from one above the fork whose row count the new blocks do not have:
+/// every checkpoint it keeps is on the best chain, and every offset is the
+/// join's. This pins the best-chain check in `sh_rows_advance`.
+#[test]
+fn the_seed_advances_from_a_checkpoint_on_the_best_chain() {
+    let (_dir, q) = new_query("shsr-rows-advance");
+    let mut g = Gen::default();
+    reorg_below_the_history(&q, &mut g, false);
+    let before = q.sh_rows_checkpoints(&script_hash(A)).expect("kept");
+    seed_rows(&q);
+    let after = q.sh_rows_checkpoints(&script_hash(A)).expect("kept");
+    assert_ne!(after, before, "the seed advanced");
+    for cp in after.iter() {
+        let below = q.header_at_height(Height(cp.height - 1)).unwrap();
+        assert_eq!(
+            below.map(|(_, rec)| rec.hash),
+            Some(cp.prev_hash),
+            "checkpoint at {} is on the best chain",
+            cp.height
+        );
+    }
+    assert_offsets_with_checkpoints_are_join(&q);
+}
