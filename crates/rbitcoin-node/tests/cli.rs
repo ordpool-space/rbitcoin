@@ -795,6 +795,34 @@ fn esplora_min_drain_rate_cli_conf_and_bounds() {
     );
 }
 
+/// `--esplora-reply-bytes N` on the command line, in both forms, is the
+/// config's reply budget; without it the budget is the built-in default.
+#[test]
+fn esplora_reply_bytes_cli_reaches_the_config() {
+    assert_eq!(
+        ready_config(["rbitcoin-node"]).esplora_reply_bytes,
+        rbitcoin_esplora::ESPLORA_REPLY_BYTES
+    );
+    let budget = rbitcoin_esplora::ESPLORA_REPLY_BYTES * 2 + 7;
+    assert_eq!(
+        ready_config([
+            "rbitcoin-node",
+            "--esplora-reply-bytes",
+            &budget.to_string()
+        ])
+        .esplora_reply_bytes,
+        budget
+    );
+    assert_eq!(
+        ready_config([
+            "rbitcoin-node",
+            &format!("--esplora-reply-bytes={}", budget + 1)
+        ])
+        .esplora_reply_bytes,
+        budget + 1
+    );
+}
+
 #[test]
 fn sv2_tp_idle_timeout_argv_default_off() {
     use std::time::Duration;
