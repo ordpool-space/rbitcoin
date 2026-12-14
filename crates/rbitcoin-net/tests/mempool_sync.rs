@@ -1068,8 +1068,9 @@ async fn deliver(
 
 /// The pool check reads and changes the pool, so a live node (a hub in an
 /// `Arc`, sessions on Tokio workers) runs that work on the blocking pool:
-/// the reply comparison and the asks on the heartbeat, the strike and the
-/// removal on a `notfound`, and the check of a delivered tx.
+/// the reply comparison, the first and second asks and the next sweep on
+/// the heartbeat, the strike and the removal on a `notfound`, and the check
+/// of a delivered tx. The reply's `inv` goes through the dispatcher too.
 #[test]
 fn pool_check_runs_off_the_reactor() {
     use rbitcoin_net::mempool_sync::{LIVENESS_RECHECK_SECS, LIVENESS_REPLY_WAIT_SECS};
@@ -1139,6 +1140,27 @@ fn pool_check_runs_off_the_reactor() {
                 NetworkMessage::NotFound(inv(&[wtx(&gone_t)])),
             )
             .await;
+            // The next sweep: a new request, its reply through the
+            // dispatcher, and the comparison, which finds nothing to ask.
+            now += rbitcoin_net::mempool_sync::LIVENESS_SWEEP_SECS;
+            set_now(&mp, now);
+            heartbeat(&hub, &out_tx, &mut follow, &p).await;
+            assert_eq!(mempool_requests(&drain(&mut rx)), 1, "next sweep");
+            deliver(
+                &hub,
+                &out_tx,
+                &mut follow,
+                &p,
+                NetworkMessage::Inv(inv(&[wtx(&racing_t)])),
+            )
+            .await;
+            now += LIVENESS_REPLY_WAIT_SECS;
+            set_now(&mp, now);
+            heartbeat(&hub, &out_tx, &mut follow, &p).await;
+            assert!(
+                asked(&drain(&mut rx)).is_empty(),
+                "the listed tx is not asked"
+            );
         })
         .await
     });
@@ -1307,4 +1329,290 @@ async fn notfound_removes_only_from_a_trusted_sole_source() {
     );
 
     assert!(mp.removed_rows().rows.is_empty(), "no removal at all");
+}
+
+/// Ask one pooled tx with the reply wait over: a session that was sent
+/// `mempool` and listed nothing. Returns the session's channel.
+async fn ask_unlisted(
+    hub: &ChainHub,
+    mp: &MempoolHub,
+    now: &mut u64,
+    p: &LivePeer,
+    follow: &mut PeerFollowState,
+) -> (PeerOutTx, PeerOutRx) {
+    let (out_tx, mut rx) = rbitcoin_net::send_queue::peer_out_channel();
+    heartbeat(hub, &out_tx, follow, p).await;
+    assert_eq!(mempool_requests(&drain(&mut rx)), 1);
+    *now += rbitcoin_net::mempool_sync::LIVENESS_REPLY_WAIT_SECS;
+    set_now(mp, *now);
+    (out_tx, rx)
+}
+
+/// Only `notfound` answers to two `getdata`s sent at least
+/// [`LIVENESS_RECHECK_SECS`] apart remove a tx. Two `notfound`s that
+/// answer one ask (a repeat, or a late copy that arrives after the gap but
+/// before the second ask) only strike.
+///
+/// [`LIVENESS_RECHECK_SECS`]: rbitcoin_net::mempool_sync::LIVENESS_RECHECK_SECS
+#[tokio::test]
+async fn two_notfounds_answering_one_ask_remove_nothing() {
+    use rbitcoin_net::mempool_sync::LIVENESS_RECHECK_SECS;
+    let mut now = POOL_T0;
+    let (dir, hub, coins) = coin_hub("mempool-liveness-one-ask", 1);
+    let gone = pool_tx(coins[0]);
+    load_pool(&dir, &hub, &[(&gone, POOL_T0 - 10_000)], now);
+    let mp = Arc::clone(hub.mempool().unwrap());
+    let peers = PeerHub::new();
+    peers.set_mock_now(now);
+    let p = connect_peer(&peers, 1);
+    p.mark_handshake_complete();
+    let mut follow = PeerFollowState::new();
+    let (out_tx, mut rx) = ask_unlisted(&hub, &mp, &mut now, &p, &mut follow).await;
+    heartbeat(&hub, &out_tx, &mut follow, &p).await;
+    assert_eq!(asked(&drain(&mut rx)), vec![wtx(&gone)], "first ask");
+    let first_ask_at = now;
+
+    let nf = inv(&[wtx(&gone)]);
+    rbitcoin_net::peer::on_notfound(&hub, Some(&p), &nf);
+    rbitcoin_net::peer::on_notfound(&hub, Some(&p), &nf);
+    assert!(mp.contains(&gone.compute_txid()), "a repeat only strikes");
+    now += LIVENESS_RECHECK_SECS;
+    set_now(&mp, now);
+    rbitcoin_net::peer::on_notfound(&hub, Some(&p), &nf);
+    assert!(
+        mp.contains(&gone.compute_txid()),
+        "a late copy before the second ask only strikes"
+    );
+
+    heartbeat(&hub, &out_tx, &mut follow, &p).await;
+    assert_eq!(asked(&drain(&mut rx)), vec![wtx(&gone)], "second ask");
+    assert!(now - first_ask_at >= LIVENESS_RECHECK_SECS);
+    rbitcoin_net::peer::on_notfound(&hub, Some(&p), &nf);
+    assert!(
+        !mp.contains(&gone.compute_txid()),
+        "the answer to the second ask removes"
+    );
+}
+
+/// Core leaves a tx below the feefilter it was sent out of its `mempool`
+/// reply (`src/net_processing.cpp:5742-5744`, v30.2). Such a tx is never
+/// asked and stays, through every sweep; a tx above the filter that the
+/// reply left out is asked and leaves on two `notfound`s.
+#[tokio::test]
+async fn tx_below_the_feefilter_missing_from_the_reply_stays() {
+    use rbitcoin_net::mempool_sync::{LIVENESS_RECHECK_SECS, LIVENESS_SWEEP_SECS};
+    let mut now = POOL_T0;
+    let (dir, hub, coins) = coin_hub("mempool-liveness-feefilter", 2);
+    let high = pool_tx(coins[0]);
+    // The same 1,000 sat fee over a much larger tx: below the filter.
+    let mut low = pool_tx(coins[1]);
+    low.output[0].script_pubkey = bitcoin::ScriptBuf::from_bytes(vec![0x51; 2_000]);
+    load_pool(
+        &dir,
+        &hub,
+        &[(&high, POOL_T0 - 10_000), (&low, POOL_T0 - 10_000)],
+        now,
+    );
+    let mp = Arc::clone(hub.mempool().unwrap());
+    // The heartbeat sends the node's floor to the peer as its feefilter.
+    mp.set_min_relay_sat_kvb(1_000);
+    let peers = PeerHub::new();
+    peers.set_mock_now(now);
+    let p = connect_peer(&peers, 1);
+    p.mark_handshake_complete();
+    let mut follow = PeerFollowState::new();
+    let (out_tx, mut rx) = ask_unlisted(&hub, &mp, &mut now, &p, &mut follow).await;
+    let filter = p.sent_feefilter_sat_kvb();
+    let feerate = |tx: &bitcoin::Transaction| 1_000 * 1_000 / tx.vsize() as i64;
+    assert!(
+        feerate(&high) >= filter && feerate(&low) < filter,
+        "feefilter {filter} sent, between the two feerates"
+    );
+    assert!(mp.contains(&low.compute_txid()));
+    heartbeat(&hub, &out_tx, &mut follow, &p).await;
+    assert_eq!(
+        asked(&drain(&mut rx)),
+        vec![wtx(&high)],
+        "only above the filter"
+    );
+    let nf = inv(&[wtx(&high)]);
+    rbitcoin_net::peer::on_notfound(&hub, Some(&p), &nf);
+    now += LIVENESS_RECHECK_SECS;
+    set_now(&mp, now);
+    heartbeat(&hub, &out_tx, &mut follow, &p).await;
+    assert_eq!(asked(&drain(&mut rx)), vec![wtx(&high)]);
+    rbitcoin_net::peer::on_notfound(&hub, Some(&p), &nf);
+    assert!(!mp.contains(&high.compute_txid()));
+    assert!(mp.contains(&low.compute_txid()));
+
+    // The next sweep: its reply leaves the low tx out again.
+    now += LIVENESS_SWEEP_SECS;
+    set_now(&mp, now);
+    heartbeat(&hub, &out_tx, &mut follow, &p).await;
+    assert_eq!(mempool_requests(&drain(&mut rx)), 1, "next sweep");
+    now += rbitcoin_net::mempool_sync::LIVENESS_REPLY_WAIT_SECS;
+    set_now(&mp, now);
+    heartbeat(&hub, &out_tx, &mut follow, &p).await;
+    assert!(
+        asked(&drain(&mut rx)).is_empty(),
+        "the low tx is never asked"
+    );
+    assert!(mp.contains(&low.compute_txid()));
+}
+
+/// A regtest hub whose tip holds one tx paying `n` `OP_TRUE` outputs, and
+/// `n` txs, one spending each output, to load as a pool.
+fn fanout_hub(
+    label: &str,
+    n: usize,
+) -> (
+    rbitcoin_query::testutil::TempDir,
+    ChainHub,
+    Vec<bitcoin::Transaction>,
+) {
+    let (dir, hub) = rbitcoin_net::chain::tiny_regtest_hub_labeled(label);
+    hub.ensure_genesis().unwrap();
+    let params = rbitcoin_consensus::ChainParams::regtest();
+    let genesis = bitcoin::blockdata::constants::genesis_block(bitcoin::Network::Regtest);
+    let last = 1 + params.coinbase_maturity();
+    let (tip, tip_time, cbs) = rbitcoin_query::pad_empty_from(
+        &hub.query,
+        &params,
+        genesis.block_hash(),
+        genesis.header.time,
+        1,
+        last,
+        1,
+    );
+    let mut fan = pool_tx(bitcoin::OutPoint {
+        txid: cbs[0],
+        vout: 0,
+    });
+    fan.output = vec![
+        bitcoin::TxOut {
+            value: bitcoin::Amount::from_sat(2_000),
+            script_pubkey: bitcoin::ScriptBuf::from_bytes(vec![0x51]),
+        };
+        n
+    ];
+    let fan_txid = fan.compute_txid();
+    let height = last + 1;
+    let time = tip_time + 600;
+    let bits = rbitcoin_query::expected_next_bits(
+        &hub.query,
+        &params,
+        rbitcoin_primitives::Height(height),
+        time,
+    )
+    .unwrap();
+    let block = rbitcoin_consensus::regtest_pad::mine_regtest_paying_bits(
+        tip,
+        time,
+        height,
+        bitcoin::ScriptBuf::from_bytes(vec![0x51]),
+        vec![fan],
+        bits,
+    );
+    rbitcoin_query::accept_and_connect_block(
+        &hub.query,
+        &params,
+        rbitcoin_primitives::Height(height),
+        &block,
+        rbitcoin_consensus::Milestone::NONE,
+    )
+    .unwrap();
+    hub.query.apply_sh_pending().unwrap();
+    hub.clock.set_mock(i64::from(time) + 1);
+    let txs = (0..n)
+        .map(|vout| {
+            pool_tx(bitcoin::OutPoint {
+                txid: fan_txid,
+                vout: vout as u32,
+            })
+        })
+        .collect();
+    (dir, hub, txs)
+}
+
+/// Core splits its `mempool` reply into `inv` messages of at most
+/// `MAX_INV_SZ` (50,000) entries and sends no end marker
+/// (`src/net_processing.cpp:124`, `5749-5753`, v30.2). With 70,000 pooled
+/// txs and only the first message in, the other 20,000 are asked, at most
+/// [`LIVENESS_BATCH`] per `getdata`, and nothing is removed while the peer
+/// answers none of the asks, nor when the rest of the reply arrives late.
+///
+/// [`LIVENESS_BATCH`]: rbitcoin_net::mempool_sync::LIVENESS_BATCH
+#[tokio::test]
+async fn incomplete_reply_at_70k_removes_nothing() {
+    use rbitcoin_net::mempool_sync::LIVENESS_BATCH;
+    const N: usize = 70_000;
+    const MAX_INV_SZ: usize = 50_000;
+    let mut now = POOL_T0;
+    let (dir, hub, txs) = fanout_hub("mempool-liveness-70k", N);
+    let loaded: Vec<(&bitcoin::Transaction, u64)> =
+        txs.iter().map(|t| (t, POOL_T0 - 10_000)).collect();
+    load_pool(&dir, &hub, &loaded, now);
+    let mp = Arc::clone(hub.mempool().unwrap());
+    assert_eq!(mp.live_count(), N);
+    let peers = PeerHub::new();
+    peers.set_mock_now(now);
+    let p = connect_peer(&peers, 1);
+    p.mark_handshake_complete();
+    let mut follow = PeerFollowState::new();
+    let (out_tx, mut rx) = rbitcoin_net::send_queue::peer_out_channel();
+    heartbeat(&hub, &out_tx, &mut follow, &p).await;
+    assert_eq!(mempool_requests(&drain(&mut rx)), 1);
+    let hashes: Vec<[u8; 32]> = txs.iter().map(wtx).collect();
+    on_inv(
+        &hub,
+        &out_tx,
+        &mut follow,
+        Some(&p),
+        &inv(&hashes[..MAX_INV_SZ]),
+    )
+    .await
+    .unwrap();
+    assert!(
+        asked(&drain(&mut rx)).is_empty(),
+        "the listed txs are pooled"
+    );
+
+    let mut seen = std::collections::HashSet::new();
+    let mut largest = 0;
+    for _ in 0..10_000 {
+        now += 1;
+        set_now(&mp, now);
+        heartbeat(&hub, &out_tx, &mut follow, &p).await;
+        for m in drain(&mut rx) {
+            if let NetworkMessage::GetData(v) = &m {
+                largest = largest.max(v.len());
+            }
+            seen.extend(asked(&[m]));
+        }
+        if seen.len() == N - MAX_INV_SZ && p.mempool_sync.liveness().outstanding() == 0 {
+            break;
+        }
+    }
+    let rest: std::collections::HashSet<[u8; 32]> = hashes[MAX_INV_SZ..].iter().copied().collect();
+    assert_eq!(seen, rest, "every unlisted tx asked, no listed one");
+    assert!(largest <= LIVENESS_BATCH, "batch of {largest}");
+    assert_eq!(mp.live_count(), N, "unanswered asks remove nothing");
+
+    on_inv(
+        &hub,
+        &out_tx,
+        &mut follow,
+        Some(&p),
+        &inv(&hashes[MAX_INV_SZ..]),
+    )
+    .await
+    .unwrap();
+    now += 1;
+    set_now(&mp, now);
+    heartbeat(&hub, &out_tx, &mut follow, &p).await;
+    assert_eq!(
+        mp.live_count(),
+        N,
+        "the late rest of the reply removes nothing"
+    );
 }
