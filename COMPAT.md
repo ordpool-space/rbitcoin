@@ -818,7 +818,7 @@ No `--sh-index`.
 
 `:hash` and `POST /scripthashes/*` entries are `sha256(scriptPubKey)` hex in digest order, as electrs reads them (Electrum's scripthash is the same bytes reversed).
 This row covers stats + `/utxo` + `/txs` + `/txs/mempool` + `/txs/chain[/:last_seen_txid]` + `/txs/summary[/:last_seen_txid]` (dialect; next row).
-`/utxo` matches Electrum listunspent (mempool funding + drop mempool-spent confirmed). A `/utxo` body takes its share of the shared 64 MiB Esplora reply-byte budget at the longest the rows can encode to before it is encoded, and keeps its encoded length until the client has read it; when that share stays spent for 30 s it is **503** `reply budget exceeded` with `Retry-After: 30`.
+`/utxo` matches Electrum listunspent (mempool funding + drop mempool-spent confirmed). A `/utxo` body takes its share of the shared 64 MiB Esplora reply-byte budget at the longest the rows can encode to before it is encoded, and keeps its encoded length until the client has read it; when that share stays spent for 30 s it is **503** `reply budget exceeded` with `Retry-After: 30`. At most two such bodies encode at once, on the blocking pool, never on the `rbtc-scripts-*` workers that check block and mempool scripts.
 `/txs` and `/txs/mempool` use full Esplora tx JSON for mempool-only rows (wire from the hub).
 `?after_txid=` on `/txs` and `/txs/summary` skips through that tx (mempool then chain).
 Unknown or unparseable → **422** `after_txid not found`, and so is a path cursor (`/txs/chain/:last_seen_txid`, `/txs/summary/:last_seen_txid`) that is not 64 hex digits. Blockstream and mempool/electrs drop such a path cursor and answer the first page (`src/rest.rs`, `Txid::from_str(txid).ok()`), which a client cannot tell from a real first page.

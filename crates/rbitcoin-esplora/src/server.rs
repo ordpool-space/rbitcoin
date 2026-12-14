@@ -177,10 +177,9 @@ pub fn json_reply_here(v: impl Serialize) -> Response {
     resp
 }
 
-/// A body that serializes itself, encoded on `rbtc-scripts-*` by
-/// [`ensure_json`] under a share of [`ESPLORA_REPLY_BYTES`]: no
-/// `serde_json::Value` tree is built, and no blocking-pool thread is held
-/// across the encode.
+/// A body that serializes itself, encoded by [`ensure_json`] through
+/// [`heavy_encode`] under a share of [`ESPLORA_REPLY_BYTES`]: no
+/// `serde_json::Value` tree is built.
 #[derive(Clone)]
 struct HeavyBody(Arc<std::sync::Mutex<Option<HeavyJob>>>);
 
@@ -196,8 +195,48 @@ struct HeavyJob {
     st: AppState,
 }
 
-/// A reply whose body `v` encodes on `rbtc-scripts-*` to at most `bound`
-/// bytes, charged to `st`'s reply budget ([`HeavyBody`]).
+/// Large encodes that run at once. Each holds its output and the rows it
+/// reads from while it runs.
+#[doc(hidden)]
+pub const HEAVY_ENCODES: usize = 2;
+static HEAVY_ENCODE_SLOTS: Semaphore = Semaphore::const_new(HEAVY_ENCODES);
+static HEAVY_ENCODES_WAITING: AtomicUsize = AtomicUsize::new(0);
+static HEAVY_ENCODES_STARTED: AtomicUsize = AtomicUsize::new(0);
+
+/// Encodes waiting for one of the [`HEAVY_ENCODES`] slots, and encodes
+/// started since the process began.
+#[doc(hidden)]
+pub fn heavy_encodes() -> (usize, usize) {
+    (
+        HEAVY_ENCODES_WAITING.load(Ordering::SeqCst),
+        HEAVY_ENCODES_STARTED.load(Ordering::SeqCst),
+    )
+}
+
+/// Run `encode` on the blocking pool once one of the [`HEAVY_ENCODES`]
+/// slots is free. A waiting encode holds no thread; a running one holds a
+/// blocking-pool thread, never an `rbtc-scripts-*` worker, so block and
+/// mempool script checks keep their pool. `None` when the encode panicked.
+#[doc(hidden)]
+pub async fn heavy_encode(encode: EncodeBody) -> Option<Vec<u8>> {
+    struct Waiting;
+    impl Drop for Waiting {
+        fn drop(&mut self) {
+            HEAVY_ENCODES_WAITING.fetch_sub(1, Ordering::SeqCst);
+        }
+    }
+    let waiting = {
+        HEAVY_ENCODES_WAITING.fetch_add(1, Ordering::SeqCst);
+        Waiting
+    };
+    let _slot = HEAVY_ENCODE_SLOTS.acquire().await.ok()?;
+    drop(waiting);
+    HEAVY_ENCODES_STARTED.fetch_add(1, Ordering::SeqCst);
+    tokio::task::spawn_blocking(encode).await.ok()
+}
+
+/// A reply whose body `v` encodes through [`heavy_encode`] to at most
+/// `bound` bytes, charged to `st`'s reply budget ([`HeavyBody`]).
 #[doc(hidden)]
 pub fn json_body_reply(
     st: &AppState,
@@ -262,7 +301,7 @@ pub async fn ensure_json(resp: Response) -> Response {
         else {
             return reply_budget_busy();
         };
-        let Some(bytes) = rbitcoin_consensus::script_pool::run_cpu(encode).await else {
+        let Some(bytes) = heavy_encode(encode).await else {
             return (StatusCode::INTERNAL_SERVER_ERROR, "json encode join failed").into_response();
         };
         st.reply_bytes.shrink(&mut share, bytes.len());
