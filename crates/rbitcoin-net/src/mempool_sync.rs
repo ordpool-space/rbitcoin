@@ -451,6 +451,17 @@ fn follows_peer(hub: &ChainHub, s: &LivePeer) -> bool {
     s.mempool_sync.sent() && wants_peer_mempool(hub, s) && sole_tx_source(s)
 }
 
+/// The peer's best known header is not on this node's active chain, so the
+/// peer may hold a block this node has not connected yet. Core drops the
+/// txs such a block confirms or conflicts, and answers `notfound` for them,
+/// while this node still holds them with their valid descendants;
+/// connecting the block settles those txs here. A header on a side branch
+/// counts as ahead too: removing nothing is the safe answer. A peer without
+/// a known best header is not ahead.
+fn peer_ahead_of_tip(hub: &ChainHub, s: &LivePeer) -> bool {
+    s.best_known().is_some_and(|best| !hub.is_connected(&best))
+}
+
 /// Note the tx hashes an `inv` from this session lists while a `mempool`
 /// listing is open. The first tx announced after our request shows the peer
 /// answers it, so its address leaves [`MempoolRefusals`].
@@ -729,8 +740,10 @@ impl Liveness {
 /// tx; a second one, asked after [`LIVENESS_RECHECK_SECS`], removes it and
 /// its descendants. When the pool no longer follows this session
 /// ([`follows_peer`]), the answers count for nothing, its asks and strikes
-/// are dropped and nothing is removed. Returns the hashes that were not
-/// liveness asks.
+/// are dropped and nothing is removed. While the peer's best header is
+/// ahead of this node's tip ([`peer_ahead_of_tip`]), a second `notfound`
+/// removes nothing and drops the tx's strike, so the next sweep decides
+/// again. Returns the hashes that were not liveness asks.
 pub(crate) fn on_liveness_notfound(
     hub: &ChainHub,
     s: &LivePeer,
@@ -752,6 +765,7 @@ pub(crate) fn on_liveness_notfound(
         return rest;
     }
     let now = mp.relay_now_secs();
+    let ahead = peer_ahead_of_tip(hub, s);
     let mut drop_now = Vec::new();
     let mut rest = Vec::new();
     {
@@ -767,7 +781,9 @@ pub(crate) fn on_liveness_notfound(
             match l.strikes.get(&txid).copied() {
                 Some(first) if now.saturating_sub(first) >= LIVENESS_RECHECK_SECS => {
                     l.strikes.remove(&txid);
-                    drop_now.push(txid);
+                    if !ahead {
+                        drop_now.push(txid);
+                    }
                 }
                 Some(_) => {}
                 None => {

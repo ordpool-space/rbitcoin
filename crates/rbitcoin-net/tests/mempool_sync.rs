@@ -1394,6 +1394,57 @@ async fn two_notfounds_answering_one_ask_remove_nothing() {
     );
 }
 
+/// Core drops the txs a new block confirms or conflicts, and answers
+/// `notfound` for them, before this node has connected that block. While
+/// the peer's best header is ahead of the tip, a second `notfound` removes
+/// nothing and drops the strike; once the block is connected, the next
+/// sweep removes a tx the peer still lacks after two `notfound`s.
+#[tokio::test]
+async fn notfound_while_the_peer_is_a_block_ahead_removes_nothing() {
+    use rbitcoin_net::mempool_sync::LIVENESS_SWEEP_SECS;
+    let mut now = POOL_T0;
+    let (dir, hub, coins) = coin_hub("mempool-liveness-peer-ahead", 1);
+    let gone = pool_tx(coins[0]);
+    load_pool(&dir, &hub, &[(&gone, POOL_T0 - 10_000)], now);
+    let mp = Arc::clone(hub.mempool().unwrap());
+    let peers = PeerHub::new();
+    peers.set_mock_now(now);
+    let p = connect_peer(&peers, 1);
+    p.mark_handshake_complete();
+    let block = rbitcoin_consensus::mine_regtest_paying(
+        hub.tip_hash().unwrap(),
+        hub.tip_header().unwrap().time + 1,
+        hub.tip_height().unwrap() + 1,
+        bitcoin::ScriptBuf::from_bytes(vec![0x51]),
+        Vec::new(),
+    );
+    p.note_best_known_with_work(block.block_hash(), block.header.work());
+    assert!(!hub.is_connected(&block.block_hash()));
+
+    ask_twice(&hub, &mp, &mut now, &p, &gone, &[]).await;
+    rbitcoin_net::peer::on_notfound(&hub, Some(&p), &inv(&[wtx(&gone)]));
+    assert!(
+        mp.contains(&gone.compute_txid()),
+        "the peer is a block ahead: nothing removed"
+    );
+    assert_eq!(
+        p.mempool_sync.liveness().strikes(),
+        0,
+        "the next sweep decides again"
+    );
+
+    hub.accept_block(block.clone()).unwrap();
+    assert!(hub.is_connected(&block.block_hash()));
+    now = POOL_T0 + LIVENESS_SWEEP_SECS;
+    set_now(&mp, now);
+    ask_twice(&hub, &mp, &mut now, &p, &gone, &[]).await;
+    rbitcoin_net::peer::on_notfound(&hub, Some(&p), &inv(&[wtx(&gone)]));
+    assert!(
+        !mp.contains(&gone.compute_txid()),
+        "with the block connected, the second notfound removes"
+    );
+}
+
 /// Core leaves a tx below the feefilter it was sent out of its `mempool`
 /// reply (`src/net_processing.cpp:5742-5744`, v30.2). Such a tx is never
 /// asked and stays, through every sweep; a tx above the filter that the

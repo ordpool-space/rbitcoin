@@ -15,4 +15,7 @@ Fixed
   comparison settles, for at most 15 minutes. Only that peer can evict:
   the conditions are checked again on each `notfound`, and a `notfound`
   from any other peer, or once a second tx source is connected, removes
-  nothing.
+  nothing. Neither does a `notfound` while the peer's best header is not
+  yet connected here: Core drops the txs a new block confirms or
+  conflicts before this node has that block, and the next sweep decides
+  again.
