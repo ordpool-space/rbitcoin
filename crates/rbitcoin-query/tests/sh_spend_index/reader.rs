@@ -488,20 +488,49 @@ fn a_spread_script_is_served_under_the_default_budget_however_long_its_lists() {
     }
 }
 
-/// With every entry at one height a newest page reads more than the
-/// budget and stops partway: it is refused having read fewer pages than
-/// the whole page reads with the budget lifted.
+/// With every entry at one height a page reads the lists of that height
+/// but the inputs of its own rows only: 2000 creates in one block and 1000
+/// spenders in each of two are served in both orders under the default
+/// budget of a cap of 200 (600 pages), at every offset into a block.
 #[test]
-fn a_bunched_page_over_the_budget_stops_before_it_reads_the_page() {
+fn a_bunched_page_reads_the_inputs_of_its_rows_only() {
     let (_dir, q) = new_query("shsr-budget-bunched");
     let mut g = Gen::default();
     large_script(&q, &mut g, 2_000, 2_000);
     q.set_max_sh_creates(200);
-    let f = filter(None, 25);
+    for order in [HistoryOrder::NewestFirst, HistoryOrder::HeightAsc] {
+        for offset in [0, 10, 990, 1_000, 2_990] {
+            let f = HistoryFilter {
+                order,
+                offset,
+                ..filter(None, 25)
+            };
+            let want = {
+                let _lift = lift_max_sh_creates();
+                bounded_page(&q, &f).unwrap()
+            };
+            assert_eq!(want.len(), 25, "{order:?} at {offset}");
+            let (page, pages) = reader_budget_pages(|| bounded_page(&q, &f));
+            assert_eq!(page.unwrap(), want, "{order:?} at {offset}");
+            assert!(pages <= 600, "{order:?} at {offset} read {pages} pages");
+        }
+    }
+}
+
+/// A page whose own rows' inputs read more than the budget stops partway:
+/// 500 rows of one block are refused having read fewer pages than the
+/// whole page reads with the budget lifted.
+#[test]
+fn a_page_over_the_budget_stops_before_it_reads_the_page() {
+    let (_dir, q) = new_query("shsr-budget-stop");
+    let mut g = Gen::default();
+    large_script(&q, &mut g, 2_000, 2_000);
+    q.set_max_sh_creates(200);
+    let f = filter(None, 500);
     let full = {
         let _max = set_sh_spend_reader_page_budget(u64::MAX);
         let r0 = rbitcoin_store::read_count::now();
-        assert_eq!(bounded_page(&q, &f).unwrap().len(), 25);
+        assert_eq!(bounded_page(&q, &f).unwrap().len(), 500);
         rbitcoin_store::read_count::now().since(r0).pages
     };
     let r0 = rbitcoin_store::read_count::now();

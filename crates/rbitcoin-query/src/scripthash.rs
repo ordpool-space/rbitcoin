@@ -595,6 +595,21 @@ pub fn apply_history_filter(
     }
 }
 
+/// Per page row, its value for the script and its height.
+type PageNet = (HashMap<Fk, i64>, HashMap<Fk, u32>);
+
+/// `filter` as a newest-first page applies it: a cursor absent from the
+/// script keeps the rows older than it at the scan's height.
+fn page_filter(filter: &HistoryFilter, scan: &NewestPageScan) -> HistoryFilter {
+    let mut applied = filter.clone();
+    if applied.after_absent_keeps_older {
+        if scan.strict {
+            applied.after_height = Some(i64::from(scan.high));
+        }
+    }
+    applied
+}
+
 #[doc(hidden)]
 pub fn history_items_from_joined(
     joined: &[ShJoinedOut],
@@ -2866,8 +2881,8 @@ impl Query {
     /// kept from the higher of their two bounds down, so every row newer
     /// than the page's last is there. Oldest first ([`HistoryOrder::HeightAsc`]):
     /// the oldest `k` of each from the cursor's height up, kept up to the
-    /// lower of the two bounds. A spender's rows come from its inputs. Logs
-    /// the reads at INFO.
+    /// lower of the two bounds. Only the rows on the page are valued
+    /// ([`Self::reader_page_rows`]). Logs the reads at INFO.
     fn reader_page(
         &self,
         scripthash: &[u8; 32],
@@ -2936,25 +2951,19 @@ impl Query {
             .into_iter()
             .filter(|(h, _)| keep(*h))
             .collect();
-        let mut hits = Vec::new();
-        for (h, spender) in spenders.creates {
-            if !keep(h) {
-                continue;
-            }
-            reader.budget.check()?;
-            for (parent, vout) in self.tx_prevouts_for_fk(spender)? {
-                if parent.is_null() {
-                    continue;
-                }
-                hits.push(SpendHit {
-                    spender,
-                    height: h,
-                    parent,
-                    vout,
-                });
-            }
-        }
-        let page = self.newest_page_rows(scripthash, filter, scan, page_creates, hits)?;
+        let page_spenders: Vec<(u32, Fk)> = spenders
+            .creates
+            .into_iter()
+            .filter(|(h, _)| keep(*h))
+            .collect();
+        let page = self.reader_page_rows(
+            scripthash,
+            filter,
+            scan,
+            page_creates,
+            page_spenders,
+            reader,
+        )?;
         let reads = rbitcoin_store::read_count::now().since(r0);
         rbitcoin_log::info!(
             "sh-spend-index: reader page creates={} spenders={} rows={} reads={} read_bytes={} \
@@ -2995,6 +3004,35 @@ impl Query {
         creates: Vec<(u32, Fk)>,
         hits: Vec<SpendHit>,
     ) -> Result<FilteredHistory<ScriptHashTxSummary>, QueryError> {
+        let (net, height_of) = self.page_net(scripthash, creates, hits)?;
+        let items = self.page_items(net.keys().copied(), &height_of)?;
+        let filtered = apply_history_filter(&items, &page_filter(filter, scan));
+        let rows = filtered
+            .rows
+            .into_iter()
+            .map(|item| ScriptHashTxSummary {
+                txid: item.txid,
+                value: net.get(&item.tx_fk).copied().unwrap_or(0),
+                height: item.height,
+                tx_fk: item.tx_fk,
+            })
+            .collect();
+        Ok(FilteredHistory {
+            rows,
+            cursor_missing: filtered.cursor_missing,
+        })
+    }
+
+    /// Per row of a page, funded minus spent for the script, and its
+    /// height: a create counts the outputs paying the script, a spender
+    /// the spent outputs of `hits` that pay it. A create paying nothing
+    /// and a hit on an output that does not pay the script are left out.
+    fn page_net(
+        &self,
+        scripthash: &[u8; 32],
+        creates: Vec<(u32, Fk)>,
+        hits: Vec<SpendHit>,
+    ) -> Result<PageNet, QueryError> {
         let mut decode = creates.iter().map(|(_, fk)| *fk).collect::<Vec<_>>();
         for hit in &hits {
             decode.push(hit.parent);
@@ -3033,7 +3071,17 @@ impl Query {
                 .and_modify(|n| *n = n.saturating_sub(value))
                 .or_insert(0i64.saturating_sub(value));
         }
-        let row_fks: Vec<Fk> = net.keys().copied().collect();
+        Ok((net, height_of))
+    }
+
+    /// History items of the rows `fks`, at their heights in `height_of`,
+    /// with their txids, unsorted.
+    fn page_items(
+        &self,
+        fks: impl Iterator<Item = Fk>,
+        height_of: &HashMap<Fk, u32>,
+    ) -> Result<Vec<ScriptHashHistoryItem>, QueryError> {
+        let row_fks: Vec<Fk> = fks.collect();
         let txids = self.store.txids_get_many(&row_fks)?;
         if txids.len() != row_fks.len() {
             return Err(StoreError::Corrupt("invariant: SH page txid batch length"));
@@ -3053,23 +3101,66 @@ impl Query {
                 fee: None,
             });
         }
-        let mut applied = filter.clone();
-        if applied.after_absent_keeps_older {
-            if scan.strict {
-                applied.after_height = Some(i64::from(scan.high));
+        Ok(items)
+    }
+
+    /// The rows of a reader page from the creates and spenders (height,
+    /// fk) at its heights: the rows are ordered and filtered first, by
+    /// height and txid, and only the rows the page keeps are valued, so a
+    /// spender's inputs are read only when it is on the page. Every create
+    /// pays the script and every spender spends from it, so each kept row
+    /// has a value.
+    fn reader_page_rows(
+        &self,
+        scripthash: &[u8; 32],
+        filter: &HistoryFilter,
+        scan: &NewestPageScan,
+        creates: Vec<(u32, Fk)>,
+        spenders: Vec<(u32, Fk)>,
+        reader: &crate::sh_spend_reader::ShSpendReader,
+    ) -> Result<FilteredHistory<ScriptHashTxSummary>, QueryError> {
+        let mut height_of: HashMap<Fk, u32> = HashMap::new();
+        for (h, fk) in creates.iter().chain(spenders.iter()) {
+            height_of.entry(*fk).or_insert(*h);
+        }
+        let items = self.page_items(height_of.keys().copied(), &height_of)?;
+        let filtered = apply_history_filter(&items, &page_filter(filter, scan));
+        let kept: HashSet<Fk> = filtered.rows.iter().map(|r| r.tx_fk).collect();
+        let creates: Vec<(u32, Fk)> = creates
+            .into_iter()
+            .filter(|(_, fk)| kept.contains(fk))
+            .collect();
+        let mut hits = Vec::new();
+        for (h, spender) in spenders {
+            if !kept.contains(&spender) {
+                continue;
+            }
+            reader.budget.check()?;
+            for (parent, vout) in self.tx_prevouts_for_fk(spender)? {
+                if parent.is_null() {
+                    continue;
+                }
+                hits.push(SpendHit {
+                    spender,
+                    height: h,
+                    parent,
+                    vout,
+                });
             }
         }
-        let filtered = apply_history_filter(&items, &applied);
-        let rows = filtered
-            .rows
-            .into_iter()
-            .map(|item| ScriptHashTxSummary {
+        let (net, _) = self.page_net(scripthash, creates, hits)?;
+        let mut rows = Vec::with_capacity(filtered.rows.len());
+        for item in filtered.rows {
+            let Some(value) = net.get(&item.tx_fk).copied() else {
+                return Err(StoreError::Corrupt("invariant: SH reader row pays nothing"));
+            };
+            rows.push(ScriptHashTxSummary {
                 txid: item.txid,
-                value: net.get(&item.tx_fk).copied().unwrap_or(0),
+                value,
                 height: item.height,
                 tx_fk: item.tx_fk,
-            })
-            .collect();
+            });
+        }
         Ok(FilteredHistory {
             rows,
             cursor_missing: filtered.cursor_missing,
