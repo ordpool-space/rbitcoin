@@ -181,7 +181,7 @@ fn an_unpaged_read_holds_memory_bounded_by_outputs_not_transactions() {
     );
     let (single, refused) = stats_peak(1, big);
     assert!(
-        matches!(refused, Err(StoreError::ShOutputsCap { outputs, cap: c }) if c == cap && outputs == big),
+        matches!(refused, Err(StoreError::ShTxOutputsCap { outputs, cap: c }) if c == cap && outputs == big),
         "{refused:?}"
     );
     assert!(

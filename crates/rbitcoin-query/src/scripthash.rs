@@ -1436,7 +1436,7 @@ impl Query {
             need,
             |n_out| {
                 if decode_cap > 0 && n_out > u64::from(decode_cap) {
-                    return Err(StoreError::ShOutputsCap {
+                    return Err(StoreError::ShTxOutputsCap {
                         outputs: u32::try_from(n_out).unwrap_or(u32::MAX),
                         cap: decode_cap,
                     });

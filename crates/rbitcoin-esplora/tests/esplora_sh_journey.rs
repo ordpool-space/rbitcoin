@@ -1966,3 +1966,34 @@ async fn output_cap_counts_outputs_not_transactions() {
     handle.shutdown().await;
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// A transaction paying the script once among more outputs than
+/// `--max-sh-creates` (set to 4) is refused before its decode: chain stats
+/// are 503 with the transaction-wide text, not a 500.
+#[tokio::test]
+async fn transaction_past_the_output_cap_is_503() {
+    let paid: &[u8] = &[0x00, 0x14, 0xc3, 0xc3, 0xc3, 0xc3, 0xc3, 0xc3, 0xc3, 0xc3, 0xc3, 0xc3,
+        0xc3, 0xc3, 0xc3, 0xc3, 0xc3, 0xc3, 0xc3, 0xc3, 0xc3, 0xc3];
+    let other: &[u8] = &[0x00, 0x14, 0xd4, 0xd4, 0xd4, 0xd4, 0xd4, 0xd4, 0xd4, 0xd4, 0xd4, 0xd4,
+        0xd4, 0xd4, 0xd4, 0xd4, 0xd4, 0xd4, 0xd4, 0xd4, 0xd4, 0xd4];
+    let (dir, q) = temp_query("esplora-tx-output-cap");
+    q.set_max_sh_creates(4);
+    let mut mixed = pay_outputs(1, 5, other);
+    mixed.outputs[0] = OutputRecord::unspent(1, paid.to_vec());
+    let (h0, cb0) = coinbase(0, Fk::NULL, None);
+    q.connect_block(Height(0), &h0, &[cb0, mixed]).unwrap();
+    let sh = hex_encode(script_hash(paid));
+
+    let cfg = EsploraConfig::with_network("127.0.0.1:0".parse().unwrap(), Network::Regtest);
+    let handle = run_esplora(cfg, Arc::new(q), None).await.expect("listen");
+    let (st, body) = http_get(handle.local_addr, &format!("/scripthash/{sh}")).await;
+    assert_eq!(st, 503, "{body}");
+    assert!(
+        body.contains(
+            "scripthash join exceeds --max-sh-creates (a transaction paying the script has 5 outputs, cap 4)"
+        ),
+        "{body}"
+    );
+    handle.shutdown().await;
+    let _ = std::fs::remove_dir_all(&dir);
+}

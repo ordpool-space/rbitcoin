@@ -1098,3 +1098,33 @@ fn newest_page_keeps_the_heavy_turn_its_outputs_took() {
     );
     assert_eq!(q.heavy_sh_join.available_permits(), 1);
 }
+
+/// With `--max-sh-creates` at 4, a transaction paying the script once among
+/// five outputs is refused before its decode with the transaction-wide
+/// error, not the error that counts outputs paying the script: one output
+/// pays it, five are in the transaction.
+#[test]
+fn a_transaction_past_the_cap_is_refused_with_its_own_error() {
+    let (_dir, q) = rbitcoin_query::testutil::tiny_query_labeled("sh-tx-outputs-cap");
+    q.set_max_sh_creates(4);
+    let (paid, other): (&[u8], &[u8]) = (&[0x61], &[0x62]);
+    let mut mixed = pay_outputs(2, 5, other);
+    mixed.outputs[0] = OutputRecord::unspent(1, paid.to_vec());
+    let tip = outputs_block(&q, None, &[pay_outputs(1, 1, &[0x53])]);
+    outputs_block(&q, tip, &[mixed]);
+    let view = q.pin_sh_chain_view().unwrap().expect("sh view");
+    let err = q
+        .scripthash_chain_stats_in(&script_hash(paid), &view)
+        .unwrap_err();
+    assert!(
+        matches!(
+            err,
+            rbitcoin_store::StoreError::ShTxOutputsCap { outputs: 5, cap: 4 }
+        ),
+        "{err}"
+    );
+    assert_eq!(
+        err.to_string(),
+        "scripthash join exceeds --max-sh-creates (a transaction paying the script has 5 outputs, cap 4)"
+    );
+}
