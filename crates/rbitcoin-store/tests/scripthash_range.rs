@@ -676,3 +676,66 @@ fn a_restore_keeps_the_free_count() {
         (3, 4096, [0; 25], 9)
     );
 }
+
+/// Appends that link tail pages onto a packed extent free no page: the
+/// free count of the list's body stays from the seal through every append,
+/// and a hint taken between appends is still read after more pages are
+/// linked. A second list appended in turn keeps the new pages apart, so
+/// they link instead of extending the extent.
+#[test]
+fn appends_that_link_tail_pages_keep_the_free_count() {
+    let dir = tmp();
+    let t = ScriptHashTable::create_tiny(&dir).unwrap();
+    let mut sh = [0u8; 32];
+    sh[0] = 0x21;
+    sh[1] = 0x78;
+    let mut other = sh;
+    other[2] ^= 0x0f;
+    let mut all: Vec<Fk> = (1..=20_000u64).map(|i| Fk(i * 3)).collect();
+    let mut session = t.pack_shard_session(0).unwrap();
+    push_chain(&mut session, sh, &all);
+    push_chain(&mut session, other, &all);
+    seal_session(&t, 0, session);
+    assert_eq!(
+        t.list_pages(&sh, u64::MAX).unwrap().tail_pages,
+        0,
+        "a packed extent has no linked pages"
+    );
+    let seq = free_seq(&t, &sh);
+    let mut next = 100_000u64;
+    let mut append = |t: &ScriptHashTable, all: &mut Vec<Fk>, rounds: u64| {
+        for _ in 0..rounds {
+            for key in [sh, other] {
+                let recs: Vec<_> = (0..2_000u64)
+                    .map(|i| Fk(next + i * 3))
+                    .inspect(|f| {
+                        if key == sh {
+                            all.push(*f);
+                        }
+                    })
+                    .map(|f| ScriptHashRecord::from_fk(key, f))
+                    .collect();
+                t.put_create_batch_append(&recs).unwrap();
+            }
+            next += 2_000 * 3;
+        }
+    };
+    append(&t, &mut all, 20);
+    let linked = t.list_pages(&sh, u64::MAX).unwrap().tail_pages;
+    assert!(linked > 0, "the appends linked tail pages");
+    assert_eq!(free_seq(&t, &sh), seq, "linking pages freed none");
+    let hint = t
+        .page_hint(&sh, all[all.len() - 1_000].0, None)
+        .unwrap()
+        .expect("hint in the linked pages");
+    let extent = t.list_pages(&sh, u64::MAX).unwrap().extent_pages * SH_PAGE_SIZE as u64;
+    assert!(
+        !(hint.extent_base..hint.extent_base + extent).contains(&hint.page),
+        "the hint names a linked page: {hint:?}"
+    );
+    append(&t, &mut all, 20);
+    assert!(t.list_pages(&sh, u64::MAX).unwrap().tail_pages > linked);
+    assert_eq!(free_seq(&t, &sh), seq, "linking more pages freed none");
+    assert_eq!(t.create_fks(&sh).unwrap(), all);
+    assert_eq!(hinted_from(&t, &sh, &hint), 1);
+}
