@@ -1568,7 +1568,10 @@ pub fn utxo_response(
     };
     maybe_attach_view(
         match utxo_list_body(&st.query, list) {
-            Ok(body) => crate::server::json_body_reply(body),
+            Ok(body) => {
+                let bound = body.len_bound();
+                crate::server::json_body_reply(st, body, bound)
+            }
             Err(e) => store_err(e),
         },
         view,

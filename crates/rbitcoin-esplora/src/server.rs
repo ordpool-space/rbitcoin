@@ -178,17 +178,32 @@ pub fn json_reply_here(v: impl Serialize) -> Response {
 }
 
 /// A body that serializes itself, encoded on `rbtc-scripts-*` by
-/// [`ensure_json`]: no `serde_json::Value` tree is built, and no
-/// blocking-pool thread is held across the encode.
+/// [`ensure_json`] under a share of [`ESPLORA_REPLY_BYTES`]: no
+/// `serde_json::Value` tree is built, and no blocking-pool thread is held
+/// across the encode.
 #[derive(Clone)]
-struct HeavyBody(Arc<std::sync::Mutex<Option<EncodeBody>>>);
+struct HeavyBody(Arc<std::sync::Mutex<Option<HeavyJob>>>);
 
 /// The encode of a [`HeavyBody`], run once.
-type EncodeBody = Box<dyn FnOnce() -> Vec<u8> + Send>;
-
-/// A reply whose body `v` serializes on `rbtc-scripts-*` ([`HeavyBody`]).
 #[doc(hidden)]
-pub fn json_body_reply(v: impl Serialize + Send + 'static) -> Response {
+pub type EncodeBody = Box<dyn FnOnce() -> Vec<u8> + Send>;
+
+/// A [`HeavyBody`]'s encode, the most bytes it writes, and the listener
+/// whose reply budget it is charged to.
+struct HeavyJob {
+    encode: EncodeBody,
+    bound: usize,
+    st: AppState,
+}
+
+/// A reply whose body `v` encodes on `rbtc-scripts-*` to at most `bound`
+/// bytes, charged to `st`'s reply budget ([`HeavyBody`]).
+#[doc(hidden)]
+pub fn json_body_reply(
+    st: &AppState,
+    v: impl Serialize + Send + 'static,
+    bound: usize,
+) -> Response {
     let encode: EncodeBody =
         Box::new(move || serde_json::to_vec(&v).unwrap_or_else(|_| b"{}".to_vec()));
     let mut resp = Response::builder()
@@ -196,9 +211,32 @@ pub fn json_body_reply(v: impl Serialize + Send + 'static) -> Response {
         .body(axum::body::Body::empty())
         .expect("json response");
     resp.extensions_mut()
-        .insert(HeavyBody(Arc::new(std::sync::Mutex::new(Some(encode)))));
+        .insert(HeavyBody(Arc::new(std::sync::Mutex::new(Some(HeavyJob {
+            encode,
+            bound,
+            st: st.clone(),
+        })))));
     resp
 }
+
+/// The 503 of a reply whose share of [`ESPLORA_REPLY_BYTES`] was not free
+/// within [`ESPLORA_REPLY_WAIT`], with `Retry-After` that wait.
+fn reply_budget_busy() -> Response {
+    (
+        StatusCode::SERVICE_UNAVAILABLE,
+        [(
+            header::RETRY_AFTER,
+            ESPLORA_REPLY_WAIT.as_secs().to_string(),
+        )],
+        REPLY_BUDGET_EXCEEDED,
+    )
+        .into_response()
+}
+
+/// Body of the 503 a reply gets when its share of [`ESPLORA_REPLY_BYTES`]
+/// is not free in time.
+#[doc(hidden)]
+pub const REPLY_BUDGET_EXCEEDED: &str = "reply budget exceeded";
 
 /// A JSON body the handler already encoded.
 #[doc(hidden)]
@@ -211,14 +249,24 @@ pub fn json_bytes_reply(body: Vec<u8>) -> Response {
 pub async fn ensure_json(resp: Response) -> Response {
     let (mut parts, body) = resp.into_parts();
     if let Some(heavy) = parts.extensions.remove::<HeavyBody>() {
-        let encode = heavy.0.lock().ok().and_then(|mut e| e.take());
-        let Some(encode) = encode else {
+        let job = heavy.0.lock().ok().and_then(|mut e| e.take());
+        let Some(HeavyJob { encode, bound, st }) = job else {
             return (StatusCode::INTERNAL_SERVER_ERROR, "json body taken").into_response();
         };
-        return match rbitcoin_consensus::script_pool::run_cpu(encode).await {
-            Some(bytes) => Response::from_parts(parts, axum::body::Body::from(bytes)),
-            None => (StatusCode::INTERNAL_SERVER_ERROR, "json encode join failed").into_response(),
+        // The share is taken before the encode allocates, and goes back
+        // only when the body's last slice is written or the body dropped.
+        let Some(mut share) = st
+            .reply_bytes
+            .take_or_unpin(bound, || st.unpin_reply_caches())
+            .await
+        else {
+            return reply_budget_busy();
         };
+        let Some(bytes) = rbitcoin_consensus::script_pool::run_cpu(encode).await else {
+            return (StatusCode::INTERNAL_SERVER_ERROR, "json encode join failed").into_response();
+        };
+        st.reply_bytes.shrink(&mut share, bytes.len());
+        return Response::from_parts(parts, st.reply_bytes.share(bytes, share).into_body());
     }
     let Some(heavy) = parts.extensions.remove::<HeavyJson>() else {
         return Response::from_parts(parts, body);

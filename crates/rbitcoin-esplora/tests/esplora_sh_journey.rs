@@ -2046,3 +2046,60 @@ async fn output_cap_counts_outputs_not_transactions() {
     handle.shutdown().await;
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// The `/utxo` body of one request.
+async fn utxo_reply(st: &AppState, sh: &[u8; 32]) -> Response {
+    ensure_json(handlers::utxo_response(st, sh, None, None)).await
+}
+
+/// A `/utxo` body is charged to the reply budget at its computed bound
+/// before it is encoded, holds its real length while a client does not
+/// read it, and gives it back once read and dropped. A second `/utxo` that
+/// does not fit beside it waits out the budget's wait and answers 503
+/// `reply budget exceeded` with `Retry-After`, charging nothing.
+#[tokio::test]
+async fn a_unread_utxo_body_holds_its_share_and_a_second_answers_503() {
+    let (_addr, spk) = regtest_p2wpkh();
+    let sh = script_hash(spk.as_bytes());
+    let Tracked { dir, q, .. } = tracked_address("esplora-utxo-share", &spk, 28, 14);
+    let q = Arc::new(q);
+    let state = |budget: usize, wait: Duration| AppState {
+        reply_bytes: ReplyBytes::with_wait(budget, wait),
+        ..join_only_state(Arc::clone(&q), Arc::new(Mutex::new(JoinCache::default())))
+    };
+    let big = state(ESPLORA_REPLY_BYTES, Duration::from_secs(30));
+    let resp = utxo_reply(&big, &sh).await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    let want = axum::body::to_bytes(resp.into_body(), usize::MAX).await.unwrap();
+    let rows = serde_json::from_slice::<Vec<Value>>(&want).unwrap().len();
+    assert!(rows >= 20, "{rows} coins");
+    let bound = rbitcoin_esplora::tx_json::utxo_body_len_bound(rows);
+    assert!(want.len() <= bound, "{} above the bound {bound}", want.len());
+
+    let st = state(bound, Duration::from_millis(200));
+    let held = utxo_reply(&st, &sh).await;
+    assert_eq!(held.status(), StatusCode::OK);
+    assert_eq!(st.reply_bytes.available(), bound - want.len());
+    let busy = utxo_reply(&st, &sh).await;
+    assert_eq!(busy.status(), StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(
+        busy.headers()
+            .get(axum::http::header::RETRY_AFTER)
+            .and_then(|v| v.to_str().ok()),
+        Some("30")
+    );
+    let body = axum::body::to_bytes(busy.into_body(), usize::MAX).await.unwrap();
+    assert_eq!(body.as_ref(), REPLY_BUDGET_EXCEEDED.as_bytes());
+    assert_eq!(st.reply_bytes.available(), bound - want.len());
+    let read = axum::body::to_bytes(held.into_body(), usize::MAX).await.unwrap();
+    assert_eq!(read, want);
+    // The slices read share the reply's bytes: written and dropped, they
+    // give the share back.
+    drop(read);
+    assert_eq!(st.reply_bytes.available(), bound);
+    let again = utxo_reply(&st, &sh).await;
+    assert_eq!(again.status(), StatusCode::OK);
+    drop(again);
+    assert_eq!(st.reply_bytes.available(), bound);
+    let _ = std::fs::remove_dir_all(&dir);
+}

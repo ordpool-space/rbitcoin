@@ -236,6 +236,39 @@ pub fn utxo_list_body(
     Ok(UtxoListBody { list, by_h })
 }
 
+impl UtxoListBody {
+    /// The most bytes this body encodes to: [`utxo_body_len_bound`] of its
+    /// rows.
+    pub fn len_bound(&self) -> usize {
+        utxo_body_len_bound(self.list.len())
+    }
+}
+
+/// The most bytes a `/utxo` body of `rows` rows encodes to: the brackets,
+/// and per row the longest row and its comma. The longest row is a row
+/// with every field at its longest (a 64-digit block hash and txid, the
+/// largest height, time and vout, the most negative value, `false`),
+/// encoded once.
+pub fn utxo_body_len_bound(rows: usize) -> usize {
+    static ROW: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    let row = *ROW.get_or_init(|| {
+        let hex = "f".repeat(64);
+        let longest = UtxoRow {
+            status: UtxoStatus {
+                block_hash: Some(&hex),
+                block_height: Some(u32::MAX),
+                block_time: Some(u32::MAX),
+                confirmed: false,
+            },
+            txid: hex.clone(),
+            value: i64::MIN,
+            vout: u32::MAX,
+        };
+        serde_json::to_vec(&longest).map_or(usize::MAX, |v| v.len())
+    });
+    rows.saturating_mul(row.saturating_add(1)).saturating_add(2)
+}
+
 /// Confirmed history rows → Esplora tx JSON using join fks (no `tx.head`).
 pub fn history_items_to_tx_json(
     query: &Query,
