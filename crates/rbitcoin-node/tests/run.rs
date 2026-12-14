@@ -4835,6 +4835,42 @@ fn sh_spend_thread_scans_once_then_backfills_until_stopped() {
     drop(dir);
 }
 
+/// `--sh-unspent` starts one seeder thread, none without it. The thread
+/// takes each queued script off the queue and ends at the stop.
+#[test]
+fn sh_unspent_seeder_runs_only_with_the_flag_and_drains_the_queue() {
+    let (dir, q) = rbitcoin_query::testutil::tiny_query_labeled("node-sh-unspent-seed");
+    let q = Arc::new(q);
+    let stop = Arc::new(AtomicBool::new(false));
+    let mut config = NodeConfig::default();
+    assert!(
+        spawn_sh_unspent_seeder(&q, &config, &stop).is_none(),
+        "no flag, no thread"
+    );
+    config.sh_unspent = true;
+    let seeder = spawn_sh_unspent_seeder(&q, &config, &stop).expect("the flag starts the seeder");
+    assert_eq!(seeder.thread().name(), Some("sh-unspent-seed"));
+    for i in 0..3u8 {
+        assert!(q.sh_unspent.queue_seed(&[i; 32]));
+    }
+    let t0 = Instant::now();
+    while q.sh_unspent.seeds_pending() > 0 {
+        assert!(
+            t0.elapsed() < Duration::from_secs(30),
+            "the seeder drains the queue"
+        );
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert!(
+        !seeder.is_finished(),
+        "the seeder waits for the next script"
+    );
+    stop.store(true, std::sync::atomic::Ordering::SeqCst);
+    seeder.join().unwrap();
+    drop(q);
+    drop(dir);
+}
+
 /// `--sh-totals` starts one seeder thread, none without it. The thread
 /// takes each queued script off the queue and ends at the stop.
 #[test]

@@ -77,7 +77,7 @@ With `--sh-spend-index`, an Esplora read of a script above `--max-sh-creates` th
 | Body | Cause | `Retry-After` |
 |---|---|---|
 | `scripthash spend index: building` | the script is not tracked yet or its spend history is not complete: the activation scan, the per-script backfill or the sequential pass is still running, or the index has no applied height yet | `60` |
-| `scripthash spend index: page read budget exceeded` | a page read more than `--max-sh-creates × 3` store pages, or `/utxo` and the stats have more than `--max-sh-creates × 3 × 10 / 13` creates plus spending transactions | none: asking again gives the same answer |
+| `scripthash spend index: page read budget exceeded` | a page read more than `--max-sh-creates × 3` store pages, or `/utxo` and the stats have more than `--max-sh-creates × 3 × 10 / 13` creates plus spending transactions, or with `--sh-unspent` the script's kept unspent set alone is larger than `--sh-unspent-max-bytes` | none: asking again gives the same answer |
 | `scripthash spend index: view too far ahead` | the page's view is more than 8 blocks above the index's applied height, so the gap would be read from too many blocks | `10` |
 
 They are answered on the paged routes in both orders, on `/utxo` and on the stats, on the address and the scripthash routes alike. A cursor that is not the script's history is **422** `after_txid not found` before any of them. Without `--sh-spend-index`, on Electrum and on the `/internal` routes the cap answers as before (`scripthash join exceeds --max-sh-creates`). `scripthash index rebuilding` and `scripthash index updating` above stay separate bodies.
@@ -134,6 +134,24 @@ their bound is on entries, not pages: at most `N * 3 * 10 / 13` creates plus spe
 (23076 at the default cap). Above it `/utxo` and the stats stay 503 `scripthash spend index: page read budget exceeded`,
 before the lists are read.
 
+`--sh-unspent` (default **off**, needs `--sh-spend-index`) answers `/utxo` of such a script from a kept
+unspent set instead, so its cost is bounded by the unspent outputs and the blocks since the set's
+anchor, not by the script's history. Each set holds the script's unspent outputs as of a block 6
+below the scripthash view (file `store/scripthash.unspent/<scripthash>`); a read adds the creates
+and spending transactions above that block, under the same 8-block gap, within a reader page's
+budget of `--max-sh-creates × 3` store pages, and lays the mempool over it as above. No request
+computes a set: a script without one, whose anchor block left the best chain, or whose blocks
+above the anchor read more than that budget is queued and is **503** `scripthash totals not yet
+kept, seeding` with `Retry-After: 60`; one background thread seeds the queue at the spend-index
+backfill's read budget, from the existing set when its anchor is still on the best chain. A view
+below the anchor (`?asof=`) takes the join. The set counts the unspent outputs at each point of
+the history as electrs' cache does (`ordpool-space/ordpool-electrs@9267405`,
+`src/new_index/schema.rs:917-1022`): once it holds more than `--utxos-limit` the set is kept as a
+marker and `/utxo` is the **400** above, checked again 144 blocks later. At most 4096 sets and
+`--sh-unspent-max-bytes` bytes (default 2147483648) are kept; a new set removes the least recently
+read ones. A script that has more than `--max-sh-creates` outputs paying it but no more creates is
+not served from a set: its `/utxo` stays the cap's 503.
+
 `--utxos-limit N` (default **500**) refuses such a `/utxo` with more than N unspent outputs, before
 or after the mempool is laid over it: **400**
 `Too many unspent transaction outputs (>N). Contact support to raise limits.` With `--sh-totals`
@@ -159,7 +177,7 @@ building`). The kept totals then move per connected and disconnected block. A re
 (write-behind lag, a short `?asof=`) adds or subtracts those blocks; a farther view takes the join.
 Its `mempool_stats` count the confirmed coins a pooled tx spends from that tx's prevouts. At most
 4096 scripts are kept; beyond that the stats are refused with the cap's 503. Electrum stays capped; `/utxo`
-answers above the cap only from the spend index (see `--sh-spend-index`).
+answers above the cap only from the spend index (see `--sh-spend-index` and `--sh-unspent`).
 
 `--heavy-sh-creates N` (default **10000**; **0** = off) runs unpaged joins with
 more than N creates, or more than N outputs paying the script, one at a time

@@ -919,6 +919,28 @@ fn electrum_max_subs_cli_conf_and_bounds() {
     );
 }
 
+/// `--sh-unspent` is a switch and `--sh-unspent-max-bytes` takes a
+/// value; both default as the config does.
+#[test]
+fn sh_unspent_cli_flags() {
+    let omitted = ready_config(["rbitcoin-node"]);
+    assert!(!omitted.sh_unspent);
+    assert_eq!(
+        omitted.sh_unspent_max_bytes,
+        rbitcoin_query::sh_unspent::DEFAULT_SH_UNSPENT_MAX_BYTES
+    );
+    let kept = ready_config([
+        "rbitcoin-node",
+        "--sh-index",
+        "--sh-spend-index",
+        "--sh-unspent",
+        "--sh-unspent-max-bytes",
+        "65536",
+    ]);
+    assert!(kept.sh_unspent);
+    assert_eq!(kept.sh_unspent_max_bytes, 65536);
+}
+
 #[test]
 fn max_sh_creates_and_esplora_block_template_cli_hyphens() {
     let omitted = ready_config(["rbitcoin-node"]);

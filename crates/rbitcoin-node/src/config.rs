@@ -516,6 +516,13 @@ pub struct NodeConfig {
     /// Keep the spending transactions of scripts above `max_sh_creates`
     /// (`--sh-spend-index`). Default **off**.
     pub sh_spend_index: bool,
+    /// Keep the unspent outputs of scripts above `max_sh_creates` so
+    /// Esplora `/utxo` answers them (`--sh-unspent`, needs
+    /// `--sh-spend-index`). Default **off**.
+    pub sh_unspent: bool,
+    /// The most bytes the kept unspent sets take on disk
+    /// (`--sh-unspent-max-bytes`).
+    pub sh_unspent_max_bytes: u64,
     /// Dry runs of the scripthash spend backfill after catch-up, one per
     /// `--sh-spend-backfill-probe RANK:N[/K][@SKIP][:random]`. Empty runs none.
     pub sh_spend_backfill_probes: Vec<rbitcoin_query::sh_spend_backfill::ShSpendProbe>,
@@ -717,6 +724,8 @@ impl Default for NodeConfig {
             heavy_sh_creates: rbitcoin_query::DEFAULT_HEAVY_SH_CREATES,
             utxos_limit: rbitcoin_query::DEFAULT_UTXOS_LIMIT,
             sh_totals: false,
+            sh_unspent: false,
+            sh_unspent_max_bytes: rbitcoin_query::sh_unspent::DEFAULT_SH_UNSPENT_MAX_BYTES,
             sh_spend_index: false,
             sh_spend_backfill_probes: Vec::new(),
             sh_spend_backfill_throttle: Default::default(),
@@ -1050,6 +1059,11 @@ impl NodeConfig {
         if self.sh_spend_index && self.max_sh_creates == 0 {
             return Err(NodeError::Config(
                 "--sh-spend-index needs --max-sh-creates above 0".into(),
+            ));
+        }
+        if self.sh_unspent && !self.sh_spend_index {
+            return Err(NodeError::Config(
+                "--sh-unspent needs --sh-spend-index".into(),
             ));
         }
         if self.sh_spend_backfill_probes.is_empty() {
@@ -1804,6 +1818,12 @@ impl NodeConfig {
             "sp_tweaks" => self.sptweaks = conf_bool("sp_tweaks", val)?,
             "sh_totals" => self.sh_totals = conf_bool("sh_totals", val)?,
             "sh_spend_index" => self.sh_spend_index = conf_bool("sh_spend_index", val)?,
+            "sh_unspent" => self.sh_unspent = conf_bool("sh_unspent", val)?,
+            "sh_unspent_max_bytes" => {
+                self.sh_unspent_max_bytes = val
+                    .parse()
+                    .map_err(|e| NodeError::Config(format!("conf sh_unspent_max_bytes: {e}")))?;
+            }
             "sh_spend_backfill_probe" => {
                 let probe = rbitcoin_query::sh_spend_backfill::ShSpendProbe::parse(val)
                     .map_err(|e| NodeError::Config(format!("conf sh_spend_backfill_probe: {e}")))?;

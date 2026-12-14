@@ -1542,7 +1542,10 @@ pub fn utxo_response(
         asof,
         |q, view| {
             q.sh_utxos_limit_from_totals(sh, view)?;
-            let list = q.scripthash_listunspent_in(sh, view)?;
+            let list = match q.sh_unspent_listunspent(sh, view)? {
+                Some(kept) => kept,
+                None => q.scripthash_listunspent_in(sh, view)?,
+            };
             q.sh_utxos_limit(sh, list.len())?;
             Ok(list)
         },

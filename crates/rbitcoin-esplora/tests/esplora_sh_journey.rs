@@ -1587,6 +1587,55 @@ async fn reads_above_the_cap_while_the_index_builds_are_503_building() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// With `--sh-unspent`, `/utxo` of a script above the reader's entry bound
+/// answers from its kept set: 503 `scripthash totals not yet kept,
+/// seeding` with `Retry-After: 60` until the background seed has run, then
+/// the body the uncapped join gives, on the address and the scripthash
+/// routes, on the live tip and on `asof` of the tip.
+#[tokio::test]
+async fn utxo_above_the_entry_bound_answers_from_the_kept_set() {
+    let (addr, spk) = regtest_p2wpkh();
+    let sh = hex_encode(script_hash(spk.as_bytes()));
+    // 31 creates and 2 spenders: one entry above the bound of 32 for 14.
+    let Tracked { dir, q, .. } = tracked_address("esplora-sh-unspent", &spk, 31, 14);
+    let q = Arc::new(q);
+    q.set_sh_unspent(true, u64::MAX);
+    let cfg = EsploraConfig::with_network("127.0.0.1:0".parse().unwrap(), Network::Regtest);
+    let handle = run_esplora(cfg, Arc::clone(&q), None).await.expect("listen");
+    let at = handle.local_addr;
+    let tip_hash = {
+        let tip = q.tip_height().unwrap();
+        block_hash_hex(&q.header_at_height(tip).unwrap().unwrap().1.hash)
+    };
+    let routes = [
+        format!("/address/{addr}/utxo"),
+        format!("/scripthash/{sh}/utxo"),
+        format!("/address/{addr}/utxo?asof={tip_hash}"),
+    ];
+    let (st, ct, retry, body) = refusal_get(at, &routes[0]).await;
+    assert_eq!(
+        (st, body.as_str(), retry.as_deref()),
+        (503, rbitcoin_store::error::SH_TOTALS_SEEDING, Some("60"))
+    );
+    assert!(ct.as_deref().is_some_and(|c| c.starts_with("text/plain")), "{ct:?}");
+    let seeded = q
+        .sh_unspent_seed_next(Default::default(), &mut NoPace)
+        .unwrap();
+    assert_eq!(seeded, Some(script_hash(spk.as_bytes())));
+    for r in &routes {
+        let (st, body) = http_get(at, r).await;
+        assert_eq!(st, 200, "{r}: {body}");
+        q.set_max_sh_creates(0);
+        let (jst, joined) = http_get(at, r).await;
+        q.set_max_sh_creates(14);
+        assert_eq!((st, &body), (jst, &joined), "{r}");
+        let utxos: Vec<Value> = serde_json::from_str(&body).unwrap();
+        assert_eq!(utxos.len(), 28, "31 coins, 3 spent: {r}");
+    }
+    handle.shutdown().await;
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// `/utxo` of a script above the reader's entry bound is 503 `scripthash
 /// spend index: page read budget exceeded` without `Retry-After`, unless
 /// kept totals show more unspent outputs than `--utxos-limit`; the

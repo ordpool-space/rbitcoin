@@ -44,7 +44,8 @@ pub fn scripthash_utxos_with_mempool_slot_in(
 
 /// [`scripthash_utxos_with_mempool_slot_in`] for Esplora `/utxo`:
 /// [`Query::sh_utxos_limit`] checks the confirmed list and the list after
-/// the mempool overlay.
+/// the mempool overlay. A script with a kept unspent set
+/// ([`Query::sh_unspent_listunspent`]) takes its confirmed list from it.
 pub fn scripthash_utxos_limited_slot_in(
     query: &Query,
     mempool: Option<&MempoolHub>,
@@ -53,7 +54,10 @@ pub fn scripthash_utxos_limited_slot_in(
     view: &ChainView,
     settled: impl FnOnce() -> Result<(), QueryError>,
 ) -> Result<Vec<ScriptHashUtxo>, QueryError> {
-    let mut out = query.scripthash_listunspent_slot_in(sh, slot, view)?;
+    let mut out = match query.sh_unspent_listunspent(sh, view)? {
+        Some(kept) => kept,
+        None => query.scripthash_listunspent_slot_in(sh, slot, view)?,
+    };
     query.sh_utxos_limit(sh, out.len())?;
     overlay_mempool_utxos(&mut out, mempool, sh);
     query.sh_utxos_limit(sh, out.len())?;
