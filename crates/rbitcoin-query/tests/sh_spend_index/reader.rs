@@ -442,7 +442,7 @@ fn the_reader_serves_within_its_page_budget_counting_the_lists() {
 
 /// A done script of `n` creates, `per_block` to a block, half spent before
 /// the scan and half after.
-fn large_script(q: &Query, g: &mut Gen, n: u32, per_block: u32) {
+fn large_script(q: &Query, g: &mut Gen, n: u32, per_block: u32) -> Vec<[u8; 32]> {
     g.first(q);
     let mut a = Vec::new();
     for _ in 0..n / per_block {
@@ -460,6 +460,7 @@ fn large_script(q: &Query, g: &mut Gen, n: u32, per_block: u32) {
     for c in a[(n as usize) / 2..].chunks(per_block as usize) {
         g.spend(q, c, 1);
     }
+    a
 }
 
 /// The budget is on pages read, not on list length: 2000 creates and 2000
@@ -488,20 +489,49 @@ fn a_spread_script_is_served_under_the_default_budget_however_long_its_lists() {
     }
 }
 
-/// With every entry at one height a newest page reads more than the
-/// budget and stops partway: it is refused having read fewer pages than
-/// the whole page reads with the budget lifted.
+/// With every entry at one height a page reads the lists of that height
+/// but the inputs of its own rows only: 2000 creates in one block and 1000
+/// spenders in each of two are served in both orders under the default
+/// budget of a cap of 200 (600 pages), at every offset into a block.
 #[test]
-fn a_bunched_page_over_the_budget_stops_before_it_reads_the_page() {
+fn a_bunched_page_reads_the_inputs_of_its_rows_only() {
     let (_dir, q) = new_query("shsr-budget-bunched");
     let mut g = Gen::default();
     large_script(&q, &mut g, 2_000, 2_000);
     q.set_max_sh_creates(200);
-    let f = filter(None, 25);
+    for order in [HistoryOrder::NewestFirst, HistoryOrder::HeightAsc] {
+        for offset in [0, 10, 990, 1_000, 2_990] {
+            let f = HistoryFilter {
+                order,
+                offset,
+                ..filter(None, 25)
+            };
+            let want = {
+                let _lift = lift_max_sh_creates();
+                bounded_page(&q, &f).unwrap()
+            };
+            assert_eq!(want.len(), 25, "{order:?} at {offset}");
+            let (page, pages) = reader_budget_pages(|| bounded_page(&q, &f));
+            assert_eq!(page.unwrap(), want, "{order:?} at {offset}");
+            assert!(pages <= 600, "{order:?} at {offset} read {pages} pages");
+        }
+    }
+}
+
+/// A page whose own rows' inputs read more than the budget stops partway:
+/// 500 rows of one block are refused having read fewer pages than the
+/// whole page reads with the budget lifted.
+#[test]
+fn a_page_over_the_budget_stops_before_it_reads_the_page() {
+    let (_dir, q) = new_query("shsr-budget-stop");
+    let mut g = Gen::default();
+    large_script(&q, &mut g, 2_000, 2_000);
+    q.set_max_sh_creates(200);
+    let f = filter(None, 500);
     let full = {
         let _max = set_sh_spend_reader_page_budget(u64::MAX);
         let r0 = rbitcoin_store::read_count::now();
-        assert_eq!(bounded_page(&q, &f).unwrap().len(), 25);
+        assert_eq!(bounded_page(&q, &f).unwrap().len(), 500);
         rbitcoin_store::read_count::now().since(r0).pages
     };
     let r0 = rbitcoin_store::read_count::now();
@@ -512,8 +542,8 @@ fn a_bunched_page_over_the_budget_stops_before_it_reads_the_page() {
         stopped > 600,
         "read past the budget before it stopped: {stopped}"
     );
-    // A bunched page's pages go to its spenders' inputs; it checks before
-    // each spender's, so it stops long before the whole page.
+    // The page's pages go to its spenders' inputs; it checks before each
+    // spender's, so it stops long before the whole page.
     assert!(
         stopped < full / 2,
         "stopped at {stopped} pages, the whole page reads {full}"
@@ -1482,4 +1512,508 @@ fn a_keys_file_of_an_earlier_scan_runs_the_scan_again_and_keeps_what_it_tracked(
     let k = ShSpendKeys::decode(&on_disk).unwrap();
     assert!(k.scan_done);
     assert!(k.sibling_sweep.is_some());
+}
+
+/// Seed A's row checkpoints (and kept set) with the pacer free.
+fn seed_rows(q: &Query) {
+    q.sh_unspent.queue_seed(&script_hash(A));
+    while q
+        .sh_unspent_seed_next(Default::default(), &mut crate::sh_totals::Free(false))
+        .unwrap()
+        .is_some()
+    {}
+}
+
+/// A block that only pays C.
+fn quiet(q: &Query, g: &mut Gen) {
+    let cb = g.tx(&[], &[(10_000, C)]);
+    g.block(q, &[cb]);
+}
+
+/// With row checkpoints every few rows, an offset walk starts at the last
+/// one at or before its row: each checkpoint counts the join's rows below
+/// its height, none is above the block 6 below the tip though rows of A
+/// are, and every offset in both orders is the join's. A reorg that replaces blocks below checkpoints, with other rows of A,
+/// leaves every offset the join's before the seed moves them, and the
+/// seed then keeps checkpoints of the new chain.
+#[test]
+fn row_checkpoints_start_the_offset_walk_near_its_row() {
+    let (_dir, q) = new_query("shsr-rows");
+    let mut g = Gen::default();
+    let (a, _) = done_chain(&q, &mut g);
+    g.spend(&q, &a[8..10], 1);
+    g.spend(&q, &a[10..13], 3);
+    for _ in 0..8 {
+        quiet(&q, &mut g);
+    }
+    // Rows of A above the checkpoints' last height, which none counts.
+    g.spend(&q, &a[20..23], 1);
+    quiet(&q, &mut g);
+    g.spend(&q, &a[23..26], 1);
+    for _ in 0..3 {
+        quiet(&q, &mut g);
+    }
+    q.set_sh_unspent(true, u64::MAX);
+    q.sh_rows.set_every(3);
+    let sh = script_hash(A);
+    let rows_below = |q: &Query, h: u32| -> u64 {
+        joined_all(q, A)
+            .iter()
+            .filter(|r| r.height < i64::from(h))
+            .count() as u64
+    };
+    let check = |q: &Query| {
+        let cps = q.sh_rows_checkpoints(&sh).expect("kept");
+        assert!(cps.len() >= 4, "{cps:?}");
+        let tip = q.tip_height().unwrap().0;
+        for cp in cps.iter() {
+            assert!(cp.height <= tip - 6, "{cp:?} at tip {tip}");
+            assert_eq!(cp.rows_below, rows_below(q, cp.height), "{cp:?}");
+        }
+        for k in [1, 2, 5] {
+            assert_every_offset_is_join(q, k);
+        }
+    };
+    seed_rows(&q);
+    check(&q);
+
+    // Replace the blocks from the one spending a[8..10] up: other spends.
+    for _ in 0..16 {
+        g.disconnect(&q);
+    }
+    g.spend(&q, &a[8..11], 3);
+    g.spend(&q, &a[11..14], 1);
+    for _ in 0..8 {
+        quiet(&q, &mut g);
+    }
+    for k in [1, 2, 5] {
+        assert_every_offset_is_join(&q, k);
+    }
+    seed_rows(&q);
+    check(&q);
+}
+
+/// A checkpoint file decodes only from its own whole bytes, with its
+/// checkpoints ascending in height and rows, and keeps the pages each
+/// checkpoint names.
+#[test]
+fn a_checkpoint_file_decodes_only_from_its_own_whole_bytes() {
+    use rbitcoin_query::sh_rows::{sh_rows_decode, sh_rows_encode, ShRowsCheckpoint};
+    let cp = |height: u32, rows_below: u64| ShRowsCheckpoint {
+        height,
+        rows_below,
+        prev_hash: [height as u8; 32],
+        ..Default::default()
+    };
+    let page = |n: u64| rbitcoin_store::scripthash_range::ShPageHint {
+        extent_base: n,
+        page: n + 1,
+        first_fk: n + 2,
+        last_fk: n + 3,
+        n_fks: n as u16 + 4,
+        body: n as u16 + 5,
+        free_seq: n + 6,
+    };
+    let paged = ShRowsCheckpoint {
+        pages: [Some(page(10)), None, Some(page(20))],
+        ..cp(5, 9)
+    };
+    let cps = vec![cp(3, 4), paged, cp(9, 13)];
+    let bytes = sh_rows_encode(&cps);
+    assert_eq!(sh_rows_decode(&bytes), Some(cps.clone()));
+    assert_eq!(sh_rows_decode(&sh_rows_encode(&[])), Some(Vec::new()));
+    for i in 0..bytes.len() {
+        let mut bad = bytes.clone();
+        bad[i] ^= 1;
+        assert_eq!(sh_rows_decode(&bad), None, "byte {i}");
+    }
+    assert_eq!(sh_rows_decode(&bytes[..bytes.len() - 1]), None);
+    for unordered in [
+        vec![cp(5, 9), cp(3, 4)],
+        vec![cp(3, 4), cp(3, 9)],
+        vec![cp(3, 9), cp(5, 9)],
+    ] {
+        assert_eq!(
+            sh_rows_decode(&sh_rows_encode(&unordered)),
+            None,
+            "{unordered:?}"
+        );
+    }
+}
+
+/// A deep offset walks the lists from the checkpoint before its row, not
+/// from an end: 2000 creates and 2000 spenders, 100 to a block, with a
+/// checkpoint about every 200 rows, give the join's page 30 rows from the
+/// far end in both orders. With checkpoints the walk takes the entries
+/// from one checkpoint to the row, and newest first also those above the
+/// last checkpoint (at most two spans of 200 rows and their block's
+/// overhang); without, every entry before the row.
+#[test]
+fn row_checkpoints_shorten_the_walk_of_a_deep_offset() {
+    let (_dir, q) = new_query("shsr-rows-pages");
+    let mut g = Gen::default();
+    large_script(&q, &mut g, 2_000, 100);
+    for _ in 0..7 {
+        quiet(&q, &mut g);
+    }
+    q.set_max_sh_creates(200);
+    q.set_sh_unspent(true, u64::MAX);
+    q.sh_rows.set_every(200);
+    seed_rows(&q);
+    let sh = script_hash(A);
+    assert!(q.sh_rows_checkpoints(&sh).expect("kept").len() >= 15);
+    let rows = joined_all(&q, A).len();
+    for (order, offset) in [
+        (HistoryOrder::HeightAsc, rows - 30),
+        (HistoryOrder::NewestFirst, rows - 30),
+    ] {
+        // The list entries the offset walk took, from its log line.
+        let read = |q: &Query| {
+            rbitcoin_log::capture_logs(true);
+            let page = offset_page(q, offset, order, 25, true);
+            let logs = rbitcoin_log::take_logs();
+            rbitcoin_log::capture_logs(false);
+            let line = logs
+                .into_iter()
+                .map(|l| l.1)
+                .find(|l| l.contains("reader offset"))
+                .expect("offset line");
+            let walked: u64 = line
+                .split(" walked=")
+                .nth(1)
+                .and_then(|t| t.split_whitespace().next())
+                .and_then(|n| n.parse().ok())
+                .expect(&line);
+            (page, walked)
+        };
+        let want = offset_page(&q, offset, order, 25, false);
+        assert_eq!(want.len(), 25);
+        let (page, near) = read(&q);
+        assert_eq!(page, want, "{order:?}");
+        let cps = q.sh_rows_checkpoints(&sh).expect("kept");
+        q.drop_sh_rows(&sh);
+        let (page, far) = read(&q);
+        assert_eq!(page, want, "{order:?} without checkpoints");
+        assert!(
+            near <= 2 * 200 + 60 && far >= offset as u64,
+            "{order:?}: from checkpoints {near} entries, from the end {far}"
+        );
+        seed_rows(&q);
+        assert_eq!(q.sh_rows_checkpoints(&sh).expect("kept"), cps);
+    }
+}
+
+/// A checkpoint names, of each list of a script, the last interior page
+/// wholly below the first fk at its height, as a fresh search finds it;
+/// and a deep offset page in both orders starts its list reads at those
+/// pages, with the same rows as without checkpoints, where without them
+/// no read starts at a named page. Each list alone carries its reads to
+/// its pages: with only its pages kept, the page's reads still start at
+/// one, and so does the seed's walk of the spend lists. 16000 creates
+/// and 16000 spenders, 800 to a block, fill several pages per list.
+#[test]
+fn row_checkpoints_name_list_pages_and_reads_start_there() {
+    use rbitcoin_store::scripthash_range::hinted_reads;
+    let (_dir, q) = new_query("shsr-rows-hints");
+    let mut g = Gen::default();
+    large_script(&q, &mut g, 16_000, 800);
+    for _ in 0..7 {
+        quiet(&q, &mut g);
+    }
+    q.set_max_sh_creates(200);
+    q.set_sh_unspent(true, u64::MAX);
+    q.sh_rows.set_every(500);
+    seed_rows(&q);
+    let sh = script_hash(A);
+    let cps = q.sh_rows_checkpoints(&sh).expect("kept");
+    let mut named = [0usize; 3];
+    for cp in cps.iter() {
+        let fresh = q.sh_rows_fresh_pages(&sh, cp.height).unwrap();
+        assert_eq!(cp.pages, fresh, "height {}", cp.height);
+        for (k, p) in fresh.iter().enumerate() {
+            named[k] += usize::from(p.is_some());
+        }
+    }
+    assert!(named.iter().all(|n| *n >= 2), "pages named {named:?}");
+    let rows = joined_all(&q, A).len();
+    for order in [HistoryOrder::HeightAsc, HistoryOrder::NewestFirst] {
+        for offset in [rows / 2, rows - 30] {
+            let want = offset_page(&q, offset, order, 25, false);
+            let r0 = hinted_reads();
+            assert_eq!(
+                offset_page(&q, offset, order, 25, true),
+                want,
+                "{order:?} {offset}"
+            );
+            let r1 = hinted_reads();
+            assert!(
+                r1.0 > r0.0,
+                "{order:?} {offset}: no oldest-first read at a page"
+            );
+            if order == HistoryOrder::NewestFirst && offset == rows / 2 {
+                assert!(r1.1 > r0.1, "{offset}: no newest-first read at a page");
+            }
+        }
+    }
+    for k in 0..3 {
+        let only: Vec<_> = cps
+            .iter()
+            .map(|cp| {
+                let mut cp = *cp;
+                for (j, p) in cp.pages.iter_mut().enumerate() {
+                    if j != k {
+                        *p = None;
+                    }
+                }
+                cp
+            })
+            .collect();
+        q.set_sh_rows_checkpoints(&sh, only).unwrap();
+        // Oldest first the rows are the creates, then the spenders the
+        // backfill put in the history list, then the live list's: a row
+        // inside list `k`'s span.
+        let row = [rows / 4, rows * 11 / 16, rows * 15 / 16][k];
+        for order in [HistoryOrder::HeightAsc, HistoryOrder::NewestFirst] {
+            let offset = match order {
+                HistoryOrder::HeightAsc => row,
+                _ => rows - 1 - row,
+            };
+            let want = offset_page(&q, offset, order, 25, false);
+            let r0 = hinted_reads();
+            assert_eq!(offset_page(&q, offset, order, 25, true), want);
+            let r1 = hinted_reads();
+            assert!(
+                r1.0 > r0.0,
+                "list {k} {order:?}: no oldest-first read at a page"
+            );
+            if order == HistoryOrder::NewestFirst {
+                assert!(r1.1 > r0.1, "list {k}: no newest-first read at a page");
+            }
+        }
+    }
+    // The seed moves the checkpoints on from the last one, reading the
+    // spend lists from their pages too.
+    for k in [1, 2] {
+        let one: Vec<_> = cps
+            .iter()
+            .map(|cp| {
+                let mut cp = *cp;
+                for (j, p) in cp.pages.iter_mut().enumerate() {
+                    if j != k {
+                        *p = None;
+                    }
+                }
+                cp
+            })
+            .collect();
+        q.set_sh_rows_checkpoints(&sh, one).unwrap();
+        quiet(&q, &mut g);
+        let r0 = hinted_reads();
+        seed_rows(&q);
+        assert!(
+            hinted_reads().0 > r0.0,
+            "the seed read list {k} not from a page"
+        );
+    }
+    q.drop_sh_rows(&sh);
+    let r0 = hinted_reads();
+    for order in [HistoryOrder::HeightAsc, HistoryOrder::NewestFirst] {
+        let want = offset_page(&q, rows / 2, order, 25, false);
+        assert_eq!(offset_page(&q, rows / 2, order, 25, true), want);
+    }
+    assert_eq!(hinted_reads(), r0);
+}
+
+/// `sh_list_layout` names each list by its own key: a script whose outputs
+/// are spent only after the scan has live spends and no spend history, and
+/// the creates list holds every pay.
+#[test]
+fn list_layout_names_creates_history_and_live_by_their_own_lists() {
+    use rbitcoin_store::scripthash_range::ShListKind;
+    let (_dir, q) = new_query("shsr-list-layout");
+    let mut g = Gen::default();
+    g.first(&q);
+    let sh = script_hash(A);
+    let a = g.pay_each(&q, A, 300);
+    assert_eq!(q.sh_list_layout(&sh).unwrap().spend, None, "index off");
+    q.set_sh_spend_index(true).unwrap();
+    let stop = AtomicBool::new(false);
+    q.sh_spend_activate(ShSpendBackfillThrottle::default(), &stop)
+        .unwrap()
+        .expect("scan ran");
+    assert!(!round(&q).stopped);
+    g.spend(&q, &a[..100], 1);
+    let layout = q.sh_list_layout(&sh).unwrap();
+    assert_ne!(layout.creates.kind, ShListKind::Absent);
+    let (history, live) = layout.spend.expect("index on");
+    assert_eq!(history.kind, ShListKind::Absent, "{layout:?}");
+    assert_ne!(live.kind, ShListKind::Absent, "{layout:?}");
+    assert_eq!(layout.max_tail_pages, 3 * u64::from(q.max_sh_creates()));
+}
+
+/// A's large script with row checkpoints, then a reorg that takes out the
+/// quiet blocks, every live spend block and the last `back` history spend
+/// blocks. With `same` the same blocks connect again; else the coins those
+/// history blocks spent are spent again in new blocks, half as many to a
+/// block, so every height above the fork holds other rows than before. Either way the
+/// spends the history list held above the fork are now in the live list,
+/// and the history pages they filled were freed.
+fn reorg_below_the_history(q: &Query, g: &mut Gen, same: bool) {
+    let a = large_script(q, g, 32_000, 800);
+    for _ in 0..7 {
+        quiet(q, g);
+    }
+    q.set_max_sh_creates(200);
+    q.set_sh_unspent(true, u64::MAX);
+    q.sh_rows.set_every(500);
+    seed_rows(q);
+    let sh = script_hash(A);
+    let tip = q.tip_height().unwrap().0;
+    let back = 16u32;
+    // 7 quiet blocks, 20 live spend blocks, `back` history spend blocks.
+    let fork = tip - 7 - 20 - back;
+    assert!(
+        q.sh_rows_checkpoints(&sh)
+            .expect("kept")
+            .iter()
+            .any(|cp| cp.height > fork && cp.pages[1].is_some()),
+        "a checkpoint above the fork names a history page"
+    );
+    let hashes: Vec<[u8; 32]> = (fork + 1..=tip)
+        .map(|h| q.header_at_height(Height(h)).unwrap().unwrap().1.hash)
+        .collect();
+    for _ in fork + 1..=tip {
+        g.disconnect(q);
+    }
+    if same {
+        for (h, hash) in (fork + 1..=tip).zip(hashes) {
+            g.reconnect(q, h, hash);
+        }
+    } else {
+        let spent = &a[..16_000];
+        for c in spent[spent.len() - 800 * back as usize..].chunks(400) {
+            g.spend(q, c, 1);
+        }
+        for _ in 0..7 {
+            quiet(q, g);
+        }
+    }
+}
+
+/// Every offset of A, in both orders and spread over its rows, is the
+/// join's when the reader starts its list reads at checkpoint pages.
+fn assert_offsets_with_checkpoints_are_join(q: &Query) {
+    let rows = joined_all(q, A).len();
+    for order in [HistoryOrder::HeightAsc, HistoryOrder::NewestFirst] {
+        for offset in (0..rows).step_by(rows / 23) {
+            assert_eq!(
+                offset_page(q, offset, order, 25, true),
+                offset_page(q, offset, order, 25, false),
+                "{order:?} {offset}"
+            );
+        }
+    }
+}
+
+/// A reorg below the history whose blocks do not come back leaves
+/// checkpoints above the fork off the best chain, with row counts the new
+/// blocks do not have. Their pages, some of them history pages the reorg
+/// freed, are not read from, and their row counts are not used: every
+/// offset, past the reorged blocks too, is the join's. This pins the
+/// best-chain check on a checkpoint's rows (`sh_rows_live`).
+#[test]
+fn checkpoints_off_the_best_chain_name_no_pages() {
+    let (_dir, q) = new_query("shsr-rows-off-chain");
+    let mut g = Gen::default();
+    reorg_below_the_history(&q, &mut g, false);
+    assert_offsets_with_checkpoints_are_join(&q);
+}
+
+/// A reorg below the history whose blocks come back moves their spends to
+/// the live list and frees the history pages a checkpoint above the fork
+/// names, while that checkpoint is on the best chain again. A read does
+/// not start at a freed page or follow it into the live list: every
+/// offset is the join's.
+#[test]
+fn a_page_freed_by_a_reorg_is_not_read_from() {
+    let (_dir, q) = new_query("shsr-rows-freed");
+    let mut g = Gen::default();
+    reorg_below_the_history(&q, &mut g, true);
+    assert_offsets_with_checkpoints_are_join(&q);
+}
+
+/// After a reorg below the history whose blocks do not come back, the
+/// seed advances from the last checkpoint still on the best chain, not
+/// from one above the fork whose row count the new blocks do not have:
+/// every checkpoint it keeps is on the best chain, and every offset is the
+/// join's. This pins the best-chain check in `sh_rows_advance`.
+#[test]
+fn the_seed_advances_from_a_checkpoint_on_the_best_chain() {
+    let (_dir, q) = new_query("shsr-rows-advance");
+    let mut g = Gen::default();
+    reorg_below_the_history(&q, &mut g, false);
+    let before = q.sh_rows_checkpoints(&script_hash(A)).expect("kept");
+    seed_rows(&q);
+    let after = q.sh_rows_checkpoints(&script_hash(A)).expect("kept");
+    assert_ne!(after, before, "the seed advanced");
+    for cp in after.iter() {
+        let below = q.header_at_height(Height(cp.height - 1)).unwrap();
+        assert_eq!(
+            below.map(|(_, rec)| rec.hash),
+            Some(cp.prev_hash),
+            "checkpoint at {} is on the best chain",
+            cp.height
+        );
+    }
+    assert_offsets_with_checkpoints_are_join(&q);
+}
+
+/// Blocks with no reorg free no page: blocks that pay A, spend A's coins,
+/// and grow B's lists from one create through a slab to an extent with
+/// linked pages, then a seal of the overflow body, leave the free count of
+/// every body as it was, so A's checkpoints still start its reads at their
+/// pages.
+#[test]
+fn blocks_without_a_reorg_keep_the_free_counts() {
+    let (_dir, q) = new_query("shsr-rows-steady");
+    let mut g = Gen::default();
+    let a = large_script(&q, &mut g, 32_000, 800);
+    for _ in 0..7 {
+        quiet(&q, &mut g);
+    }
+    q.set_max_sh_creates(200);
+    q.set_sh_unspent(true, u64::MAX);
+    q.sh_rows.set_every(500);
+    seed_rows(&q);
+    let counts = q.sh_free_counts();
+    assert!(counts.len() >= 4, "both tables open: {counts:?}");
+    let hinted = || {
+        let (f, b) = rbitcoin_store::scripthash_range::hinted_reads();
+        f + b
+    };
+    let h0 = hinted();
+    assert_offsets_with_checkpoints_are_join(&q);
+    assert!(hinted() > h0, "reads start at checkpoint pages");
+    let mut b = Vec::new();
+    for n in [1u32, 2, 4, 8, 16, 32, 64, 128, 256, 512, 1024, 2048] {
+        b.extend(g.pay_each(&q, B, n));
+        g.pay_each(&q, A, 200);
+    }
+    for c in a[16_000..20_000].chunks(800) {
+        g.spend(&q, c, 1);
+    }
+    for c in b.chunks(1_000) {
+        g.spend(&q, c, 1);
+    }
+    let sh_b = script_hash(B);
+    assert_eq!(
+        q.sh_list_layout(&sh_b).unwrap().creates.kind,
+        rbitcoin_store::scripthash_range::ShListKind::Extent,
+        "B's creates grew to an extent"
+    );
+    q.store.scripthash.seal_ingest().unwrap();
+    assert_eq!(q.sh_free_counts(), counts, "no body freed a page");
+    let h1 = hinted();
+    assert_offsets_with_checkpoints_are_join(&q);
+    assert!(hinted() > h1, "reads still start at checkpoint pages");
 }

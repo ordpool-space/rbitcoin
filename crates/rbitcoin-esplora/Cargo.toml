@@ -51,3 +51,11 @@ path = "tests/suite.rs"
 
 [lints]
 workspace = true
+
+[[test]]
+name = "utxo_body_peak"
+path = "tests/utxo_body_peak.rs"
+
+[[test]]
+name = "heavy_encode"
+path = "tests/heavy_encode.rs"

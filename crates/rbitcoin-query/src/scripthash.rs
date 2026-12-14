@@ -12,6 +12,8 @@ thread_local! {
     static MAX_SH_CREATES_LIFTED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     /// [`set_offset_walk_chunk`] on this thread.
     static OFFSET_WALK_CHUNK_SET: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(None) };
+    /// List entries the current offset walk took, for its log line.
+    static OFFSET_WALKED: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
     /// The [`heavy_turn_job`] on this thread holds the heavy turn.
     static HEAVY_TURN_GRANTED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     /// A heavy join in the [`heavy_turn_job`] on this thread found the turn
@@ -332,7 +334,7 @@ impl Drop for OffsetWalkChunk {
 }
 
 /// One list walked by fk from its newest end, or with `asc` its oldest.
-struct FkWalk {
+pub(crate) struct FkWalk {
     asc: bool,
     /// Fks read and not yet taken, in walking order.
     buf: std::collections::VecDeque<Fk>,
@@ -352,15 +354,37 @@ impl FkWalk {
         }
     }
 
+    /// A walk whose first read starts at fk `bound` (`asc`) or below it.
+    pub(crate) fn from(asc: bool, bound: u64) -> Self {
+        Self {
+            bound,
+            ..Self::new(asc)
+        }
+    }
+
+    /// No fk is left and the list may hold more.
+    pub(crate) fn needs_fill(&self) -> bool {
+        self.buf.is_empty() && !self.done
+    }
+
     /// Read the next fks when none are left: fewer than asked means the
     /// list ends there.
     fn fill(&mut self, read: &mut RangeRead<'_>) -> Result<(), QueryError> {
-        if !self.buf.is_empty() || self.done {
-            return Ok(());
-        }
         let n = OFFSET_WALK_CHUNK_SET
             .with(std::cell::Cell::get)
             .unwrap_or(OFFSET_WALK_CHUNK);
+        self.fill_with(n, read)
+    }
+
+    /// [`Self::fill`] reading `n` fks at a time.
+    pub(crate) fn fill_with(
+        &mut self,
+        n: usize,
+        read: &mut RangeRead<'_>,
+    ) -> Result<(), QueryError> {
+        if !self.needs_fill() {
+            return Ok(());
+        }
         let chunk = read(self.bound, n)?;
         self.done = chunk.len() < n;
         if self.asc {
@@ -378,7 +402,7 @@ impl FkWalk {
     }
 
     /// The next fk of either walk in walking order, once when both hold it.
-    fn next_of(a: &mut Self, b: &mut Self) -> Option<Fk> {
+    pub(crate) fn next_of(a: &mut Self, b: &mut Self) -> Option<Fk> {
         let first = match (a.buf.front(), b.buf.front()) {
             (None, None) => return None,
             (Some(x), None) => *x,
@@ -619,6 +643,21 @@ pub fn apply_history_filter(
     }
 }
 
+/// Per page row, its value for the script and its height.
+type PageNet = (HashMap<Fk, i64>, HashMap<Fk, u32>);
+
+/// `filter` as a newest-first page applies it: a cursor absent from the
+/// script keeps the rows older than it at the scan's height.
+fn page_filter(filter: &HistoryFilter, scan: &NewestPageScan) -> HistoryFilter {
+    let mut applied = filter.clone();
+    if applied.after_absent_keeps_older {
+        if scan.strict {
+            applied.after_height = Some(i64::from(scan.high));
+        }
+    }
+    applied
+}
+
 #[doc(hidden)]
 pub fn history_items_from_joined(
     joined: &[ShJoinedOut],
@@ -721,6 +760,12 @@ pub struct ScriptHashUtxo {
     pub height: i64,
     pub value: i64,
     pub create_tx_fk: rbitcoin_primitives::Fk,
+}
+
+/// Listunspent order: height, then output index, each height's outputs
+/// kept in the order they came (create fk, then vout).
+pub(crate) fn sort_listunspent(out: &mut [ScriptHashUtxo]) {
+    out.sort_by(|a, b| a.height.cmp(&b.height).then(a.tx_pos.cmp(&b.tx_pos)));
 }
 
 /// Script hashes of the outputs one block creates and spends
@@ -1490,6 +1535,27 @@ impl Query {
         }
     }
 
+    /// This thread's [`heavy_turn_job`] holds the heavy turn, or the turn is
+    /// off (`--heavy-sh-creates 0`).
+    pub(crate) fn heavy_turn_held(&self) -> bool {
+        self.heavy_sh_creates() == 0 || HEAVY_TURN_GRANTED.with(std::cell::Cell::get)
+    }
+
+    /// Hold the heavy turn for the rest of this thread's job: `Ok` when
+    /// [`Self::heavy_turn_held`]; otherwise `heavy turn busy`, marked so the
+    /// job runs again holding the turn for all of the request, the answer
+    /// built after the read included ([`heavy_turn_job`]).
+    pub(crate) fn require_heavy_turn(&self) -> Result<(), QueryError> {
+        if self.heavy_turn_held() {
+            return Ok(());
+        }
+        HEAVY_TURN_REFUSED.with(|c| c.set(true));
+        #[cfg(debug_assertions)]
+        self.heavy_turn_refusals
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        Err(StoreError::Rejected("heavy turn busy"))
+    }
+
     /// A `from_height` above 0 scans that window and never fills the join.
     /// Any `to_height` also skips the stored join. A limited newest-first
     /// page never fills it. A height-ascending page skips it only when the
@@ -1675,9 +1741,29 @@ impl Query {
         &self,
         recs: &[ShJoinedOut],
     ) -> Result<Vec<ScriptHashUtxo>, QueryError> {
+        Ok(self
+            .listunspent_from_joined_within(recs, usize::MAX)?
+            .unwrap_or_default())
+    }
+
+    /// [`Self::listunspent_from_joined`] holding at most `ceiling` rows.
+    /// Past it the rest are only counted, and the rows held are dropped:
+    /// `Err` with the number of unspent outputs, so a caller can size a
+    /// second read.
+    #[doc(hidden)]
+    pub fn listunspent_from_joined_within(
+        &self,
+        recs: &[ShJoinedOut],
+        ceiling: usize,
+    ) -> Result<Result<Vec<ScriptHashUtxo>, usize>, QueryError> {
         let mut out = Vec::new();
+        let mut counted = 0usize;
         for rec in recs {
             if rec.out.unspendable || self.join_out_spent(rec)? {
+                continue;
+            }
+            counted += 1;
+            if counted > ceiling {
                 continue;
             }
             out.push(ScriptHashUtxo {
@@ -1688,8 +1774,11 @@ impl Query {
                 create_tx_fk: rec.out.create_tx_fk,
             });
         }
-        out.sort_by(|a, b| a.height.cmp(&b.height).then(a.tx_pos.cmp(&b.tx_pos)));
-        Ok(out)
+        if counted > ceiling {
+            return Ok(Err(counted));
+        }
+        sort_listunspent(&mut out);
+        Ok(Ok(out))
     }
 
     #[doc(hidden)]
@@ -2264,7 +2353,7 @@ impl Query {
     /// reorg too. Creates of blocks off the best chain sit between and are
     /// left to the strong-chain check. A view a reorg took out meanwhile
     /// fails the page's `still_live` check.
-    fn height_first_fk(&self, height: u32) -> Result<Option<u64>, QueryError> {
+    pub(crate) fn height_first_fk(&self, height: u32) -> Result<Option<u64>, QueryError> {
         let Some(Some(header_fk)) = self
             .store
             .confirmed
@@ -2814,8 +2903,186 @@ impl Query {
     /// the spend lists are walked together in fk order, which is height
     /// order for strong txs, from the newest end or with `asc` from the
     /// oldest; heights and strong bits are resident, so the walk reads
-    /// only the lists, under the reader's budget.
+    /// only the lists, under the reader's budget. With row checkpoints
+    /// ([`crate::sh_rows`]) the walk starts at the last one at or before
+    /// the row; newest first it first walks the rows above the last one,
+    /// for the total. Logs the list entries walked at INFO.
     fn reader_offset_start(
+        &self,
+        scripthash: &[u8; 32],
+        view: &ChainView,
+        reader: &crate::sh_spend_reader::ShSpendReader,
+        offset: usize,
+        asc: bool,
+    ) -> Result<Option<(u32, usize)>, QueryError> {
+        OFFSET_WALKED.with(|c| c.set(0));
+        let at = self.reader_offset_find(scripthash, view, reader, offset, asc);
+        rbitcoin_log::info!(
+            "sh-spend-index: reader offset offset={offset} order={} walked={} height={}",
+            if asc { "asc" } else { "desc" },
+            OFFSET_WALKED.with(std::cell::Cell::get),
+            match &at {
+                Ok(Some((h, _))) => h.to_string(),
+                Ok(None) => "past the end".to_string(),
+                Err(e) => e.to_string(),
+            }
+        );
+        at
+    }
+
+    /// [`Self::reader_offset_start`] before its log line.
+    fn reader_offset_find(
+        &self,
+        scripthash: &[u8; 32],
+        view: &ChainView,
+        reader: &crate::sh_spend_reader::ShSpendReader,
+        offset: usize,
+        asc: bool,
+    ) -> Result<Option<(u32, usize)>, QueryError> {
+        let off = offset as u64;
+        if asc {
+            let Some(cp) = self.sh_rows_start(scripthash, view, off)? else {
+                return self.reader_offset_walk(scripthash, view, reader, offset, asc);
+            };
+            return self.reader_row_at(scripthash, view, reader, cp, off);
+        }
+        let Some(last) = self.sh_rows_start(scripthash, view, u64::MAX)? else {
+            return self.reader_offset_walk(scripthash, view, reader, offset, asc);
+        };
+        // Oldest first: the rows above the last checkpoint, by height, give
+        // the total and hold the newest rows.
+        let mut tail: Vec<(u32, u64)> = Vec::new();
+        self.reader_heights_from(scripthash, view, reader, last.height, &mut |h, n| {
+            tail.push((h, n));
+            true
+        })?;
+        let total = last.rows_below + tail.iter().map(|(_, n)| n).sum::<u64>();
+        if off >= total {
+            return Ok(None);
+        }
+        let row = total - 1 - off;
+        let (h, n, within) = if row >= last.rows_below {
+            let mut below = last.rows_below;
+            let mut at = None;
+            for (h, n) in tail {
+                if below + n > row {
+                    at = Some((h, n, row - below));
+                    break;
+                }
+                below += n;
+            }
+            at.ok_or(StoreError::Corrupt("invariant: SH row past the total"))?
+        } else {
+            let cp = self
+                .sh_rows_start(scripthash, view, row)?
+                .unwrap_or_default();
+            self.reader_row_in(scripthash, view, reader, cp, row)?
+                .ok_or(StoreError::Corrupt("invariant: SH row past the total"))?
+        };
+        // Newest first, the rows of `h` before row `row` are those after it
+        // oldest first.
+        let before = n - 1 - within;
+        Ok(Some((h, usize::try_from(before).unwrap_or(usize::MAX))))
+    }
+
+    /// The height that holds oldest-first row `row`, walking from
+    /// checkpoint `cp`, and the rows of that height before it.
+    fn reader_row_at(
+        &self,
+        scripthash: &[u8; 32],
+        view: &ChainView,
+        reader: &crate::sh_spend_reader::ShSpendReader,
+        cp: crate::sh_rows::ShRowsCheckpoint,
+        row: u64,
+    ) -> Result<Option<(u32, usize)>, QueryError> {
+        Ok(self
+            .reader_row_in(scripthash, view, reader, cp, row)?
+            .map(|(h, _, within)| (h, usize::try_from(within).unwrap_or(usize::MAX))))
+    }
+
+    /// [`Self::reader_row_at`] with the rows of that height: (height,
+    /// rows at it, rows of it before `row`).
+    fn reader_row_in(
+        &self,
+        scripthash: &[u8; 32],
+        view: &ChainView,
+        reader: &crate::sh_spend_reader::ShSpendReader,
+        cp: crate::sh_rows::ShRowsCheckpoint,
+        row: u64,
+    ) -> Result<Option<(u32, u64, u64)>, QueryError> {
+        let mut below = cp.rows_below;
+        let mut at = None;
+        self.reader_heights_from(scripthash, view, reader, cp.height, &mut |h, n| {
+            if below + n > row {
+                at = Some((h, n, row - below));
+                return false;
+            }
+            below += n;
+            true
+        })?;
+        Ok(at)
+    }
+
+    /// Walk a script's rows oldest first from height `from` (the oldest
+    /// row at 0) up to `view`, as [`Self::reader_page`] keeps them: `visit`
+    /// gets each height and its row count, in height order, and a `false`
+    /// from it ends the walk. Under the reader's budget.
+    fn reader_heights_from(
+        &self,
+        scripthash: &[u8; 32],
+        view: &ChainView,
+        reader: &crate::sh_spend_reader::ShSpendReader,
+        from: u32,
+        visit: &mut dyn FnMut(u32, u64) -> bool,
+    ) -> Result<(), QueryError> {
+        let genesis = self.genesis_coinbase_fk()?;
+        let lo = match from {
+            0 => 0,
+            h => self
+                .height_first_fk(h)?
+                .ok_or(StoreError::Stale("chain view moved"))?,
+        };
+        let mut creates = FkWalk::from(true, lo);
+        let mut spenders = FkWalk::from(true, lo);
+        let mut cur: Option<(u32, u64)> = None;
+        loop {
+            reader.budget.check()?;
+            creates.fill(&mut |b, n| self.stable_sh_create_fks_from(scripthash, b, n))?;
+            spenders.fill(&mut |b, n| self.sh_spend_spenders_from(reader, b, n))?;
+            let Some(fk) = FkWalk::next_of(&mut creates, &mut spenders) else {
+                break;
+            };
+            OFFSET_WALKED.with(|c| c.set(c.get() + 1));
+            if Some(fk) == genesis || !self.confirmed_strong_in(fk, view)? {
+                continue;
+            }
+            let h = self
+                .store
+                .tx_height_get_batch(&[fk])?
+                .first()
+                .copied()
+                .flatten()
+                .unwrap_or(0);
+            cur = match cur {
+                Some((ch, n)) if ch == h => Some((h, n + 1)),
+                Some((ch, n)) => {
+                    if !visit(ch, n) {
+                        return Ok(());
+                    }
+                    Some((h, 1))
+                }
+                None => Some((h, 1)),
+            };
+        }
+        if let Some((ch, n)) = cur {
+            visit(ch, n);
+        }
+        Ok(())
+    }
+
+    /// [`Self::reader_offset_start`] without checkpoints: the lists walked
+    /// from the end the page reads from.
+    fn reader_offset_walk(
         &self,
         scripthash: &[u8; 32],
         view: &ChainView,
@@ -2847,6 +3114,7 @@ impl Query {
             let Some(fk) = FkWalk::next_of(&mut creates, &mut spenders) else {
                 break;
             };
+            OFFSET_WALKED.with(|c| c.set(c.get() + 1));
             if Some(fk) == genesis || !self.confirmed_strong_in(fk, view)? {
                 continue;
             }
@@ -2878,8 +3146,8 @@ impl Query {
     /// kept from the higher of their two bounds down, so every row newer
     /// than the page's last is there. Oldest first ([`HistoryOrder::HeightAsc`]):
     /// the oldest `k` of each from the cursor's height up, kept up to the
-    /// lower of the two bounds. A spender's rows come from its inputs. Logs
-    /// the reads at INFO.
+    /// lower of the two bounds. Only the rows on the page are valued
+    /// ([`Self::reader_page_rows`]). Logs the reads at INFO.
     fn reader_page(
         &self,
         scripthash: &[u8; 32],
@@ -2948,25 +3216,19 @@ impl Query {
             .into_iter()
             .filter(|(h, _)| keep(*h))
             .collect();
-        let mut hits = Vec::new();
-        for (h, spender) in spenders.creates {
-            if !keep(h) {
-                continue;
-            }
-            reader.budget.check()?;
-            for (parent, vout) in self.tx_prevouts_for_fk(spender)? {
-                if parent.is_null() {
-                    continue;
-                }
-                hits.push(SpendHit {
-                    spender,
-                    height: h,
-                    parent,
-                    vout,
-                });
-            }
-        }
-        let page = self.newest_page_rows(scripthash, filter, scan, page_creates, hits)?;
+        let page_spenders: Vec<(u32, Fk)> = spenders
+            .creates
+            .into_iter()
+            .filter(|(h, _)| keep(*h))
+            .collect();
+        let page = self.reader_page_rows(
+            scripthash,
+            filter,
+            scan,
+            page_creates,
+            page_spenders,
+            reader,
+        )?;
         let reads = rbitcoin_store::read_count::now().since(r0);
         rbitcoin_log::info!(
             "sh-spend-index: reader page creates={} spenders={} rows={} reads={} read_bytes={} \
@@ -3007,6 +3269,35 @@ impl Query {
         creates: Vec<(u32, Fk)>,
         hits: Vec<SpendHit>,
     ) -> Result<FilteredHistory<ScriptHashTxSummary>, QueryError> {
+        let (net, height_of) = self.page_net(scripthash, creates, hits)?;
+        let items = self.page_items(net.keys().copied(), &height_of)?;
+        let filtered = apply_history_filter(&items, &page_filter(filter, scan));
+        let rows = filtered
+            .rows
+            .into_iter()
+            .map(|item| ScriptHashTxSummary {
+                txid: item.txid,
+                value: net.get(&item.tx_fk).copied().unwrap_or(0),
+                height: item.height,
+                tx_fk: item.tx_fk,
+            })
+            .collect();
+        Ok(FilteredHistory {
+            rows,
+            cursor_missing: filtered.cursor_missing,
+        })
+    }
+
+    /// Per row of a page, funded minus spent for the script, and its
+    /// height: a create counts the outputs paying the script, a spender
+    /// the spent outputs of `hits` that pay it. A create paying nothing
+    /// and a hit on an output that does not pay the script are left out.
+    fn page_net(
+        &self,
+        scripthash: &[u8; 32],
+        creates: Vec<(u32, Fk)>,
+        hits: Vec<SpendHit>,
+    ) -> Result<PageNet, QueryError> {
         let mut decode = creates.iter().map(|(_, fk)| *fk).collect::<Vec<_>>();
         for hit in &hits {
             decode.push(hit.parent);
@@ -3046,7 +3337,17 @@ impl Query {
                 .and_modify(|n| *n = n.saturating_sub(value))
                 .or_insert(0i64.saturating_sub(value));
         }
-        let row_fks: Vec<Fk> = net.keys().copied().collect();
+        Ok((net, height_of))
+    }
+
+    /// History items of the rows `fks`, at their heights in `height_of`,
+    /// with their txids, unsorted.
+    fn page_items(
+        &self,
+        fks: impl Iterator<Item = Fk>,
+        height_of: &HashMap<Fk, u32>,
+    ) -> Result<Vec<ScriptHashHistoryItem>, QueryError> {
+        let row_fks: Vec<Fk> = fks.collect();
         let txids = self.store.txids_get_many(&row_fks)?;
         if txids.len() != row_fks.len() {
             return Err(StoreError::Corrupt("invariant: SH page txid batch length"));
@@ -3066,23 +3367,66 @@ impl Query {
                 fee: None,
             });
         }
-        let mut applied = filter.clone();
-        if applied.after_absent_keeps_older {
-            if scan.strict {
-                applied.after_height = Some(i64::from(scan.high));
+        Ok(items)
+    }
+
+    /// The rows of a reader page from the creates and spenders (height,
+    /// fk) at its heights: the rows are ordered and filtered first, by
+    /// height and txid, and only the rows the page keeps are valued, so a
+    /// spender's inputs are read only when it is on the page. Every create
+    /// pays the script and every spender spends from it, so each kept row
+    /// has a value.
+    fn reader_page_rows(
+        &self,
+        scripthash: &[u8; 32],
+        filter: &HistoryFilter,
+        scan: &NewestPageScan,
+        creates: Vec<(u32, Fk)>,
+        spenders: Vec<(u32, Fk)>,
+        reader: &crate::sh_spend_reader::ShSpendReader,
+    ) -> Result<FilteredHistory<ScriptHashTxSummary>, QueryError> {
+        let mut height_of: HashMap<Fk, u32> = HashMap::new();
+        for (h, fk) in creates.iter().chain(spenders.iter()) {
+            height_of.entry(*fk).or_insert(*h);
+        }
+        let items = self.page_items(height_of.keys().copied(), &height_of)?;
+        let filtered = apply_history_filter(&items, &page_filter(filter, scan));
+        let kept: HashSet<Fk> = filtered.rows.iter().map(|r| r.tx_fk).collect();
+        let creates: Vec<(u32, Fk)> = creates
+            .into_iter()
+            .filter(|(_, fk)| kept.contains(fk))
+            .collect();
+        let mut hits = Vec::new();
+        for (h, spender) in spenders {
+            if !kept.contains(&spender) {
+                continue;
+            }
+            reader.budget.check()?;
+            for (parent, vout) in self.tx_prevouts_for_fk(spender)? {
+                if parent.is_null() {
+                    continue;
+                }
+                hits.push(SpendHit {
+                    spender,
+                    height: h,
+                    parent,
+                    vout,
+                });
             }
         }
-        let filtered = apply_history_filter(&items, &applied);
-        let rows = filtered
-            .rows
-            .into_iter()
-            .map(|item| ScriptHashTxSummary {
+        let (net, _) = self.page_net(scripthash, creates, hits)?;
+        let mut rows = Vec::with_capacity(filtered.rows.len());
+        for item in filtered.rows {
+            let Some(value) = net.get(&item.tx_fk).copied() else {
+                return Err(StoreError::Corrupt("invariant: SH reader row pays nothing"));
+            };
+            rows.push(ScriptHashTxSummary {
                 txid: item.txid,
-                value: net.get(&item.tx_fk).copied().unwrap_or(0),
+                value,
                 height: item.height,
                 tx_fk: item.tx_fk,
-            })
-            .collect();
+            });
+        }
         Ok(FilteredHistory {
             rows,
             cursor_missing: filtered.cursor_missing,
@@ -3597,6 +3941,23 @@ impl Query {
     ) -> Result<Vec<ScriptHashUtxo>, QueryError> {
         self.ensure_sh_join_slot_in(scripthash, slot, view)?;
         self.scripthash_listunspent_from_slot(slot)
+    }
+
+    /// [`Self::scripthash_listunspent_slot_in`] holding at most `ceiling`
+    /// rows ([`Self::listunspent_from_joined_within`]).
+    pub fn scripthash_listunspent_slot_in_within(
+        &self,
+        scripthash: &[u8; 32],
+        slot: &mut Option<Arc<ShJoinSlot>>,
+        view: &ChainView,
+        ceiling: usize,
+    ) -> Result<Result<Vec<ScriptHashUtxo>, usize>, QueryError> {
+        self.ensure_sh_join_slot_in(scripthash, slot, view)?;
+        let Some(slot_arc) = slot.as_mut() else {
+            return Ok(Ok(Vec::new()));
+        };
+        self.fill_create_txids(&mut Arc::make_mut(slot_arc).joined, true)?;
+        self.listunspent_from_joined_within(&slot_arc.joined, ceiling)
     }
 
     #[doc(hidden)]

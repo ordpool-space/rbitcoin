@@ -4835,6 +4835,42 @@ fn sh_spend_thread_scans_once_then_backfills_until_stopped() {
     drop(dir);
 }
 
+/// `--sh-unspent` starts one seeder thread, none without it. The thread
+/// takes each queued script off the queue and ends at the stop.
+#[test]
+fn sh_unspent_seeder_runs_only_with_the_flag_and_drains_the_queue() {
+    let (dir, q) = rbitcoin_query::testutil::tiny_query_labeled("node-sh-unspent-seed");
+    let q = Arc::new(q);
+    let stop = Arc::new(AtomicBool::new(false));
+    let mut config = NodeConfig::default();
+    assert!(
+        spawn_sh_unspent_seeder(&q, &config, &stop).is_none(),
+        "no flag, no thread"
+    );
+    config.sh_unspent = true;
+    let seeder = spawn_sh_unspent_seeder(&q, &config, &stop).expect("the flag starts the seeder");
+    assert_eq!(seeder.thread().name(), Some("sh-unspent-seed"));
+    for i in 0..3u8 {
+        assert!(q.sh_unspent.queue_seed(&[i; 32]));
+    }
+    let t0 = Instant::now();
+    while q.sh_unspent.seeds_pending() > 0 {
+        assert!(
+            t0.elapsed() < Duration::from_secs(30),
+            "the seeder drains the queue"
+        );
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert!(
+        !seeder.is_finished(),
+        "the seeder waits for the next script"
+    );
+    stop.store(true, std::sync::atomic::Ordering::SeqCst);
+    seeder.join().unwrap();
+    drop(q);
+    drop(dir);
+}
+
 /// `--sh-totals` starts one seeder thread, none without it. The thread
 /// takes each queued script off the queue and ends at the stop.
 #[test]
@@ -4866,6 +4902,48 @@ fn sh_totals_seeder_runs_only_with_the_flag_and_drains_the_queue() {
     );
     stop.store(true, std::sync::atomic::Ordering::SeqCst);
     seeder.join().unwrap();
+    drop(q);
+    drop(dir);
+}
+
+#[test]
+fn the_outputs_probe_runs_with_its_flag_after_the_backfill_probes() {
+    use rbitcoin_query::sh_spend_backfill::ShSpendProbe;
+    let (dir, q) = rbitcoin_query::testutil::tiny_query_labeled("node-sh-outputs-probe");
+    let q = Arc::new(q);
+    let stop = Arc::new(AtomicBool::new(false));
+    let mut config = NodeConfig::default();
+    config.sh_outputs_probe = true;
+    let lines = spawn_sh_spend_probes(&q, &config, &stop)
+        .expect("the outputs probe flag starts the thread")
+        .join()
+        .unwrap();
+    assert_eq!(lines.len(), 1, "{lines:?}");
+    assert!(
+        lines[0].starts_with(
+            "sh-outputs probe: done cap=10000 last_fk=0 creates=0 outputs=0 entries=0 extra=0 "
+        ),
+        "{}",
+        lines[0]
+    );
+    config
+        .sh_spend_backfill_probes
+        .push(ShSpendProbe::first(1, 5));
+    let lines = spawn_sh_spend_probes(&q, &config, &stop)
+        .expect("both flags start the thread")
+        .join()
+        .unwrap();
+    assert_eq!(lines.len(), 3, "{lines:?}");
+    assert!(
+        lines[0].starts_with("sh-spend-backfill probe: census "),
+        "{}",
+        lines[0]
+    );
+    assert!(
+        lines[2].starts_with("sh-outputs probe: done "),
+        "{}",
+        lines[2]
+    );
     drop(q);
     drop(dir);
 }

@@ -286,7 +286,7 @@ impl ScriptHashTable {
         {
             Ok(v) => v,
             Err(e) => {
-                *alloc = saved;
+                *alloc = saved.restored_over(&alloc);
                 return Err(e);
             }
         };
@@ -1377,6 +1377,8 @@ pub fn fill_alloc_prefix(buf: &mut [u8], state: &AllocState) {
         buf[off..off + 8].copy_from_slice(&h.to_le_bytes());
         off += 8;
     }
+    let at = super::SH_ALLOC_FREE_SEQ_AT;
+    buf[at..at + 8].copy_from_slice(&state.free_seq.to_le_bytes());
 }
 
 #[doc(hidden)]

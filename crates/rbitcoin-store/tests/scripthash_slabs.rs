@@ -45,6 +45,7 @@ fn alloc_header_rejects_a_free_head_past_bump() {
         live_count: 0,
         bump: SH_PREFIX_PAGE as u64,
         free_head: [0u64; SH_MAX_CLASS as usize + 1],
+        free_seq: 0,
     };
     state.free_head[0] = state.bump.saturating_add(8);
     write_alloc_header(&file, &state).unwrap();
@@ -69,6 +70,7 @@ fn alloc_header_rejects_a_bump_outside_the_body() {
         live_count: 0,
         bump: 8,
         free_head: [0u64; SH_MAX_CLASS as usize + 1],
+        free_seq: 0,
     };
     write_alloc_header(&file, &state).unwrap();
     match read_alloc_header(&file) {
@@ -80,6 +82,7 @@ fn alloc_header_rejects_a_bump_outside_the_body() {
         live_count: 0,
         bump: 9000,
         free_head: [0u64; SH_MAX_CLASS as usize + 1],
+        free_seq: 0,
     };
     write_alloc_header(&file, &state).unwrap();
     match read_alloc_header(&file) {
@@ -238,6 +241,7 @@ fn popped_free_link_out_of_range_is_corrupt() {
         live_count: 0,
         bump: 8192,
         free_head: [0u64; SH_MAX_CLASS as usize + 1],
+        free_seq: 0,
     };
     state.free_head[0] = 4096;
     write_alloc_header(&file, &state).unwrap();

@@ -9,7 +9,7 @@ use crate::server::{
 };
 use crate::tx_json::{
     build_tx_json, build_tx_json_from_tx, confirmed_status_json_in, history_items_to_tx_json,
-    settle_unless_asof, tx_status_json_in, utxo_list_json, vout_fields, Listing,
+    settle_unless_asof, tx_status_json_in, utxo_list_body, vout_fields, Listing,
 };
 use axum::body::Bytes;
 use axum::extract::{Path, Query as AxumQuery, State};
@@ -1509,7 +1509,7 @@ pub async fn address_utxo(
     JoinClient(client): JoinClient,
 ) -> Response {
     match resolve_address_sh(&addr_s, st.network) {
-        Ok(sh) => spawn_join(move || utxo_response(&st, &sh, asof, client.as_deref())).await,
+        Ok(sh) => utxo_reply(st, sh, asof, client).await,
         Err(_) => not_found(),
     }
 }
@@ -1523,16 +1523,193 @@ pub async fn scripthash_utxo(
     let Ok(sh) = parse_scripthash(&sh_hex) else {
         return not_found();
     };
-    spawn_join(move || utxo_response(&st, &sh, asof, client.as_deref())).await
+    utxo_reply(st, sh, asof, client).await
 }
 
+/// Read passes of one `/utxo` request: the first at its first share, and
+/// one more at the count the first found past its ceiling.
 #[doc(hidden)]
-pub fn utxo_response(
+pub const UTXO_READ_PASSES: usize = 2;
+
+/// A `/utxo` read pass: the reply, or the number of rows past the pass's
+/// ceiling, which it counted without holding them.
+enum UtxoPass {
+    Reply(Response),
+    Over(usize),
+}
+
+/// The share one `/utxo` pass reads under: taken before the read, shrunk
+/// by the read to its rows, and handed with the reply to the encode. The
+/// read holds it, so a request dropped mid-read does not give it back
+/// while the read still holds rows.
+type UtxoShare = Arc<std::sync::Mutex<Option<tokio::sync::OwnedSemaphorePermit>>>;
+
+/// One Esplora `/utxo` request. Its share of the reply budget covers the
+/// list, the height map and the body ([`crate::tx_json::utxo_hold_bound`])
+/// and is taken before any row is read, for [`utxo_rows_first`] rows. A
+/// pass that finds more rows than its share covers drops what it held and
+/// only counts the rest; the share then grows to that count and one more
+/// pass reads the list. A request waiting for its share holds no rows and
+/// no join slot. A share above the whole budget, or a second pass that
+/// finds more rows again, answers 503 `reply budget exceeded`.
+#[doc(hidden)]
+pub async fn utxo_reply(
+    st: AppState,
+    sh: [u8; 32],
+    asof: Option<[u8; 32]>,
+    client: Option<String>,
+) -> Response {
+    crate::server::ensure_json(utxo_reply_unencoded(st, sh, asof, client).await).await
+}
+
+/// [`utxo_reply`] before the encode: the reply holds the share its read
+/// shrank to its rows.
+#[doc(hidden)]
+pub async fn utxo_reply_unencoded(
+    st: AppState,
+    sh: [u8; 32],
+    asof: Option<[u8; 32]>,
+    client: Option<String>,
+) -> Response {
+    use crate::tx_json::utxo_hold_bound;
+    let total = st.reply_bytes.total();
+    let st_first = st.clone();
+    let first = match store_blocking(move |_| utxo_rows_first(&st_first, &sh)).await {
+        Ok(Ok(n)) => n,
+        Ok(Err(e)) => return store_err(e),
+        Err(e) => return (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response(),
+    };
+    let mut ceiling = first.min(utxo_rows_within(total));
+    let deadline = st.reply_bytes.deadline();
+    let Some(share) = st
+        .reply_bytes
+        .take_or_unpin_until(utxo_hold_bound(ceiling), deadline, || {
+            st.unpin_reply_caches()
+        })
+        .await
+    else {
+        return crate::server::reply_budget_busy();
+    };
+    let cell: UtxoShare = Arc::new(std::sync::Mutex::new(Some(share)));
+    let mut passes = 0;
+    loop {
+        passes += 1;
+        let (st_pass, cell_pass, client_pass) = (st.clone(), Arc::clone(&cell), client.clone());
+        let pass = store_blocking(move |_| {
+            utxo_pass(
+                &st_pass,
+                &sh,
+                asof,
+                client_pass.as_deref(),
+                ceiling,
+                &cell_pass,
+            )
+        })
+        .await;
+        let share = cell.lock().unwrap_or_else(|p| p.into_inner()).take();
+        let Some(share) = share else {
+            return (StatusCode::INTERNAL_SERVER_ERROR, "utxo share taken").into_response();
+        };
+        let n = match pass {
+            Ok(UtxoPass::Reply(resp)) => return crate::server::charge_heavy_body(resp, share),
+            Ok(UtxoPass::Over(n)) => n,
+            Err(e) => return (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response(),
+        };
+        let need = utxo_hold_bound(n);
+        if passes == UTXO_READ_PASSES || need > total {
+            return crate::server::reply_budget_busy();
+        }
+        let Some(share) = st
+            .reply_bytes
+            .adjust_until(share, need, deadline, || st.unpin_reply_caches())
+            .await
+        else {
+            return crate::server::reply_budget_busy();
+        };
+        *cell.lock().unwrap_or_else(|p| p.into_inner()) = Some(share);
+        ceiling = n;
+    }
+}
+
+/// The most rows a `/utxo` share of at most `total` bytes covers.
+fn utxo_rows_within(total: usize) -> usize {
+    use crate::tx_json::utxo_hold_bound;
+    let (mut lo, mut hi) = (0usize, total);
+    while lo < hi {
+        let mid = lo + (hi - lo).div_ceil(2);
+        if utxo_hold_bound(mid) <= total {
+            lo = mid;
+        } else {
+            hi = mid - 1;
+        }
+    }
+    lo
+}
+
+/// The rows a `/utxo` request's first share covers, before any row is
+/// read: the confirmed rows and the mempool outputs paying `sh`. Above
+/// `--max-sh-creates` the confirmed rows are at most `--utxos-limit` + 1,
+/// since a read that finds more is refused, and the kept totals give
+/// their number when they are kept. Under the cap they are at most
+/// `--max-sh-creates` outputs, since the join refuses more, and the first
+/// share takes the create count, one output per create.
+fn utxo_rows_first(st: &AppState, sh: &[u8; 32]) -> Result<usize, rbitcoin_query::QueryError> {
+    let _reader = rbitcoin_query::sh_spend_reader::allow_sh_spend_reader();
+    let q = &st.query;
+    let creates = q.scripthash_create_count(sh)? as usize;
+    let cap = q.max_sh_creates() as usize;
+    let confirmed = if q.sh_creates_over_cap(creates as u32) {
+        let hard = (q.utxos_limit() as usize).saturating_add(1);
+        let kept = q.run_at_view(ChainViewKind::ScriptHash, |view| {
+            match q.sh_totals_stats(sh, view) {
+                Ok(stats) => Ok(stats),
+                Err(StoreError::ShTotalsSeeding) => Ok(None),
+                Err(e) => Err(e),
+            }
+        });
+        match kept {
+            Ok((_, Some(stats))) => {
+                (stats.funded_txo_count.saturating_sub(stats.spent_txo_count) as usize).min(hard)
+            }
+            Ok((_, None)) | Err(StoreError::NotFound) => hard,
+            Err(e) => return Err(e),
+        }
+    } else if cap > 0 {
+        creates.min(cap)
+    } else {
+        creates
+    };
+    Ok(confirmed.saturating_add(mempool_paying_outputs(st.mempool.as_deref(), sh)))
+}
+
+/// Outputs of mempool transactions that pay `sh`, spent or not.
+fn mempool_paying_outputs(mempool: Option<&MempoolHub>, sh: &[u8; 32]) -> usize {
+    let Some(mp) = mempool else {
+        return 0;
+    };
+    mp.scripthash_mempool(sh)
+        .iter()
+        .filter_map(|item| mp.get_tx(&Txid::from_byte_array(item.txid)))
+        .map(|tx| {
+            tx.output
+                .iter()
+                .filter(|o| script_hash(o.script_pubkey.as_bytes()) == *sh)
+                .count()
+        })
+        .sum()
+}
+
+/// One `/utxo` read pass holding at most `ceiling` rows, under the share
+/// in `cell`, which it shrinks to the rows it read.
+fn utxo_pass(
     st: &AppState,
     sh: &[u8; 32],
     asof: Option<[u8; 32]>,
     client: Option<&str>,
-) -> Response {
+    ceiling: usize,
+    cell: &UtxoShare,
+) -> UtxoPass {
+    st.reply_bytes.note_list_read();
     // Before the pin: a read that waits out a connect then pins the tip that
     // connect left.
     let settle0 = settle_unless_asof(st.mempool.as_deref(), asof);
@@ -1542,9 +1719,17 @@ pub fn utxo_response(
         asof,
         |q, view| {
             q.sh_utxos_limit_from_totals(sh, view)?;
-            let list = q.scripthash_listunspent_in(sh, view)?;
-            q.sh_utxos_limit(sh, list.len())?;
-            Ok(list)
+            // `asof` reads the confirmed list alone: no mempool overlay,
+            // no join slot kept.
+            rbitcoin_electrum::scripthash_utxos_limited_slot_in(
+                q,
+                None,
+                sh,
+                &mut None,
+                view,
+                ceiling,
+                || Ok(()),
+            )
         },
         |q, slot, view| {
             q.sh_utxos_limit_from_totals(sh, view)?;
@@ -1554,22 +1739,31 @@ pub fn utxo_response(
                 sh,
                 slot,
                 view,
+                ceiling,
                 || crate::tx_json::require_settled(st.mempool.as_deref(), settle0),
             )
         },
-        Vec::new(),
+        Ok(Vec::new()),
         client,
     ) {
-        Ok(x) => x,
-        Err(r) => return r,
+        Ok((Ok(list), view)) => (list, view),
+        Ok((Err(n), _)) => return UtxoPass::Over(n),
+        Err(r) => return UtxoPass::Reply(r),
     };
-    maybe_attach_view(
-        match utxo_list_json(&st.query, &list) {
-            Ok(v) => json_reply_here(v),
+    if let Some(share) = cell.lock().unwrap_or_else(|p| p.into_inner()).as_mut() {
+        st.reply_bytes
+            .shrink(share, crate::tx_json::utxo_hold_bound(list.len()));
+    }
+    UtxoPass::Reply(maybe_attach_view(
+        match utxo_list_body(&st.query, list) {
+            Ok(body) => {
+                let bound = body.len_bound();
+                crate::server::json_body_reply(st, body, bound)
+            }
             Err(e) => store_err(e),
         },
         view,
-    )
+    ))
 }
 
 #[allow(clippy::result_unit_err)] // a bad address is (); the handler maps it to not found
@@ -3225,9 +3419,12 @@ pub struct OffsetQuery {
 }
 
 /// The rows `/txs/chain` skips before its page: 400 for an `offset` that
-/// is not a decimal integer from 0 to
+/// is not a decimal integer from 0 to the bound, and for an `offset` beside
+/// a cursor. Without `--sh-unspent` the bound is
 /// [`rbitcoin_query::sh_spend_reader::sh_history_offset_max`] at the
-/// node's `--max-sh-creates`, and for an `offset` beside a cursor.
+/// node's `--max-sh-creates`. With it the bound is `u64::MAX`: the row
+/// checkpoints start the skip near its row, an offset past the last row
+/// answers `[]`, and the reader's page budget bounds what a skip reads.
 #[allow(clippy::result_large_err)] // axum Response
 #[doc(hidden)]
 pub fn parse_chain_offset(st: &AppState, q: &OffsetQuery, cursor: bool) -> Result<usize, Response> {
@@ -3241,7 +3438,11 @@ pub fn parse_chain_offset(st: &AppState, q: &OffsetQuery, cursor: bool) -> Resul
         )
             .into_response());
     }
-    let max = rbitcoin_query::sh_spend_reader::sh_history_offset_max(st.query.max_sh_creates());
+    let max = if st.query.sh_unspent_enabled() {
+        u64::MAX
+    } else {
+        rbitcoin_query::sh_spend_reader::sh_history_offset_max(st.query.max_sh_creates())
+    };
     match s.parse::<u64>() {
         Ok(n) if n <= max && s.bytes().all(|b| b.is_ascii_digit()) => {
             Ok(usize::try_from(n).unwrap_or(usize::MAX))

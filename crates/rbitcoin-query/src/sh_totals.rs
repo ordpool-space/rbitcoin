@@ -62,23 +62,61 @@ pub const SH_TOTALS_FOLD_WINDOW: usize = 16;
 /// that queued it, and queues it on a later read.
 pub const SH_TOTALS_SEED_QUEUE: usize = 64;
 
-/// One side of [`Query::sh_totals_fold`]: transaction fks still to merge,
-/// ascending, each once, and where the next list read starts.
+/// One side of a fold over a script's list reads: transaction fks still to
+/// merge, ascending, each once, and where the next list read starts.
 #[derive(Default)]
-struct FoldSide {
-    pending: VecDeque<u64>,
-    lo: u64,
-    done: bool,
+pub(crate) struct FoldSide {
+    pub(crate) pending: VecDeque<u64>,
+    pub(crate) lo: u64,
+    pub(crate) done: bool,
 }
 
 impl FoldSide {
-    /// Move past a list read that returned `fks`: fewer than
-    /// [`SH_TOTALS_FOLD_WINDOW`] means none is left above the last.
-    fn advance(&mut self, fks: &[Fk]) {
+    /// A side whose first list read starts at fk `lo`.
+    pub(crate) fn from(lo: u64) -> Self {
+        Self {
+            lo,
+            ..Self::default()
+        }
+    }
+
+    /// Move past a list read of `n` that returned `fks`: fewer than `n`
+    /// means none is left above the last.
+    pub(crate) fn advance(&mut self, fks: &[Fk], n: usize) {
         match fks.last() {
-            Some(last) if fks.len() >= SH_TOTALS_FOLD_WINDOW => self.lo = last.0.saturating_add(1),
+            Some(last) if fks.len() >= n => self.lo = last.0.saturating_add(1),
             _ => self.done = true,
         }
+    }
+
+    /// Queue the fks of a list read of `n` below `hi`; the first at or
+    /// above `hi` ends the side.
+    pub(crate) fn take_below(&mut self, fks: Vec<Fk>, n: usize, hi: Option<u64>) {
+        self.advance(&fks, n);
+        for fk in fks {
+            if hi.is_some_and(|h| fk.0 >= h) {
+                self.done = true;
+                break;
+            }
+            self.pending.push_back(fk.0);
+        }
+    }
+}
+
+/// Sleep until the reads since `start` fit `throttle`'s read budget, then
+/// for its fixed pause.
+pub(crate) fn pace_reads(
+    start: Option<crate::sh_spend_backfill::ProcIo>,
+    throttle: ShSpendBackfillThrottle,
+    pacer: &mut dyn ShSpendPacer,
+) {
+    let read = match (start, pacer.io()) {
+        (Some(a), Some(b)) => b.since(a).read_bytes,
+        _ => 0,
+    };
+    let wait = throttle_wait(read, pacer.elapsed(), throttle.read_kib_s) + throttle.pause;
+    if !wait.is_zero() {
+        pacer.sleep(wait);
     }
 }
 
@@ -96,15 +134,7 @@ impl ShFold<'_> {
     /// Sleep until the reads since the fold began fit the read budget, then
     /// for the fixed pause.
     fn pace(&self, pacer: &mut dyn ShSpendPacer) {
-        let read = match (self.start, pacer.io()) {
-            (Some(a), Some(b)) => b.since(a).read_bytes,
-            _ => 0,
-        };
-        let wait =
-            throttle_wait(read, pacer.elapsed(), self.throttle.read_kib_s) + self.throttle.pause;
-        if !wait.is_zero() {
-            pacer.sleep(wait);
-        }
+        pace_reads(self.start, self.throttle, pacer);
     }
 }
 
@@ -192,16 +222,71 @@ pub struct ShTotals {
     enabled: AtomicBool,
     state: RwLock<ShTotalsState>,
     dirty: AtomicBool,
-    seeds: Mutex<ShSeedQueue>,
-    seeds_ready: Condvar,
+    seeds: SeedQueue<SH_TOTALS_SEED_QUEUE>,
 }
 
-/// Scripts waiting for the background seed, oldest first. `members` holds
-/// the queued scripts and the one being seeded, so neither is queued twice.
+/// Scripts waiting for a background thread, oldest first, at most `CAP`.
+/// `members` holds the queued scripts and the one being worked on, so
+/// neither is queued twice.
 #[derive(Default)]
-struct ShSeedQueue {
+pub struct SeedQueue<const CAP: usize> {
+    state: Mutex<SeedQueueState>,
+    ready: Condvar,
+}
+
+#[derive(Default)]
+struct SeedQueueState {
     order: VecDeque<[u8; 32]>,
     members: HashSet<[u8; 32]>,
+}
+
+impl<const CAP: usize> SeedQueue<CAP> {
+    fn lock(&self) -> std::sync::MutexGuard<'_, SeedQueueState> {
+        self.state.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Queue `sh`. `false` when the queue is full; a script already queued
+    /// or being worked on stays where it is.
+    pub fn queue(&self, sh: &[u8; 32]) -> bool {
+        let mut q = self.lock();
+        if q.members.contains(sh) {
+            return true;
+        }
+        if q.members.len() >= CAP {
+            return false;
+        }
+        q.members.insert(*sh);
+        q.order.push_back(*sh);
+        self.ready.notify_all();
+        true
+    }
+
+    /// Scripts queued or being worked on.
+    pub fn pending(&self) -> usize {
+        self.lock().members.len()
+    }
+
+    /// Wait up to `d` for a queued script. `true` when one is queued.
+    pub fn wait(&self, d: Duration) -> bool {
+        let q = self.lock();
+        if !q.order.is_empty() {
+            return true;
+        }
+        let (q, _) = self
+            .ready
+            .wait_timeout(q, d)
+            .unwrap_or_else(|e| e.into_inner());
+        !q.order.is_empty()
+    }
+
+    /// The oldest queued script. It stays a member until [`Self::done`].
+    pub(crate) fn take(&self) -> Option<[u8; 32]> {
+        self.lock().order.pop_front()
+    }
+
+    pub(crate) fn done(&self, sh: &[u8; 32]) {
+        self.lock().members.remove(sh);
+    }
 }
 
 impl ShTotals {
@@ -218,51 +303,19 @@ impl ShTotals {
         self.read().clone()
     }
 
-    fn seeds(&self) -> std::sync::MutexGuard<'_, ShSeedQueue> {
-        self.seeds.lock().unwrap_or_else(|e| e.into_inner())
-    }
-
-    /// Queue `sh` for the background seed. `false` when the queue is full;
-    /// a script already queued or being seeded stays where it is.
+    /// Queue `sh` for the background seed ([`SeedQueue::queue`]).
     pub fn queue_seed(&self, sh: &[u8; 32]) -> bool {
-        let mut q = self.seeds();
-        if q.members.contains(sh) {
-            return true;
-        }
-        if q.members.len() >= SH_TOTALS_SEED_QUEUE {
-            return false;
-        }
-        q.members.insert(*sh);
-        q.order.push_back(*sh);
-        self.seeds_ready.notify_all();
-        true
+        self.seeds.queue(sh)
     }
 
     /// Scripts queued or being seeded.
     pub fn seeds_pending(&self) -> usize {
-        self.seeds().members.len()
+        self.seeds.pending()
     }
 
     /// Wait up to `d` for a queued script. `true` when one is queued.
     pub fn wait_for_seed(&self, d: Duration) -> bool {
-        let q = self.seeds();
-        if !q.order.is_empty() {
-            return true;
-        }
-        let (q, _) = self
-            .seeds_ready
-            .wait_timeout(q, d)
-            .unwrap_or_else(|e| e.into_inner());
-        !q.order.is_empty()
-    }
-
-    /// The oldest queued script. It stays a member until [`Self::seed_done`].
-    fn take_seed(&self) -> Option<[u8; 32]> {
-        self.seeds().order.pop_front()
-    }
-
-    fn seed_done(&self, sh: &[u8; 32]) {
-        self.seeds().members.remove(sh);
+        self.seeds.wait(d)
     }
 
     /// Height and hash of the kept totals, and the scripts they hold.
@@ -765,11 +818,11 @@ impl Query {
         throttle: ShSpendBackfillThrottle,
         pacer: &mut dyn ShSpendPacer,
     ) -> Result<Option<[u8; 32]>, QueryError> {
-        let Some(sh) = self.sh_totals.take_seed() else {
+        let Some(sh) = self.sh_totals.seeds.take() else {
             return Ok(None);
         };
         let res = self.sh_totals_seed(&sh, throttle, pacer);
-        self.sh_totals.seed_done(&sh);
+        self.sh_totals.seeds.done(&sh);
         res.map(|()| Some(sh))
     }
 
@@ -842,27 +895,7 @@ impl Query {
         throttle: ShSpendBackfillThrottle,
         pacer: &mut dyn ShSpendPacer,
     ) -> Result<Option<ScriptHashChainStats>, QueryError> {
-        if self.sh_spend.history_complete(sh) != Some(true) {
-            return Err(StoreError::ShSpendUnavailable(ShSpendRefusal::Building));
-        }
-        let Some(applied) = self.sh_spend.applied_height() else {
-            return Err(StoreError::ShSpendUnavailable(ShSpendRefusal::Building));
-        };
-        if view.height.0 > applied.saturating_add(SH_SPEND_READER_MAX_GAP) {
-            return Err(StoreError::ShSpendUnavailable(ShSpendRefusal::ViewAhead));
-        }
-        let mut gap = Vec::new();
-        for h in applied.saturating_add(1)..=view.height.0 {
-            let Some((header_fk, _)) = self.header_at_height(Height(h))? else {
-                return Err(StoreError::Stale("chain view moved"));
-            };
-            let Some(fks) = self.header_tx_fks(header_fk, None)? else {
-                return Err(StoreError::Stale("chain view moved"));
-            };
-            if let Some(rows) = self.sh_block_rows(&fks, |k| k == sh)?.get(sh) {
-                gap.extend(rows.spends.iter().map(|s| s.spender_fk));
-            }
-        }
+        let gap = self.sh_spend_fold_gap(sh, view)?;
         let genesis = self.genesis_coinbase_fk()?;
         let keys = (sh_spend_history_key(sh), sh_spend_live_key(sh));
         let mut fold = ShFold {
@@ -908,6 +941,42 @@ impl Query {
         Ok(Some(stats))
     }
 
+    /// The spending transactions of `sh` in the blocks above the spend
+    /// index's applied height up to `view`, for a fold that reads every
+    /// spender of a script with a complete spend history
+    /// ([`ShSpendRefusal::Building`] otherwise) at a view at most
+    /// [`SH_SPEND_READER_MAX_GAP`] blocks above that height
+    /// ([`ShSpendRefusal::ViewAhead`] otherwise). A block missing from the
+    /// chain meanwhile is [`StoreError::Stale`].
+    pub(crate) fn sh_spend_fold_gap(
+        &self,
+        sh: &[u8; 32],
+        view: &ChainView,
+    ) -> Result<Vec<Fk>, QueryError> {
+        if self.sh_spend.history_complete(sh) != Some(true) {
+            return Err(StoreError::ShSpendUnavailable(ShSpendRefusal::Building));
+        }
+        let Some(applied) = self.sh_spend.applied_height() else {
+            return Err(StoreError::ShSpendUnavailable(ShSpendRefusal::Building));
+        };
+        if view.height.0 > applied.saturating_add(SH_SPEND_READER_MAX_GAP) {
+            return Err(StoreError::ShSpendUnavailable(ShSpendRefusal::ViewAhead));
+        }
+        let mut gap = Vec::new();
+        for h in applied.saturating_add(1)..=view.height.0 {
+            let Some((header_fk, _)) = self.header_at_height(Height(h))? else {
+                return Err(StoreError::Stale("chain view moved"));
+            };
+            let Some(fks) = self.header_tx_fks(header_fk, None)? else {
+                return Err(StoreError::Stale("chain view moved"));
+            };
+            if let Some(rows) = self.sh_block_rows(&fks, |k| k == sh)?.get(sh) {
+                gap.extend(rows.spends.iter().map(|s| s.spender_fk));
+            }
+        }
+        Ok(gap)
+    }
+
     /// Read the next window of `sh`'s creates, add the outputs paying it to
     /// the funded counts and queue their transactions on `side`. `false`
     /// when cancelled.
@@ -919,7 +988,7 @@ impl Query {
         pacer: &mut dyn ShSpendPacer,
     ) -> Result<bool, QueryError> {
         let fks = self.stable_sh_create_fks_from(&fold.sh, side.lo, SH_TOTALS_FOLD_WINDOW)?;
-        side.advance(&fks);
+        side.advance(&fks, SH_TOTALS_FOLD_WINDOW);
         let mut wave = Vec::with_capacity(SH_TOTALS_FOLD_WINDOW);
         for chunk in fks.chunks(SH_TOTALS_FOLD_WINDOW) {
             if pacer.cancelled() {
@@ -965,20 +1034,8 @@ impl Query {
         pacer: &mut dyn ShSpendPacer,
     ) -> Result<bool, QueryError> {
         let n = SH_TOTALS_FOLD_WINDOW;
-        let (history, live) = {
-            let guard = self.sh_spend.table_read();
-            let Some(table) = guard.as_ref() else {
-                return Err(StoreError::ShSpendUnavailable(ShSpendRefusal::Building));
-            };
-            (
-                table.create_fks_from(history_key, side.lo, n)?,
-                table.create_fks_from(live_key, side.lo, n)?,
-            )
-        };
-        let gap: Vec<Fk> = gap.iter().copied().filter(|f| f.0 >= side.lo).collect();
-        let fks =
-            crate::scripthash::merge_from(n, vec![(history, false), (live, false), (gap, true)]);
-        side.advance(&fks);
+        let fks = self.sh_spend_window(&fold.sh, &(*history_key, *live_key), gap, side.lo, n)?;
+        side.advance(&fks, n);
         for (i, spender) in fks.into_iter().enumerate() {
             if i % n == 0 && i > 0 {
                 fold.pace(pacer);
@@ -1015,6 +1072,40 @@ impl Query {
         }
         fold.pace(pacer);
         Ok(true)
+    }
+
+    /// At least `n` of the oldest spenders at or above fk `lo` in a
+    /// script's history and live lists (`keys`) and in `gap`
+    /// ([`Self::sh_spend_fold_gap`]), in fk order, or every one from `lo`
+    /// when there are fewer.
+    pub(crate) fn sh_spend_window(
+        &self,
+        sh: &[u8; 32],
+        (history_key, live_key): &([u8; 32], [u8; 32]),
+        gap: &[Fk],
+        lo: u64,
+        n: usize,
+    ) -> Result<Vec<Fk>, QueryError> {
+        use crate::sh_rows::ShRowsList;
+        let hints = [
+            self.sh_rows_hints(sh, ShRowsList::History),
+            self.sh_rows_hints(sh, ShRowsList::Live),
+        ];
+        let (history, live) = {
+            let guard = self.sh_spend.table_read();
+            let Some(table) = guard.as_ref() else {
+                return Err(StoreError::ShSpendUnavailable(ShSpendRefusal::Building));
+            };
+            (
+                table.create_fks_from_hints(history_key, lo, n, &hints[0])?,
+                table.create_fks_from_hints(live_key, lo, n, &hints[1])?,
+            )
+        };
+        let gap: Vec<Fk> = gap.iter().copied().filter(|f| f.0 >= lo).collect();
+        Ok(crate::scripthash::merge_from(
+            n,
+            vec![(history, false), (live, false), (gap, true)],
+        ))
     }
 
     /// The join for `sh` would refuse above `--max-sh-creates` and the kept

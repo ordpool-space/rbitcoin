@@ -77,7 +77,7 @@ With `--sh-spend-index`, an Esplora read of a script above `--max-sh-creates` th
 | Body | Cause | `Retry-After` |
 |---|---|---|
 | `scripthash spend index: building` | the script is not tracked yet or its spend history is not complete: the activation scan, the per-script backfill or the sequential pass is still running, or the index has no applied height yet | `60` |
-| `scripthash spend index: page read budget exceeded` | a page read more than `--max-sh-creates × 3` store pages, or `/utxo` and the stats have more than `--max-sh-creates × 3 × 10 / 13` creates plus spending transactions | none: asking again gives the same answer |
+| `scripthash spend index: page read budget exceeded` | a page read more than `--max-sh-creates × 3` store pages, or `/utxo` and the stats have more than `--max-sh-creates × 3 × 10 / 13` creates plus spending transactions, or with `--sh-unspent` the script's kept unspent set alone is larger than `--sh-unspent-max-bytes` | none: asking again gives the same answer |
 | `scripthash spend index: view too far ahead` | the page's view is more than 8 blocks above the index's applied height, so the gap would be read from too many blocks | `10` |
 
 They are answered on the paged routes in both orders, on `/utxo` and on the stats, on the address and the scripthash routes alike. A cursor that is not the script's history is **422** `after_txid not found` before any of them. Without `--sh-spend-index`, on Electrum and on the `/internal` routes the cap answers as before (`scripthash join exceeds --max-sh-creates`). `scripthash index rebuilding` and `scripthash index updating` above stay separate bodies.
@@ -135,6 +135,30 @@ their bound is on entries, not pages: at most `N * 3 * 10 / 13` creates plus spe
 (23076 at the default cap). Above it `/utxo` and the stats stay 503 `scripthash spend index: page read budget exceeded`,
 before the lists are read.
 
+`--sh-unspent` (default **off**, needs `--sh-spend-index`) answers `/utxo` of such a script from
+kept unspent sets instead, so its cost is bounded by the unspent outputs and the blocks since a
+set's anchor, not by the script's history. Each tracked script has two sets, its unspent outputs
+as of the block 6 and the block 144 below the scripthash view (files
+`store/scripthash.unspent/<scripthash>` and `<scripthash>.deep`). A read starts from the 6-deep
+set, or from the 144-deep one when a reorg took the 6-deep set's block out of the best chain or the
+view (`?asof=`) is below it, adds the creates and spending transactions above that block under the
+same 8-block gap, and lays the mempool over it as above. When neither set's block is on the best
+chain at or below the view, the read folds the script's whole history. One background thread
+seeds both sets of every tracked script at the spend-index backfill's read budget, and moves a set
+forward once its anchor is more than 144 blocks behind; `unspent_sets` in `/internal/sh-spend-index`
+and the health `/progress` counts the tracked scripts with both sets (`seeded`, `tracked`) and the
+bytes they take. Only a script without either set, before its first seed, is **503** `scripthash
+totals not yet kept, seeding` with `Retry-After: 60`, and is queued first. A read that folds the
+whole history, adds blocks that read more than a reader page's budget of `--max-sh-creates × 3`
+store pages, or starts from a set of more than `--heavy-sh-creates` outputs waits for the node's
+heavy turn and holds it until its answer is written. The set counts the unspent outputs at each
+point of the history as electrs' cache does (`ordpool-space/ordpool-electrs@9267405`,
+`src/new_index/schema.rs:917-1022`): once it holds more than `--utxos-limit` the set is kept as a
+marker and `/utxo` is the **400** above, seeded again 144 blocks later. At most 65536 set files and
+`--sh-unspent-max-bytes` bytes (default 2147483648) are kept; a new set removes the least recently
+read ones. A script that has more than `--max-sh-creates` outputs paying it but no more creates is
+not served from a set: its `/utxo` stays the cap's 503.
+
 `--utxos-limit N` (default **500**) refuses such a `/utxo` with more than N unspent outputs, before
 or after the mempool is laid over it: **400**
 `Too many unspent transaction outputs (>N). Contact support to raise limits.` With `--sh-totals`
@@ -160,7 +184,7 @@ building`). The kept totals then move per connected and disconnected block. A re
 (write-behind lag, a short `?asof=`) adds or subtracts those blocks; a farther view takes the join.
 Its `mempool_stats` count the confirmed coins a pooled tx spends from that tx's prevouts. At most
 4096 scripts are kept; beyond that the stats are refused with the cap's 503. Electrum stays capped; `/utxo`
-answers above the cap only from the spend index (see `--sh-spend-index`).
+answers above the cap only from the spend index (see `--sh-spend-index` and `--sh-unspent`).
 
 `--heavy-sh-creates N` (default **10000**; **0** = off) runs unpaged joins with
 more than N creates, or more than N outputs paying the script, one at a time
@@ -796,7 +820,7 @@ No `--sh-index`.
 
 `:hash` and `POST /scripthashes/*` entries are `sha256(scriptPubKey)` hex in digest order, as electrs reads them (Electrum's scripthash is the same bytes reversed).
 This row covers stats + `/utxo` + `/txs` + `/txs/mempool` + `/txs/chain[/:last_seen_txid]` + `/txs/summary[/:last_seen_txid]` (dialect; next row).
-`/utxo` matches Electrum listunspent (mempool funding + drop mempool-spent confirmed).
+`/utxo` matches Electrum listunspent (mempool funding + drop mempool-spent confirmed). A `/utxo` request takes its share of the shared 64 MiB Esplora reply-byte budget before it reads its list, for the list, the block-hash map and the longest the rows can encode to. The share also covers a kept unspent set's read: the set, the tree its fold holds and the answer. The first share covers the rows a script can hold at most: above `--max-sh-creates` at most `--utxos-limit` + 1, or the kept totals' count when they are kept; under it one row per create, never more than `--max-sh-creates`; plus the mempool outputs paying the script. A read that finds more rows holds none past its share, counts them, and reads once more at that count; a kept unspent set with more coins than the share's rows is not read, and the fold from it stops one coin past them, so the second read is sized to `--utxos-limit`, the most the fold holds short of a 400; the share shrinks to the rows read, then to the encoded length, which it keeps until the client has read it. When a share stays spent for 30 s it is **503** `reply budget exceeded` with `Retry-After: 30`; a request waiting for its share holds no rows. A reply that could hold more than the whole budget, or a second read that finds more rows again, gets the same 503 at once. At most two such bodies encode at once, on the blocking pool, never on the `rbtc-scripts-*` workers that check block and mempool scripts.
 `/txs` and `/txs/mempool` use full Esplora tx JSON for mempool-only rows (wire from the hub).
 `?after_txid=` on `/txs` and `/txs/summary` skips through that tx (mempool then chain).
 Unknown or unparseable → **422** `after_txid not found`, and so is a path cursor (`/txs/chain/:last_seen_txid`, `/txs/summary/:last_seen_txid`) that is not 64 hex digits. Blockstream and mempool/electrs drop such a path cursor and answer the first page (`src/rest.rs`, `Txid::from_str(txid).ok()`), which a client cannot tell from a real first page.
@@ -808,7 +832,7 @@ Anything else is **400** `limit must be an integer from 1 to <max>` or `order mu
 Without either parameter the page is Esplora's, byte for byte.
 `order=asc` is oldest first (height, then txid, ascending: the reverse of newest first) and keyset: a cursor gives the rows after that tx in that order.
 On `/txs`, `order=asc` pages the confirmed history only; the mempool rows are on `/txs/mempool`.
-`?offset=K` (an extension; not in Esplora) on `/txs/chain` of `/address/:address` and `/scripthash/:hash` skips the first `K` confirmed rows in the page's order, so page `n` of a fixed `limit` is `offset = n × limit`; `order=asc` reaches the back pages from the oldest end with a small offset. `offset` is 0 to `--max-sh-creates × 3 × 814` (30,000 × 814 = 24,420,000 at the default cap; no bound with `--max-sh-creates 0`): 814 is the fewest fks a 4 KiB list page holds (an extent's last page, 24 header bytes, ulebs of at most 5 bytes), so the bound is the rows the read budget's pages (`--max-sh-creates × 3`) hold at the sparsest packing. Anything else is **400** `offset must be an integer from 0 to <max>`; with a path cursor (`/txs/chain/:last_seen_txid`) it is **400** `offset does not combine with a cursor`. Past the last row the page is `[]`. A skip that reads more than the read budget is the **503** `page read budget exceeded` of any page.
+`?offset=K` (an extension; not in Esplora) on `/txs/chain` of `/address/:address` and `/scripthash/:hash` skips the first `K` confirmed rows in the page's order, so page `n` of a fixed `limit` is `offset = n × limit`; `order=asc` reaches the back pages from the oldest end with a small offset. With `--sh-unspent`, `offset` is any integer from 0 to 18446744073709551615 (`u64::MAX`): the row checkpoints start the skip near its row and each list read at a page near its bound, so an address pages the same way at any depth; past the last row the page is `[]`, as Esplora answers. Without `--sh-unspent`, `offset` is 0 to `--max-sh-creates × 3 × 814` (30,000 × 814 = 24,420,000 at the default cap; no bound with `--max-sh-creates 0`): 814 is the fewest fks a 4 KiB list page holds (an extent's last page, 24 header bytes, ulebs of at most 5 bytes), so the bound is the rows the read budget's pages (`--max-sh-creates × 3`) hold at the sparsest packing. Anything else is **400** `offset must be an integer from 0 to <max>`; with a path cursor (`/txs/chain/:last_seen_txid`) it is **400** `offset does not combine with a cursor`. Past the last row the page is `[]`. A skip that reads more than the read budget is the **503** `page read budget exceeded` of any page.
 With `order=desc`, `limit` sets the confirmed part of `/txs`; the mempool part stays up to 50.
 A mempool-only cursor past the first 50 mempool rows returns the confirmed page.
 `POST /addresses/txs` and `POST /scripthashes/txs` (and `/txs/summary`) take a JSON array (max **300**; over → **422** `body too long`).
@@ -925,6 +949,7 @@ Output counts summed over the txids are at most 250,000, else 400 `Too many outp
 `POST /internal/txs/outspends/by-outpoint` takes `txid:vout`.
 Malformed → `{"spent":false}`.
 `GET /internal/sh-spend-index` returns the spend index's state (see [scripthash spend index](#scripthash-spend-index)).
+`GET /internal/scripthash/:hash/pages` (rbitcoin only, one script per request) says how the script's lists are stored: `creates`, and with `--sh-spend-index` `spend_history` and `spend_live` (else `null`), each `{"kind", "ovf", "extent_pages", "tail_pages", "tail_fks", "tail_complete"}`. `kind` is `absent`, `inline`, `slab` or `extent`; `ovf` is true for a list in `scripthash.ovf` (a script first paid after the last seal); `extent_pages` are an extent list's contiguous pages; `tail_pages` and `tail_fks` count the linked pages after the extent, which a read walks from the first unless a row checkpoint names a page among them. The walk stops after `max_tail_pages` (`--max-sh-creates × 3`, the reader page budget; no bound with `--max-sh-creates 0`), and then `tail_complete` is false.
 `GET /internal/address/:address` and `GET /internal/scripthash/:hash` return the public stats body, `?asof=`, and chain-tip headers, not refused by `--max-sh-creates`.
 The public routes on the socket keep the cap.
 An unused scripthash such as 64 zeros is 200 with zero counters, so a client can probe for the route.

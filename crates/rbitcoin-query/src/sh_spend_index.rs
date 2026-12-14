@@ -772,6 +772,8 @@ pub struct ShSpendStatus {
     pub eta: Option<Duration>,
     /// Why the index is off for the rest of the run.
     pub disabled_reason: Option<String>,
+    /// The kept unspent sets' readiness; `None` without `--sh-unspent`.
+    pub unspent_sets: Option<crate::sh_unspent::ShUnspentProgress>,
 }
 
 /// The last progress line: its phase, time and read counter.
@@ -2091,6 +2093,7 @@ impl Query {
             total: at.map(|(_, t)| t),
             eta,
             disabled_reason,
+            unspent_sets: self.sh_unspent_progress(),
         })
     }
 }

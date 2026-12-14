@@ -1102,7 +1102,8 @@ async fn limit_and_order_walk_the_whole_history_in_both_directions() {
 /// page is the `limit` rows after `offset` of the whole history, and past
 /// the end it is empty. An `offset` that is not a decimal integer from 0
 /// to the bound at the node's `--max-sh-creates` is 400 naming the bound,
-/// and one beside a path cursor is 400.
+/// and one beside a path cursor is 400. With `--sh-unspent` the bound is
+/// `u64::MAX`, and an offset past the end is `[]`.
 #[tokio::test]
 async fn offset_pages_are_the_slices_of_the_whole_history_in_both_orders() {
     let (addr, spk) = regtest_p2wpkh();
@@ -1159,6 +1160,29 @@ async fn offset_pages_are_the_slices_of_the_whole_history_in_both_orders() {
             (400, "offset does not combine with a cursor"),
             "{r}/{last}?offset=1"
         );
+    }
+
+    // With `--sh-unspent` any u64 offset is a page: past the last row it
+    // is `[]`, in both orders.
+    q.set_sh_unspent(true, u64::MAX);
+    let range = format!("offset must be an integer from 0 to {}", u64::MAX);
+    for r in &routes {
+        for order in ["desc", "asc"] {
+            for off in [max + 1, 10 * max, u64::MAX] {
+                let path = format!("{r}?order={order}&offset={off}");
+                let (st, body) = http_get(a, &path).await;
+                assert_eq!((st, body.as_str()), (200, "[]"), "{path}");
+            }
+            let path = format!("{r}?order={order}&offset=2&limit=3");
+            let (st, body) = http_get(a, &path).await;
+            assert_eq!(st, 200, "{path}: {body}");
+            let want = if order == "desc" { &newest_first } else { &oldest_first };
+            assert_eq!(page_txids(&body), want[2..5].to_vec(), "{path}");
+        }
+        for bad in ["-1", "abc", "18446744073709551616"] {
+            let (st, body) = http_get(a, &format!("{r}?offset={bad}")).await;
+            assert_eq!((st, body.as_str()), (400, range.as_str()), "{r}?offset={bad}");
+        }
     }
     handle.shutdown().await;
     let _ = std::fs::remove_dir_all(&dir);
@@ -1587,6 +1611,146 @@ async fn reads_above_the_cap_while_the_index_builds_are_503_building() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// With `--sh-unspent`, `/utxo` of a script above the reader's entry bound
+/// answers from its kept set: 503 `scripthash totals not yet kept,
+/// seeding` with `Retry-After: 60` until the background seed has run, then
+/// the body the uncapped join gives, on the address and the scripthash
+/// routes, on the live tip and on `asof` of the tip, with and without the
+/// heavy turn.
+#[tokio::test]
+async fn utxo_above_the_entry_bound_answers_from_the_kept_set() {
+    let (addr, spk) = regtest_p2wpkh();
+    let sh = hex_encode(script_hash(spk.as_bytes()));
+    // 31 creates and 2 spenders: one entry above the bound of 32 for 14.
+    let Tracked { dir, q, .. } = tracked_address("esplora-sh-unspent", &spk, 31, 14);
+    let q = Arc::new(q);
+    q.set_sh_unspent(true, u64::MAX);
+    let cfg = EsploraConfig::with_network("127.0.0.1:0".parse().unwrap(), Network::Regtest);
+    let handle = run_esplora(cfg, Arc::clone(&q), None).await.expect("listen");
+    let at = handle.local_addr;
+    let tip_hash = {
+        let tip = q.tip_height().unwrap();
+        block_hash_hex(&q.header_at_height(tip).unwrap().unwrap().1.hash)
+    };
+    let routes = [
+        format!("/address/{addr}/utxo"),
+        format!("/scripthash/{sh}/utxo"),
+        format!("/address/{addr}/utxo?asof={tip_hash}"),
+    ];
+    let (st, ct, retry, body) = refusal_get(at, &routes[0]).await;
+    assert_eq!(
+        (st, body.as_str(), retry.as_deref()),
+        (503, rbitcoin_store::error::SH_TOTALS_SEEDING, Some("60"))
+    );
+    assert!(ct.as_deref().is_some_and(|c| c.starts_with("text/plain")), "{ct:?}");
+    let seeded = q
+        .sh_unspent_seed_next(Default::default(), &mut NoPace)
+        .unwrap();
+    assert_eq!(seeded, Some(script_hash(spk.as_bytes())));
+    for r in &routes {
+        let (st, body) = http_get(at, r).await;
+        assert_eq!(st, 200, "{r}: {body}");
+        q.set_max_sh_creates(0);
+        let (jst, joined) = http_get(at, r).await;
+        q.set_max_sh_creates(14);
+        assert_eq!((st, &body), (jst, &joined), "{r}");
+        let utxos: Vec<Value> = serde_json::from_str(&body).unwrap();
+        assert_eq!(utxos.len(), 28, "31 coins, 3 spent: {r}");
+        // A set above `--heavy-sh-creates` is read holding the heavy turn:
+        // the request waits for it and answers the same body.
+        q.set_heavy_sh_creates(27);
+        let (hst, heavy) = http_get(at, r).await;
+        q.set_heavy_sh_creates(rbitcoin_query::DEFAULT_HEAVY_SH_CREATES);
+        assert_eq!((hst, &heavy), (st, &body), "{r} under the heavy turn");
+    }
+    handle.shutdown().await;
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Above `--max-sh-creates`, without kept totals, a script with more
+/// unspent outputs than `--utxos-limit` answers 400 "Too many unspent
+/// transaction outputs" after one read, which counts its rows past the
+/// first share's `--utxos-limit` + 1 without holding them, not 503 and
+/// not a second read.
+#[tokio::test]
+async fn a_utxo_read_past_the_limit_is_400_after_one_read() {
+    let (_addr, spk) = regtest_p2wpkh();
+    let sh = script_hash(spk.as_bytes());
+    let Tracked { dir, q, .. } = tracked_address("esplora-utxo-limit-pass", &spk, 28, 14);
+    q.set_utxos_limit(5);
+    let q = Arc::new(q);
+    let st = AppState {
+        reply_bytes: ReplyBytes::with_wait(ESPLORA_REPLY_BYTES, Duration::from_secs(30)),
+        ..join_only_state(Arc::clone(&q), Arc::new(Mutex::new(JoinCache::default())))
+    };
+    let resp = handlers::utxo_reply(st.clone(), sh, None, None).await;
+    assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+    let body = axum::body::to_bytes(resp.into_body(), usize::MAX).await.unwrap();
+    assert_eq!(
+        body.as_ref(),
+        b"Too many unspent transaction outputs (>5). Contact support to raise limits."
+    );
+    assert_eq!(st.reply_bytes.list_reads(), 1);
+    assert_eq!(st.reply_bytes.available(), ESPLORA_REPLY_BYTES);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A kept unspent set is held against the same share, at the most coins
+/// its fold holds: from the set kept below the tip it passes through the
+/// 31 coins paid before the three spends. A budget whose share covers 31
+/// rows serves the 28 of the answer in one read, live and at `asof`; one
+/// byte less and the fold stops one past its 30 rows and asks for
+/// `--utxos-limit` rows, above the budget: 503 at once, after one read.
+#[tokio::test]
+async fn a_kept_utxo_set_past_its_share_is_refused() {
+    let (_addr, spk) = regtest_p2wpkh();
+    let sh = script_hash(spk.as_bytes());
+    let Tracked { dir, q, .. } = tracked_address("esplora-kept-share", &spk, 31, 14);
+    q.set_sh_unspent(true, u64::MAX);
+    let tip = q.header_at_height(q.tip_height().unwrap()).unwrap().unwrap().1.hash;
+    let q = Arc::new(q);
+    let state = |budget: usize| AppState {
+        reply_bytes: ReplyBytes::with_wait(budget, Duration::from_secs(30)),
+        ..join_only_state(Arc::clone(&q), Arc::new(Mutex::new(JoinCache::default())))
+    };
+    // The first read queues the seed.
+    let seeding = handlers::utxo_reply(state(ESPLORA_REPLY_BYTES), sh, None, None).await;
+    assert_eq!(seeding.status(), StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(
+        q.sh_unspent_seed_next(Default::default(), &mut NoPace)
+            .unwrap(),
+        Some(sh)
+    );
+    let kept = q
+        .sh_unspent_load(&sh, rbitcoin_query::sh_unspent::ShUnspentDepth::Shallow)
+        .unwrap()
+        .expect("kept");
+    assert!(kept.anchor.0 < 31, "the fold passes the last pays");
+    let hold = rbitcoin_esplora::tx_json::utxo_hold_bound(31);
+    for asof in [None, Some(tip)] {
+        let fits = state(hold);
+        let resp = handlers::utxo_reply(fits.clone(), sh, asof, None).await;
+        assert_eq!(resp.status(), StatusCode::OK, "{asof:?}");
+        let got = axum::body::to_bytes(resp.into_body(), usize::MAX).await.unwrap();
+        assert_eq!(serde_json::from_slice::<Vec<Value>>(&got).unwrap().len(), 28);
+        assert_eq!(fits.reply_bytes.list_reads(), 1, "{asof:?}");
+
+        let short = state(hold - 1);
+        let busy = tokio::time::timeout(
+            Duration::from_secs(5),
+            handlers::utxo_reply(short.clone(), sh, asof, None),
+        )
+        .await
+        .expect("refused without waiting out the budget's wait");
+        assert_eq!(busy.status(), StatusCode::SERVICE_UNAVAILABLE, "{asof:?}");
+        let body = axum::body::to_bytes(busy.into_body(), usize::MAX).await.unwrap();
+        assert_eq!(body.as_ref(), REPLY_BUDGET_EXCEEDED.as_bytes());
+        assert_eq!(short.reply_bytes.list_reads(), 1, "{asof:?}");
+        assert_eq!(short.reply_bytes.available(), hold - 1);
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// `/utxo` of a script above the reader's entry bound is 503 `scripthash
 /// spend index: page read budget exceeded` without `Retry-After`, unless
 /// kept totals show more unspent outputs than `--utxos-limit`; the
@@ -1996,4 +2160,190 @@ async fn transaction_past_the_output_cap_is_503() {
     );
     handle.shutdown().await;
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// The `/utxo` reply of one request.
+async fn utxo_reply(st: &AppState, sh: &[u8; 32]) -> Response {
+    handlers::utxo_reply(st.clone(), *sh, None, None).await
+}
+
+/// A `/utxo` reply is charged to the reply budget for its rows and body
+/// (`utxo_hold_bound`) before its list is read, holds its real length while
+/// a client does not read it, and gives it back once read and dropped. A
+/// second `/utxo` that does not fit beside it waits out the budget's wait
+/// and answers 503 `reply budget exceeded` with `Retry-After`, charging
+/// nothing, and has read no list while it waited.
+#[tokio::test]
+async fn a_unread_utxo_body_holds_its_share_and_a_second_answers_503() {
+    let (_addr, spk) = regtest_p2wpkh();
+    let sh = script_hash(spk.as_bytes());
+    let Tracked { dir, q, .. } = tracked_address("esplora-utxo-share", &spk, 28, 14);
+    let q = Arc::new(q);
+    let state = |budget: usize, wait: Duration| AppState {
+        reply_bytes: ReplyBytes::with_wait(budget, wait),
+        ..join_only_state(Arc::clone(&q), Arc::new(Mutex::new(JoinCache::default())))
+    };
+    let big = state(ESPLORA_REPLY_BYTES, Duration::from_secs(30));
+    // Without kept totals the first share covers `--utxos-limit` + 1 rows;
+    // the read shrinks it to the rows it found before the encode.
+    let read = handlers::utxo_reply_unencoded(big.clone(), sh, None, None).await;
+    let charged = ESPLORA_REPLY_BYTES - big.reply_bytes.available();
+    let resp = ensure_json(read).await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    let want = axum::body::to_bytes(resp.into_body(), usize::MAX).await.unwrap();
+    let rows = serde_json::from_slice::<Vec<Value>>(&want).unwrap().len();
+    assert!(rows >= 20, "{rows} coins");
+    assert!(rows < q.utxos_limit() as usize, "{rows} coins");
+    assert_eq!(charged, rbitcoin_esplora::tx_json::utxo_hold_bound(rows));
+    let body_bound = rbitcoin_esplora::tx_json::utxo_body_len_bound(rows);
+    assert!(want.len() <= body_bound, "{} above the bound {body_bound}", want.len());
+    let bound = rbitcoin_esplora::tx_json::utxo_hold_bound(rows);
+
+    let st = state(bound, Duration::from_millis(200));
+    let held = utxo_reply(&st, &sh).await;
+    assert_eq!(held.status(), StatusCode::OK);
+    assert_eq!(st.reply_bytes.list_reads(), 1);
+    assert_eq!(st.reply_bytes.available(), bound - want.len());
+    let busy = utxo_reply(&st, &sh).await;
+    assert_eq!(busy.status(), StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(st.reply_bytes.list_reads(), 1, "the waiting request read a list");
+    assert_eq!(
+        busy.headers()
+            .get(axum::http::header::RETRY_AFTER)
+            .and_then(|v| v.to_str().ok()),
+        Some("30")
+    );
+    let body = axum::body::to_bytes(busy.into_body(), usize::MAX).await.unwrap();
+    assert_eq!(body.as_ref(), REPLY_BUDGET_EXCEEDED.as_bytes());
+    assert_eq!(st.reply_bytes.available(), bound - want.len());
+    let read = axum::body::to_bytes(held.into_body(), usize::MAX).await.unwrap();
+    assert_eq!(read, want);
+    // The slices read share the reply's bytes: written and dropped, they
+    // give the share back.
+    drop(read);
+    assert_eq!(st.reply_bytes.available(), bound);
+    let again = utxo_reply(&st, &sh).await;
+    assert_eq!(again.status(), StatusCode::OK);
+    drop(again);
+    assert_eq!(st.reply_bytes.available(), bound);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A `/utxo` reply whose rows and body may hold more than the whole reply
+/// budget is refused at once with the budget's 503, `Retry-After` and
+/// marker, not charged a capped share it could outgrow; one that fits is
+/// served.
+#[tokio::test]
+async fn a_utxo_body_above_the_whole_budget_is_refused() {
+    let (_addr, spk) = regtest_p2wpkh();
+    let sh = script_hash(spk.as_bytes());
+    let Tracked { dir, q, .. } = tracked_address("esplora-utxo-over", &spk, 28, 14);
+    let q = Arc::new(q);
+    let state = |budget: usize| AppState {
+        reply_bytes: ReplyBytes::with_wait(budget, Duration::from_secs(30)),
+        ..join_only_state(Arc::clone(&q), Arc::new(Mutex::new(JoinCache::default())))
+    };
+    let big = state(ESPLORA_REPLY_BYTES);
+    let resp = utxo_reply(&big, &sh).await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    let want = axum::body::to_bytes(resp.into_body(), usize::MAX).await.unwrap();
+    let rows = serde_json::from_slice::<Vec<Value>>(&want).unwrap().len();
+    let bound = rbitcoin_esplora::tx_json::utxo_hold_bound(rows);
+
+    let small = state(bound - 1);
+    let busy = tokio::time::timeout(Duration::from_secs(5), utxo_reply(&small, &sh))
+        .await
+        .expect("refused without waiting out the budget's wait");
+    assert_eq!(busy.status(), StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(
+        busy.headers()
+            .get(axum::http::header::RETRY_AFTER)
+            .and_then(|v| v.to_str().ok()),
+        Some("30")
+    );
+    let body = axum::body::to_bytes(busy.into_body(), usize::MAX).await.unwrap();
+    assert_eq!(body.as_ref(), REPLY_BUDGET_EXCEEDED.as_bytes());
+    assert_eq!(small.reply_bytes.available(), bound - 1);
+
+    let exact = state(bound);
+    let ok = utxo_reply(&exact, &sh).await;
+    assert_eq!(ok.status(), StatusCode::OK);
+    let got = axum::body::to_bytes(ok.into_body(), usize::MAX).await.unwrap();
+    assert_eq!(got, want);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A `/utxo` read whose first share, one row per create, is below the
+/// rows the script holds counts them without holding them and reads the
+/// list once more at that count: two passes, and the reply is whole. A
+/// budget that covers the first share but not the count answers 503 after
+/// the first pass, holding nothing.
+#[tokio::test]
+async fn a_utxo_read_past_its_first_share_reads_once_more() {
+    let spk: &[u8] = &[0x00, 0x14, 0xc3, 0xc3, 0xc3, 0xc3, 0xc3, 0xc3, 0xc3, 0xc3, 0xc3, 0xc3,
+        0xc3, 0xc3, 0xc3, 0xc3, 0xc3, 0xc3, 0xc3, 0xc3, 0xc3, 0xc3];
+    let sh = script_hash(spk);
+    let (dir, q) = temp_query("esplora-utxo-passes");
+    let (h0, cb0) = coinbase(0, Fk::NULL, None);
+    q.connect_block(Height(0), &h0, &[cb0, pay_outputs(1, 40, spk)])
+        .unwrap();
+    assert_eq!(q.scripthash_create_count(&sh).unwrap(), 1);
+    let q = Arc::new(q);
+    let state = |budget: usize| AppState {
+        reply_bytes: ReplyBytes::with_wait(budget, Duration::from_millis(200)),
+        ..join_only_state(Arc::clone(&q), Arc::new(Mutex::new(JoinCache::default())))
+    };
+    let st = state(ESPLORA_REPLY_BYTES);
+    let resp = utxo_reply(&st, &sh).await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    let got = axum::body::to_bytes(resp.into_body(), usize::MAX).await.unwrap();
+    assert_eq!(serde_json::from_slice::<Vec<Value>>(&got).unwrap().len(), 40);
+    assert_eq!(st.reply_bytes.list_reads(), 2);
+    // The slices read share the reply's bytes: dropped, they give it back.
+    drop(got);
+    assert_eq!(st.reply_bytes.available(), ESPLORA_REPLY_BYTES);
+
+    let short = state(rbitcoin_esplora::tx_json::utxo_hold_bound(40) - 1);
+    let busy = utxo_reply(&short, &sh).await;
+    assert_eq!(busy.status(), StatusCode::SERVICE_UNAVAILABLE);
+    let body = axum::body::to_bytes(busy.into_body(), usize::MAX).await.unwrap();
+    assert_eq!(body.as_ref(), REPLY_BUDGET_EXCEEDED.as_bytes());
+    assert_eq!(short.reply_bytes.list_reads(), 1);
+    assert_eq!(
+        short.reply_bytes.available(),
+        rbitcoin_esplora::tx_json::utxo_hold_bound(40) - 1
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// `/internal/scripthash/:hash/pages` names each spend list by its own
+/// list: the tracked address's spends come after the scan, so its live
+/// spends list holds them and its spend history list does not.
+#[cfg(unix)]
+#[tokio::test]
+async fn the_pages_route_names_history_and_live_by_their_own_lists() {
+    use rbitcoin_store::scripthash_range::ShListKind;
+    let (_addr, spk) = regtest_p2wpkh();
+    let sh = script_hash(spk.as_bytes());
+    let Tracked { dir, q, .. } = tracked_address("esplora-sh-pages", &spk, 28, 14);
+    let q = Arc::new(q);
+    let layout = q.sh_list_layout(&sh).unwrap();
+    let (history, live) = layout.spend.expect("index on");
+    assert_eq!(history.kind, ShListKind::Absent, "{layout:?}");
+    assert_ne!(live.kind, ShListKind::Absent, "{layout:?}");
+    let st = join_only_state(Arc::clone(&q), Arc::new(Mutex::new(JoinCache::default())));
+    let resp = rbitcoin_esplora::internal::get_internal_scripthash_pages(
+        axum::extract::State(st),
+        axum::extract::Path(rbitcoin_primitives::hex_encode(sh)),
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    let body = axum::body::to_bytes(resp.into_body(), usize::MAX).await.unwrap();
+    let got: serde_json::Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(got["spend_history"]["kind"], "absent", "{got}");
+    assert_ne!(got["spend_live"]["kind"], "absent", "{got}");
+    assert_eq!(got["spend_live"]["ovf"], live.ovf, "{got}");
+    assert_eq!(got["creates"]["kind"], "slab", "{got}");
+    drop(q);
+    let _ = dir;
 }

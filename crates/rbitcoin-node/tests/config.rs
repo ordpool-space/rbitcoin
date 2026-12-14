@@ -1483,6 +1483,54 @@ fn sh_spend_backfill_flags_apply_and_validate() {
     );
 }
 
+/// `sh_outputs_probe` applies from the conf file and needs the scripthash
+/// index and a cap, as the backfill probe does.
+#[test]
+fn sh_outputs_probe_applies_and_validates() {
+    let mut c = NodeConfig::default().with_datadir(tmp());
+    assert!(!c.sh_outputs_probe, "sh_outputs_probe defaults off");
+    c.validate().expect("no probe, nothing to check");
+    c.apply_kv("sh_outputs_probe", "1").unwrap();
+    assert!(c.sh_outputs_probe);
+    let err = c.validate().unwrap_err().to_string();
+    assert!(err.contains("--sh-outputs-probe needs --sh-index"), "{err}");
+    c.apply_kv("sh_index", "1").unwrap();
+    c.validate().expect("probe with --sh-index");
+    c.apply_kv("max_sh_creates", "0").unwrap();
+    let err = c.validate().unwrap_err().to_string();
+    assert!(
+        err.contains("--sh-outputs-probe needs --max-sh-creates above 0"),
+        "{err}"
+    );
+    c.apply_kv("sh_outputs_probe", "0").unwrap();
+    c.validate().expect("probe off, no cap needed");
+}
+
+/// `sh_unspent` and `sh_unspent_max_bytes` apply from the conf file; the
+/// kept sets need the spend index.
+#[test]
+fn sh_unspent_applies_and_needs_the_spend_index() {
+    let mut c = NodeConfig::default().with_datadir(tmp());
+    assert!(!c.sh_unspent, "sh_unspent defaults off");
+    assert_eq!(
+        c.sh_unspent_max_bytes,
+        rbitcoin_query::sh_unspent::DEFAULT_SH_UNSPENT_MAX_BYTES
+    );
+    assert_eq!(c.apply_kv("sh_unspent", "1").unwrap(), ConfApply::Applied);
+    assert!(c.sh_unspent);
+    assert_eq!(
+        c.apply_kv("sh_unspent_max_bytes", "4096").unwrap(),
+        ConfApply::Applied
+    );
+    assert_eq!(c.sh_unspent_max_bytes, 4096);
+    assert!(c.apply_kv("sh_unspent_max_bytes", "-1").is_err());
+    let err = c.validate().unwrap_err().to_string();
+    assert!(err.contains("--sh-unspent needs --sh-spend-index"), "{err}");
+    c.apply_kv("sh_index", "1").unwrap();
+    c.apply_kv("sh_spend_index", "1").unwrap();
+    c.validate().expect("kept sets with the spend index");
+}
+
 #[test]
 fn sh_spend_index_needs_the_scripthash_index_and_a_cap() {
     let mut c = NodeConfig::default().with_datadir(tmp());

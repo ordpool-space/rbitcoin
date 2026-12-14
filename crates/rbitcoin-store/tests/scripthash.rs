@@ -94,6 +94,7 @@ pub(crate) fn four_shard_dir_table(dir: &std::path::Path) -> ScriptHashTable {
                 live_count: 0,
                 bump: payload0,
                 free_head: [0; SH_MAX_CLASS as usize + 1],
+                free_seq: 0,
             },
         )
         .unwrap();
@@ -112,6 +113,7 @@ pub(crate) fn four_shard_dir_table(dir: &std::path::Path) -> ScriptHashTable {
             live_count: 0,
             bump: payload0,
             free_head: [0; SH_MAX_CLASS as usize + 1],
+            free_seq: 0,
         },
     )
     .unwrap();
@@ -2192,6 +2194,7 @@ fn shared_body_table(dir: &std::path::Path) -> Result<ScriptHashTable, StoreErro
             live_count: 0,
             bump: payload0,
             free_head: [0; SH_MAX_CLASS as usize + 1],
+            free_seq: 0,
         },
     )
     .unwrap();
@@ -4602,6 +4605,7 @@ fn scripthash_page_free_revisit_is_corrupt() {
         live_count: 0,
         bump: page_l + SH_PAGE_SIZE as u64,
         free_head,
+        free_seq: 0,
     };
     let (tx, rx) = std::sync::mpsc::channel();
     std::thread::spawn(move || {

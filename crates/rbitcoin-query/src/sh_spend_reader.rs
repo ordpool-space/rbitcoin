@@ -50,6 +50,11 @@ impl Drop for ShSpendReaderAllowed {
     }
 }
 
+/// This thread holds [`ShSpendReaderAllowed`].
+pub(crate) fn sh_spend_reader_allowed() -> bool {
+    SH_SPEND_READER_ALLOWED.with(std::cell::Cell::get)
+}
+
 thread_local! {
     static SH_SPEND_READER_PAGE_BUDGET: std::cell::Cell<Option<u64>> =
         const { std::cell::Cell::new(None) };
@@ -173,6 +178,14 @@ impl Drop for ShSpendReaderPageBudget {
     }
 }
 
+/// The page budget on this thread: [`set_sh_spend_reader_page_budget`]'s
+/// while held, else [`sh_spend_reader_page_budget`] of `cap`.
+pub(crate) fn sh_spend_reader_page_limit(cap: u32) -> u64 {
+    SH_SPEND_READER_PAGE_BUDGET
+        .with(std::cell::Cell::get)
+        .unwrap_or_else(|| sh_spend_reader_page_budget(cap))
+}
+
 /// The pages a reader answer has read since `start`, against `limit`.
 #[derive(Clone, Copy, Debug)]
 pub struct ShSpendReadBudget {
@@ -222,6 +235,9 @@ pub struct ShSpendReader {
     pub listed: u64,
     history_key: [u8; 32],
     live_key: [u8; 32],
+    /// Pages of the history and live lists named by the script's row
+    /// checkpoints, ascending.
+    hints: [Vec<rbitcoin_store::scripthash_range::ShPageHint>; 2],
     /// The spend index's applied height when the lists were read.
     pub applied: u32,
     /// Creates plus history and live entries, counted before the lists are
@@ -311,7 +327,7 @@ impl Query {
     ) -> Result<Result<ShSpendReader, ShSpendMiss>, QueryError> {
         use rbitcoin_store::error::ShSpendRefusal;
         let refused = |r| Ok(Err(ShSpendMiss::Refused(r)));
-        if !SH_SPEND_READER_ALLOWED.with(std::cell::Cell::get) || !self.sh_spend_index_enabled() {
+        if !sh_spend_reader_allowed() || !self.sh_spend_index_enabled() {
             return Ok(Err(ShSpendMiss::Unused));
         }
         // The applied height is read before the lists. A block applied in
@@ -347,9 +363,7 @@ impl Query {
                 + u64::from(table.create_count(&live_key)?)
         };
         let limit = match bound {
-            ShSpendBound::Pages => SH_SPEND_READER_PAGE_BUDGET
-                .with(std::cell::Cell::get)
-                .unwrap_or_else(|| sh_spend_reader_page_budget(self.max_sh_creates())),
+            ShSpendBound::Pages => sh_spend_reader_page_limit(self.max_sh_creates()),
             ShSpendBound::Entries => {
                 let max = SH_SPEND_READER_MAX_ENTRIES
                     .with(std::cell::Cell::get)
@@ -417,6 +431,10 @@ impl Query {
             listed: entries - u64::from(creates),
             history_key,
             live_key,
+            hints: [
+                self.sh_rows_hints(scripthash, crate::sh_rows::ShRowsList::History),
+                self.sh_rows_hints(scripthash, crate::sh_rows::ShRowsList::Live),
+            ],
             applied,
             entries,
             budget,
@@ -444,8 +462,8 @@ impl Query {
                 ));
             };
             (
-                table.create_fks_before(&reader.history_key, hi, n)?,
-                table.create_fks_before(&reader.live_key, hi, n)?,
+                table.create_fks_before_hints(&reader.history_key, hi, n, &reader.hints[0])?,
+                table.create_fks_before_hints(&reader.live_key, hi, n, &reader.hints[1])?,
             )
         };
         reader.budget.check()?;
@@ -473,8 +491,8 @@ impl Query {
                 ));
             };
             (
-                table.create_fks_from(&reader.history_key, lo, n)?,
-                table.create_fks_from(&reader.live_key, lo, n)?,
+                table.create_fks_from_hints(&reader.history_key, lo, n, &reader.hints[0])?,
+                table.create_fks_from_hints(&reader.live_key, lo, n, &reader.hints[1])?,
             )
         };
         reader.budget.check()?;

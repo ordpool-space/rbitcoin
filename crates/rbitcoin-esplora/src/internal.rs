@@ -372,6 +372,59 @@ pub async fn get_internal_scripthash(
     .await
 }
 
+/// A list's layout as JSON: `kind` (`absent`, `inline`, `slab`,
+/// `extent`), `ovf`, `extent_pages`, `tail_pages`, `tail_fks`,
+/// `tail_complete`.
+fn list_pages_json(p: rbitcoin_store::scripthash_range::ShListPages) -> Value {
+    use rbitcoin_store::scripthash_range::ShListKind;
+    json!({
+        "kind": match p.kind {
+            ShListKind::Absent => "absent",
+            ShListKind::Inline => "inline",
+            ShListKind::Slab => "slab",
+            ShListKind::Extent => "extent",
+        },
+        "ovf": p.ovf,
+        "extent_pages": p.extent_pages,
+        "tail_pages": p.tail_pages,
+        "tail_fks": p.tail_fks,
+        "tail_complete": p.tail_complete,
+    })
+}
+
+/// `GET /internal/scripthash/:hash/pages`: how the script's creates list
+/// and, with `--sh-spend-index`, its spend history and live spends lists
+/// are stored (`creates`, `spend_history`, `spend_live`, each
+/// `list_pages_json`, the spend lists `null` without the index), and
+/// `max_tail_pages`, where each walk of linked pages stops
+/// ([`rbitcoin_query::Query::sh_list_layout`]). One script per request.
+#[cfg(unix)]
+pub async fn get_internal_scripthash_pages(
+    State(st): State<AppState>,
+    Path(sh_hex): Path<String>,
+) -> Response {
+    let Ok(sh) = parse_scripthash(&sh_hex) else {
+        return not_found();
+    };
+    spawn_join(move || {
+        let layout = match st.query.sh_list_layout(&sh) {
+            Ok(l) => l,
+            Err(e) => return store_err(e),
+        };
+        let (history, live) = match layout.spend {
+            Some((h, l)) => (list_pages_json(h), list_pages_json(l)),
+            None => (Value::Null, Value::Null),
+        };
+        json_reply_here(json!({
+            "max_tail_pages": layout.max_tail_pages,
+            "creates": list_pages_json(layout.creates),
+            "spend_history": history,
+            "spend_live": live,
+        }))
+    })
+    .await
+}
+
 /// `GET /internal/address/:a/history`. See [`get_internal_scripthash_history`].
 #[cfg(unix)]
 pub async fn get_internal_address_history(
@@ -749,8 +802,10 @@ fn outspends_pinned(query: &rbitcoin_query::Query) {
 
 /// The spend index's state as JSON: `null` without `--sh-spend-index`, else
 /// `ready`, `phase`, `scan_done`, `tracked`, `history_done`,
-/// `history_pending`, `done`, `total`, `percent`, `eta_secs` and
-/// `disabled_reason`. The health `/progress` route carries the same object.
+/// `history_pending`, `done`, `total`, `percent`, `eta_secs`,
+/// `disabled_reason` and `unspent_sets` (`seeded`, `tracked` and `bytes` of
+/// the kept unspent sets, `null` without `--sh-unspent`). The health
+/// `/progress` route carries the same object.
 pub fn sh_spend_status_json(
     status: Option<rbitcoin_query::sh_spend_index::ShSpendStatus>,
 ) -> serde_json::Value {
@@ -776,6 +831,11 @@ pub fn sh_spend_status_json(
         "percent": percent,
         "eta_secs": s.eta.map(|d| d.as_secs()),
         "disabled_reason": s.disabled_reason,
+        "unspent_sets": s.unspent_sets.map(|u| serde_json::json!({
+            "seeded": u.seeded,
+            "tracked": u.tracked,
+            "bytes": u.bytes,
+        })),
     })
 }
 

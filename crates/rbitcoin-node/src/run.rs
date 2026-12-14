@@ -1380,6 +1380,8 @@ pub async fn run_p2p(config: NodeConfig) -> Result<(), NodeError> {
                     let _probes = spawn_sh_spend_probes(&node.hub.query, &config, &shutdown.flag);
                     let _scan = spawn_sh_spend_scan(&node.hub.query, &config, &shutdown.flag);
                     let _seeder = spawn_sh_totals_seeder(&node.hub.query, &config, &shutdown.flag);
+                    let _unspent =
+                        spawn_sh_unspent_seeder(&node.hub.query, &config, &shutdown.flag);
                 }
                 Err(e) => shutdown.fail(e),
             }
@@ -2852,6 +2854,7 @@ pub fn apply_startup_index_mode(
     query.set_heavy_sh_creates(config.heavy_sh_creates);
     query.set_utxos_limit(config.utxos_limit);
     query.set_sh_totals(config.sh_totals);
+    query.set_sh_unspent(config.sh_unspent, config.sh_unspent_max_bytes);
     query.set_sh_spend_index(config.sh_spend_index)?;
     query.set_seqsigwit_ram_threshold_bytes(config.prune_seqsigwit_ram_threshold_bytes)?;
     startup_seqsigwit_keep(query, config, taproot_height)?;
@@ -3085,31 +3088,46 @@ pub async fn run_ibd_or_skip(
     catch_up
 }
 
-/// `--sh-spend-backfill-probe`: the dry runs on a thread of their own,
-/// each result one INFO line, also returned by the thread. No thread
-/// without the flag.
+/// `--sh-spend-backfill-probe` and `--sh-outputs-probe`: the dry runs on a
+/// thread of their own, the backfill probes first, each result one INFO
+/// line, also returned by the thread. No thread without either flag.
 pub fn spawn_sh_spend_probes(
     query: &Arc<Query>,
     config: &NodeConfig,
     stop: &Arc<AtomicBool>,
 ) -> Option<std::thread::JoinHandle<Vec<String>>> {
-    if config.sh_spend_backfill_probes.is_empty() {
+    if config.sh_spend_backfill_probes.is_empty() && !config.sh_outputs_probe {
         return None;
     }
     let (query, stop) = (Arc::clone(query), Arc::clone(stop));
     let probes = config.sh_spend_backfill_probes.clone();
+    let outputs = config.sh_outputs_probe;
     let throttle = config.sh_spend_backfill_throttle;
     let min_creates = config.max_sh_creates;
     let spawned = std::thread::Builder::new()
         .name("sh-spend-probe".into())
         .spawn(move || {
-            query.sh_spend_backfill_probes(
-                &probes,
-                throttle,
-                min_creates,
-                &mut || Box::new(rbitcoin_query::sh_spend_backfill::ProcPacer::new(&stop)),
-                &mut |line| info!("{line}"),
-            )
+            let mut lines = if probes.is_empty() {
+                Vec::new()
+            } else {
+                query.sh_spend_backfill_probes(
+                    &probes,
+                    throttle,
+                    min_creates,
+                    &mut || Box::new(rbitcoin_query::sh_spend_backfill::ProcPacer::new(&stop)),
+                    &mut |line| info!("{line}"),
+                )
+            };
+            if outputs {
+                let mut pacer = rbitcoin_query::sh_spend_backfill::ProcPacer::new(&stop);
+                let line = match query.sh_outputs_probe(throttle, &mut pacer) {
+                    Ok(r) => r.to_string(),
+                    Err(e) => format!("sh-outputs probe failed: {e}"),
+                };
+                info!("{line}");
+                lines.push(line);
+            }
+            lines
         });
     match spawned {
         Ok(handle) => Some(handle),
@@ -3183,15 +3201,73 @@ pub fn spawn_sh_totals_seeder(
     if !config.sh_totals {
         return None;
     }
+    spawn_seeder(
+        Seeder {
+            name: "sh-totals",
+            wait: |q, d| q.sh_totals.wait_for_seed(d),
+            next: |q, t, p| q.sh_totals_seed_next(t, p),
+        },
+        query,
+        config,
+        stop,
+    )
+}
+
+/// `--sh-unspent`: the one thread that seeds and moves forward kept
+/// unspent sets, as [`spawn_sh_totals_seeder`] does for kept totals. With
+/// its queue empty it queues every tracked script whose sets are missing
+/// or stale ([`Query::sh_unspent_wait`]), so every tracked script is
+/// seeded without being asked for.
+pub fn spawn_sh_unspent_seeder(
+    query: &Arc<Query>,
+    config: &NodeConfig,
+    stop: &Arc<AtomicBool>,
+) -> Option<std::thread::JoinHandle<()>> {
+    if !config.sh_unspent {
+        return None;
+    }
+    spawn_seeder(
+        Seeder {
+            name: "sh-unspent",
+            wait: Query::sh_unspent_wait,
+            next: |q, t, p| q.sh_unspent_seed_next(t, p),
+        },
+        query,
+        config,
+        stop,
+    )
+}
+
+type SeedNext = fn(
+    &Query,
+    rbitcoin_query::sh_spend_backfill::ShSpendBackfillThrottle,
+    &mut dyn rbitcoin_query::sh_spend_backfill::ShSpendPacer,
+) -> Result<Option<[u8; 32]>, rbitcoin_query::QueryError>;
+
+/// One background seeder: its log name, how it waits for a queued script
+/// and how it seeds the next one.
+#[derive(Clone, Copy)]
+struct Seeder {
+    name: &'static str,
+    wait: fn(&Query, Duration) -> bool,
+    next: SeedNext,
+}
+
+fn spawn_seeder(
+    seeder: Seeder,
+    query: &Arc<Query>,
+    config: &NodeConfig,
+    stop: &Arc<AtomicBool>,
+) -> Option<std::thread::JoinHandle<()>> {
     let (query, stop) = (Arc::clone(query), Arc::clone(stop));
     let throttle = config.sh_spend_backfill_throttle;
     let spawned = std::thread::Builder::new()
-        .name("sh-totals-seed".into())
-        .spawn(move || sh_totals_seed_loop(&query, throttle, &stop));
+        .name(format!("{}-seed", seeder.name))
+        .spawn(move || seed_loop(seeder, &query, throttle, &stop));
     match spawned {
         Ok(handle) => Some(handle),
         Err(e) => {
-            warn!("sh-totals: seeder spawn: {e}");
+            warn!("{}: seeder spawn: {e}", seeder.name);
             None
         }
     }
@@ -3199,25 +3275,27 @@ pub fn spawn_sh_totals_seeder(
 
 /// Seed queued scripts until `stop`, waking at least every 500 ms to see
 /// it.
-pub fn sh_totals_seed_loop(
+fn seed_loop(
+    seeder: Seeder,
     query: &Query,
     throttle: rbitcoin_query::sh_spend_backfill::ShSpendBackfillThrottle,
     stop: &AtomicBool,
 ) {
     while !stop.load(Ordering::Relaxed) {
-        if !query.sh_totals.wait_for_seed(Duration::from_millis(500)) {
+        if !(seeder.wait)(query, Duration::from_millis(500)) {
             continue;
         }
         let mut pacer = rbitcoin_query::sh_spend_backfill::ProcPacer::new(stop);
         let t0 = Instant::now();
-        match query.sh_totals_seed_next(throttle, &mut pacer) {
+        match (seeder.next)(query, throttle, &mut pacer) {
             Ok(Some(sh)) => info!(
-                "sh-totals: seed pass done scripthash={} elapsed_ms={}",
+                "{}: seed pass done scripthash={} elapsed_ms={}",
+                seeder.name,
                 rbitcoin_primitives::hex_encode(sh),
                 t0.elapsed().as_millis()
             ),
             Ok(None) => {}
-            Err(e) => warn!("sh-totals: seed failed ({e})"),
+            Err(e) => warn!("{}: seed failed ({e})", seeder.name),
         }
     }
 }
