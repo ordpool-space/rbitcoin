@@ -1585,6 +1585,128 @@ fn fanout_hub(
     (dir, hub, txs)
 }
 
+/// A regtest hub whose tip holds one parent per entry of `outs`, each
+/// paying that many outputs, every output to its own script
+/// (`<parent> <vout> OP_2DROP OP_TRUE`).
+#[cfg(debug_assertions)]
+fn parents_hub(
+    label: &str,
+    outs: &[u32],
+) -> (
+    rbitcoin_query::testutil::TempDir,
+    ChainHub,
+    Vec<bitcoin::Transaction>,
+) {
+    let (dir, hub) = rbitcoin_net::chain::tiny_regtest_hub_labeled(label);
+    hub.ensure_genesis().unwrap();
+    let params = rbitcoin_consensus::ChainParams::regtest();
+    let genesis = bitcoin::blockdata::constants::genesis_block(bitcoin::Network::Regtest);
+    let last = outs.len() as u32 + params.coinbase_maturity();
+    let (tip, tip_time, cbs) = rbitcoin_query::pad_empty_from(
+        &hub.query,
+        &params,
+        genesis.block_hash(),
+        genesis.header.time,
+        1,
+        last,
+        outs.len() as u32,
+    );
+    let parents: Vec<bitcoin::Transaction> = outs
+        .iter()
+        .zip(&cbs)
+        .enumerate()
+        .map(|(p, (&n, cb))| {
+            let mut tx = pool_tx(bitcoin::OutPoint { txid: *cb, vout: 0 });
+            tx.output = (0..n)
+                .map(|v| bitcoin::TxOut {
+                    value: bitcoin::Amount::from_sat(2_000),
+                    script_pubkey: bitcoin::ScriptBuf::from_bytes(vec![
+                        0x01, p as u8, 0x01, v as u8, 0x6d, 0x51,
+                    ]),
+                })
+                .collect();
+            tx
+        })
+        .collect();
+    let height = last + 1;
+    let time = tip_time + 600;
+    let bits = rbitcoin_query::expected_next_bits(
+        &hub.query,
+        &params,
+        rbitcoin_primitives::Height(height),
+        time,
+    )
+    .unwrap();
+    let block = rbitcoin_consensus::regtest_pad::mine_regtest_paying_bits(
+        tip,
+        time,
+        height,
+        bitcoin::ScriptBuf::from_bytes(vec![0x51]),
+        parents.clone(),
+        bits,
+    );
+    rbitcoin_query::accept_and_connect_block(
+        &hub.query,
+        &params,
+        rbitcoin_primitives::Height(height),
+        &block,
+        rbitcoin_consensus::Milestone::NONE,
+    )
+    .unwrap();
+    hub.query.apply_sh_pending().unwrap();
+    hub.clock.set_mock(i64::from(time) + 1);
+    (dir, hub, parents)
+}
+
+/// Opening a saved pool reads each confirmed parent's outputs once, however
+/// many pooled txs spend it: the script hashes of a parent's spent outputs
+/// come from one body read of that parent. Each pooled tx is indexed under
+/// the script of the output it spends.
+#[cfg(debug_assertions)]
+#[test]
+fn pool_open_reads_each_parent_body_once() {
+    for outs in [&[6u32][..], &[5, 4][..]] {
+        let (dir, hub, parents) = parents_hub("mempool-open-parent-reads", outs);
+        let txs: Vec<bitcoin::Transaction> = parents
+            .iter()
+            .flat_map(|parent| {
+                let txid = parent.compute_txid();
+                (0..parent.output.len() as u32)
+                    .map(move |vout| pool_tx(bitcoin::OutPoint { txid, vout }))
+            })
+            .collect();
+        let loaded: Vec<(&bitcoin::Transaction, u64)> =
+            txs.iter().map(|t| (t, POOL_T0 - 10)).collect();
+        let _ = hub.query.store().txs.sample_reset_body_decodes();
+        load_pool(&dir, &hub, &loaded, POOL_T0);
+        assert_eq!(
+            hub.query.store().txs.sample_reset_body_decodes(),
+            parents.len() as u64,
+            "body reads for parents with {outs:?} outputs"
+        );
+        let mp = hub.mempool().unwrap();
+        for tx in &txs {
+            let prev = tx.input[0].previous_output;
+            let parent = parents
+                .iter()
+                .find(|p| p.compute_txid() == prev.txid)
+                .unwrap();
+            let spent = &parent.output[prev.vout as usize].script_pubkey;
+            let sh = rbitcoin_store::script_hash(spent.as_bytes());
+            assert!(
+                mp.scripthash_indexes_tx(&sh, &tx.compute_txid()),
+                "{prev} indexed under its own script"
+            );
+            for other in parents.iter().flat_map(|p| &p.output) {
+                if &other.script_pubkey != spent {
+                    let other_sh = rbitcoin_store::script_hash(other.script_pubkey.as_bytes());
+                    assert!(!mp.scripthash_indexes_tx(&other_sh, &tx.compute_txid()));
+                }
+            }
+        }
+    }
+}
+
 /// Core splits its `mempool` reply into `inv` messages of at most
 /// `MAX_INV_SZ` (50,000) entries and sends no end marker
 /// (`src/net_processing.cpp:124`, `5749-5753`, v30.2). With 70,000 pooled
