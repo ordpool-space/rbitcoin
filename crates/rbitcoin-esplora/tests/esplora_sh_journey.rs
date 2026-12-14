@@ -1667,6 +1667,34 @@ async fn utxo_above_the_entry_bound_answers_from_the_kept_set() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// Above `--max-sh-creates`, without kept totals, a script with more
+/// unspent outputs than `--utxos-limit` answers 400 "Too many unspent
+/// transaction outputs" after one read, which counts its rows past the
+/// first share's `--utxos-limit` + 1 without holding them, not 503 and
+/// not a second read.
+#[tokio::test]
+async fn a_utxo_read_past_the_limit_is_400_after_one_read() {
+    let (_addr, spk) = regtest_p2wpkh();
+    let sh = script_hash(spk.as_bytes());
+    let Tracked { dir, q, .. } = tracked_address("esplora-utxo-limit-pass", &spk, 28, 14);
+    q.set_utxos_limit(5);
+    let q = Arc::new(q);
+    let st = AppState {
+        reply_bytes: ReplyBytes::with_wait(ESPLORA_REPLY_BYTES, Duration::from_secs(30)),
+        ..join_only_state(Arc::clone(&q), Arc::new(Mutex::new(JoinCache::default())))
+    };
+    let resp = handlers::utxo_reply(st.clone(), sh, None, None).await;
+    assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+    let body = axum::body::to_bytes(resp.into_body(), usize::MAX).await.unwrap();
+    assert_eq!(
+        body.as_ref(),
+        b"Too many unspent transaction outputs (>5). Contact support to raise limits."
+    );
+    assert_eq!(st.reply_bytes.list_reads(), 1);
+    assert_eq!(st.reply_bytes.available(), ESPLORA_REPLY_BYTES);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// A kept unspent set is held against the same share: a budget that
 /// covers its rows serves it in one read, live and at `asof`; one row less
 /// and the read that found more rows than its share answers 503 at once,
