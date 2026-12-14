@@ -290,6 +290,7 @@ impl Query {
         let was = self.sh_unspent.enabled.swap(on, AtomicOrdering::SeqCst);
         if on && !was {
             self.list_sh_unspent();
+            self.list_sh_rows();
         }
     }
 
@@ -771,10 +772,11 @@ impl Query {
         res.map(|()| Some(sh))
     }
 
-    /// Keep both sets of `sh`: the deep one first, then the shallow one,
-    /// which starts from the deep one when its own set cannot be moved
-    /// forward. Paced to the read budget after every list read; a
-    /// cancelled seed keeps nothing more.
+    /// Keep the row checkpoints of `sh` ([`Self::sh_rows_advance`]), then
+    /// both its sets: the deep one first, then the shallow one, which
+    /// starts from the deep one when its own set cannot be moved forward.
+    /// Paced to the read budget after every list read; a cancelled seed
+    /// keeps nothing more.
     fn sh_unspent_seed(
         &self,
         sh: &[u8; 32],
@@ -792,6 +794,9 @@ impl Query {
             pace_reads(start, throttle, pacer);
             Ok(!pacer.cancelled())
         };
+        if !self.sh_rows_advance(sh, &view, &mut step)? {
+            return Ok(());
+        }
         let Some(deep) =
             self.sh_unspent_advance(sh, ShUnspentDepth::Deep, &view, None, &mut step)?
         else {

@@ -12,6 +12,8 @@ thread_local! {
     static MAX_SH_CREATES_LIFTED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     /// [`set_offset_walk_chunk`] on this thread.
     static OFFSET_WALK_CHUNK_SET: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(None) };
+    /// List entries the current offset walk took, for its log line.
+    static OFFSET_WALKED: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
     /// The [`heavy_turn_job`] on this thread holds the heavy turn.
     static HEAVY_TURN_GRANTED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     /// A heavy join in the [`heavy_turn_job`] on this thread found the turn
@@ -308,7 +310,7 @@ impl Drop for OffsetWalkChunk {
 }
 
 /// One list walked by fk from its newest end, or with `asc` its oldest.
-struct FkWalk {
+pub(crate) struct FkWalk {
     asc: bool,
     /// Fks read and not yet taken, in walking order.
     buf: std::collections::VecDeque<Fk>,
@@ -328,15 +330,37 @@ impl FkWalk {
         }
     }
 
+    /// A walk whose first read starts at fk `bound` (`asc`) or below it.
+    pub(crate) fn from(asc: bool, bound: u64) -> Self {
+        Self {
+            bound,
+            ..Self::new(asc)
+        }
+    }
+
+    /// No fk is left and the list may hold more.
+    pub(crate) fn needs_fill(&self) -> bool {
+        self.buf.is_empty() && !self.done
+    }
+
     /// Read the next fks when none are left: fewer than asked means the
     /// list ends there.
     fn fill(&mut self, read: &mut RangeRead<'_>) -> Result<(), QueryError> {
-        if !self.buf.is_empty() || self.done {
-            return Ok(());
-        }
         let n = OFFSET_WALK_CHUNK_SET
             .with(std::cell::Cell::get)
             .unwrap_or(OFFSET_WALK_CHUNK);
+        self.fill_with(n, read)
+    }
+
+    /// [`Self::fill`] reading `n` fks at a time.
+    pub(crate) fn fill_with(
+        &mut self,
+        n: usize,
+        read: &mut RangeRead<'_>,
+    ) -> Result<(), QueryError> {
+        if !self.needs_fill() {
+            return Ok(());
+        }
         let chunk = read(self.bound, n)?;
         self.done = chunk.len() < n;
         if self.asc {
@@ -354,7 +378,7 @@ impl FkWalk {
     }
 
     /// The next fk of either walk in walking order, once when both hold it.
-    fn next_of(a: &mut Self, b: &mut Self) -> Option<Fk> {
+    pub(crate) fn next_of(a: &mut Self, b: &mut Self) -> Option<Fk> {
         let first = match (a.buf.front(), b.buf.front()) {
             (None, None) => return None,
             (Some(x), None) => *x,
@@ -2817,8 +2841,190 @@ impl Query {
     /// the spend lists are walked together in fk order, which is height
     /// order for strong txs, from the newest end or with `asc` from the
     /// oldest; heights and strong bits are resident, so the walk reads
-    /// only the lists, under the reader's budget.
+    /// only the lists, under the reader's budget. With row checkpoints
+    /// ([`crate::sh_rows`]) the walk starts at the last one at or before
+    /// the row; newest first it first walks the rows above the last one,
+    /// for the total. Logs the list entries walked at INFO.
     fn reader_offset_start(
+        &self,
+        scripthash: &[u8; 32],
+        view: &ChainView,
+        reader: &crate::sh_spend_reader::ShSpendReader,
+        offset: usize,
+        asc: bool,
+    ) -> Result<Option<(u32, usize)>, QueryError> {
+        OFFSET_WALKED.with(|c| c.set(0));
+        let at = self.reader_offset_find(scripthash, view, reader, offset, asc);
+        rbitcoin_log::info!(
+            "sh-spend-index: reader offset offset={offset} order={} walked={} height={}",
+            if asc { "asc" } else { "desc" },
+            OFFSET_WALKED.with(std::cell::Cell::get),
+            match &at {
+                Ok(Some((h, _))) => h.to_string(),
+                Ok(None) => "past the end".to_string(),
+                Err(e) => e.to_string(),
+            }
+        );
+        at
+    }
+
+    /// [`Self::reader_offset_start`] before its log line.
+    fn reader_offset_find(
+        &self,
+        scripthash: &[u8; 32],
+        view: &ChainView,
+        reader: &crate::sh_spend_reader::ShSpendReader,
+        offset: usize,
+        asc: bool,
+    ) -> Result<Option<(u32, usize)>, QueryError> {
+        let off = offset as u64;
+        if asc {
+            let Some(cp) = self.sh_rows_start(scripthash, view, off)? else {
+                return self.reader_offset_walk(scripthash, view, reader, offset, asc);
+            };
+            return self.reader_row_at(scripthash, view, reader, cp, off);
+        }
+        let Some(last) = self.sh_rows_start(scripthash, view, u64::MAX)? else {
+            return self.reader_offset_walk(scripthash, view, reader, offset, asc);
+        };
+        // Oldest first: the rows above the last checkpoint, by height, give
+        // the total and hold the newest rows.
+        let mut tail: Vec<(u32, u64)> = Vec::new();
+        self.reader_heights_from(scripthash, view, reader, last.height, &mut |h, n| {
+            tail.push((h, n));
+            true
+        })?;
+        let total = last.rows_below + tail.iter().map(|(_, n)| n).sum::<u64>();
+        if off >= total {
+            return Ok(None);
+        }
+        let row = total - 1 - off;
+        let (h, n, within) = if row >= last.rows_below {
+            let mut below = last.rows_below;
+            let mut at = None;
+            for (h, n) in tail {
+                if below + n > row {
+                    at = Some((h, n, row - below));
+                    break;
+                }
+                below += n;
+            }
+            at.ok_or(StoreError::Corrupt("invariant: SH row past the total"))?
+        } else {
+            let cp = self.sh_rows_start(scripthash, view, row)?.unwrap_or(
+                crate::sh_rows::ShRowsCheckpoint {
+                    height: 0,
+                    rows_below: 0,
+                    prev_hash: [0; 32],
+                },
+            );
+            self.reader_row_in(scripthash, view, reader, cp, row)?
+                .ok_or(StoreError::Corrupt("invariant: SH row past the total"))?
+        };
+        // Newest first, the rows of `h` before row `row` are those after it
+        // oldest first.
+        let before = n - 1 - within;
+        Ok(Some((h, usize::try_from(before).unwrap_or(usize::MAX))))
+    }
+
+    /// The height that holds oldest-first row `row`, walking from
+    /// checkpoint `cp`, and the rows of that height before it.
+    fn reader_row_at(
+        &self,
+        scripthash: &[u8; 32],
+        view: &ChainView,
+        reader: &crate::sh_spend_reader::ShSpendReader,
+        cp: crate::sh_rows::ShRowsCheckpoint,
+        row: u64,
+    ) -> Result<Option<(u32, usize)>, QueryError> {
+        Ok(self
+            .reader_row_in(scripthash, view, reader, cp, row)?
+            .map(|(h, _, within)| (h, usize::try_from(within).unwrap_or(usize::MAX))))
+    }
+
+    /// [`Self::reader_row_at`] with the rows of that height: (height,
+    /// rows at it, rows of it before `row`).
+    fn reader_row_in(
+        &self,
+        scripthash: &[u8; 32],
+        view: &ChainView,
+        reader: &crate::sh_spend_reader::ShSpendReader,
+        cp: crate::sh_rows::ShRowsCheckpoint,
+        row: u64,
+    ) -> Result<Option<(u32, u64, u64)>, QueryError> {
+        let mut below = cp.rows_below;
+        let mut at = None;
+        self.reader_heights_from(scripthash, view, reader, cp.height, &mut |h, n| {
+            if below + n > row {
+                at = Some((h, n, row - below));
+                return false;
+            }
+            below += n;
+            true
+        })?;
+        Ok(at)
+    }
+
+    /// Walk a script's rows oldest first from height `from` (the oldest
+    /// row at 0) up to `view`, as [`Self::reader_page`] keeps them: `visit`
+    /// gets each height and its row count, in height order, and a `false`
+    /// from it ends the walk. Under the reader's budget.
+    fn reader_heights_from(
+        &self,
+        scripthash: &[u8; 32],
+        view: &ChainView,
+        reader: &crate::sh_spend_reader::ShSpendReader,
+        from: u32,
+        visit: &mut dyn FnMut(u32, u64) -> bool,
+    ) -> Result<(), QueryError> {
+        let genesis = self.genesis_coinbase_fk()?;
+        let lo = match from {
+            0 => 0,
+            h => self
+                .height_first_fk(h)?
+                .ok_or(StoreError::Stale("chain view moved"))?,
+        };
+        let mut creates = FkWalk::from(true, lo);
+        let mut spenders = FkWalk::from(true, lo);
+        let mut cur: Option<(u32, u64)> = None;
+        loop {
+            reader.budget.check()?;
+            creates.fill(&mut |b, n| self.stable_sh_create_fks_from(scripthash, b, n))?;
+            spenders.fill(&mut |b, n| self.sh_spend_spenders_from(reader, b, n))?;
+            let Some(fk) = FkWalk::next_of(&mut creates, &mut spenders) else {
+                break;
+            };
+            OFFSET_WALKED.with(|c| c.set(c.get() + 1));
+            if Some(fk) == genesis || !self.confirmed_strong_in(fk, view)? {
+                continue;
+            }
+            let h = self
+                .store
+                .tx_height_get_batch(&[fk])?
+                .first()
+                .copied()
+                .flatten()
+                .unwrap_or(0);
+            cur = match cur {
+                Some((ch, n)) if ch == h => Some((h, n + 1)),
+                Some((ch, n)) => {
+                    if !visit(ch, n) {
+                        return Ok(());
+                    }
+                    Some((h, 1))
+                }
+                None => Some((h, 1)),
+            };
+        }
+        if let Some((ch, n)) = cur {
+            visit(ch, n);
+        }
+        Ok(())
+    }
+
+    /// [`Self::reader_offset_start`] without checkpoints: the lists walked
+    /// from the end the page reads from.
+    fn reader_offset_walk(
         &self,
         scripthash: &[u8; 32],
         view: &ChainView,
@@ -2850,6 +3056,7 @@ impl Query {
             let Some(fk) = FkWalk::next_of(&mut creates, &mut spenders) else {
                 break;
             };
+            OFFSET_WALKED.with(|c| c.set(c.get() + 1));
             if Some(fk) == genesis || !self.confirmed_strong_in(fk, view)? {
                 continue;
             }

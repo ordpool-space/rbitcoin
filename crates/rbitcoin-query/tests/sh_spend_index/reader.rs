@@ -541,8 +541,8 @@ fn a_page_over_the_budget_stops_before_it_reads_the_page() {
         stopped > 600,
         "read past the budget before it stopped: {stopped}"
     );
-    // A bunched page's pages go to its spenders' inputs; it checks before
-    // each spender's, so it stops long before the whole page.
+    // The page's pages go to its spenders' inputs; it checks before each
+    // spender's, so it stops long before the whole page.
     assert!(
         stopped < full / 2,
         "stopped at {stopped} pages, the whole page reads {full}"
@@ -1511,4 +1511,178 @@ fn a_keys_file_of_an_earlier_scan_runs_the_scan_again_and_keeps_what_it_tracked(
     let k = ShSpendKeys::decode(&on_disk).unwrap();
     assert!(k.scan_done);
     assert!(k.sibling_sweep.is_some());
+}
+
+/// Seed A's row checkpoints (and kept set) with the pacer free.
+fn seed_rows(q: &Query) {
+    q.sh_unspent.queue_seed(&script_hash(A));
+    while q
+        .sh_unspent_seed_next(Default::default(), &mut crate::sh_totals::Free(false))
+        .unwrap()
+        .is_some()
+    {}
+}
+
+/// A block that only pays C.
+fn quiet(q: &Query, g: &mut Gen) {
+    let cb = g.tx(&[], &[(10_000, C)]);
+    g.block(q, &[cb]);
+}
+
+/// With row checkpoints every few rows, an offset walk starts at the last
+/// one at or before its row: each checkpoint counts the join's rows below
+/// its height, none is above the block 6 below the tip though rows of A
+/// are, and every offset in both orders is the join's. A reorg that replaces blocks below checkpoints, with other rows of A,
+/// leaves every offset the join's before the seed moves them, and the
+/// seed then keeps checkpoints of the new chain.
+#[test]
+fn row_checkpoints_start_the_offset_walk_near_its_row() {
+    let (_dir, q) = new_query("shsr-rows");
+    let mut g = Gen::default();
+    let (a, _) = done_chain(&q, &mut g);
+    g.spend(&q, &a[8..10], 1);
+    g.spend(&q, &a[10..13], 3);
+    for _ in 0..8 {
+        quiet(&q, &mut g);
+    }
+    // Rows of A above the checkpoints' last height, which none counts.
+    g.spend(&q, &a[20..23], 1);
+    quiet(&q, &mut g);
+    g.spend(&q, &a[23..26], 1);
+    for _ in 0..3 {
+        quiet(&q, &mut g);
+    }
+    q.set_sh_unspent(true, u64::MAX);
+    q.sh_rows.set_every(3);
+    let sh = script_hash(A);
+    let rows_below = |q: &Query, h: u32| -> u64 {
+        joined_all(q, A)
+            .iter()
+            .filter(|r| r.height < i64::from(h))
+            .count() as u64
+    };
+    let check = |q: &Query| {
+        let cps = q.sh_rows_checkpoints(&sh).expect("kept");
+        assert!(cps.len() >= 4, "{cps:?}");
+        let tip = q.tip_height().unwrap().0;
+        for cp in cps.iter() {
+            assert!(cp.height <= tip - 6, "{cp:?} at tip {tip}");
+            assert_eq!(cp.rows_below, rows_below(q, cp.height), "{cp:?}");
+        }
+        for k in [1, 2, 5] {
+            assert_every_offset_is_join(q, k);
+        }
+    };
+    seed_rows(&q);
+    check(&q);
+
+    // Replace the blocks from the one spending a[8..10] up: other spends.
+    for _ in 0..16 {
+        g.disconnect(&q);
+    }
+    g.spend(&q, &a[8..11], 3);
+    g.spend(&q, &a[11..14], 1);
+    for _ in 0..8 {
+        quiet(&q, &mut g);
+    }
+    for k in [1, 2, 5] {
+        assert_every_offset_is_join(&q, k);
+    }
+    seed_rows(&q);
+    check(&q);
+}
+
+/// A checkpoint file decodes only from its own whole bytes, with its
+/// checkpoints ascending in height and rows.
+#[test]
+fn a_checkpoint_file_decodes_only_from_its_own_whole_bytes() {
+    use rbitcoin_query::sh_rows::{sh_rows_decode, sh_rows_encode, ShRowsCheckpoint};
+    let cp = |height: u32, rows_below: u64| ShRowsCheckpoint {
+        height,
+        rows_below,
+        prev_hash: [height as u8; 32],
+    };
+    let cps = vec![cp(3, 4), cp(5, 9), cp(9, 13)];
+    let bytes = sh_rows_encode(&cps);
+    assert_eq!(sh_rows_decode(&bytes), Some(cps.clone()));
+    assert_eq!(sh_rows_decode(&sh_rows_encode(&[])), Some(Vec::new()));
+    for i in 0..bytes.len() {
+        let mut bad = bytes.clone();
+        bad[i] ^= 1;
+        assert_eq!(sh_rows_decode(&bad), None, "byte {i}");
+    }
+    assert_eq!(sh_rows_decode(&bytes[..bytes.len() - 1]), None);
+    for unordered in [
+        vec![cp(5, 9), cp(3, 4)],
+        vec![cp(3, 4), cp(3, 9)],
+        vec![cp(3, 9), cp(5, 9)],
+    ] {
+        assert_eq!(
+            sh_rows_decode(&sh_rows_encode(&unordered)),
+            None,
+            "{unordered:?}"
+        );
+    }
+}
+
+/// A deep offset walks the lists from the checkpoint before its row, not
+/// from an end: 2000 creates and 2000 spenders, 100 to a block, with a
+/// checkpoint about every 200 rows, give the join's page 30 rows from the
+/// far end in both orders. With checkpoints the walk takes the entries
+/// from one checkpoint to the row, and newest first also those above the
+/// last checkpoint (at most two spans of 200 rows and their block's
+/// overhang); without, every entry before the row.
+#[test]
+fn row_checkpoints_shorten_the_walk_of_a_deep_offset() {
+    let (_dir, q) = new_query("shsr-rows-pages");
+    let mut g = Gen::default();
+    large_script(&q, &mut g, 2_000, 100);
+    for _ in 0..7 {
+        quiet(&q, &mut g);
+    }
+    q.set_max_sh_creates(200);
+    q.set_sh_unspent(true, u64::MAX);
+    q.sh_rows.set_every(200);
+    seed_rows(&q);
+    let sh = script_hash(A);
+    assert!(q.sh_rows_checkpoints(&sh).expect("kept").len() >= 15);
+    let rows = joined_all(&q, A).len();
+    for (order, offset) in [
+        (HistoryOrder::HeightAsc, rows - 30),
+        (HistoryOrder::NewestFirst, rows - 30),
+    ] {
+        // The list entries the offset walk took, from its log line.
+        let read = |q: &Query| {
+            rbitcoin_log::capture_logs(true);
+            let page = offset_page(q, offset, order, 25, true);
+            let logs = rbitcoin_log::take_logs();
+            rbitcoin_log::capture_logs(false);
+            let line = logs
+                .into_iter()
+                .map(|l| l.1)
+                .find(|l| l.contains("reader offset"))
+                .expect("offset line");
+            let walked: u64 = line
+                .split(" walked=")
+                .nth(1)
+                .and_then(|t| t.split_whitespace().next())
+                .and_then(|n| n.parse().ok())
+                .expect(&line);
+            (page, walked)
+        };
+        let want = offset_page(&q, offset, order, 25, false);
+        assert_eq!(want.len(), 25);
+        let (page, near) = read(&q);
+        assert_eq!(page, want, "{order:?}");
+        let cps = q.sh_rows_checkpoints(&sh).expect("kept");
+        q.drop_sh_rows(&sh);
+        let (page, far) = read(&q);
+        assert_eq!(page, want, "{order:?} without checkpoints");
+        assert!(
+            near <= 2 * 200 + 60 && far >= offset as u64,
+            "{order:?}: from checkpoints {near} entries, from the end {far}"
+        );
+        seed_rows(&q);
+        assert_eq!(q.sh_rows_checkpoints(&sh).expect("kept"), cps);
+    }
 }
