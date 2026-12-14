@@ -320,6 +320,11 @@ pub async fn ensure_json(resp: Response) -> Response {
         let Some(HeavyJob { encode, bound, st }) = job else {
             return (StatusCode::INTERNAL_SERVER_ERROR, "json body taken").into_response();
         };
+        // A body that may outgrow the whole budget is refused: a share
+        // capped at the total would not cover it.
+        if bound > st.reply_bytes.total() {
+            return reply_budget_busy();
+        }
         // The share is taken before the encode allocates, and goes back
         // only when the body's last slice is written or the body dropped.
         let Some(share) = st

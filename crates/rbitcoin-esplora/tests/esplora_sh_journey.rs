@@ -2104,6 +2104,49 @@ async fn a_unread_utxo_body_holds_its_share_and_a_second_answers_503() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// A `/utxo` body whose bound is more than the whole reply budget is
+/// refused at once with the budget's 503, `Retry-After` and marker, not
+/// charged a capped share it could outgrow; one that fits is served.
+#[tokio::test]
+async fn a_utxo_body_above_the_whole_budget_is_refused() {
+    let (_addr, spk) = regtest_p2wpkh();
+    let sh = script_hash(spk.as_bytes());
+    let Tracked { dir, q, .. } = tracked_address("esplora-utxo-over", &spk, 28, 14);
+    let q = Arc::new(q);
+    let state = |budget: usize| AppState {
+        reply_bytes: ReplyBytes::with_wait(budget, Duration::from_secs(30)),
+        ..join_only_state(Arc::clone(&q), Arc::new(Mutex::new(JoinCache::default())))
+    };
+    let big = state(ESPLORA_REPLY_BYTES);
+    let resp = utxo_reply(&big, &sh).await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    let want = axum::body::to_bytes(resp.into_body(), usize::MAX).await.unwrap();
+    let rows = serde_json::from_slice::<Vec<Value>>(&want).unwrap().len();
+    let bound = rbitcoin_esplora::tx_json::utxo_body_len_bound(rows);
+
+    let small = state(bound - 1);
+    let busy = tokio::time::timeout(Duration::from_secs(5), utxo_reply(&small, &sh))
+        .await
+        .expect("refused without waiting out the budget's wait");
+    assert_eq!(busy.status(), StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(
+        busy.headers()
+            .get(axum::http::header::RETRY_AFTER)
+            .and_then(|v| v.to_str().ok()),
+        Some("30")
+    );
+    let body = axum::body::to_bytes(busy.into_body(), usize::MAX).await.unwrap();
+    assert_eq!(body.as_ref(), REPLY_BUDGET_EXCEEDED.as_bytes());
+    assert_eq!(small.reply_bytes.available(), bound - 1);
+
+    let exact = state(bound);
+    let ok = utxo_reply(&exact, &sh).await;
+    assert_eq!(ok.status(), StatusCode::OK);
+    let got = axum::body::to_bytes(ok.into_body(), usize::MAX).await.unwrap();
+    assert_eq!(got, want);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// `/internal/scripthash/:hash/pages` names each spend list by its own
 /// list: the tracked address's spends come after the scan, so its live
 /// spends list holds them and its spend history list does not.
