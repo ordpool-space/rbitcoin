@@ -1051,6 +1051,109 @@ async fn no_liveness_asks_with_a_second_tx_source() {
     assert!(!hub.mempool_peer_check_pending(), "only with the flag");
 }
 
+/// Feed one decoded message to the session dispatcher, as a live session
+/// does after reading a frame.
+async fn deliver(
+    hub: &ChainHub,
+    out_tx: &PeerOutTx,
+    follow: &mut PeerFollowState,
+    p: &LivePeer,
+    msg: NetworkMessage,
+) {
+    let raw = bitcoin::p2p::message::RawNetworkMessage::new(bitcoin::p2p::Magic::REGTEST, msg);
+    rbitcoin_net::peer::handle_decoded_peer_msg(raw, hub, out_tx, follow, Some(p))
+        .await
+        .unwrap();
+}
+
+/// The pool check reads and changes the pool, so a live node (a hub in an
+/// `Arc`, sessions on Tokio workers) runs that work on the blocking pool:
+/// the reply comparison and the asks on the heartbeat, the strike and the
+/// removal on a `notfound`, and the check of a delivered tx.
+#[test]
+fn pool_check_runs_off_the_reactor() {
+    use rbitcoin_net::mempool_sync::{LIVENESS_RECHECK_SECS, LIVENESS_REPLY_WAIT_SECS};
+    let (dir, hub, coins) = coin_hub("mempool-liveness-off-reactor", 2);
+    let gone = pool_tx(coins[0]);
+    let racing = pool_tx(coins[1]);
+    let old = POOL_T0 - 10_000;
+    load_pool(&dir, &hub, &[(&gone, old), (&racing, old)], POOL_T0);
+    let hub = hub.into_arc();
+    let peers = PeerHub::new();
+    peers.set_mock_now(POOL_T0);
+    let p = connect_peer(&peers, 1);
+    p.mark_handshake_complete();
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .thread_name("tokio-rt-worker")
+        .enable_all()
+        .build()
+        .unwrap();
+    let task_hub = Arc::clone(&hub);
+    let task_peer = Arc::clone(&p);
+    let (gone_t, racing_t) = (gone.clone(), racing.clone());
+    let ran = rt.block_on(async move {
+        tokio::spawn(async move {
+            let (hub, p) = (task_hub, task_peer);
+            let mp = Arc::clone(hub.mempool().unwrap());
+            let (out_tx, mut rx) = rbitcoin_net::send_queue::peer_out_channel();
+            let mut follow = PeerFollowState::new();
+            let mut now = POOL_T0;
+            heartbeat(&hub, &out_tx, &mut follow, &p).await;
+            assert_eq!(mempool_requests(&drain(&mut rx)), 1);
+            now += LIVENESS_REPLY_WAIT_SECS;
+            set_now(&mp, now);
+            heartbeat(&hub, &out_tx, &mut follow, &p).await;
+            let mut first = asked(&drain(&mut rx));
+            first.sort_unstable();
+            let mut want = vec![wtx(&gone_t), wtx(&racing_t)];
+            want.sort_unstable();
+            assert_eq!(first, want, "both asked");
+            deliver(
+                &hub,
+                &out_tx,
+                &mut follow,
+                &p,
+                NetworkMessage::NotFound(inv(&want)),
+            )
+            .await;
+            now += LIVENESS_RECHECK_SECS;
+            set_now(&mp, now);
+            heartbeat(&hub, &out_tx, &mut follow, &p).await;
+            let mut second = asked(&drain(&mut rx));
+            second.sort_unstable();
+            assert_eq!(second, want, "struck txs asked again");
+            deliver(
+                &hub,
+                &out_tx,
+                &mut follow,
+                &p,
+                NetworkMessage::Tx(racing_t.clone()),
+            )
+            .await;
+            deliver(
+                &hub,
+                &out_tx,
+                &mut follow,
+                &p,
+                NetworkMessage::NotFound(inv(&[wtx(&gone_t)])),
+            )
+            .await;
+        })
+        .await
+    });
+    assert!(
+        ran.is_ok(),
+        "the pool check must not lock the pool on a Tokio worker: {ran:?}"
+    );
+    let mp = hub.mempool().unwrap();
+    assert!(
+        !mp.contains(&gone.compute_txid()),
+        "second notfound removes"
+    );
+    assert!(mp.contains(&racing.compute_txid()), "delivered tx stays");
+}
+
 /// Ask one pooled tx of a trusted sole peer twice: a reply that lists the
 /// rest of the pool, the reply wait, a first `notfound` that strikes, the
 /// recheck gap, and the second ask. Returns with the second ask open.

@@ -387,19 +387,62 @@ pub(crate) fn note_listed(s: &LivePeer, items: &[Inventory]) {
     }
 }
 
+/// Run `job` on the blocking pool when the hub is shared (a live node),
+/// else on the caller (a stack hub in unit tests). A live session that has
+/// left its peer table is closing, and its job is not run (`None`).
+pub(crate) async fn off_reactor<T, F>(
+    hub: &ChainHub,
+    s: &LivePeer,
+    job: F,
+) -> Result<Option<T>, NetError>
+where
+    T: Send + 'static,
+    F: FnOnce(&ChainHub, &LivePeer) -> T + Send + 'static,
+{
+    let Some(shared) = hub.shared_arc() else {
+        return Ok(Some(job(hub, s)));
+    };
+    let Some(owned) = s.peer_hub().and_then(|peers| peers.get(s.id)) else {
+        return Ok(None);
+    };
+    tokio::task::spawn_blocking(move || {
+        let _region = crate::reactor::BlockingRegion::enter();
+        job(&shared, &owned)
+    })
+    .await
+    .map(Some)
+    .map_err(|_| NetError::Protocol("mempool pool check job join failed"))
+}
+
 /// Drive the pool check for a session the pool follows ([`follows_peer`]):
 /// open a listing with the request, compare the pool with it once the reply
 /// is in, ask the candidates and the struck txs due for their second ask,
 /// and send the next request. For any other session the open asks and
-/// strikes are dropped.
-pub(crate) fn queue_liveness_getdata(hub: &ChainHub, s: &LivePeer, out_tx: &PeerOutTx) {
-    let Some(mp) = hub.mempool() else {
-        return;
-    };
+/// strikes are dropped. The comparison and the asks read the pool, so a
+/// live node runs them on the blocking pool.
+pub(crate) async fn queue_liveness_getdata(
+    hub: &ChainHub,
+    s: &LivePeer,
+    out_tx: &PeerOutTx,
+) -> Result<(), NetError> {
+    if hub.mempool().is_none() || !s.mempool_sync.sent() {
+        return Ok(());
+    }
     if !follows_peer(hub, s) {
         s.mempool_sync.liveness().drop_checks();
-        return;
+        return Ok(());
     }
+    if let Some(Some(msg)) = off_reactor(hub, s, liveness_step).await? {
+        let _ = out_tx.send(msg);
+    }
+    Ok(())
+}
+
+/// One heartbeat of the pool check of a followed session: the message to
+/// send, if any.
+fn liveness_step(hub: &ChainHub, s: &LivePeer) -> Option<NetworkMessage> {
+    crate::reactor::assert_not_reactor("mempool pool check");
+    let mp = hub.mempool()?;
     let now = mp.relay_now_secs();
     let by_wtxid = s.wtxid_relay();
     let mut l = s.mempool_sync.liveness();
@@ -408,30 +451,24 @@ pub(crate) fn queue_liveness_getdata(hub: &ChainHub, s: &LivePeer, out_tx: &Peer
         l.open_listing(now);
     }
     if l.awaiting_reply(now) {
-        return;
+        return None;
     }
     if s.mempool_sync.backlog().is_empty() {
         l.compare_reply(mp, s, now, by_wtxid);
     }
     l.settle_if_done(mp, s);
     if now < l.next_batch_at {
-        return;
+        return None;
     }
     let want = l.next_batch(mp, now);
     if want.is_empty() {
-        let sweep = l.listing.is_none() && !l.settling && now >= l.next_sweep_at;
-        if sweep {
+        if l.listing.is_none() && !l.settling && now >= l.next_sweep_at {
             l.open_listing(now);
+            return Some(NetworkMessage::MemPool);
         }
-        drop(l);
-        if sweep {
-            let _ = out_tx.send(NetworkMessage::MemPool);
-        }
-        return;
+        return None;
     }
-    let inv = l.record_asks(want, now, by_wtxid);
-    drop(l);
-    let _ = out_tx.send(NetworkMessage::GetData(inv));
+    Some(NetworkMessage::GetData(l.record_asks(want, now, by_wtxid)))
 }
 
 impl Liveness {
@@ -632,7 +669,9 @@ pub(crate) fn on_liveness_notfound(
 }
 
 /// A `tx` answering a liveness ask clears its strike. Returns true when the
-/// pool still holds it, so the caller does not admit it again.
+/// node already has it, so the caller does not admit it again. The check
+/// never waits on the pool lock (the caller is the session task): a busy
+/// pool answers false, and admission then finds the tx already there.
 pub(crate) fn on_liveness_tx(hub: &ChainHub, s: &LivePeer, tx: &bitcoin::Transaction) -> bool {
     let mut l = s.mempool_sync.liveness();
     if l.outstanding.is_empty() {
@@ -647,5 +686,5 @@ pub(crate) fn on_liveness_tx(hub: &ChainHub, s: &LivePeer, tx: &bitcoin::Transac
     }
     l.strikes.remove(txid);
     drop(l);
-    hub.mempool().is_some_and(|mp| mp.contains(txid))
+    hub.mempool().is_some_and(|mp| mp.try_contains_wtxid(wtxid))
 }

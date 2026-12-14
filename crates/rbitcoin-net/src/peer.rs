@@ -2255,7 +2255,7 @@ pub async fn on_heartbeat(
     }
     queue_due_tx_invs(hub, s, &follow.from_this_peer, out_tx);
     crate::mempool_sync::queue_backlog_getdata(hub, s, out_tx).await?;
-    crate::mempool_sync::queue_liveness_getdata(hub, s, out_tx);
+    crate::mempool_sync::queue_liveness_getdata(hub, s, out_tx).await?;
     queue_due_parent_getdata(hub, s, out_tx);
     let _ = maybe_queue_local_addr(hub, s, out_tx);
     let _ = maybe_queue_initial_getheaders(out_tx, hub, s);
@@ -4227,6 +4227,7 @@ pub async fn handle_decoded_peer_msg(
             }
             on_inv(hub, out_tx, follow, session, &items).await?
         }
+        NetworkMessage::NotFound(items) => on_notfound_job(hub, session, items).await?,
         NetworkMessage::GetHeaders(gh) => {
             if session.is_some_and(|s| s.send_over_budget()) {
                 return Ok(());
@@ -6102,6 +6103,25 @@ pub async fn on_inv(
     if !collected.blocks.is_empty() {
         apply_block_inv(hub, out_tx, follow, session, collected.blocks).await?;
     }
+    Ok(())
+}
+
+/// [`on_notfound`] for a session task. A `notfound` that answers a pool
+/// check can remove txs from the pool, so a live node handles it on the
+/// blocking pool.
+async fn on_notfound_job(
+    hub: &ChainHub,
+    session: Option<&crate::peers::LivePeer>,
+    items: Vec<Inventory>,
+) -> Result<(), NetError> {
+    if session.is_some_and(|s| s.send_over_budget()) {
+        return Ok(());
+    }
+    let Some(s) = session else {
+        return Ok(());
+    };
+    crate::mempool_sync::off_reactor(hub, s, move |hub, s| on_notfound(hub, Some(s), &items))
+        .await?;
     Ok(())
 }
 
