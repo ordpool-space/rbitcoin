@@ -64,7 +64,9 @@ fn peak_by<R>(f: impl FnOnce() -> R) -> (R, u64) {
 
 /// The encode of a `/utxo` body holds its output buffer, which grows by
 /// doubling, so at most twice the body, and one row's txid at a time: no
-/// tree of the rows.
+/// tree of the rows. The reply's encode allocates the body's bound once,
+/// and the share it keeps covers the capacity it holds, not only the
+/// length.
 #[test]
 fn a_utxo_body_encodes_without_a_tree_of_its_rows() {
     let dir = rbitcoin_query::testutil::TempDir::labeled("esplora-utxo-peak").unwrap();
@@ -119,4 +121,34 @@ fn a_utxo_body_encodes_without_a_tree_of_its_rows() {
     assert!(v[0]["status"]["block_hash"].is_string(), "{}", v[0]);
     let len = bytes.len() as u64;
     assert!(peak <= 2 * len + 4096, "peak={peak} body={len}");
+
+    // The reply's encode writes into one buffer of the bound, already
+    // charged, and the share it keeps covers the buffer it holds.
+    let bound = body.len_bound();
+    let (out, peak) = peak_by(|| rbitcoin_esplora::server::encode_within(&body, bound));
+    assert_eq!(out, bytes);
+    // Beside the buffer the encode holds one row's txid at a time.
+    assert!(peak <= bound as u64 + 4096, "peak={peak} bound={bound}");
+    assert!(
+        out.capacity() <= bound,
+        "capacity={} bound={bound}",
+        out.capacity()
+    );
+    let budget = rbitcoin_esplora::server::ReplyBytes::new(bound);
+    let share = budget.try_take(bound).expect("share");
+    let reply = budget.share_encoded(out, share);
+    let (capacity, charged) = reply.held();
+    assert!(capacity <= charged, "capacity={capacity} charged={charged}");
+    assert_eq!(budget.available(), bound - charged);
+    drop(reply);
+    assert_eq!(budget.available(), bound);
+    // A buffer with room past its length is charged for the room too.
+    let mut slack = Vec::with_capacity(1000);
+    slack.extend_from_slice(b"[]");
+    let reply = budget.share_encoded(slack, budget.try_take(bound).expect("share"));
+    let (capacity, charged) = reply.held();
+    assert!(
+        capacity >= 1000 && capacity <= charged,
+        "capacity={capacity} charged={charged}"
+    );
 }

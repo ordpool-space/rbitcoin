@@ -249,6 +249,21 @@ pub async fn heavy_encode(
     .ok()
 }
 
+/// `v` as JSON, written into one buffer of `bound` bytes (the share
+/// charged for it), trimmed to its length after: the buffer never grows by
+/// doubling past what is charged when `bound` holds. `{}` when `v` does not
+/// serialize.
+#[doc(hidden)]
+pub fn encode_within(v: &impl Serialize, bound: usize) -> Vec<u8> {
+    let mut out = Vec::with_capacity(bound);
+    if serde_json::to_writer(&mut out, v).is_err() {
+        out.clear();
+        out.extend_from_slice(b"{}");
+    }
+    out.shrink_to_fit();
+    out
+}
+
 /// A reply whose body `v` encodes through [`heavy_encode`] to at most
 /// `bound` bytes, charged to `st`'s reply budget ([`HeavyBody`]).
 #[doc(hidden)]
@@ -257,8 +272,7 @@ pub fn json_body_reply(
     v: impl Serialize + Send + 'static,
     bound: usize,
 ) -> Response {
-    let encode: EncodeBody =
-        Box::new(move || serde_json::to_vec(&v).unwrap_or_else(|_| b"{}".to_vec()));
+    let encode: EncodeBody = Box::new(move || encode_within(&v, bound));
     let mut resp = Response::builder()
         .header(header::CONTENT_TYPE, "application/json")
         .body(axum::body::Body::empty())
@@ -315,11 +329,13 @@ pub async fn ensure_json(resp: Response) -> Response {
         else {
             return reply_budget_busy();
         };
-        let Some((bytes, mut share)) = heavy_encode(encode, share).await else {
+        let Some((bytes, share)) = heavy_encode(encode, share).await else {
             return (StatusCode::INTERNAL_SERVER_ERROR, "json encode join failed").into_response();
         };
-        st.reply_bytes.shrink(&mut share, bytes.len());
-        return Response::from_parts(parts, st.reply_bytes.share(bytes, share).into_body());
+        return Response::from_parts(
+            parts,
+            st.reply_bytes.share_encoded(bytes, share).into_body(),
+        );
     }
     let Some(heavy) = parts.extensions.remove::<HeavyJson>() else {
         return Response::from_parts(parts, body);
@@ -617,6 +633,12 @@ impl AsRef<[u8]> for SharedReply {
 }
 
 impl SharedReply {
+    /// The capacity of the buffer held and the bytes of budget charged.
+    #[doc(hidden)]
+    pub fn held(&self) -> (usize, usize) {
+        (self.inner.body.capacity(), self.inner._bytes.num_permits())
+    }
+
     fn downgrade(&self) -> Weak<BudgetedReply> {
         Arc::downgrade(&self.inner)
     }
@@ -1034,6 +1056,18 @@ impl ReplyBytes {
     ) -> Option<tokio::sync::OwnedSemaphorePermit> {
         self.adjust_until(permit, actual_len, self.deadline(), on_pressure)
             .await
+    }
+
+    /// `body` as a reply holding `share` shrunk to the buffer's capacity,
+    /// not only its length: the share covers what the body holds.
+    #[doc(hidden)]
+    pub fn share_encoded(
+        &self,
+        body: Vec<u8>,
+        mut share: tokio::sync::OwnedSemaphorePermit,
+    ) -> SharedReply {
+        self.shrink(&mut share, body.capacity());
+        self.share(body, share)
     }
 
     pub(crate) fn share(
