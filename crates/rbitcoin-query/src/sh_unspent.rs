@@ -65,6 +65,24 @@ pub fn take_sh_unspent_fold_most_coins() -> usize {
     FOLD_MOST_COINS.with(|c| c.replace(0))
 }
 
+#[cfg(debug_assertions)]
+thread_local! {
+    static SET_DECODES: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+/// Kept-set files decoded whole on this thread since the last call, which
+/// resets it.
+#[cfg(debug_assertions)]
+#[doc(hidden)]
+pub fn take_sh_unspent_set_decodes() -> u64 {
+    SET_DECODES.with(|c| c.replace(0))
+}
+
+fn note_set_decode() {
+    #[cfg(debug_assertions)]
+    SET_DECODES.with(|c| c.set(c.get() + 1));
+}
+
 fn note_fold_coins(n: usize) {
     #[cfg(debug_assertions)]
     FOLD_MOST_COINS.with(|c| c.set(c.get().max(n)));
@@ -397,15 +415,40 @@ impl Query {
             }
         }
         let path = self.sh_unspent_path(sh, depth);
-        let buf = match std::fs::read(&path) {
-            Ok(buf) => buf,
+        let mut file = match std::fs::File::open(&path) {
+            Ok(file) => file,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
                 self.forget_sh_unspent(sh, depth);
                 return Ok(None);
             }
             Err(e) => return Err(StoreError::io(&path, e)),
         };
-        match ShUnspentSet::decode(&buf) {
+        let len = file.metadata().map_err(|e| StoreError::io(&path, e))?.len();
+        let mut buf = vec![0u8; SH_UNSPENT_HEAD_LEN];
+        let head = match std::io::Read::read_exact(&mut file, &mut buf) {
+            Ok(()) => ShUnspentHead::parse(&buf).filter(|h| h.file_len() == len),
+            Err(e) if e.kind() == std::io::ErrorKind::UnexpectedEof => None,
+            Err(e) => return Err(StoreError::io(&path, e)),
+        };
+        let set = match head {
+            // Over the limit at its anchor, where electrs refuses: a marker,
+            // without reading the coins.
+            Some(h) if !h.too_many && h.coins > u64::from(self.utxos_limit()) => {
+                return Ok(Some(ShUnspentSet {
+                    anchor: h.anchor,
+                    too_many: true,
+                    coins: Vec::new(),
+                }));
+            }
+            Some(_) => {
+                std::io::Read::read_to_end(&mut file, &mut buf)
+                    .map_err(|e| StoreError::io(&path, e))?;
+                note_set_decode();
+                ShUnspentSet::decode(&buf)
+            }
+            None => None,
+        };
+        match set {
             Some(set) => Ok(Some(set)),
             None => {
                 rbitcoin_log::warn!("sh-unspent: {} does not decode, dropped", path.display());
@@ -598,22 +641,49 @@ impl Query {
     }
 }
 
+/// The header of a set file: what it says before its checksum is checked.
+struct ShUnspentHead {
+    anchor: (u32, [u8; 32]),
+    too_many: bool,
+    coins: u64,
+}
+
+impl ShUnspentHead {
+    fn parse(head: &[u8]) -> Option<Self> {
+        let head = head.get(..SH_UNSPENT_HEAD_LEN)?;
+        if &head[..8] != SH_UNSPENT_MAGIC {
+            return None;
+        }
+        let too_many = match head[44] {
+            0 => false,
+            1 => true,
+            _ => return None,
+        };
+        Some(Self {
+            anchor: (
+                u32::from_le_bytes(head[8..12].try_into().ok()?),
+                head[12..44].try_into().ok()?,
+            ),
+            too_many,
+            coins: u64::from(u32::from_le_bytes(head[45..49].try_into().ok()?)),
+        })
+    }
+
+    /// The length of the file [`ShUnspentSet::encode`] writes for it.
+    fn file_len(&self) -> u64 {
+        (SH_UNSPENT_HEAD_LEN + SH_UNSPENT_SUM_LEN) as u64
+            + self.coins * SH_UNSPENT_RECORD_LEN as u64
+    }
+}
+
 /// Anchor height and too-many flag from the header of the set file at
 /// `path`; `None` when it does not start with one.
 fn sh_unspent_read_head(path: &std::path::Path) -> Option<(u32, bool)> {
     use std::io::Read;
     let mut head = [0u8; SH_UNSPENT_HEAD_LEN];
     std::fs::File::open(path).ok()?.read_exact(&mut head).ok()?;
-    if &head[..8] != SH_UNSPENT_MAGIC {
-        return None;
-    }
-    let height = u32::from_le_bytes(head[8..12].try_into().ok()?);
-    let too_many = match head[44] {
-        0 => false,
-        1 => true,
-        _ => return None,
-    };
-    Some((height, too_many))
+    let head = ShUnspentHead::parse(&head)?;
+    Some((head.anchor.0, head.too_many))
 }
 
 /// A script's creates and spending transactions, read in fk order, folded

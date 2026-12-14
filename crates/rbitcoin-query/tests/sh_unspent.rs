@@ -131,6 +131,36 @@ fn kept_sets_stay_within_the_byte_cap_least_recently_read_first() {
     );
 }
 
+/// A set with more coins than `--utxos-limit` loads as a too-many marker
+/// at its anchor from its header alone; one whose header names more coins
+/// than its length holds is dropped, as a file that does not decode, and
+/// is no marker.
+#[test]
+fn a_set_above_the_limit_loads_as_a_marker_by_its_whole_header() {
+    let (dir, q) = tiny_query_labeled("sh-unspent-head");
+    q.set_sh_unspent(true, u64::MAX);
+    let (a, b) = (key(1), key(2));
+    q.keep_sh_unspent(&a, S, &set(10, 5)).unwrap();
+    q.keep_sh_unspent(&b, S, &set(10, 5)).unwrap();
+    q.set_utxos_limit(5);
+    rbitcoin_query::sh_unspent::take_sh_unspent_set_decodes();
+    assert_eq!(q.sh_unspent_load(&a, S).unwrap(), Some(set(10, 5)));
+    assert_eq!(rbitcoin_query::sh_unspent::take_sh_unspent_set_decodes(), 1);
+    q.set_utxos_limit(4);
+    let marker = ShUnspentSet {
+        too_many: true,
+        coins: Vec::new(),
+        ..set(10, 0)
+    };
+    assert_eq!(q.sh_unspent_load(&a, S).unwrap(), Some(marker));
+    assert_eq!(rbitcoin_query::sh_unspent::take_sh_unspent_set_decodes(), 0);
+    let path = dir.path().join(SH_UNSPENT_DIR).join(hex(&b));
+    let bytes = std::fs::read(&path).unwrap();
+    std::fs::write(&path, &bytes[..bytes.len() - 1]).unwrap();
+    assert_eq!(q.sh_unspent_load(&b, S).unwrap(), None);
+    assert_eq!(on_disk(&dir), vec![hex(&a)]);
+}
+
 /// No more than `SH_UNSPENT_MAX_KEYS` scripts keep a set: one more
 /// removes the least recently read.
 #[test]
@@ -680,6 +710,54 @@ fn the_read_keeps_the_budget_the_turn_and_the_limit() {
         kept_read(&c, &sh, &tip_view(&c), None),
         Err(too_many(kept - 1))
     );
+}
+
+/// A set kept under a higher `--utxos-limit` than the one in force is
+/// over the limit at its anchor, where electrs refuses: the read answers
+/// too many and the seed keeps the set as it is, both from the file's
+/// header without decoding the set.
+#[test]
+fn a_set_above_the_limit_is_too_many_from_its_header() {
+    let (mut c, _) = busy_chain("sh-unspent-head-limit");
+    let sh = script_hash(A);
+    c.q.set_sh_unspent(true, u64::MAX);
+    quiet_blocks(&mut c, SH_UNSPENT_DEEP_ANCHOR_DEPTH + 1);
+    c.q.sh_unspent.queue_seed(&sh);
+    seed_queue(&c);
+    let n =
+        c.q.sh_unspent_load(&sh, S)
+            .unwrap()
+            .expect("kept")
+            .coins
+            .len() as u32;
+    let view = tip_view(&c);
+    c.q.set_utxos_limit(n - 1);
+    rbitcoin_query::sh_unspent::take_sh_unspent_set_decodes();
+    assert_eq!(
+        kept_read(&c, &sh, &view, None),
+        Err(format!(
+            "Too many unspent transaction outputs (>{}). Contact support to raise limits.",
+            n - 1
+        ))
+    );
+    assert_eq!(
+        rbitcoin_query::sh_unspent::take_sh_unspent_set_decodes(),
+        0,
+        "read"
+    );
+    c.q.sh_unspent.queue_seed(&sh);
+    seed_queue(&c);
+    assert_eq!(
+        rbitcoin_query::sh_unspent::take_sh_unspent_set_decodes(),
+        0,
+        "seed"
+    );
+    c.q.set_utxos_limit(n);
+    assert_eq!(
+        kept_read(&c, &sh, &view, None),
+        Ok(Some(lifted_list(&c, &sh, &view)))
+    );
+    assert!(rbitcoin_query::sh_unspent::take_sh_unspent_set_decodes() >= 1);
 }
 
 /// A transaction that spends coins of A and pays A applies its spends
