@@ -42,6 +42,7 @@ pub mod sh_spend_index;
 pub mod sh_spend_reader;
 #[doc(hidden)]
 pub mod sh_totals;
+pub mod sh_unspent;
 #[doc(hidden)]
 pub mod soft_densify;
 #[doc(hidden)]
@@ -737,6 +738,8 @@ pub struct Query {
     pub sh_degraded: sh_degraded::ShDegraded,
     /// Kept chain stats of large scripts (`--sh-totals`). See [`sh_totals`].
     pub sh_totals: sh_totals::ShTotals,
+    /// Kept unspent sets of large scripts (`--sh-unspent`). See [`sh_unspent`].
+    pub sh_unspent: sh_unspent::ShUnspent,
     pub sh_spend: sh_spend_index::ShSpendIndex,
     pub block_filter_enabled: std::sync::atomic::AtomicBool,
     /// Confirm appends filter and tweak rows. Set by `prepare_live_indexes`
@@ -1212,6 +1215,7 @@ impl Query {
             sh_force_rebuild: std::sync::atomic::AtomicBool::new(false),
             sh_degraded: sh_degraded::ShDegraded::default(),
             sh_totals: sh_totals::ShTotals::default(),
+            sh_unspent: sh_unspent::ShUnspent::default(),
             sh_spend: sh_spend_index::ShSpendIndex::default(),
             block_filter_enabled: std::sync::atomic::AtomicBool::new(false),
             index_live: std::sync::atomic::AtomicBool::new(false),

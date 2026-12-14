@@ -34,6 +34,7 @@ mod sh_degraded;
 mod sh_spend_backfill;
 mod sh_spend_index;
 mod sh_totals;
+mod sh_unspent;
 mod soft_densify;
 mod sp_read;
 mod sp_store_tests;
