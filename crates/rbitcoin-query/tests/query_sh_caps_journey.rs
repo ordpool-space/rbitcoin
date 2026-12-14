@@ -1051,6 +1051,40 @@ fn heavy_turn_counts_outputs_not_transactions() {
     assert_eq!(q.heavy_sh_join.available_permits(), 1);
 }
 
+/// A newest-first page longer than its limit decodes the bodies of its
+/// rows in the same output-bounded waves as its spend read. With
+/// `--max-sh-creates` at 4, two transactions at one height each pay the
+/// script once among three outputs; a page of one keeps both (same
+/// height), counts two outputs paying the script and is served, and no
+/// decode holds more than one transaction's three outputs.
+#[cfg(debug_assertions)]
+#[test]
+fn newest_page_body_decodes_in_output_bounded_waves() {
+    let (_dir, q) = rbitcoin_query::testutil::tiny_query_labeled("sh-page-body-waves");
+    q.set_max_sh_creates(4);
+    let (paid, other): (&[u8], &[u8]) = (&[0x63], &[0x64]);
+    let mut first = pay_outputs(2, 3, other);
+    first.outputs[0] = OutputRecord::unspent(1, paid.to_vec());
+    let mut second = pay_outputs(3, 3, other);
+    second.outputs[0] = OutputRecord::unspent(1, paid.to_vec());
+    let tip = outputs_block(&q, None, &[pay_outputs(1, 1, &[0x53])]);
+    outputs_block(&q, tip, &[first, second]);
+    let sh = script_hash(paid);
+    assert_eq!(q.scripthash_create_count(&sh).unwrap(), 2);
+    assert!(q.spend_index_enabled());
+    let mut filter = rbitcoin_query::scripthash::HistoryFilter::esplora_chain_page(None);
+    filter.limit = Some(1);
+    let view = q.pin_sh_chain_view().unwrap().expect("sh view");
+    let _ = q.sample_reset_sh_decode_wave_peak();
+    let rows = q
+        .scripthash_history_summary_filtered_in(&sh, &filter, &view)
+        .expect("newest page of one")
+        .rows;
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].value, 1);
+    assert_eq!(q.sample_reset_sh_decode_wave_peak(), 3);
+}
+
 #[cfg(debug_assertions)]
 static SH_PAGE_BODY_HELD: std::sync::atomic::AtomicBool =
     std::sync::atomic::AtomicBool::new(false);
