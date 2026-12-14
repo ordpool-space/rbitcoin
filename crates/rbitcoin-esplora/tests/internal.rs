@@ -1572,3 +1572,82 @@ async fn internal_sh_spend_index_shows_the_spend_index_state() {
     tcp.shutdown().await;
     handle.shutdown().await;
 }
+
+/// `GET /internal/scripthash/:hash/pages` answers how the script's lists
+/// are stored, as [`rbitcoin_query::Query::sh_list_layout`] gives it: the
+/// creates list always, the spend lists with `--sh-spend-index`. Unix
+/// listen only; a hash that does not parse is 404.
+#[tokio::test]
+async fn internal_scripthash_pages_shows_the_list_layout() {
+    let pad = pad_hub("unix-sh-pages", 2);
+    let q = &pad.q;
+    let sock_dir = rbitcoin_query::testutil::TempDir::for_socket().expect("temp dir");
+    let (handle, sock) = run_unix(sock_dir.path(), Arc::clone(q), Some(Arc::clone(&pad.hub))).await;
+    let spk = [rbitcoin_primitives::OP_TRUE];
+    let sh = rbitcoin_store::script_hash(&spk);
+    let sh_hex = rbitcoin_primitives::hex_encode(sh);
+    let path = format!("/internal/scripthash/{sh_hex}/pages");
+    let list = |p: rbitcoin_store::scripthash_range::ShListPages| {
+        serde_json::json!({
+            "kind": format!("{:?}", p.kind).to_lowercase(),
+            "ovf": p.ovf,
+            "extent_pages": p.extent_pages,
+            "tail_pages": p.tail_pages,
+            "tail_fks": p.tail_fks,
+            "tail_complete": p.tail_complete,
+        })
+    };
+
+    let layout = q.sh_list_layout(&sh).unwrap();
+    assert_ne!(
+        layout.creates.kind,
+        rbitcoin_store::scripthash_range::ShListKind::Absent,
+        "the coinbases pay the script"
+    );
+    assert_eq!(layout.spend, None);
+    let (st, head, body) = http_get_unix_head(&sock, &path, None).await;
+    assert_eq!(st, 200, "{body}");
+    assert!(head.contains("content-type: application/json"), "{head}");
+    let got: Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(
+        got,
+        serde_json::json!({
+            "max_tail_pages": layout.max_tail_pages,
+            "creates": list(layout.creates),
+            "spend_history": null,
+            "spend_live": null,
+        })
+    );
+
+    q.set_sh_spend_index(true).unwrap();
+    let stop = std::sync::atomic::AtomicBool::new(false);
+    q.sh_spend_activate(
+        rbitcoin_query::sh_spend_backfill::ShSpendBackfillThrottle::default(),
+        &stop,
+    )
+    .unwrap();
+    let layout = q.sh_list_layout(&sh).unwrap();
+    let (history, live) = layout.spend.expect("spend index on");
+    let (st, body) = http_get_unix(&sock, &path).await;
+    assert_eq!(st, 200, "{body}");
+    let got: Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(
+        got,
+        serde_json::json!({
+            "max_tail_pages": layout.max_tail_pages,
+            "creates": list(layout.creates),
+            "spend_history": list(history),
+            "spend_live": list(live),
+        })
+    );
+
+    let (st, _) = http_get_unix(&sock, "/internal/scripthash/zz/pages").await;
+    assert_eq!(st, 404);
+    let tcp_cfg =
+        EsploraConfig::with_network("127.0.0.1:0".parse().unwrap(), bitcoin::Network::Regtest);
+    let tcp = run_esplora(tcp_cfg, Arc::clone(q), None).await.unwrap();
+    let (st, body) = http_get_tcp(tcp.local_addr, &path).await;
+    assert_eq!((st, body.as_str()), (404, "Not Found"));
+    tcp.shutdown().await;
+    handle.shutdown().await;
+}

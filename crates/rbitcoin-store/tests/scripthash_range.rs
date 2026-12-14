@@ -1,12 +1,14 @@
 //! `create_fks_before` and `create_fks_from` against the whole list, on
 //! inline, slab and extent lists, an extent with linked pages after it, and
-//! the pages a deep bound reads.
+//! the pages a deep bound reads, and a list's layout.
 
 use crate::scripthash::{push_chain, seal_session};
 use rbitcoin_primitives::Fk;
 use rbitcoin_store::scripthash::{ScriptHashRecord, ScriptHashTable};
 use rbitcoin_store::scripthash_layout::ShHeadValue;
-use rbitcoin_store::scripthash_pages::{sh_page_as_array, sh_page_extent, SH_PAGE_SIZE};
+use rbitcoin_store::scripthash_pages::{
+    sh_page_as_array, sh_page_entries, sh_page_extent, sh_page_next, SH_PAGE_SIZE,
+};
 
 fn tmp() -> rbitcoin_store::testutil::TempDir {
     rbitcoin_store::testutil::TempDir::labeled("shrange").expect("temp dir")
@@ -367,4 +369,100 @@ fn reads_from_hints_match_the_plain_reads_in_a_few_pages() {
     }
     let r1 = rbitcoin_store::scripthash_range::hinted_reads();
     assert_eq!((r1.0 - r0.0, r1.1 - r0.1), (4, 4));
+}
+
+/// A list's layout: an absent key, an inline and a slab list, a sealed
+/// extent alone, and an extent with linked pages after it, by its extent
+/// pages and its linked pages with their fks; a walk bound stops counting
+/// the linked pages and says so.
+#[test]
+fn list_pages_counts_extent_and_linked_pages() {
+    use rbitcoin_store::scripthash_range::{ShListKind, ShListPages};
+    let dir = tmp();
+    let t = ScriptHashTable::create_tiny(&dir).unwrap();
+    let (sh, _) = linked_list(&t, 0x80);
+    let (base, n_ext, last_page) = extent_meta(&t, &sh);
+    // The linked pages: the chain from its first page to its last, outside
+    // the extent.
+    let extent = base..base + n_ext * SH_PAGE_SIZE as u64;
+    let (mut linked, mut linked_fks) = (0u64, 0u64);
+    let mut cur = base;
+    let mut page = [0u8; SH_PAGE_SIZE];
+    for _ in 0..1_000_000 {
+        t.body().read_at(cur, &mut page).unwrap();
+        let p = sh_page_as_array(&page).unwrap();
+        if !extent.contains(&cur) {
+            linked += 1;
+            linked_fks += sh_page_entries(p).unwrap().len() as u64;
+        }
+        if cur == last_page {
+            break;
+        }
+        cur = sh_page_next(p).unwrap();
+    }
+    assert_eq!(cur, last_page);
+    assert!(linked > 20, "{linked} linked pages");
+    let got = t.list_pages(&sh, u64::MAX).unwrap();
+    assert_eq!(
+        got,
+        ShListPages {
+            kind: ShListKind::Extent,
+            ovf: false,
+            extent_pages: n_ext,
+            tail_pages: linked,
+            tail_fks: linked_fks,
+            tail_complete: true,
+        }
+    );
+    let cut = t.list_pages(&sh, 5).unwrap();
+    assert_eq!(
+        (cut.extent_pages, cut.tail_pages, cut.tail_complete),
+        (n_ext, 5, false)
+    );
+    assert!(cut.tail_fks < linked_fks && cut.tail_fks > 0, "{cut:?}");
+    let exact = t.list_pages(&sh, linked).unwrap();
+    assert_eq!(exact, got);
+
+    let dir2 = tmp();
+    let t2 = ScriptHashTable::create_tiny(&dir2).unwrap();
+    let mut sealed = [0u8; 32];
+    sealed[0] = 0x21;
+    sealed[1] = 0x81;
+    extent_with_tail(&t2, sealed, 40_000, 0);
+    assert_eq!(
+        t2.list_pages(&sealed, u64::MAX).unwrap(),
+        ShListPages {
+            kind: ShListKind::Extent,
+            ovf: false,
+            extent_pages: extent_meta(&t2, &sealed).1,
+            tail_pages: 0,
+            tail_fks: 0,
+            tail_complete: true,
+        }
+    );
+
+    for (key, len, kind) in [
+        (0x61u8, 1u64, ShListKind::Inline),
+        (0x62, 100, ShListKind::Slab),
+    ] {
+        let sh = rbitcoin_store::script_hash(&[key]);
+        let recs: Vec<_> = (1..=len)
+            .map(|i| ScriptHashRecord::from_fk(sh, Fk(i * 3)))
+            .collect();
+        t.put_create_batch_append(&recs).unwrap();
+        assert_eq!(
+            t.list_pages(&sh, u64::MAX).unwrap(),
+            ShListPages {
+                kind,
+                ovf: true,
+                tail_complete: true,
+                ..ShListPages::default()
+            }
+        );
+    }
+    assert_eq!(
+        t.list_pages(&rbitcoin_store::script_hash(&[0x63]), u64::MAX)
+            .unwrap(),
+        ShListPages::default()
+    );
 }

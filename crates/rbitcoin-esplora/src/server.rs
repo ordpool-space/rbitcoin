@@ -1889,6 +1889,10 @@ pub fn internal_routes() -> Router<AppState> {
             "/internal/scripthash/{hash}/history",
             get(crate::internal::get_internal_scripthash_history),
         )
+        .route(
+            "/internal/scripthash/{hash}/pages",
+            get(crate::internal::get_internal_scripthash_pages),
+        )
 }
 
 #[cfg(unix)]

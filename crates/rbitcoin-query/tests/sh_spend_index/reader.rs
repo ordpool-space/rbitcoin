@@ -1820,3 +1820,30 @@ fn row_checkpoints_name_list_pages_and_reads_start_there() {
     }
     assert_eq!(hinted_reads(), r0);
 }
+
+/// `sh_list_layout` names each list by its own key: a script whose outputs
+/// are spent only after the scan has live spends and no spend history, and
+/// the creates list holds every pay.
+#[test]
+fn list_layout_names_creates_history_and_live_by_their_own_lists() {
+    use rbitcoin_store::scripthash_range::ShListKind;
+    let (_dir, q) = new_query("shsr-list-layout");
+    let mut g = Gen::default();
+    g.first(&q);
+    let sh = script_hash(A);
+    let a = g.pay_each(&q, A, 300);
+    assert_eq!(q.sh_list_layout(&sh).unwrap().spend, None, "index off");
+    q.set_sh_spend_index(true).unwrap();
+    let stop = AtomicBool::new(false);
+    q.sh_spend_activate(ShSpendBackfillThrottle::default(), &stop)
+        .unwrap()
+        .expect("scan ran");
+    assert!(!round(&q).stopped);
+    g.spend(&q, &a[..100], 1);
+    let layout = q.sh_list_layout(&sh).unwrap();
+    assert_ne!(layout.creates.kind, ShListKind::Absent);
+    let (history, live) = layout.spend.expect("index on");
+    assert_eq!(history.kind, ShListKind::Absent, "{layout:?}");
+    assert_ne!(live.kind, ShListKind::Absent, "{layout:?}");
+    assert_eq!(layout.max_tail_pages, 3 * u64::from(q.max_sh_creates()));
+}

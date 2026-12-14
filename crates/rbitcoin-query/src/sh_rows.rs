@@ -25,8 +25,18 @@ use crate::scripthash::FkWalk;
 use crate::sh_spend_index::{sh_spend_history_key, sh_spend_live_key};
 use crate::sh_unspent::SH_UNSPENT_ANCHOR_DEPTH;
 use bitcoin::hashes::{sha256, Hash};
-use rbitcoin_store::scripthash_range::ShPageHint;
+use rbitcoin_store::scripthash_range::{ShListPages, ShPageHint};
 use std::sync::Mutex;
+
+/// [`Query::sh_list_layout`]: how a script's lists are stored.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ShListLayout {
+    /// The linked pages a list's walk counts at most.
+    pub max_tail_pages: u64,
+    pub creates: ShListPages,
+    /// Spend history and live spends; `None` without `--sh-spend-index`.
+    pub spend: Option<(ShListPages, ShListPages)>,
+}
 
 /// Directory of the row checkpoint files, next to the scripthash head.
 /// One file per script, named by its scripthash in hex.
@@ -408,6 +418,31 @@ impl Query {
             table.page_hint(history, at, from(ShRowsList::History))?,
             table.page_hint(live, at, from(ShRowsList::Live))?,
         ])
+    }
+
+    /// The layout of `sh`'s creates list and, with `--sh-spend-index`, of
+    /// its spend history and live spends lists
+    /// ([`rbitcoin_store::scripthash::ScriptHashTable::list_pages`]).
+    /// Each walk of linked pages stops after the reader page budget
+    /// ([`ShListLayout::max_tail_pages`]), so one call reads at most that
+    /// many pages plus a few per list.
+    pub fn sh_list_layout(&self, sh: &[u8; 32]) -> Result<ShListLayout, QueryError> {
+        let max_tail_pages =
+            crate::sh_spend_reader::sh_spend_reader_page_limit(self.max_sh_creates());
+        let creates = self.store.scripthash.list_pages(sh, max_tail_pages)?;
+        let guard = self.sh_spend.table_read();
+        let spend = match guard.as_ref() {
+            Some(table) => Some((
+                table.list_pages(&sh_spend_history_key(sh), max_tail_pages)?,
+                table.list_pages(&sh_spend_live_key(sh), max_tail_pages)?,
+            )),
+            None => None,
+        };
+        Ok(ShListLayout {
+            max_tail_pages,
+            creates,
+            spend,
+        })
     }
 
     /// [`Self::sh_rows_pages`] searched afresh, for a test to compare a

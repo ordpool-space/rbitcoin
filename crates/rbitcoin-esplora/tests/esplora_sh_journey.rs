@@ -2103,3 +2103,35 @@ async fn a_unread_utxo_body_holds_its_share_and_a_second_answers_503() {
     assert_eq!(st.reply_bytes.available(), bound);
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// `/internal/scripthash/:hash/pages` names each spend list by its own
+/// list: the tracked address's spends come after the scan, so its live
+/// spends list holds them and its spend history list does not.
+#[cfg(unix)]
+#[tokio::test]
+async fn the_pages_route_names_history_and_live_by_their_own_lists() {
+    use rbitcoin_store::scripthash_range::ShListKind;
+    let (_addr, spk) = regtest_p2wpkh();
+    let sh = script_hash(spk.as_bytes());
+    let Tracked { dir, q, .. } = tracked_address("esplora-sh-pages", &spk, 28, 14);
+    let q = Arc::new(q);
+    let layout = q.sh_list_layout(&sh).unwrap();
+    let (history, live) = layout.spend.expect("index on");
+    assert_eq!(history.kind, ShListKind::Absent, "{layout:?}");
+    assert_ne!(live.kind, ShListKind::Absent, "{layout:?}");
+    let st = join_only_state(Arc::clone(&q), Arc::new(Mutex::new(JoinCache::default())));
+    let resp = rbitcoin_esplora::internal::get_internal_scripthash_pages(
+        axum::extract::State(st),
+        axum::extract::Path(rbitcoin_primitives::hex_encode(sh)),
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    let body = axum::body::to_bytes(resp.into_body(), usize::MAX).await.unwrap();
+    let got: serde_json::Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(got["spend_history"]["kind"], "absent", "{got}");
+    assert_ne!(got["spend_live"]["kind"], "absent", "{got}");
+    assert_eq!(got["spend_live"]["ovf"], live.ovf, "{got}");
+    assert_eq!(got["creates"]["kind"], "slab", "{got}");
+    drop(q);
+    let _ = dir;
+}

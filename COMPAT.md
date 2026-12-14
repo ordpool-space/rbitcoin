@@ -946,6 +946,7 @@ Output counts summed over the txids are at most 250,000, else 400 `Too many outp
 `POST /internal/txs/outspends/by-outpoint` takes `txid:vout`.
 Malformed → `{"spent":false}`.
 `GET /internal/sh-spend-index` returns the spend index's state (see [scripthash spend index](#scripthash-spend-index)).
+`GET /internal/scripthash/:hash/pages` (rbitcoin only, one script per request) says how the script's lists are stored: `creates`, and with `--sh-spend-index` `spend_history` and `spend_live` (else `null`), each `{"kind", "ovf", "extent_pages", "tail_pages", "tail_fks", "tail_complete"}`. `kind` is `absent`, `inline`, `slab` or `extent`; `ovf` is true for a list in `scripthash.ovf` (a script first paid after the last seal); `extent_pages` are an extent list's contiguous pages; `tail_pages` and `tail_fks` count the linked pages after the extent, which a read walks from the first unless a row checkpoint names a page among them. The walk stops after `max_tail_pages` (`--max-sh-creates × 3`, the reader page budget; no bound with `--max-sh-creates 0`), and then `tail_complete` is false.
 `GET /internal/address/:address` and `GET /internal/scripthash/:hash` return the public stats body, `?asof=`, and chain-tip headers, not refused by `--max-sh-creates`.
 The public routes on the socket keep the cap.
 An unused scripthash such as 64 zeros is 200 with zero counters, so a client can probe for the route.

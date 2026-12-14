@@ -631,4 +631,87 @@ impl ScriptHashTable {
         got.append(&mut out);
         Ok(got)
     }
+
+    /// The layout of `scripthash`'s list: its kind, whether it lives in the
+    /// overflow file (a key first written after the last seal), and for an
+    /// extent list its extent pages (from the last page's header, not read)
+    /// and the linked pages after the extent with their fks. Reads the last
+    /// page and at most `max_tail_pages + 1` linked pages, one at a time;
+    /// `tail_complete` is false when the walk stopped after
+    /// `max_tail_pages`.
+    pub fn list_pages(
+        &self,
+        scripthash: &[u8; 32],
+        max_tail_pages: u64,
+    ) -> Result<ShListPages, StoreError> {
+        let Some((val, home)) = self.locate_head(scripthash)? else {
+            return Ok(ShListPages::default());
+        };
+        let home = KeyHome::from(home);
+        let mut out = ShListPages {
+            kind: match val {
+                ShHeadValue::Empty => ShListKind::Absent,
+                ShHeadValue::Inline { .. } => ShListKind::Inline,
+                ShHeadValue::Slab { .. } => ShListKind::Slab,
+                ShHeadValue::Extent { .. } => ShListKind::Extent,
+            },
+            ovf: home != KeyHome::Main,
+            tail_complete: true,
+            ..ShListPages::default()
+        };
+        let Some(mut chain) = extent_chain(self.body_for(scripthash, home), &val)? else {
+            return Ok(out);
+        };
+        out.extent_pages = chain.n;
+        if chain.tail == 0 {
+            return Ok(out);
+        }
+        let walk = chain.tail_pages(|page| {
+            if out.tail_pages == max_tail_pages {
+                out.tail_complete = false;
+                return false;
+            }
+            out.tail_pages += 1;
+            out.tail_fks += page.len() as u64;
+            true
+        })?;
+        match walk {
+            Walk::Done(()) => Ok(out),
+            Walk::Whole => Err(StoreError::Corrupt(
+                "scripthash page chain does not end at its last page",
+            )),
+        }
+    }
+}
+
+/// What a scripthash list is stored as ([`ScriptHashTable::list_pages`]).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum ShListKind {
+    /// No list.
+    #[default]
+    Absent,
+    /// A few fks in the head word.
+    Inline,
+    /// One slab in the body file.
+    Slab,
+    /// Contiguous extent pages, and linked pages after them once appends
+    /// no longer land right after the extent.
+    Extent,
+}
+
+/// A scripthash list's layout ([`ScriptHashTable::list_pages`]).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ShListPages {
+    pub kind: ShListKind,
+    /// The list lives in `scripthash.ovf`, not in a shard body.
+    pub ovf: bool,
+    /// Contiguous pages of an extent list.
+    pub extent_pages: u64,
+    /// Linked pages after the extent: a range read walks them from the
+    /// first unless a page hint names a page among them.
+    pub tail_pages: u64,
+    /// Fks in the linked pages walked.
+    pub tail_fks: u64,
+    /// The walk reached the last page.
+    pub tail_complete: bool,
 }
