@@ -6,7 +6,7 @@ use rbitcoin_net::MempoolHub;
 use rbitcoin_primitives::Fk;
 use rbitcoin_query::{ChainView, Query, QueryError, ScriptHashUtxo, ShJoinSlot};
 use rbitcoin_store::script_hash;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 /// Confirmed SH UTXOs plus mempool funding, minus mempool spends (Electrum rules).
@@ -133,35 +133,34 @@ fn pays_coin_to(o: &bitcoin::TxOut, sh: &[u8; 32]) -> bool {
 /// Confirmed coins of `sh` that mempool txs spend, for a script whose
 /// listunspent is refused above `--max-sh-creates`: the inputs of the
 /// mempool txs that touch `sh` whose prevout is a confirmed coin of `sh` at
-/// the scripthash view. `live` holds those txs, the ones the view does not
-/// cover; a tx the view covers spent its coins in a block. A parent in `live`
-/// is not confirmed at the view, and its spend counts with the pool. A parent
-/// still in the pool that the view covers is confirmed and counts here. The
-/// pool holds no conflicts, so each coin counts once.
+/// the scripthash view. `live` holds the txids of those txs, the ones the
+/// view does not cover, and `inputs` their input outpoints; a tx the view
+/// covers spent its coins in a block. A parent in `live` is not confirmed at
+/// the view, and its spend counts with the pool. A parent still in the pool
+/// that the view covers is confirmed and counts here. The pool holds no
+/// conflicts, so each coin counts once.
 fn mempool_spent_of_confirmed(
     query: &Query,
     sh: &[u8; 32],
-    live: &HashMap<bitcoin::Txid, bitcoin::Transaction>,
+    live: &HashSet<bitcoin::Txid>,
+    inputs: &[OutPoint],
     stats: &mut MempoolShStats,
 ) -> Result<(), QueryError> {
     let Some(view) = query.pin_sh_chain_view()? else {
         return Ok(());
     };
-    for tx in live.values() {
-        for input in &tx.input {
-            let prev = input.previous_output;
-            // Saves store reads only: a parent in `live` is not confirmed at
-            // the view, so `Query::sh_confirmed_coin` (rbitcoin-query
-            // `sh_totals.rs`) returns `None` for it anyway.
-            if live.contains_key(&prev.txid) {
-                continue;
-            }
-            if let Some(value) =
-                query.sh_confirmed_coin(sh, &prev.txid.to_byte_array(), prev.vout, &view)?
-            {
-                stats.spent_txo_count = stats.spent_txo_count.saturating_add(1);
-                stats.spent_txo_sum = stats.spent_txo_sum.saturating_add(value);
-            }
+    for prev in inputs {
+        // Saves store reads only: a parent in `live` is not confirmed at
+        // the view, so `Query::sh_confirmed_coin` (rbitcoin-query
+        // `sh_totals.rs`) returns `None` for it anyway.
+        if live.contains(&prev.txid) {
+            continue;
+        }
+        if let Some(value) =
+            query.sh_confirmed_coin(sh, &prev.txid.to_byte_array(), prev.vout, &view)?
+        {
+            stats.spent_txo_count = stats.spent_txo_count.saturating_add(1);
+            stats.spent_txo_sum = stats.spent_txo_sum.saturating_add(value);
         }
     }
     Ok(())
@@ -195,7 +194,11 @@ pub fn scripthash_mempool_stats_slot(
     };
     // Pooled txs of `sh` the view does not cover. A coin one of them pays is
     // not confirmed at the view, so its pooled spend counts with the pool.
-    let mut live = HashMap::with_capacity(items.len());
+    // Each body is dropped once its txid, its coins of `sh` and its input
+    // outpoints are taken: the spend passes need nothing else.
+    let mut live = HashSet::with_capacity(items.len());
+    let mut coins = HashMap::new();
+    let mut inputs = Vec::new();
     for item in items {
         if query.sh_visible_confirm(&item.txid, visible)?
             == rbitcoin_query::ShVisibleConfirm::Covered
@@ -203,13 +206,25 @@ pub fn scripthash_mempool_stats_slot(
             continue;
         }
         stats.tx_count = stats.tx_count.saturating_add(1);
-        let tid = bitcoin::Txid::from_byte_array(item.txid);
-        if let Some(tx) = mp.get_tx(&tid) {
-            live.insert(tid, tx);
+        let txid = bitcoin::Txid::from_byte_array(item.txid);
+        let Some(tx) = mp.get_tx(&txid) else {
+            continue;
+        };
+        live.insert(txid);
+        for (vout, o) in tx.output.iter().enumerate() {
+            if !pays_coin_to(o, sh) {
+                continue;
+            }
+            let value = o.value.to_sat() as i64;
+            stats.funded_txo_count = stats.funded_txo_count.saturating_add(1);
+            stats.funded_txo_sum = stats.funded_txo_sum.saturating_add(value);
+            let vout = vout as u32;
+            coins.insert(OutPoint { txid, vout }, value);
         }
+        inputs.extend(tx.input.iter().map(|input| input.previous_output));
     }
     if query.sh_totals_over_cap(sh)? {
-        mempool_spent_of_confirmed(query, sh, &live, &mut stats)?;
+        mempool_spent_of_confirmed(query, sh, &live, &inputs, &mut stats)?;
     } else {
         for u in query.scripthash_listunspent_slot(sh, slot)? {
             let op = OutPoint {
@@ -222,23 +237,10 @@ pub fn scripthash_mempool_stats_slot(
             }
         }
     }
-    for tx in live.values() {
-        for o in tx.output.iter().filter(|o| pays_coin_to(o, sh)) {
-            stats.funded_txo_count = stats.funded_txo_count.saturating_add(1);
-            stats.funded_txo_sum = stats.funded_txo_sum.saturating_add(o.value.to_sat() as i64);
-        }
-        for input in &tx.input {
-            let prev = input.previous_output;
-            let Some(o) = live
-                .get(&prev.txid)
-                .and_then(|parent| parent.output.get(prev.vout as usize))
-            else {
-                continue;
-            };
-            if pays_coin_to(o, sh) {
-                stats.spent_txo_count = stats.spent_txo_count.saturating_add(1);
-                stats.spent_txo_sum = stats.spent_txo_sum.saturating_add(o.value.to_sat() as i64);
-            }
+    for prev in &inputs {
+        if let Some(&value) = coins.get(prev) {
+            stats.spent_txo_count = stats.spent_txo_count.saturating_add(1);
+            stats.spent_txo_sum = stats.spent_txo_sum.saturating_add(value);
         }
     }
     Ok(stats)
