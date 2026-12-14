@@ -203,22 +203,30 @@ static HEAVY_ENCODE_SLOTS: Semaphore = Semaphore::const_new(HEAVY_ENCODES);
 static HEAVY_ENCODES_WAITING: AtomicUsize = AtomicUsize::new(0);
 static HEAVY_ENCODES_STARTED: AtomicUsize = AtomicUsize::new(0);
 
-/// Encodes waiting for one of the [`HEAVY_ENCODES`] slots, and encodes
-/// started since the process began.
+/// Encodes waiting for one of the [`HEAVY_ENCODES`] slots, encodes
+/// started since the process began, and slots free now.
 #[doc(hidden)]
-pub fn heavy_encodes() -> (usize, usize) {
+pub fn heavy_encodes() -> (usize, usize, usize) {
     (
         HEAVY_ENCODES_WAITING.load(Ordering::SeqCst),
         HEAVY_ENCODES_STARTED.load(Ordering::SeqCst),
+        HEAVY_ENCODE_SLOTS.available_permits(),
     )
 }
 
 /// Run `encode` on the blocking pool once one of the [`HEAVY_ENCODES`]
-/// slots is free. A waiting encode holds no thread; a running one holds a
-/// blocking-pool thread, never an `rbtc-scripts-*` worker, so block and
-/// mempool script checks keep their pool. `None` when the encode panicked.
+/// slots is free, holding `share` of the reply budget. A waiting encode
+/// holds no thread; a running one holds a blocking-pool thread, never an
+/// `rbtc-scripts-*` worker, so block and mempool script checks keep their
+/// pool. The slot and the share move into the encode and are held until
+/// it returns, even when the caller is dropped meanwhile: a request that
+/// goes away does not free either while its encode still allocates. The
+/// share comes back with the bytes. `None` when the encode panicked.
 #[doc(hidden)]
-pub async fn heavy_encode(encode: EncodeBody) -> Option<Vec<u8>> {
+pub async fn heavy_encode(
+    encode: EncodeBody,
+    share: tokio::sync::OwnedSemaphorePermit,
+) -> Option<(Vec<u8>, tokio::sync::OwnedSemaphorePermit)> {
     struct Waiting;
     impl Drop for Waiting {
         fn drop(&mut self) {
@@ -229,10 +237,16 @@ pub async fn heavy_encode(encode: EncodeBody) -> Option<Vec<u8>> {
         HEAVY_ENCODES_WAITING.fetch_add(1, Ordering::SeqCst);
         Waiting
     };
-    let _slot = HEAVY_ENCODE_SLOTS.acquire().await.ok()?;
+    let slot = HEAVY_ENCODE_SLOTS.acquire().await.ok()?;
     drop(waiting);
     HEAVY_ENCODES_STARTED.fetch_add(1, Ordering::SeqCst);
-    tokio::task::spawn_blocking(encode).await.ok()
+    tokio::task::spawn_blocking(move || {
+        let bytes = encode();
+        drop(slot);
+        (bytes, share)
+    })
+    .await
+    .ok()
 }
 
 /// A reply whose body `v` encodes through [`heavy_encode`] to at most
@@ -294,14 +308,14 @@ pub async fn ensure_json(resp: Response) -> Response {
         };
         // The share is taken before the encode allocates, and goes back
         // only when the body's last slice is written or the body dropped.
-        let Some(mut share) = st
+        let Some(share) = st
             .reply_bytes
             .take_or_unpin(bound, || st.unpin_reply_caches())
             .await
         else {
             return reply_budget_busy();
         };
-        let Some(bytes) = heavy_encode(encode).await else {
+        let Some((bytes, mut share)) = heavy_encode(encode, share).await else {
             return (StatusCode::INTERNAL_SERVER_ERROR, "json encode join failed").into_response();
         };
         st.reply_bytes.shrink(&mut share, bytes.len());
