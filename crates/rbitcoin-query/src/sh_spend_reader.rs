@@ -50,6 +50,11 @@ impl Drop for ShSpendReaderAllowed {
     }
 }
 
+/// This thread holds [`ShSpendReaderAllowed`].
+pub(crate) fn sh_spend_reader_allowed() -> bool {
+    SH_SPEND_READER_ALLOWED.with(std::cell::Cell::get)
+}
+
 thread_local! {
     static SH_SPEND_READER_PAGE_BUDGET: std::cell::Cell<Option<u64>> =
         const { std::cell::Cell::new(None) };
@@ -171,6 +176,14 @@ impl Drop for ShSpendReaderPageBudget {
     fn drop(&mut self) {
         SH_SPEND_READER_PAGE_BUDGET.with(|c| c.set(self.was));
     }
+}
+
+/// The page budget on this thread: [`set_sh_spend_reader_page_budget`]'s
+/// while held, else [`sh_spend_reader_page_budget`] of `cap`.
+pub(crate) fn sh_spend_reader_page_limit(cap: u32) -> u64 {
+    SH_SPEND_READER_PAGE_BUDGET
+        .with(std::cell::Cell::get)
+        .unwrap_or_else(|| sh_spend_reader_page_budget(cap))
 }
 
 /// The pages a reader answer has read since `start`, against `limit`.
@@ -311,7 +324,7 @@ impl Query {
     ) -> Result<Result<ShSpendReader, ShSpendMiss>, QueryError> {
         use rbitcoin_store::error::ShSpendRefusal;
         let refused = |r| Ok(Err(ShSpendMiss::Refused(r)));
-        if !SH_SPEND_READER_ALLOWED.with(std::cell::Cell::get) || !self.sh_spend_index_enabled() {
+        if !sh_spend_reader_allowed() || !self.sh_spend_index_enabled() {
             return Ok(Err(ShSpendMiss::Unused));
         }
         // The applied height is read before the lists. A block applied in
@@ -347,9 +360,7 @@ impl Query {
                 + u64::from(table.create_count(&live_key)?)
         };
         let limit = match bound {
-            ShSpendBound::Pages => SH_SPEND_READER_PAGE_BUDGET
-                .with(std::cell::Cell::get)
-                .unwrap_or_else(|| sh_spend_reader_page_budget(self.max_sh_creates())),
+            ShSpendBound::Pages => sh_spend_reader_page_limit(self.max_sh_creates()),
             ShSpendBound::Entries => {
                 let max = SH_SPEND_READER_MAX_ENTRIES
                     .with(std::cell::Cell::get)

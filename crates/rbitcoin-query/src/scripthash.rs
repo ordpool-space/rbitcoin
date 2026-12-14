@@ -699,6 +699,12 @@ pub struct ScriptHashUtxo {
     pub create_tx_fk: rbitcoin_primitives::Fk,
 }
 
+/// Listunspent order: height, then output index, each height's outputs
+/// kept in the order they came (create fk, then vout).
+pub(crate) fn sort_listunspent(out: &mut [ScriptHashUtxo]) {
+    out.sort_by(|a, b| a.height.cmp(&b.height).then(a.tx_pos.cmp(&b.tx_pos)));
+}
+
 /// Script hashes of the outputs one block creates and spends
 /// ([`Query::block_touch`]).
 #[derive(Clone, Debug, Default)]
@@ -1664,7 +1670,7 @@ impl Query {
                 create_tx_fk: rec.out.create_tx_fk,
             });
         }
-        out.sort_by(|a, b| a.height.cmp(&b.height).then(a.tx_pos.cmp(&b.tx_pos)));
+        sort_listunspent(&mut out);
         Ok(out)
     }
 
@@ -2240,7 +2246,7 @@ impl Query {
     /// reorg too. Creates of blocks off the best chain sit between and are
     /// left to the strong-chain check. A view a reorg took out meanwhile
     /// fails the page's `still_live` check.
-    fn height_first_fk(&self, height: u32) -> Result<Option<u64>, QueryError> {
+    pub(crate) fn height_first_fk(&self, height: u32) -> Result<Option<u64>, QueryError> {
         let Some(Some(header_fk)) = self
             .store
             .confirmed
