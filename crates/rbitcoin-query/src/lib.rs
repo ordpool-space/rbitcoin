@@ -785,6 +785,7 @@ pub struct Query {
     /// Spend-index reader loads of a script's whole history and live
     /// lists. Debug builds only.
     #[cfg(debug_assertions)]
+    #[doc(hidden)]
     pub sh_spend_list_loads: AtomicU64,
     /// [`Self::block_touch`] sets built from the store. Debug builds only.
     #[cfg(debug_assertions)]

@@ -112,8 +112,9 @@ address/**exact** scripthash history exist so wallets, APIs, and (after 0.8)
 electrs-shaped explorers can verify and sync.
 
 `--max-sh-creates N` (default **10000**; **0** = unlimited) refuses unpaged Electrum/Esplora SH
-joins with more than N creates (transactions paying the script) or more than N outputs paying
-the script. Esplora answers HTTP **503**. Electrum answers the JSON-RPC error
+joins with more than N creates (transactions paying the script), more than N outputs paying
+the script, or one transaction paying the script with more than N outputs in total. Esplora
+answers HTTP **503**. Electrum answers the JSON-RPC error
 `scripthash join exceeds --max-sh-creates`. Stats stay full when under the cap.
 
 `--sh-spend-index` (default **off**) keeps the spending transactions of every script above the cap.
