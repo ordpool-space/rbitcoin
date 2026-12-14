@@ -106,6 +106,30 @@ fn note_sh_page_scan(_query: &Query) {}
 
 #[cfg(debug_assertions)]
 thread_local! {
+    static SH_PAGE_BODY: std::cell::Cell<Option<ShPageScanHook>> =
+        const { std::cell::Cell::new(None) };
+}
+
+/// One-shot hook before a newest page decodes its rows' bodies, after its
+/// spend read. Tests use it to check which turn that decode runs under.
+#[cfg(debug_assertions)]
+#[doc(hidden)]
+pub fn set_sh_page_body_hook_for_test(hook: Option<ShPageScanHook>) {
+    SH_PAGE_BODY.with(|slot| slot.set(hook));
+}
+
+#[cfg(debug_assertions)]
+fn note_sh_page_body(query: &Query) {
+    if let Some(hook) = SH_PAGE_BODY.with(|slot| slot.take()) {
+        hook(query);
+    }
+}
+
+#[cfg(not(debug_assertions))]
+fn note_sh_page_body(_query: &Query) {}
+
+#[cfg(debug_assertions)]
+thread_local! {
     static BLOCK_TOUCH_READ: std::cell::Cell<Option<ShPageScanHook>> =
         const { std::cell::Cell::new(None) };
 }
@@ -2467,16 +2491,18 @@ impl Query {
     }
 
     /// [`Self::spends_of_retained_creates`] for a read that holds an unpaged
-    /// admit (`admitted` is `Some(heavy)`): its expanded outputs count
-    /// against `--max-sh-creates` and `--heavy-sh-creates` as the unpaged
-    /// join's do. `None` counts nothing, for a page no longer than its limit.
-    fn spends_of_creates_admitted(
-        &self,
+    /// admit (`counted` is `Some`): its expanded outputs count against
+    /// `--max-sh-creates` and `--heavy-sh-creates` as the unpaged join's do.
+    /// `counted` belongs to the enclosing read, so a heavy turn taken here
+    /// stays held until that read returns. `None` counts nothing, for a page
+    /// no longer than its limit.
+    fn spends_of_creates_admitted<'q>(
+        &'q self,
         scripthash: &[u8; 32],
         creates: &[(u32, Fk)],
         high: u32,
         view: &ChainView,
-        admitted: Option<bool>,
+        counted: Option<&mut UnpagedOutputs<'q>>,
     ) -> Result<Vec<SpendHit>, QueryError> {
         if creates.is_empty() || !self.spend_index_enabled() {
             return Ok(Vec::new());
@@ -2486,9 +2512,8 @@ impl Query {
             create_identity: false,
             spender_identity: true,
         };
-        let mut counted = UnpagedOutputs::new(admitted.unwrap_or(false));
-        let outs = if admitted.is_some() {
-            self.expand_creates_counted(scripthash, &fks, need, &mut counted)?
+        let outs = if let Some(counted) = counted {
+            self.expand_creates_counted(scripthash, &fks, need, counted)?
         } else {
             self.expand_create_fks_waved_uncounted(scripthash, &fks, need)?
         };
@@ -2568,27 +2593,34 @@ impl Query {
         view: &ChainView,
     ) -> Result<Vec<SpendHit>, QueryError> {
         let admit = self.unpaged_join_admit(scripthash)?;
-        let admitted = Some(admit.heavy);
+        let mut counted = UnpagedOutputs::new(admit.heavy);
         // Debug drops the probe before `admit`, so a released heavy turn is
         // not counted as still running. The turn covers the inner read.
         #[cfg(debug_assertions)]
         let _probe = self.sh_join_probe.enter(admit.heavy);
         #[cfg(not(debug_assertions))]
         let _admit = admit;
-        self.spends_for_newest_page_inner(scripthash, members, window, high, view, admitted)
+        self.spends_for_newest_page_inner(
+            scripthash,
+            members,
+            window,
+            high,
+            view,
+            Some(&mut counted),
+        )
     }
 
     /// [`Self::spends_for_newest_page`] for a caller that already holds the
-    /// admit a full page needs (`admitted` is `Some(heavy)`), or none for a
-    /// list no longer than the page.
-    fn spends_for_newest_page_inner(
-        &self,
+    /// admit a full page needs (`counted` is `Some`, the read's own output
+    /// count), or none for a list no longer than the page.
+    fn spends_for_newest_page_inner<'q>(
+        &'q self,
         scripthash: &[u8; 32],
         members: &[Fk],
         window: &NewestWindow,
         high: u32,
         view: &ChainView,
-        admitted: Option<bool>,
+        counted: Option<&mut UnpagedOutputs<'q>>,
     ) -> Result<Vec<SpendHit>, QueryError> {
         let Some(low) = window.bound else {
             return self.spends_of_creates_admitted(
@@ -2596,7 +2628,7 @@ impl Query {
                 &window.creates,
                 high,
                 view,
-                admitted,
+                counted,
             );
         };
         note_sh_page_scan(self);
@@ -2624,7 +2656,7 @@ impl Query {
             }
         }
         let mut hits =
-            self.spends_of_creates_admitted(scripthash, &creates, high, view, admitted)?;
+            self.spends_of_creates_admitted(scripthash, &creates, high, view, counted)?;
         hits.retain(|hit| hit.height >= low);
         Ok(hits)
     }
@@ -2685,7 +2717,9 @@ impl Query {
         }
         let window = self.newest_create_window(&postings, k, scan.high, scan.strict, view)?;
         let full = window.bound.is_some();
-        let admitted = admit.as_ref().map(|a| a.heavy);
+        // The read's own output count: a heavy turn its spend read takes
+        // stays held through the body decode below, until the page returns.
+        let mut counted = admit.as_ref().map(|a| UnpagedOutputs::new(a.heavy));
         // Debug drops the probe before `admit`, so a released heavy turn is
         // not counted as still running. The turn covers the body load below.
         #[cfg(debug_assertions)]
@@ -2698,7 +2732,12 @@ impl Query {
             Vec::new()
         };
         let hits = self.spends_for_newest_page_inner(
-            scripthash, &members, &window, scan.high, view, admitted,
+            scripthash,
+            &members,
+            &window,
+            scan.high,
+            view,
+            counted.as_mut(),
         )?;
         let page = self.newest_page_rows(scripthash, filter, &scan, window.creates, hits)?;
         // The join's reads for a list longer than the page, comparable with
@@ -2974,6 +3013,7 @@ impl Query {
         }
         decode.sort_unstable_by_key(|fk| fk.0);
         decode.dedup();
+        note_sh_page_body(self);
         let matched = self.sh_matched_outs(scripthash, &decode)?;
         let mut net: HashMap<Fk, i64> = HashMap::new();
         let mut height_of: HashMap<Fk, u32> = HashMap::new();
@@ -3104,7 +3144,7 @@ impl Query {
         // The window needs every create to decide whether a spend in it
         // pays the script. Take the unpaged cap and heavy turn for that read.
         let admit = self.unpaged_join_admit(scripthash)?;
-        let admitted = Some(admit.heavy);
+        let mut counted = UnpagedOutputs::new(admit.heavy);
         #[cfg(debug_assertions)]
         let _probe = self.sh_join_probe.enter(admit.heavy);
         #[cfg(not(debug_assertions))]
@@ -3136,7 +3176,9 @@ impl Query {
             .map(|(fk, h)| (h.unwrap_or(0), *fk))
             .filter(|(h, _)| *h <= high)
             .collect();
-        for hit in self.spends_of_creates_admitted(scripthash, &below, high, view, admitted)? {
+        for hit in
+            self.spends_of_creates_admitted(scripthash, &below, high, view, Some(&mut counted))?
+        {
             if hit.height >= from {
                 height_of.entry(hit.spender).or_insert(hit.height);
             }

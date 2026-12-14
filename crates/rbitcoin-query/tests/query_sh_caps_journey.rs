@@ -1050,3 +1050,51 @@ fn heavy_turn_counts_outputs_not_transactions() {
     assert_eq!(stats.funded_txo_count, heavy + 1);
     assert_eq!(q.heavy_sh_join.available_permits(), 1);
 }
+
+#[cfg(debug_assertions)]
+static SH_PAGE_BODY_HELD: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+#[cfg(debug_assertions)]
+fn note_sh_page_body_heavy_held(q: &Query) {
+    let held = q.heavy_sh_join.available_permits() == 0;
+    SH_PAGE_BODY_HELD.store(held, std::sync::atomic::Ordering::SeqCst);
+}
+
+/// A newest-first page of one row over a script paid by two transactions
+/// is admitted light on its create count (`--heavy-sh-creates` at 4). Its
+/// spend read expands five outputs paying the script and takes the heavy
+/// turn; the page still holds that turn when it decodes its rows' bodies.
+#[cfg(debug_assertions)]
+#[test]
+fn newest_page_keeps_the_heavy_turn_its_outputs_took() {
+    let (_dir, q) = rbitcoin_query::testutil::tiny_query_labeled("sh-page-turn");
+    q.set_max_sh_creates(0);
+    q.set_heavy_sh_creates(4);
+    let script: &[u8] = &[0x60];
+    let tip = outputs_block(&q, None, &[pay_outputs(1, 1, &[0x53])]);
+    let tip = outputs_block(&q, tip, &[pay_outputs(2, 5, script)]);
+    outputs_block(&q, tip, &[pay_outputs(3, 5, script)]);
+    let sh = script_hash(script);
+    assert_eq!(q.scripthash_create_count(&sh).unwrap(), 2);
+    assert!(q.spend_index_enabled());
+    let view = q.pin_sh_chain_view().unwrap().expect("sh view");
+    let filter = rbitcoin_query::scripthash::HistoryFilter {
+        limit: Some(1),
+        ..rbitcoin_query::scripthash::HistoryFilter::esplora_chain_page(None)
+    };
+    assert_eq!(q.heavy_sh_join.available_permits(), 1);
+    SH_PAGE_BODY_HELD.store(false, std::sync::atomic::Ordering::SeqCst);
+    rbitcoin_query::scripthash::set_sh_page_body_hook_for_test(Some(
+        note_sh_page_body_heavy_held,
+    ));
+    let page = q
+        .scripthash_history_summary_filtered_in(&sh, &filter, &view)
+        .expect("a one-row newest page");
+    assert_eq!(page.rows.len(), 1);
+    assert!(
+        SH_PAGE_BODY_HELD.load(std::sync::atomic::Ordering::SeqCst),
+        "the heavy turn was released before the page decoded its rows"
+    );
+    assert_eq!(q.heavy_sh_join.available_permits(), 1);
+}
