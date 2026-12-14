@@ -1591,7 +1591,8 @@ async fn reads_above_the_cap_while_the_index_builds_are_503_building() {
 /// answers from its kept set: 503 `scripthash totals not yet kept,
 /// seeding` with `Retry-After: 60` until the background seed has run, then
 /// the body the uncapped join gives, on the address and the scripthash
-/// routes, on the live tip and on `asof` of the tip.
+/// routes, on the live tip and on `asof` of the tip, with and without the
+/// heavy turn.
 #[tokio::test]
 async fn utxo_above_the_entry_bound_answers_from_the_kept_set() {
     let (addr, spk) = regtest_p2wpkh();
@@ -1631,6 +1632,12 @@ async fn utxo_above_the_entry_bound_answers_from_the_kept_set() {
         assert_eq!((st, &body), (jst, &joined), "{r}");
         let utxos: Vec<Value> = serde_json::from_str(&body).unwrap();
         assert_eq!(utxos.len(), 28, "31 coins, 3 spent: {r}");
+        // A set above `--heavy-sh-creates` is read holding the heavy turn:
+        // the request waits for it and answers the same body.
+        q.set_heavy_sh_creates(27);
+        let (hst, heavy) = http_get(at, r).await;
+        q.set_heavy_sh_creates(rbitcoin_query::DEFAULT_HEAVY_SH_CREATES);
+        assert_eq!((hst, &heavy), (st, &body), "{r} under the heavy turn");
     }
     handle.shutdown().await;
     let _ = std::fs::remove_dir_all(&dir);

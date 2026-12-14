@@ -1472,6 +1472,27 @@ impl Query {
         }
     }
 
+    /// This thread's [`heavy_turn_job`] holds the heavy turn, or the turn is
+    /// off (`--heavy-sh-creates 0`).
+    pub(crate) fn heavy_turn_held(&self) -> bool {
+        self.heavy_sh_creates() == 0 || HEAVY_TURN_GRANTED.with(std::cell::Cell::get)
+    }
+
+    /// Hold the heavy turn for the rest of this thread's job: `Ok` when
+    /// [`Self::heavy_turn_held`]; otherwise `heavy turn busy`, marked so the
+    /// job runs again holding the turn for all of the request, the answer
+    /// built after the read included ([`heavy_turn_job`]).
+    pub(crate) fn require_heavy_turn(&self) -> Result<(), QueryError> {
+        if self.heavy_turn_held() {
+            return Ok(());
+        }
+        HEAVY_TURN_REFUSED.with(|c| c.set(true));
+        #[cfg(debug_assertions)]
+        self.heavy_turn_refusals
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        Err(StoreError::Rejected("heavy turn busy"))
+    }
+
     /// A `from_height` above 0 scans that window and never fills the join.
     /// Any `to_height` also skips the stored join. A limited newest-first
     /// page never fills it. A height-ascending page skips it only when the

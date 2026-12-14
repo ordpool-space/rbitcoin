@@ -3,7 +3,12 @@
 
 use rbitcoin_primitives::Fk;
 use rbitcoin_query::scripthash::ScriptHashUtxo;
-use rbitcoin_query::sh_unspent::{ShUnspentSet, SH_UNSPENT_DIR, SH_UNSPENT_MAX_KEYS};
+use rbitcoin_query::sh_unspent::{
+    ShUnspentDepth, ShUnspentSet, SH_UNSPENT_DIR, SH_UNSPENT_MAX_KEYS,
+};
+
+const S: ShUnspentDepth = ShUnspentDepth::Shallow;
+const D: ShUnspentDepth = ShUnspentDepth::Deep;
 use rbitcoin_query::testutil::{tiny_query_labeled, TempDir};
 use rbitcoin_query::Query;
 
@@ -90,36 +95,36 @@ fn kept_sets_stay_within_the_byte_cap_least_recently_read_first() {
     let one = set(10, 4).encode().len() as u64;
     q.set_sh_unspent(true, 2 * one);
     let (a, b, c) = (key(1), key(2), key(3));
-    q.keep_sh_unspent(&a, &set(10, 4)).unwrap();
-    q.keep_sh_unspent(&b, &set(11, 4)).unwrap();
+    q.keep_sh_unspent(&a, S, &set(10, 4)).unwrap();
+    q.keep_sh_unspent(&b, S, &set(11, 4)).unwrap();
     assert_eq!(q.sh_unspent.usage(), (2, 2 * one));
-    assert_eq!(q.sh_unspent_load(&a).unwrap(), Some(set(10, 4)));
-    q.keep_sh_unspent(&c, &set(12, 4)).unwrap();
+    assert_eq!(q.sh_unspent_load(&a, S).unwrap(), Some(set(10, 4)));
+    q.keep_sh_unspent(&c, S, &set(12, 4)).unwrap();
     assert_eq!(on_disk(&dir), {
         let mut v = vec![hex(&a), hex(&c)];
         v.sort();
         v
     });
     assert_eq!(
-        q.sh_unspent_load(&b).unwrap(),
+        q.sh_unspent_load(&b, S).unwrap(),
         None,
         "b was read least recently"
     );
     assert_eq!(q.sh_unspent.usage(), (2, 2 * one));
 
     // Rewriting a kept script replaces its own bytes, nothing else goes.
-    q.keep_sh_unspent(&c, &set(13, 4)).unwrap();
+    q.keep_sh_unspent(&c, S, &set(13, 4)).unwrap();
     assert_eq!(q.sh_unspent.usage(), (2, 2 * one));
-    assert_eq!(q.sh_unspent_load(&c).unwrap(), Some(set(13, 4)));
+    assert_eq!(q.sh_unspent_load(&c, S).unwrap(), Some(set(13, 4)));
 
     // Larger than the whole cap: not kept, the old file goes too.
     assert!(!q.sh_unspent.unkeepable(&c));
-    q.keep_sh_unspent(&c, &set(14, 400)).unwrap();
+    q.keep_sh_unspent(&c, S, &set(14, 400)).unwrap();
     assert!(q.sh_unspent.unkeepable(&c));
-    assert_eq!(q.sh_unspent_load(&c).unwrap(), None);
+    assert_eq!(q.sh_unspent_load(&c, S).unwrap(), None);
     assert_eq!(on_disk(&dir), vec![hex(&a)]);
     assert_eq!(q.sh_unspent.usage(), (1, one));
-    q.keep_sh_unspent(&c, &set(15, 4)).unwrap();
+    q.keep_sh_unspent(&c, S, &set(15, 4)).unwrap();
     assert!(
         !q.sh_unspent.unkeepable(&c),
         "a set that fits again is kept"
@@ -136,15 +141,18 @@ fn kept_sets_stay_within_the_count_cap() {
     q.set_sh_unspent(true, u64::MAX);
     let n = 3u32;
     for i in 0..n {
-        q.keep_sh_unspent(&key(i), &set(1, 0)).unwrap();
+        q.keep_sh_unspent(&key(i), S, &set(1, 0)).unwrap();
     }
-    assert!(q.sh_unspent_load(&key(0)).unwrap().is_some());
-    q.keep_sh_unspent(&key(n), &set(1, 0)).unwrap();
+    assert!(q.sh_unspent_load(&key(0), S).unwrap().is_some());
+    q.keep_sh_unspent(&key(n), S, &set(1, 0)).unwrap();
     assert_eq!(q.sh_unspent.usage().0, 3);
     assert_eq!(on_disk(&dir).len(), 3);
-    assert!(q.sh_unspent_load(&key(0)).unwrap().is_some(), "read last");
+    assert!(
+        q.sh_unspent_load(&key(0), S).unwrap().is_some(),
+        "read last"
+    );
     assert_eq!(
-        q.sh_unspent_load(&key(1)).unwrap(),
+        q.sh_unspent_load(&key(1), S).unwrap(),
         None,
         "read least recently"
     );
@@ -158,7 +166,7 @@ fn turning_on_lists_the_directory_within_the_cap() {
     let (dir, q) = tiny_query_labeled("sh-unspent-list");
     q.set_sh_unspent(true, u64::MAX);
     for i in 1..=3 {
-        q.keep_sh_unspent(&key(i), &set(i, 4)).unwrap();
+        q.keep_sh_unspent(&key(i), S, &set(i, 4)).unwrap();
     }
     let one = set(1, 4).encode().len() as u64;
     std::fs::write(dir.path().join(SH_UNSPENT_DIR).join("not-a-key"), b"x").unwrap();
@@ -167,20 +175,22 @@ fn turning_on_lists_the_directory_within_the_cap() {
     q.set_sh_unspent(true, 2 * one);
     assert_eq!(q.sh_unspent.usage(), (2, 2 * one));
     assert_eq!(on_disk(&dir), vec![hex(&key(1)), hex(&key(2))]);
-    assert_eq!(q.sh_unspent_load(&key(2)).unwrap(), Some(set(2, 4)));
+    assert_eq!(q.sh_unspent_load(&key(2), S).unwrap(), Some(set(2, 4)));
 
     let path = dir.path().join(SH_UNSPENT_DIR).join(hex(&key(1)));
     let mut bytes = std::fs::read(&path).unwrap();
     bytes[50] ^= 0x01;
     std::fs::write(&path, bytes).unwrap();
-    assert_eq!(q.sh_unspent_load(&key(1)).unwrap(), None);
+    assert_eq!(q.sh_unspent_load(&key(1), S).unwrap(), None);
     assert_eq!(on_disk(&dir), vec![hex(&key(2))]);
     assert_eq!(q.sh_unspent.usage(), (1, one));
 }
 
 use crate::sh_totals::{fill, track, Chain, Free};
-use rbitcoin_primitives::Height;
-use rbitcoin_query::sh_unspent::SH_UNSPENT_ANCHOR_DEPTH;
+use rbitcoin_query::sh_unspent::{
+    SH_UNSPENT_ANCHOR_DEPTH, SH_UNSPENT_DEEP_ANCHOR_DEPTH, SH_UNSPENT_REFRESH_LAG,
+    SH_UNSPENT_TOO_MANY_RECHECK,
+};
 use rbitcoin_store::script_hash;
 
 const A: &[u8] = &[0x52];
@@ -256,29 +266,47 @@ fn quiet_blocks(c: &mut Chain, n: u32) {
     }
 }
 
-/// The background seed keeps A's unspent outputs as of
-/// `SH_UNSPENT_ANCHOR_DEPTH` blocks below the scripthash view: the join's
-/// at that block. A later seed moves the set forward from its anchor and
-/// reads only the blocks above it, giving the same set as a seed from
-/// scratch. A script whose history is not complete is not seeded.
+/// The line the seed logged for the set at `depth`.
+fn line_of<'a>(lines: &'a [String], depth: &str) -> &'a str {
+    lines
+        .iter()
+        .find(|l| l.contains(&format!(" depth={depth} ")))
+        .unwrap_or_else(|| panic!("no {depth} line in {lines:?}"))
+}
+
+/// The background seed keeps both sets of A: the deep one as of
+/// `SH_UNSPENT_DEEP_ANCHOR_DEPTH` blocks below the scripthash view, from
+/// the whole history, and the shallow one as of `SH_UNSPENT_ANCHOR_DEPTH`
+/// blocks below it, moved forward from the deep one; each is the join's at
+/// its block. A later seed moves each set forward from its own anchor,
+/// giving the sets a seed from scratch gives. A script whose history is
+/// not complete is not seeded.
 #[test]
-fn the_seed_keeps_the_join_at_the_anchor_and_moves_it_forward() {
+fn the_seed_keeps_both_sets_at_their_anchors_and_moves_them_forward() {
     let (mut c, coins) = busy_chain("sh-unspent-seed");
     let sh = script_hash(A);
     c.q.set_sh_unspent(true, u64::MAX);
-    quiet_blocks(&mut c, 2);
+    quiet_blocks(&mut c, SH_UNSPENT_DEEP_ANCHOR_DEPTH);
     assert!(c.q.sh_unspent.queue_seed(&sh));
     let lines = seed_queue(&c);
+    assert!(line_of(&lines, "deep").contains(" from=0 "), "{lines:?}");
+    assert!(
+        !line_of(&lines, "shallow").contains(" from=0 "),
+        "{lines:?}"
+    );
     let tip = c.q.tip_height().unwrap().0;
-    let anchor = tip - SH_UNSPENT_ANCHOR_DEPTH;
-    let set = c.q.sh_unspent_load(&sh).unwrap().expect("kept");
-    let view = c.view_at(anchor);
-    assert_eq!(set.anchor, (anchor, view.hash));
-    assert!(!set.too_many);
-    assert_eq!(set.coins, lifted_coins(&c, &sh, &view));
-    assert!(lines[0].contains("from=0 "), "{lines:?}");
+    for (depth, blocks) in [
+        (S, SH_UNSPENT_ANCHOR_DEPTH),
+        (D, SH_UNSPENT_DEEP_ANCHOR_DEPTH),
+    ] {
+        let set = c.q.sh_unspent_load(&sh, depth).unwrap().expect("kept");
+        let view = c.view_at(tip - blocks);
+        assert_eq!(set.anchor, (tip - blocks, view.hash), "{depth:?}");
+        assert!(!set.too_many);
+        assert_eq!(set.coins, lifted_coins(&c, &sh, &view), "{depth:?}");
+    }
 
-    // Spends of old coins and new pays above the anchor.
+    // Spends of old coins and new pays above both anchors.
     let cb = c.coinbase(&[(2, C)]);
     let t = c.spend(&[(coins[0], 0), (coins[3], 0)], &[(11, A), (12, C)]);
     c.block(&[cb, t], 0);
@@ -286,28 +314,42 @@ fn the_seed_keeps_the_join_at_the_anchor_and_moves_it_forward() {
     fill(&c);
     c.q.sh_unspent.queue_seed(&sh);
     let lines = seed_queue(&c);
-    let tip = c.q.tip_height().unwrap().0;
-    let moved = c.q.sh_unspent_load(&sh).unwrap().expect("kept");
-    let view = c.view_at(tip - SH_UNSPENT_ANCHOR_DEPTH);
-    assert_eq!(moved.anchor.0, tip - SH_UNSPENT_ANCHOR_DEPTH);
-    assert_eq!(moved.coins, lifted_coins(&c, &sh, &view));
+    assert!(!line_of(&lines, "deep").contains(" from=0 "), "{lines:?}");
     assert!(
-        !lines[0].contains("from=0 "),
-        "moved from its anchor: {lines:?}"
+        !line_of(&lines, "shallow").contains(" from=0 "),
+        "{lines:?}"
     );
-    let from_scratch = {
-        c.q.drop_sh_unspent(&sh);
-        c.q.sh_unspent.queue_seed(&sh);
-        assert!(seed_queue(&c)[0].contains("from=0 "));
-        c.q.sh_unspent_load(&sh).unwrap().expect("kept")
-    };
+    let tip = c.q.tip_height().unwrap().0;
+    let moved: Vec<_> = [S, D]
+        .map(|d| c.q.sh_unspent_load(&sh, d).unwrap().expect("kept"))
+        .into();
+    for (set, blocks) in moved
+        .iter()
+        .zip([SH_UNSPENT_ANCHOR_DEPTH, SH_UNSPENT_DEEP_ANCHOR_DEPTH])
+    {
+        let view = c.view_at(tip - blocks);
+        assert_eq!(set.anchor.0, tip - blocks);
+        assert_eq!(set.coins, lifted_coins(&c, &sh, &view));
+    }
+    c.q.drop_sh_unspent(&sh);
+    c.q.sh_unspent.queue_seed(&sh);
+    assert!(line_of(&seed_queue(&c), "deep").contains(" from=0 "));
+    let from_scratch: Vec<_> = [S, D]
+        .map(|d| c.q.sh_unspent_load(&sh, d).unwrap().expect("kept"))
+        .into();
     assert_eq!(moved, from_scratch);
+    c.q.sh_unspent.queue_seed(&sh);
+    assert!(
+        seed_queue(&c).is_empty(),
+        "sets at their anchors fold nothing"
+    );
+    let again: Vec<_> = [S, D]
+        .map(|d| c.q.sh_unspent_load(&sh, d).unwrap().expect("kept"))
+        .into();
+    assert_eq!(again, from_scratch);
 
-    // Another script above the cap whose history is not filled yet.
-    let (c2, _) = busy_chain("sh-unspent-seed-building");
+    let (c2, _) = busy_chain("sh-unspent-seed-untracked");
     c2.q.set_sh_unspent(true, u64::MAX);
-    let sh_c = script_hash(C);
-    assert_eq!(c2.q.sh_spend.history_complete(&sh_c), Some(true));
     c2.q.sh_unspent.queue_seed(&script_hash(&[0x60]));
     assert!(
         seed_queue(&c2).is_empty(),
@@ -330,22 +372,46 @@ fn the_seed_marks_too_many_and_keeps_nothing_when_cancelled() {
             .unwrap(),
         Some(sh)
     );
-    assert_eq!(c.q.sh_unspent_load(&sh).unwrap(), None, "cancelled");
+    for d in [S, D] {
+        assert_eq!(c.q.sh_unspent_load(&sh, d).unwrap(), None, "cancelled");
+    }
     let view = c.view_at(c.q.tip_height().unwrap().0 - SH_UNSPENT_ANCHOR_DEPTH);
     let n = lifted_coins(&c, &sh, &view).len() as u32;
     c.q.set_utxos_limit(n - 1);
     c.q.sh_unspent.queue_seed(&sh);
     seed_queue(&c);
-    let set = c.q.sh_unspent_load(&sh).unwrap().expect("marker kept");
+    let set = c.q.sh_unspent_load(&sh, S).unwrap().expect("marker kept");
     assert!(set.too_many);
     assert!(set.coins.is_empty());
+    // The marker is seeded again once the view is
+    // `SH_UNSPENT_TOO_MANY_RECHECK` blocks above its anchor.
+    c.q.sh_unspent_queue_stale();
+    seed_queue(&c);
+    assert_eq!(c.q.sh_unspent_queue_stale(), 0, "every set fresh");
+    let recheck = set.anchor.0 + SH_UNSPENT_TOO_MANY_RECHECK;
+    let tip = c.q.tip_height().unwrap().0;
+    quiet_blocks(&mut c, recheck - 1 - tip);
+    assert_eq!(c.q.sh_unspent_queue_stale(), 0, "below the recheck");
+    quiet_blocks(&mut c, 1);
+    let markers = [A, B, C]
+        .iter()
+        .filter_map(|s| c.q.sh_unspent_load(&script_hash(s), S).unwrap())
+        .filter(|set| set.too_many && set.anchor.0 + SH_UNSPENT_TOO_MANY_RECHECK <= recheck)
+        .count();
+    assert!(markers >= 1, "A's marker");
+    assert_eq!(
+        c.q.sh_unspent_queue_stale(),
+        markers,
+        "the markers at the recheck"
+    );
     // The fold counts the outputs unspent at each point of the history,
     // as electrs does: coins spent later count while they are unspent.
     c.q.set_utxos_limit(n + 8);
+    c.q.drop_sh_unspent(&sh);
     c.q.sh_unspent.queue_seed(&sh);
     seed_queue(&c);
-    let set = c.q.sh_unspent_load(&sh).unwrap().expect("kept");
-    assert!(!set.too_many, "a marker is seeded again from scratch");
+    let set = c.q.sh_unspent_load(&sh, S).unwrap().expect("kept");
+    assert!(!set.too_many);
     assert_eq!(set.coins, lifted_coins(&c, &sh, &view));
 }
 
@@ -363,12 +429,57 @@ fn every_tracked_script_seeds_to_the_join() {
         assert_eq!(c.q.sh_spend.history_complete(&sh), Some(true));
         c.q.sh_unspent.queue_seed(&sh);
         seed_queue(&c);
-        let set = c.q.sh_unspent_load(&sh).unwrap().expect("kept");
+        let set = c.q.sh_unspent_load(&sh, S).unwrap().expect("kept");
         assert_eq!(set.coins, lifted_coins(&c, &sh, &view));
     }
-    let a = c.q.sh_unspent_load(&script_hash(A)).unwrap().unwrap();
+    let a = c.q.sh_unspent_load(&script_hash(A), S).unwrap().unwrap();
     assert!(a.coins.iter().all(|u| u.height > 0), "genesis left out");
-    let _ = Height(0);
+}
+
+/// Readiness counts the tracked scripts with both sets. With the queue
+/// empty, every tracked script with a complete history and no set is
+/// queued; once seeded, none is until an anchor falls more than
+/// `SH_UNSPENT_REFRESH_LAG` blocks behind its depth.
+#[test]
+fn every_tracked_script_is_queued_until_seeded_and_again_when_stale() {
+    let (mut c, _) = busy_chain("sh-unspent-stale");
+    assert_eq!(c.q.sh_unspent_progress(), None, "off");
+    c.q.set_sh_unspent(true, u64::MAX);
+    quiet_blocks(&mut c, 6);
+    let tracked = c.q.sh_spend.tracked_len() as u64;
+    assert!(tracked >= 2, "A and C are above the cap");
+    let p = c.q.sh_unspent_progress().unwrap();
+    assert_eq!((p.seeded, p.tracked, p.bytes), (0, tracked, 0));
+    assert!(
+        c.q.sh_unspent_wait(std::time::Duration::ZERO),
+        "the wait queues"
+    );
+    assert_eq!(c.q.sh_unspent.seeds_pending() as u64, tracked);
+    assert_eq!(c.q.sh_unspent_queue_stale(), 0, "queued once");
+    seed_queue(&c);
+    let p = c.q.sh_unspent_progress().unwrap();
+    assert_eq!((p.seeded, p.tracked), (tracked, tracked));
+    assert_eq!(p.bytes, c.q.sh_unspent.usage().1);
+    assert!(p.bytes > 0);
+    assert_eq!(c.q.sh_unspent_queue_stale(), 0, "fresh");
+    assert!(
+        !c.q.sh_unspent_wait(std::time::Duration::ZERO),
+        "nothing to seed"
+    );
+
+    // A script with one set only is not seeded, and is queued.
+    let sh = script_hash(A);
+    let shallow = c.q.sh_unspent_load(&sh, S).unwrap().unwrap();
+    c.q.drop_sh_unspent(&sh);
+    c.q.keep_sh_unspent(&sh, S, &shallow).unwrap();
+    assert_eq!(c.q.sh_unspent_progress().unwrap().seeded, tracked - 1);
+    assert_eq!(c.q.sh_unspent_queue_stale(), 1, "the deep set is missing");
+    seed_queue(&c);
+    assert_eq!(c.q.sh_unspent_progress().unwrap().seeded, tracked);
+    quiet_blocks(&mut c, SH_UNSPENT_REFRESH_LAG);
+    assert_eq!(c.q.sh_unspent_queue_stale(), 0, "at the lag");
+    quiet_blocks(&mut c, 1);
+    assert_eq!(c.q.sh_unspent_queue_stale() as u64, tracked, "past the lag");
 }
 
 /// The read as Esplora makes it: the reader allowed, the page budget lifted
@@ -397,20 +508,28 @@ fn tip_view(c: &Chain) -> rbitcoin_query::ChainView {
     c.q.pin_sh_chain_view().unwrap().expect("sh view")
 }
 
-/// The read equals the lifted join at the tip through every shape a kept
-/// set meets: spends of coins below the anchor, pays and a pay spent in
-/// its own block above it, blocks the spend index has not applied yet, a
-/// reorg above the anchor (no new seed), a reorg below it (the set is
-/// dropped, the read refused with the seeding text and the script queued,
-/// then seeded again), and a view below the anchor, which the set leaves
-/// to the join.
+/// Run `f` as a job that holds the heavy turn.
+fn with_turn<T>(c: &Chain, f: impl FnOnce() -> T) -> T {
+    let permit = std::sync::Arc::clone(&c.q.heavy_sh_join)
+        .try_acquire_owned()
+        .expect("turn free");
+    rbitcoin_query::scripthash::heavy_turn_job(Some(permit), f).0
+}
+
+/// The read equals the lifted join at the tip through every shape the sets
+/// meet, and never answers seeding once a set is kept: spends of coins
+/// below the anchor, pays and a pay spent in its own block above it,
+/// blocks the spend index has not applied yet, a reorg above the shallow
+/// anchor (no new seed), a view below the shallow anchor and a reorg below
+/// it (from the deep set), and a reorg below the deep anchor (the whole
+/// history under the heavy turn, the script queued, then seeded again).
 #[test]
 fn the_read_is_the_join_across_reorgs_and_unapplied_blocks() {
     const SEEDING: &str = "scripthash totals not yet kept, seeding";
     let (mut c, coins) = busy_chain("sh-unspent-read");
     let sh = script_hash(A);
     c.q.set_sh_unspent(true, u64::MAX);
-    quiet_blocks(&mut c, 6);
+    quiet_blocks(&mut c, SH_UNSPENT_DEEP_ANCHOR_DEPTH);
     assert_eq!(kept_read(&c, &sh, &tip_view(&c), None), Err(SEEDING.into()));
     assert_eq!(c.q.sh_unspent.seeds_pending(), 1, "the read queued A");
     seed_queue(&c);
@@ -446,45 +565,74 @@ fn the_read_is_the_join_across_reorgs_and_unapplied_blocks() {
     check(&c, "unapplied blocks");
     c.q.apply_sh_pending().unwrap();
 
-    // A reorg above the anchor: two blocks out, a replacement that spends
-    // other coins.
-    let anchor = c.q.sh_unspent_load(&sh).unwrap().unwrap().anchor;
+    // A reorg above the shallow anchor: two blocks out, a replacement
+    // that spends other coins.
+    let shallow = c.q.sh_unspent_load(&sh, S).unwrap().unwrap().anchor;
     c.disconnect();
     c.disconnect();
     let cb = c.coinbase(&[(1, C)]);
     let t = c.spend(&[(coins[3], 0)], &[(8, A)]);
     c.block(&[cb, t], 5);
-    check(&c, "after a reorg above the anchor");
+    check(&c, "after a reorg above the shallow anchor");
     assert_eq!(c.q.sh_unspent.seeds_pending(), 0, "no seed for it");
-    assert_eq!(c.q.sh_unspent_load(&sh).unwrap().unwrap().anchor, anchor);
+    assert_eq!(
+        c.q.sh_unspent_load(&sh, S).unwrap().unwrap().anchor,
+        shallow
+    );
 
-    // A view below the anchor is the join's.
-    let below = c.view_at(anchor.0 - 1);
-    assert_eq!(kept_read(&c, &sh, &below, None), Ok(None));
+    // A view below the shallow anchor starts from the deep set.
+    let below = c.view_at(shallow.0 - 1);
+    assert_eq!(
+        kept_read(&c, &sh, &below, None),
+        Ok(Some(lifted_list(&c, &sh, &below)))
+    );
 
-    // A reorg below the anchor: its block leaves the chain.
+    // A reorg below the shallow anchor: its block leaves the chain, the
+    // deep set's stays.
     let tip = c.q.tip_height().unwrap().0;
-    for _ in anchor.0..=tip {
+    for _ in shallow.0..=tip {
         c.disconnect();
     }
     let cb = c.coinbase(&[(6, A)]);
     c.block(&[cb], 11);
-    quiet_blocks(&mut c, tip - anchor.0 + 1);
-    assert_eq!(kept_read(&c, &sh, &tip_view(&c), None), Err(SEEDING.into()));
-    assert_eq!(c.q.sh_unspent_load(&sh).unwrap(), None, "dropped");
-    assert_eq!(c.q.sh_unspent.seeds_pending(), 1);
+    quiet_blocks(&mut c, tip - shallow.0 + 1);
+    check(&c, "after a reorg below the shallow anchor");
+    assert_eq!(c.q.sh_unspent.seeds_pending(), 0, "the deep set is near");
     seed_queue(&c);
-    check(&c, "seeded again after a reorg below the anchor");
+
+    // A reorg below the deep anchor: neither set's block stays.
+    let deep = c.q.sh_unspent_load(&sh, D).unwrap().unwrap().anchor;
+    let tip = c.q.tip_height().unwrap().0;
+    for _ in deep.0..=tip {
+        c.disconnect();
+    }
+    let cb = c.coinbase(&[(7, A)]);
+    c.block(&[cb], 12);
+    quiet_blocks(&mut c, tip - deep.0 + 1);
+    let view = tip_view(&c);
+    assert_eq!(
+        kept_read(&c, &sh, &view, None),
+        Err("heavy turn busy".into()),
+        "the whole history waits for the heavy turn"
+    );
+    assert_eq!(c.q.sh_unspent.seeds_pending(), 1, "and queues the script");
+    assert_eq!(
+        with_turn(&c, || kept_read(&c, &sh, &view, None)),
+        Ok(Some(lifted_list(&c, &sh, &view))),
+        "under the turn"
+    );
+    seed_queue(&c);
+    check(&c, "seeded again after a reorg below the deep anchor");
 }
 
 /// Above the anchor the read stays within the page budget of a reader
-/// page: past it, it is refused with the seeding text and queues the
-/// script, whose seed moves the anchor up so the read fits again. A set
-/// that grows past `--utxos-limit` above the anchor is electrs' 400; a
-/// marker set is the same 400 at once.
+/// page; a read that needs more holds the heavy turn and queues the
+/// script, whose seed moves the anchor up so the read fits again. So does
+/// a set of more than `--heavy-sh-creates` outputs. A set that grows past
+/// `--utxos-limit` above the anchor is electrs' 400; a marker set is the
+/// same 400 at once.
 #[test]
-fn the_read_keeps_the_budget_and_the_limit() {
-    const SEEDING: &str = "scripthash totals not yet kept, seeding";
+fn the_read_keeps_the_budget_the_turn_and_the_limit() {
     let (mut c, _) = busy_chain("sh-unspent-budget");
     let sh = script_hash(A);
     c.q.set_sh_unspent(true, u64::MAX);
@@ -496,30 +644,42 @@ fn the_read_keeps_the_budget_and_the_limit() {
         c.block(&[cb], 0);
     }
     let view = tip_view(&c);
-    assert_eq!(kept_read(&c, &sh, &view, Some(1)), Err(SEEDING.into()));
+    let want = Ok(Some(lifted_list(&c, &sh, &view)));
+    // Refused without the turn, marked so the job runs again holding it.
+    let (refused, marked) =
+        rbitcoin_query::scripthash::heavy_turn_job(None, || kept_read(&c, &sh, &view, Some(1)));
+    assert_eq!(refused, Err("heavy turn busy".into()));
+    assert!(marked, "the refusal is marked for the rerun");
     assert_eq!(c.q.sh_unspent.seeds_pending(), 1);
+    assert_eq!(with_turn(&c, || kept_read(&c, &sh, &view, Some(1))), want);
     seed_queue(&c);
-    let read = kept_read(&c, &sh, &view, Some(1_000)).unwrap();
-    assert_eq!(read, Some(lifted_list(&c, &sh, &view)));
+    assert_eq!(kept_read(&c, &sh, &view, Some(1_000)), want);
 
-    let n = read.unwrap().len() as u32;
+    let n = lifted_list(&c, &sh, &view).len() as u32;
+    c.q.set_heavy_sh_creates(n - 7);
+    assert_eq!(
+        kept_read(&c, &sh, &view, None),
+        Err("heavy turn busy".into()),
+        "a set above --heavy-sh-creates"
+    );
+    assert_eq!(with_turn(&c, || kept_read(&c, &sh, &view, None)), want);
+    c.q.set_heavy_sh_creates(rbitcoin_query::DEFAULT_HEAVY_SH_CREATES);
+
     c.q.set_utxos_limit(n - 1);
-    let too_many = format!(
-        "Too many unspent transaction outputs (>{}). Contact support to raise limits.",
-        n - 1
-    );
-    assert_eq!(kept_read(&c, &sh, &view, None), Err(too_many));
-    let kept = c.q.sh_unspent_load(&sh).unwrap().unwrap().coins.len() as u32;
+    let too_many = |limit: u32| {
+        format!("Too many unspent transaction outputs (>{limit}). Contact support to raise limits.")
+    };
+    assert_eq!(kept_read(&c, &sh, &view, None), Err(too_many(n - 1)));
+    let kept = c.q.sh_unspent_load(&sh, S).unwrap().unwrap().coins.len() as u32;
     c.q.set_utxos_limit(kept - 1);
+    c.q.drop_sh_unspent(&sh);
     c.q.sh_unspent.queue_seed(&sh);
-    quiet_blocks(&mut c, 1);
     seed_queue(&c);
-    assert!(c.q.sh_unspent_load(&sh).unwrap().unwrap().too_many);
-    let too_many = format!(
-        "Too many unspent transaction outputs (>{}). Contact support to raise limits.",
-        kept - 1
+    assert!(c.q.sh_unspent_load(&sh, S).unwrap().unwrap().too_many);
+    assert_eq!(
+        kept_read(&c, &sh, &tip_view(&c), None),
+        Err(too_many(kept - 1))
     );
-    assert_eq!(kept_read(&c, &sh, &tip_view(&c), None), Err(too_many));
 }
 
 /// The kept set answers only where it applies: `--sh-unspent` off, a
