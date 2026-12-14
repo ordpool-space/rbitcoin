@@ -46,25 +46,38 @@ pub fn scripthash_utxos_with_mempool_slot_in(
 /// [`Query::sh_utxos_limit`] checks the confirmed list and the list after
 /// the mempool overlay. A script with a kept unspent set
 /// ([`Query::sh_unspent_listunspent`]) takes its confirmed list from it.
+/// A list of more than `ceiling` rows is dropped: `Err` with its length,
+/// and a joined list past `ceiling` is only counted, not held
+/// ([`Query::scripthash_listunspent_slot_in_within`]).
 pub fn scripthash_utxos_limited_slot_in(
     query: &Query,
     mempool: Option<&MempoolHub>,
     sh: &[u8; 32],
     slot: &mut Option<Arc<ShJoinSlot>>,
     view: &ChainView,
+    ceiling: usize,
     settled: impl FnOnce() -> Result<(), QueryError>,
-) -> Result<Vec<ScriptHashUtxo>, QueryError> {
+) -> Result<Result<Vec<ScriptHashUtxo>, usize>, QueryError> {
     let mut out = match query.sh_unspent_listunspent(sh, view)? {
         Some(kept) => kept,
-        None => query.scripthash_listunspent_slot_in(sh, slot, view)?,
+        None => match query.scripthash_listunspent_slot_in_within(sh, slot, view, ceiling)? {
+            Ok(list) => list,
+            Err(n) => {
+                query.sh_utxos_limit(sh, n)?;
+                return Ok(Err(n));
+            }
+        },
     };
     query.sh_utxos_limit(sh, out.len())?;
     overlay_mempool_utxos(&mut out, mempool, sh);
     query.sh_utxos_limit(sh, out.len())?;
+    if out.len() > ceiling {
+        return Ok(Err(out.len()));
+    }
     if !out.is_empty() {
         settled()?;
     }
-    Ok(out)
+    Ok(Ok(out))
 }
 
 /// [`overlay_mempool_utxos`], then refuse a non-empty list `settled` refuses.

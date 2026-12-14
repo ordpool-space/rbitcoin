@@ -1667,6 +1667,55 @@ async fn utxo_above_the_entry_bound_answers_from_the_kept_set() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// A kept unspent set is held against the same share: a budget that
+/// covers its rows serves it in one read, live and at `asof`; one row less
+/// and the read that found more rows than its share answers 503 at once,
+/// after one read.
+#[tokio::test]
+async fn a_kept_utxo_set_past_its_share_is_refused() {
+    let (_addr, spk) = regtest_p2wpkh();
+    let sh = script_hash(spk.as_bytes());
+    let Tracked { dir, q, .. } = tracked_address("esplora-kept-share", &spk, 31, 14);
+    q.set_sh_unspent(true, u64::MAX);
+    let tip = q.header_at_height(q.tip_height().unwrap()).unwrap().unwrap().1.hash;
+    let q = Arc::new(q);
+    let state = |budget: usize| AppState {
+        reply_bytes: ReplyBytes::with_wait(budget, Duration::from_secs(30)),
+        ..join_only_state(Arc::clone(&q), Arc::new(Mutex::new(JoinCache::default())))
+    };
+    // The first read queues the seed.
+    let seeding = handlers::utxo_reply(state(ESPLORA_REPLY_BYTES), sh, None, None).await;
+    assert_eq!(seeding.status(), StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(
+        q.sh_unspent_seed_next(Default::default(), &mut NoPace)
+            .unwrap(),
+        Some(sh)
+    );
+    let hold = rbitcoin_esplora::tx_json::utxo_hold_bound(28);
+    for asof in [None, Some(tip)] {
+        let fits = state(hold);
+        let resp = handlers::utxo_reply(fits.clone(), sh, asof, None).await;
+        assert_eq!(resp.status(), StatusCode::OK, "{asof:?}");
+        let got = axum::body::to_bytes(resp.into_body(), usize::MAX).await.unwrap();
+        assert_eq!(serde_json::from_slice::<Vec<Value>>(&got).unwrap().len(), 28);
+        assert_eq!(fits.reply_bytes.list_reads(), 1, "{asof:?}");
+
+        let short = state(hold - 1);
+        let busy = tokio::time::timeout(
+            Duration::from_secs(5),
+            handlers::utxo_reply(short.clone(), sh, asof, None),
+        )
+        .await
+        .expect("refused without waiting out the budget's wait");
+        assert_eq!(busy.status(), StatusCode::SERVICE_UNAVAILABLE, "{asof:?}");
+        let body = axum::body::to_bytes(busy.into_body(), usize::MAX).await.unwrap();
+        assert_eq!(body.as_ref(), REPLY_BUDGET_EXCEEDED.as_bytes());
+        assert_eq!(short.reply_bytes.list_reads(), 1, "{asof:?}");
+        assert_eq!(short.reply_bytes.available(), hold - 1);
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// `/utxo` of a script above the reader's entry bound is 503 `scripthash
 /// spend index: page read budget exceeded` without `Retry-After`, unless
 /// kept totals show more unspent outputs than `--utxos-limit`; the
@@ -2047,16 +2096,17 @@ async fn output_cap_counts_outputs_not_transactions() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-/// The `/utxo` body of one request.
+/// The `/utxo` reply of one request.
 async fn utxo_reply(st: &AppState, sh: &[u8; 32]) -> Response {
-    ensure_json(handlers::utxo_response(st, sh, None, None)).await
+    handlers::utxo_reply(st.clone(), *sh, None, None).await
 }
 
-/// A `/utxo` body is charged to the reply budget at its computed bound
-/// before it is encoded, holds its real length while a client does not
-/// read it, and gives it back once read and dropped. A second `/utxo` that
-/// does not fit beside it waits out the budget's wait and answers 503
-/// `reply budget exceeded` with `Retry-After`, charging nothing.
+/// A `/utxo` reply is charged to the reply budget for its rows and body
+/// (`utxo_hold_bound`) before its list is read, holds its real length while
+/// a client does not read it, and gives it back once read and dropped. A
+/// second `/utxo` that does not fit beside it waits out the budget's wait
+/// and answers 503 `reply budget exceeded` with `Retry-After`, charging
+/// nothing, and has read no list while it waited.
 #[tokio::test]
 async fn a_unread_utxo_body_holds_its_share_and_a_second_answers_503() {
     let (_addr, spk) = regtest_p2wpkh();
@@ -2068,20 +2118,29 @@ async fn a_unread_utxo_body_holds_its_share_and_a_second_answers_503() {
         ..join_only_state(Arc::clone(&q), Arc::new(Mutex::new(JoinCache::default())))
     };
     let big = state(ESPLORA_REPLY_BYTES, Duration::from_secs(30));
-    let resp = utxo_reply(&big, &sh).await;
+    // Without kept totals the first share covers `--utxos-limit` + 1 rows;
+    // the read shrinks it to the rows it found before the encode.
+    let read = handlers::utxo_reply_unencoded(big.clone(), sh, None, None).await;
+    let charged = ESPLORA_REPLY_BYTES - big.reply_bytes.available();
+    let resp = ensure_json(read).await;
     assert_eq!(resp.status(), StatusCode::OK);
     let want = axum::body::to_bytes(resp.into_body(), usize::MAX).await.unwrap();
     let rows = serde_json::from_slice::<Vec<Value>>(&want).unwrap().len();
     assert!(rows >= 20, "{rows} coins");
-    let bound = rbitcoin_esplora::tx_json::utxo_body_len_bound(rows);
-    assert!(want.len() <= bound, "{} above the bound {bound}", want.len());
+    assert!(rows < q.utxos_limit() as usize, "{rows} coins");
+    assert_eq!(charged, rbitcoin_esplora::tx_json::utxo_hold_bound(rows));
+    let body_bound = rbitcoin_esplora::tx_json::utxo_body_len_bound(rows);
+    assert!(want.len() <= body_bound, "{} above the bound {body_bound}", want.len());
+    let bound = rbitcoin_esplora::tx_json::utxo_hold_bound(rows);
 
     let st = state(bound, Duration::from_millis(200));
     let held = utxo_reply(&st, &sh).await;
     assert_eq!(held.status(), StatusCode::OK);
+    assert_eq!(st.reply_bytes.list_reads(), 1);
     assert_eq!(st.reply_bytes.available(), bound - want.len());
     let busy = utxo_reply(&st, &sh).await;
     assert_eq!(busy.status(), StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(st.reply_bytes.list_reads(), 1, "the waiting request read a list");
     assert_eq!(
         busy.headers()
             .get(axum::http::header::RETRY_AFTER)
@@ -2104,9 +2163,10 @@ async fn a_unread_utxo_body_holds_its_share_and_a_second_answers_503() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-/// A `/utxo` body whose bound is more than the whole reply budget is
-/// refused at once with the budget's 503, `Retry-After` and marker, not
-/// charged a capped share it could outgrow; one that fits is served.
+/// A `/utxo` reply whose rows and body may hold more than the whole reply
+/// budget is refused at once with the budget's 503, `Retry-After` and
+/// marker, not charged a capped share it could outgrow; one that fits is
+/// served.
 #[tokio::test]
 async fn a_utxo_body_above_the_whole_budget_is_refused() {
     let (_addr, spk) = regtest_p2wpkh();
@@ -2122,7 +2182,7 @@ async fn a_utxo_body_above_the_whole_budget_is_refused() {
     assert_eq!(resp.status(), StatusCode::OK);
     let want = axum::body::to_bytes(resp.into_body(), usize::MAX).await.unwrap();
     let rows = serde_json::from_slice::<Vec<Value>>(&want).unwrap().len();
-    let bound = rbitcoin_esplora::tx_json::utxo_body_len_bound(rows);
+    let bound = rbitcoin_esplora::tx_json::utxo_hold_bound(rows);
 
     let small = state(bound - 1);
     let busy = tokio::time::timeout(Duration::from_secs(5), utxo_reply(&small, &sh))
@@ -2144,6 +2204,49 @@ async fn a_utxo_body_above_the_whole_budget_is_refused() {
     assert_eq!(ok.status(), StatusCode::OK);
     let got = axum::body::to_bytes(ok.into_body(), usize::MAX).await.unwrap();
     assert_eq!(got, want);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A `/utxo` read whose first share, one row per create, is below the
+/// rows the script holds counts them without holding them and reads the
+/// list once more at that count: two passes, and the reply is whole. A
+/// budget that covers the first share but not the count answers 503 after
+/// the first pass, holding nothing.
+#[tokio::test]
+async fn a_utxo_read_past_its_first_share_reads_once_more() {
+    let spk: &[u8] = &[0x00, 0x14, 0xc3, 0xc3, 0xc3, 0xc3, 0xc3, 0xc3, 0xc3, 0xc3, 0xc3, 0xc3,
+        0xc3, 0xc3, 0xc3, 0xc3, 0xc3, 0xc3, 0xc3, 0xc3, 0xc3, 0xc3];
+    let sh = script_hash(spk);
+    let (dir, q) = temp_query("esplora-utxo-passes");
+    let (h0, cb0) = coinbase(0, Fk::NULL, None);
+    q.connect_block(Height(0), &h0, &[cb0, pay_outputs(1, 40, spk)])
+        .unwrap();
+    assert_eq!(q.scripthash_create_count(&sh).unwrap(), 1);
+    let q = Arc::new(q);
+    let state = |budget: usize| AppState {
+        reply_bytes: ReplyBytes::with_wait(budget, Duration::from_millis(200)),
+        ..join_only_state(Arc::clone(&q), Arc::new(Mutex::new(JoinCache::default())))
+    };
+    let st = state(ESPLORA_REPLY_BYTES);
+    let resp = utxo_reply(&st, &sh).await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    let got = axum::body::to_bytes(resp.into_body(), usize::MAX).await.unwrap();
+    assert_eq!(serde_json::from_slice::<Vec<Value>>(&got).unwrap().len(), 40);
+    assert_eq!(st.reply_bytes.list_reads(), 2);
+    // The slices read share the reply's bytes: dropped, they give it back.
+    drop(got);
+    assert_eq!(st.reply_bytes.available(), ESPLORA_REPLY_BYTES);
+
+    let short = state(rbitcoin_esplora::tx_json::utxo_hold_bound(40) - 1);
+    let busy = utxo_reply(&short, &sh).await;
+    assert_eq!(busy.status(), StatusCode::SERVICE_UNAVAILABLE);
+    let body = axum::body::to_bytes(busy.into_body(), usize::MAX).await.unwrap();
+    assert_eq!(body.as_ref(), REPLY_BUDGET_EXCEEDED.as_bytes());
+    assert_eq!(short.reply_bytes.list_reads(), 1);
+    assert_eq!(
+        short.reply_bytes.available(),
+        rbitcoin_esplora::tx_json::utxo_hold_bound(40) - 1
+    );
     let _ = std::fs::remove_dir_all(&dir);
 }
 

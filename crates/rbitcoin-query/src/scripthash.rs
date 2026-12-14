@@ -1717,9 +1717,29 @@ impl Query {
         &self,
         recs: &[ShJoinedOut],
     ) -> Result<Vec<ScriptHashUtxo>, QueryError> {
+        Ok(self
+            .listunspent_from_joined_within(recs, usize::MAX)?
+            .unwrap_or_default())
+    }
+
+    /// [`Self::listunspent_from_joined`] holding at most `ceiling` rows.
+    /// Past it the rest are only counted, and the rows held are dropped:
+    /// `Err` with the number of unspent outputs, so a caller can size a
+    /// second read.
+    #[doc(hidden)]
+    pub fn listunspent_from_joined_within(
+        &self,
+        recs: &[ShJoinedOut],
+        ceiling: usize,
+    ) -> Result<Result<Vec<ScriptHashUtxo>, usize>, QueryError> {
         let mut out = Vec::new();
+        let mut counted = 0usize;
         for rec in recs {
             if rec.out.unspendable || self.join_out_spent(rec)? {
+                continue;
+            }
+            counted += 1;
+            if counted > ceiling {
                 continue;
             }
             out.push(ScriptHashUtxo {
@@ -1730,8 +1750,11 @@ impl Query {
                 create_tx_fk: rec.out.create_tx_fk,
             });
         }
+        if counted > ceiling {
+            return Ok(Err(counted));
+        }
         sort_listunspent(&mut out);
-        Ok(out)
+        Ok(Ok(out))
     }
 
     #[doc(hidden)]
@@ -3876,6 +3899,23 @@ impl Query {
     ) -> Result<Vec<ScriptHashUtxo>, QueryError> {
         self.ensure_sh_join_slot_in(scripthash, slot, view)?;
         self.scripthash_listunspent_from_slot(slot)
+    }
+
+    /// [`Self::scripthash_listunspent_slot_in`] holding at most `ceiling`
+    /// rows ([`Self::listunspent_from_joined_within`]).
+    pub fn scripthash_listunspent_slot_in_within(
+        &self,
+        scripthash: &[u8; 32],
+        slot: &mut Option<Arc<ShJoinSlot>>,
+        view: &ChainView,
+        ceiling: usize,
+    ) -> Result<Result<Vec<ScriptHashUtxo>, usize>, QueryError> {
+        self.ensure_sh_join_slot_in(scripthash, slot, view)?;
+        let Some(slot_arc) = slot.as_mut() else {
+            return Ok(Ok(Vec::new()));
+        };
+        self.fill_create_txids(&mut Arc::make_mut(slot_arc).joined, true)?;
+        self.listunspent_from_joined_within(&slot_arc.joined, ceiling)
     }
 
     #[doc(hidden)]

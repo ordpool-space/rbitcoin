@@ -187,12 +187,14 @@ struct HeavyBody(Arc<std::sync::Mutex<Option<HeavyJob>>>);
 #[doc(hidden)]
 pub type EncodeBody = Box<dyn FnOnce() -> Vec<u8> + Send>;
 
-/// A [`HeavyBody`]'s encode, the most bytes it writes, and the listener
-/// whose reply budget it is charged to.
+/// A [`HeavyBody`]'s encode, the most bytes it writes, the listener
+/// whose reply budget it is charged to, and the share the handler already
+/// holds for it, if any.
 struct HeavyJob {
     encode: EncodeBody,
     bound: usize,
     st: AppState,
+    share: Option<tokio::sync::OwnedSemaphorePermit>,
 }
 
 /// Large encodes that run at once. Each holds its output and the rows it
@@ -282,13 +284,30 @@ pub fn json_body_reply(
             encode,
             bound,
             st: st.clone(),
+            share: None,
         })))));
+    resp
+}
+
+/// `resp` with `share` as its [`HeavyBody`]'s share, taken by the handler
+/// before it read the rows: it covers the rows and the body, and the
+/// encode keeps it instead of taking its own. A reply without a heavy
+/// body (an error) drops it.
+pub(crate) fn charge_heavy_body(
+    resp: Response,
+    share: tokio::sync::OwnedSemaphorePermit,
+) -> Response {
+    if let Some(heavy) = resp.extensions().get::<HeavyBody>() {
+        if let Some(job) = heavy.0.lock().ok().as_mut().and_then(|g| g.as_mut()) {
+            job.share = Some(share);
+        }
+    }
     resp
 }
 
 /// The 503 of a reply whose share of [`ESPLORA_REPLY_BYTES`] was not free
 /// within [`ESPLORA_REPLY_WAIT`], with `Retry-After` that wait.
-fn reply_budget_busy() -> Response {
+pub(crate) fn reply_budget_busy() -> Response {
     (
         StatusCode::SERVICE_UNAVAILABLE,
         [(
@@ -317,22 +336,35 @@ pub async fn ensure_json(resp: Response) -> Response {
     let (mut parts, body) = resp.into_parts();
     if let Some(heavy) = parts.extensions.remove::<HeavyBody>() {
         let job = heavy.0.lock().ok().and_then(|mut e| e.take());
-        let Some(HeavyJob { encode, bound, st }) = job else {
+        let Some(HeavyJob {
+            encode,
+            bound,
+            st,
+            share,
+        }) = job
+        else {
             return (StatusCode::INTERNAL_SERVER_ERROR, "json body taken").into_response();
         };
-        // A body that may outgrow the whole budget is refused: a share
-        // capped at the total would not cover it.
-        if bound > st.reply_bytes.total() {
-            return reply_budget_busy();
-        }
-        // The share is taken before the encode allocates, and goes back
-        // only when the body's last slice is written or the body dropped.
-        let Some(share) = st
-            .reply_bytes
-            .take_or_unpin(bound, || st.unpin_reply_caches())
-            .await
-        else {
-            return reply_budget_busy();
+        let share = match share {
+            Some(share) => share,
+            None => {
+                // A body that may outgrow the whole budget is refused: a
+                // share capped at the total would not cover it.
+                if bound > st.reply_bytes.total() {
+                    return reply_budget_busy();
+                }
+                // The share is taken before the encode allocates, and goes
+                // back only when the body's last slice is written or the
+                // body dropped.
+                let Some(share) = st
+                    .reply_bytes
+                    .take_or_unpin(bound, || st.unpin_reply_caches())
+                    .await
+                else {
+                    return reply_budget_busy();
+                };
+                share
+            }
         };
         let Some((bytes, share)) = heavy_encode(encode, share).await else {
             return (StatusCode::INTERNAL_SERVER_ERROR, "json encode join failed").into_response();
@@ -925,6 +957,8 @@ pub struct ReplyBytes {
     waiters: Arc<AtomicUsize>,
     #[cfg(debug_assertions)]
     wait_count: Arc<AtomicUsize>,
+    #[cfg(debug_assertions)]
+    list_reads: Arc<AtomicUsize>,
     total: u32,
     wait: Duration,
 }
@@ -941,6 +975,8 @@ impl ReplyBytes {
             waiters: Arc::new(AtomicUsize::new(0)),
             #[cfg(debug_assertions)]
             wait_count: Arc::new(AtomicUsize::new(0)),
+            #[cfg(debug_assertions)]
+            list_reads: Arc::new(AtomicUsize::new(0)),
             total,
             wait,
         }
@@ -962,6 +998,18 @@ impl ReplyBytes {
     #[doc(hidden)]
     pub fn wait_count(&self) -> usize {
         self.wait_count.load(Ordering::SeqCst)
+    }
+
+    /// Row lists read under a share of this budget (`/utxo` read passes).
+    #[cfg(debug_assertions)]
+    #[doc(hidden)]
+    pub fn list_reads(&self) -> usize {
+        self.list_reads.load(Ordering::SeqCst)
+    }
+
+    pub(crate) fn note_list_read(&self) {
+        #[cfg(debug_assertions)]
+        self.list_reads.fetch_add(1, Ordering::SeqCst);
     }
 
     fn want(&self, len: usize) -> u32 {

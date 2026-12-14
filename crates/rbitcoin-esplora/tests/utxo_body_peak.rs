@@ -3,6 +3,7 @@
 //! count.
 
 use rbitcoin_primitives::{Fk, Height};
+use rbitcoin_query::scripthash::{ScriptHashOutpoint, ShJoinedOut};
 use rbitcoin_query::testutil::FixtureChain;
 use rbitcoin_query::{Query, ScriptHashUtxo, TxApply};
 use rbitcoin_store::{HeaderRecord, InputParent, InputRecord, OutputRecord, TxRecord};
@@ -151,4 +152,83 @@ fn a_utxo_body_encodes_without_a_tree_of_its_rows() {
         capacity >= 1000 && capacity <= charged,
         "capacity={capacity} charged={charged}"
     );
+    a_utxo_reply_holds_at_most_its_hold_bound();
+}
+
+/// What a `/utxo` reply holds from its read to the end of its encode: the
+/// list the reader builds from joined outputs, the height map with one
+/// height per row (the most it can hold) and the body. Its peak stays
+/// within `utxo_hold_bound`, the share the reply takes before it reads,
+/// and the list and the map each within their own bound; a reader whose
+/// ceiling is below the rows holds no row past it and counts them all.
+/// Run from the one test of this binary.
+fn a_utxo_reply_holds_at_most_its_hold_bound() {
+    let dir = rbitcoin_query::testutil::TempDir::labeled("esplora-utxo-hold").unwrap();
+    let q = Query::open_or_create_tiny(dir.path()).unwrap();
+    q.set_spend_index(true);
+    for rows in [1usize, 3, 7, 100, 20_000] {
+        let recs: Vec<ShJoinedOut> = (0..rows as u32)
+            .map(|i| {
+                let mut txid = [0u8; 32];
+                txid[..4].copy_from_slice(&i.to_le_bytes());
+                ShJoinedOut {
+                    out: ScriptHashOutpoint {
+                        scripthash: [9; 32],
+                        create_tx_fk: Fk(u64::from(i) + 1),
+                        vout: i,
+                        txid,
+                        value: 1_000 + i64::from(i),
+                        create_height: i,
+                        unspendable: false,
+                    },
+                    spent: false,
+                    spender_fks: Vec::new(),
+                    spenders: Vec::new(),
+                }
+            })
+            .collect();
+        let half = rows / 2;
+        let (over, peak) = peak_by(|| q.listunspent_from_joined_within(&recs, half).unwrap());
+        assert_eq!(over, Err(rows));
+        let list_bound = rbitcoin_esplora::tx_json::utxo_list_bytes_bound(half);
+        assert!(
+            peak <= list_bound as u64,
+            "rows={rows} ceiling={half} peak={peak} bound={list_bound}"
+        );
+        let hex = "f".repeat(64);
+        let (by_h, peak) = peak_by(|| {
+            rbitcoin_esplora::tx_json::utxo_status_by_height_with(0..rows as u32, |_| {
+                Ok(Some((hex.clone(), u32::MAX)))
+            })
+            .unwrap()
+        });
+        assert_eq!(by_h.len(), rows);
+        drop(by_h);
+        let map_bound = rbitcoin_esplora::tx_json::utxo_height_map_bound(rows);
+        assert!(
+            peak <= map_bound as u64,
+            "rows={rows} map peak={peak} bound={map_bound}"
+        );
+        let bound = rbitcoin_esplora::tx_json::utxo_hold_bound(rows);
+        let (out, peak) = peak_by(|| {
+            let list = q
+                .listunspent_from_joined_within(&recs, rows)
+                .unwrap()
+                .unwrap();
+            let by_h = rbitcoin_esplora::tx_json::utxo_status_by_height_with(
+                list.iter().map(|u| u.height as u32),
+                |_| Ok(Some((hex.clone(), u32::MAX))),
+            )
+            .unwrap();
+            assert_eq!(by_h.len(), rows);
+            let body = rbitcoin_esplora::tx_json::UtxoListBody::from_parts(list, by_h);
+            rbitcoin_esplora::server::encode_within(&body, body.len_bound())
+        });
+        let v: serde_json::Value = serde_json::from_slice(&out).unwrap();
+        assert_eq!(v.as_array().unwrap().len(), rows);
+        assert!(
+            peak <= bound as u64,
+            "rows={rows} peak={peak} bound={bound}"
+        );
+    }
 }

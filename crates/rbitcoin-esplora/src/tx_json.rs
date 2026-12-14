@@ -209,16 +209,82 @@ pub fn utxo_status_by_height(
     query: &Query,
     heights: impl IntoIterator<Item = u32>,
 ) -> Result<HashMap<u32, (String, u32)>, QueryError> {
+    utxo_status_by_height_with(heights, |h| {
+        Ok(query
+            .header_at_height(Height(h))?
+            .map(|(_fk, rec)| (block_hash_hex(&rec.hash), rec.timestamp)))
+    })
+}
+
+/// [`utxo_status_by_height`] with the header of a height read by `lookup`.
+#[doc(hidden)]
+pub fn utxo_status_by_height_with(
+    heights: impl IntoIterator<Item = u32>,
+    mut lookup: impl FnMut(u32) -> Result<Option<(String, u32)>, QueryError>,
+) -> Result<HashMap<u32, (String, u32)>, QueryError> {
     let mut map = HashMap::new();
     for h in heights {
         if map.contains_key(&h) {
             continue;
         }
-        if let Some((_fk, rec)) = query.header_at_height(Height(h))? {
-            map.insert(h, (block_hash_hex(&rec.hash), rec.timestamp));
+        if let Some(status) = lookup(h)? {
+            map.insert(h, status);
         }
     }
     Ok(map)
+}
+
+/// The most bytes a `/utxo` reply of `rows` rows holds at once, from the
+/// read of its list to the end of its encode: the list
+/// ([`utxo_list_bytes_bound`]), the height map
+/// ([`utxo_height_map_bound`]) and the body ([`utxo_body_len_bound`]).
+pub fn utxo_hold_bound(rows: usize) -> usize {
+    utxo_list_bytes_bound(rows)
+        .saturating_add(utxo_height_map_bound(rows))
+        .saturating_add(utxo_body_len_bound(rows))
+}
+
+/// The most bytes a list of `rows` [`ScriptHashUtxo`] holds while it is
+/// read and sorted: three rows per row, and at least four rows. A list
+/// pushed one row at a time starts at four rows of capacity (std's
+/// smallest non-empty `Vec` of rows up to 1 KiB), has at most twice its
+/// length in capacity above that, and holds its old buffer beside the new
+/// one while it grows (at most three times its length); the stable sort's
+/// scratch is at most its length beside a capacity of at most twice it.
+pub fn utxo_list_bytes_bound(rows: usize) -> usize {
+    const MIN_NON_ZERO_CAP: usize = 4;
+    if rows == 0 {
+        return 0;
+    }
+    rows.max(MIN_NON_ZERO_CAP)
+        .saturating_mul(3 * std::mem::size_of::<ScriptHashUtxo>())
+}
+
+/// The most bytes a [`utxo_status_by_height`] map of at most `rows`
+/// heights holds. hashbrown keeps a power-of-two number of buckets, at
+/// least 4 and at least 8/7 of the entries, each an entry and a control
+/// byte, plus one group of trailing control bytes (at most 16 wide), and
+/// holds the old table beside the new one, half its size, while it grows.
+/// Each entry owns a block-hash string of 64 hex digits.
+pub fn utxo_height_map_bound(rows: usize) -> usize {
+    if rows == 0 {
+        return 0;
+    }
+    const GROUP_WIDTH: usize = 16;
+    const HASH_HEX: usize = 2 * 32;
+    let entry = std::mem::size_of::<(u32, (String, u32))>();
+    let buckets = rows
+        .saturating_mul(8)
+        .div_ceil(7)
+        .max(4)
+        .checked_next_power_of_two()
+        .unwrap_or(usize::MAX);
+    let table = buckets
+        .saturating_mul(entry + 1)
+        .saturating_add(GROUP_WIDTH);
+    table
+        .saturating_add(table / 2 + GROUP_WIDTH)
+        .saturating_add(rows.saturating_mul(HASH_HEX))
 }
 
 /// The Esplora `/utxo` array of `list` ([`UtxoListBody`]), with the
@@ -237,6 +303,13 @@ pub fn utxo_list_body(
 }
 
 impl UtxoListBody {
+    /// The body of `list` with the block hash and time of each create
+    /// height in `by_h`.
+    #[doc(hidden)]
+    pub fn from_parts(list: Vec<ScriptHashUtxo>, by_h: HashMap<u32, (String, u32)>) -> Self {
+        Self { list, by_h }
+    }
+
     /// The most bytes this body encodes to: [`utxo_body_len_bound`] of its
     /// rows.
     pub fn len_bound(&self) -> usize {
