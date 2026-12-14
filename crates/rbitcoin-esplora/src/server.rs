@@ -632,9 +632,36 @@ pub struct GbtCache {
 /// the listener. Matches `rbitcoin-rpc`'s `REST_REPLY_BYTES`. A reply holds its
 /// share until the cache, every response body, and every queued write slice are
 /// dropped. A single reply larger than this takes the whole budget, so one
-/// still goes out at a time.
+/// still goes out at a time. The built-in default of
+/// [`EsploraConfig::reply_bytes`] (`--esplora-reply-bytes`).
 #[doc(hidden)]
 pub const ESPLORA_REPLY_BYTES: usize = 64 * 1024 * 1024;
+
+/// Why `reply_bytes` cannot serve `/utxo` under `utxos_limit`, if it
+/// cannot. A `/utxo` read holds up to `--utxos-limit` + 1 rows before it
+/// answers 400 for one more, so the budget has to hold
+/// [`crate::tx_json::utxo_hold_bound`] of that many rows, or no full
+/// answer at the limit ever fits and every such request answers 503. The
+/// budget is also at most `u32::MAX`, the most [`ReplyBytes`] counts, and
+/// at least 1.
+pub fn check_reply_bytes(reply_bytes: usize, utxos_limit: u32) -> Result<(), String> {
+    if reply_bytes == 0 || reply_bytes > u32::MAX as usize {
+        return Err(format!(
+            "--esplora-reply-bytes must be >= 1 and <= {}",
+            u32::MAX
+        ));
+    }
+    let rows = (utxos_limit as usize).saturating_add(1);
+    let need = crate::tx_json::utxo_hold_bound(rows);
+    if need > reply_bytes {
+        return Err(format!(
+            "--esplora-reply-bytes {reply_bytes} cannot hold one /utxo answer at --utxos-limit \
+             {utxos_limit}: that read holds up to {need} bytes; raise --esplora-reply-bytes or \
+             lower --utxos-limit"
+        ));
+    }
+    Ok(())
+}
 
 /// How long a build waits for its share of [`ESPLORA_REPLY_BYTES`] before
 /// answering 503. Matches `rbitcoin-rpc`'s `REST_REPLY_WAIT`.
@@ -1218,6 +1245,9 @@ pub struct EsploraConfig {
     /// grace (>= 1). Below it the connection is closed. Default
     /// [`DEFAULT_MIN_DRAIN_RATE`].
     pub min_drain_rate: u64,
+    /// The reply budget across the listener ([`ReplyBytes`]), in bytes.
+    /// Default [`ESPLORA_REPLY_BYTES`]; checked by [`check_reply_bytes`].
+    pub reply_bytes: usize,
 }
 
 impl EsploraConfig {
@@ -1238,6 +1268,7 @@ impl EsploraConfig {
             block_template: None,
             blindbit_max_inflight,
             min_drain_rate: DEFAULT_MIN_DRAIN_RATE,
+            reply_bytes: ESPLORA_REPLY_BYTES,
         }
     }
 }
@@ -1473,6 +1504,9 @@ pub struct EsploraHandle {
     /// `/blindbit/v1/` permit gate, mounted only while tweaks are on.
     #[doc(hidden)]
     pub blindbit: Arc<crate::blindbit::BlindbitLimit>,
+    /// The listener's reply budget ([`EsploraConfig::reply_bytes`]).
+    #[doc(hidden)]
+    pub reply_bytes: ReplyBytes,
     pub task: JoinHandle<()>,
 }
 
@@ -2209,11 +2243,12 @@ pub async fn run_esplora(
         block_template: config.block_template,
         gbt_cache: Arc::new(Mutex::new(None)),
         gbt_build: Arc::new(GbtFlight::default()),
-        reply_bytes: ReplyBytes::new(ESPLORA_REPLY_BYTES),
+        reply_bytes: ReplyBytes::new(config.reply_bytes),
         mempool_txids_cache: Arc::new(Mutex::new(None)),
         mempool_txids_flight: Arc::new(MempoolTxidsFlight::default()),
         send_stall: timeout,
     };
+    let reply_budget = state.reply_bytes.clone();
 
     // axum 0.8 path params use `{name}` (not `:name`).
     let rest = Router::new()
@@ -2415,6 +2450,7 @@ pub async fn run_esplora(
                 admit: Arc::clone(&admit),
                 uploads: body_gate.clone(),
                 blindbit: Arc::clone(&blindbit_limit),
+                reply_bytes: reply_budget.clone(),
                 task,
             })
         }
@@ -2441,6 +2477,7 @@ pub async fn run_esplora(
                 admit: Arc::clone(&admit),
                 uploads: body_gate.clone(),
                 blindbit: Arc::clone(&blindbit_limit),
+                reply_bytes: reply_budget.clone(),
                 task,
             })
         }

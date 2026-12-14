@@ -1560,3 +1560,40 @@ fn utxos_limit_apply_kv() {
     let bad = c.apply_kv("utxos_limit", "-1").unwrap_err();
     assert!(format!("{bad}").contains("utxos_limit"), "{bad}");
 }
+
+/// `--esplora-reply-bytes` sets the reply budget. With Esplora on, a node
+/// whose budget cannot hold one `/utxo` read at `--utxos-limit` + 1 rows
+/// does not start, and the error names the bytes that read needs; without
+/// Esplora the budget is not checked.
+#[test]
+fn esplora_reply_bytes_holds_one_utxo_answer_or_the_node_refuses() {
+    let mut c = NodeConfig::default().with_datadir(tmp());
+    assert_eq!(c.esplora_reply_bytes, rbitcoin_esplora::ESPLORA_REPLY_BYTES);
+    let need = rbitcoin_esplora::tx_json::utxo_hold_bound(c.utxos_limit as usize + 1);
+    assert_eq!(
+        c.apply_kv("esplora_reply_bytes", &(need - 1).to_string())
+            .unwrap(),
+        ConfApply::Applied
+    );
+    assert_eq!(c.esplora_reply_bytes, need - 1);
+    c.validate().expect("no Esplora, no check");
+    c.apply_kv("esplora_listen", "127.0.0.1:3000").unwrap();
+    let err = c.validate().unwrap_err().to_string();
+    assert!(
+        err.contains("cannot hold one /utxo answer") && err.contains(&need.to_string()),
+        "{err}"
+    );
+    c.apply_kv("esplora_reply_bytes", &need.to_string())
+        .unwrap();
+    c.validate().expect("one answer at the limit fits");
+    c.apply_kv("utxos_limit", &u32::MAX.to_string()).unwrap();
+    let err = c.validate().unwrap_err().to_string();
+    assert!(err.contains("--utxos-limit"), "{err}");
+    for bad in ["0", &(u64::from(u32::MAX) + 1).to_string()] {
+        c.apply_kv("utxos_limit", "500").unwrap();
+        c.apply_kv("esplora_reply_bytes", bad).unwrap();
+        let err = c.validate().unwrap_err().to_string();
+        assert!(err.contains("must be >= 1"), "{bad}: {err}");
+    }
+    assert!(c.apply_kv("esplora_reply_bytes", "-1").is_err());
+}

@@ -2784,6 +2784,7 @@ async fn start_esplora_applies_max_inflight() {
         None,
         1,
         rbitcoin_esplora::DEFAULT_MIN_DRAIN_RATE,
+        rbitcoin_esplora::ESPLORA_REPLY_BYTES,
         &shutdown,
         Arc::clone(&hub),
         &mp,
@@ -2908,6 +2909,45 @@ async fn electrum_stays_unbound_until_sh_tip_and_not_shutting_down() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// `--esplora-reply-bytes` is the budget the listener serves under.
+#[tokio::test]
+async fn esplora_serves_under_the_reply_bytes_it_was_given() {
+    use rbitcoin_consensus::{ChainParams, Milestone};
+    use rbitcoin_esplora::server::EsploraListen;
+    use rbitcoin_net::{ChainHub, MempoolHub};
+    use rbitcoin_primitives::Network;
+
+    let dir = scratch_dir("esplora-reply-bytes");
+    let hub = Arc::new(ChainHub::new(
+        Query::open_or_create_tiny(dir.join("store")).unwrap(),
+        ChainParams::regtest(),
+        Milestone::NONE,
+    ));
+    let mp = MempoolHub::open(dir.join("mempool"), Arc::clone(&hub.query)).unwrap();
+    let shutdown = Shutdown::new();
+    let budget = rbitcoin_esplora::ESPLORA_REPLY_BYTES / 4 + 3;
+    let handles = start_esplora_if_ready(
+        true,
+        Some(EsploraListen::Tcp("127.0.0.1:0".parse().unwrap())),
+        Network::Regtest,
+        None,
+        1,
+        rbitcoin_esplora::DEFAULT_MIN_DRAIN_RATE,
+        budget,
+        &shutdown,
+        Arc::clone(&hub),
+        &mp,
+    )
+    .await
+    .unwrap();
+    assert_eq!(handles.len(), 1);
+    assert_eq!(handles[0].reply_bytes.available(), budget);
+    for h in handles {
+        h.shutdown().await;
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 #[tokio::test]
 async fn esplora_stays_unbound_until_sh_tip_and_not_shutting_down() {
     use rbitcoin_consensus::{ChainParams, Milestone};
@@ -2932,6 +2972,7 @@ async fn esplora_stays_unbound_until_sh_tip_and_not_shutting_down() {
         None,
         1,
         rbitcoin_esplora::DEFAULT_MIN_DRAIN_RATE,
+        rbitcoin_esplora::ESPLORA_REPLY_BYTES,
         &shutdown,
         Arc::clone(&hub),
         &mp,
@@ -2949,6 +2990,7 @@ async fn esplora_stays_unbound_until_sh_tip_and_not_shutting_down() {
         None,
         1,
         rbitcoin_esplora::DEFAULT_MIN_DRAIN_RATE,
+        rbitcoin_esplora::ESPLORA_REPLY_BYTES,
         &shutdown,
         Arc::clone(&hub),
         &mp,

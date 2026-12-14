@@ -1593,6 +1593,7 @@ pub async fn run_p2p(config: NodeConfig) -> Result<(), NodeError> {
                 .then_some(config.mempool.blocksonly),
             config.esplora_max_inflight,
             config.esplora_min_drain_rate,
+            config.esplora_reply_bytes,
             &shutdown,
             Arc::clone(&node.hub),
             &mempool,
@@ -1779,6 +1780,7 @@ pub async fn run_p2p(config: NodeConfig) -> Result<(), NodeError> {
                                     .then_some(config.mempool.blocksonly),
                                 config.esplora_max_inflight,
                                 config.esplora_min_drain_rate,
+                                config.esplora_reply_bytes,
                                 &shutdown,
                                 Arc::clone(&node.hub),
                                 &mempool,
@@ -3754,6 +3756,8 @@ pub async fn start_esplora_if_ready(
     max_inflight: usize,
     // Response write floor (`--esplora-min-drain-rate`).
     min_drain_rate: u64,
+    // Reply budget across the listener (`--esplora-reply-bytes`).
+    reply_bytes: usize,
     shutdown: &Shutdown,
     hub: Arc<ChainHub>,
     mempool: &std::sync::Arc<MempoolHub>,
@@ -3772,6 +3776,7 @@ pub async fn start_esplora_if_ready(
     let mut ecfg = EsploraConfig::with_listen(listen, btc_net);
     ecfg.limits.max_connections = max_inflight;
     ecfg.min_drain_rate = min_drain_rate;
+    ecfg.reply_bytes = reply_bytes;
     if let Some(blocksonly) = block_template {
         let q = Arc::clone(&hub.query);
         let mp = Arc::clone(mempool);

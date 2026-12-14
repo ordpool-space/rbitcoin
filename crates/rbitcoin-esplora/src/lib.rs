@@ -21,6 +21,7 @@ pub mod server;
 #[doc(hidden)]
 pub mod tx_json;
 
+pub use server::{check_reply_bytes, ESPLORA_REPLY_BYTES};
 pub use server::{
     perf_totals, run_esplora, sample_reset_perf, BlockTemplateFn, EsploraConfig, EsploraHandle,
     EsploraListen, DEFAULT_MIN_DRAIN_RATE,
