@@ -4521,3 +4521,61 @@ fn maybe_compact_counts_slots_when_dead_bytes_are_under_live_bytes() {
         "dead slots caught up with live slots"
     );
 }
+
+/// An admit reads the slot table from the lowest slot that can be free, not
+/// from slot 0, and still takes the lowest free slot once a removal (block,
+/// size-limit eviction) frees one below the slots in use.
+#[cfg(debug_assertions)]
+#[test]
+fn admit_takes_the_lowest_free_slot_without_rescanning() {
+    const N: u32 = 40;
+    let dir = tmp_dir();
+    let mut mp = ActiveMempool::open_or_create(&dir).unwrap();
+    let mut map = HashMap::new();
+    let mut spends = Vec::new();
+    for i in 0..N + 3 {
+        let op = OutPoint {
+            txid: Txid::from_byte_array([0x70; 32]),
+            vout: i,
+        };
+        map.insert(
+            op,
+            coin(TxOut {
+                value: Amount::from_sat(50_000),
+                script_pubkey: ScriptBuf::from_bytes(vec![0x51]),
+            }),
+        );
+        // Slot 12 pays the lowest fee, so it is the worst chunk.
+        let out = if i == 12 { 45_000 } else { 40_000 };
+        spends.push(spend_tx(op, out));
+    }
+    let utxos = MapUtxoProvider { map };
+    let slot_of =
+        |mp: &ActiveMempool, tx: &Transaction| mp.graph.get(&tx.compute_txid()).expect("live").slot;
+    let _ = mp.store.sample_reset_slots_scanned();
+    let mut scanned = Vec::new();
+    for (i, tx) in spends[..N as usize].iter().enumerate() {
+        mp.accept_tx(tx, &utxos, TIP_OK).unwrap();
+        assert_eq!(slot_of(&mp, tx), i as u32);
+        scanned.push(mp.store.sample_reset_slots_scanned());
+    }
+    // Each admit searches twice: the free-slot check before eviction, then
+    // the allocation. The first admit reads slot 0 only; every later one
+    // reads the slot it last took (LIVE) and the next one.
+    let mut want = vec![2];
+    want.resize(N as usize, 4);
+    assert_eq!(scanned, want, "status bytes read per admit");
+
+    let mined = spends[30].compute_txid();
+    let (n, _) = mp.remove_block_txids(&[mined], &[]).unwrap();
+    assert_eq!(n, 1);
+    let evicted = mp.evict_worst_chunk_once(None);
+    assert_eq!(evicted, vec![spends[12].compute_txid()]);
+
+    let mut taken = Vec::new();
+    for tx in &spends[N as usize..] {
+        mp.accept_tx(tx, &utxos, TIP_OK).unwrap();
+        taken.push(slot_of(&mp, tx));
+    }
+    assert_eq!(taken, vec![12, 30, N], "evicted, mined, then a new slot");
+}

@@ -165,6 +165,13 @@ pub struct Mempool {
     /// slot image whose body never became durable, so a removal of that slot
     /// must still publish its death. The next commit applies it first.
     flush_mark_armed: bool,
+    /// No FREE or DEAD slot sits below this index, so the free-slot search
+    /// starts here instead of at slot 0: an admit into a table of `n` LIVE
+    /// rows does not read `n` status bytes first.
+    free_scan_from: u32,
+    /// Status bytes the free-slot search read (instance stats).
+    #[cfg(debug_assertions)]
+    slots_scanned: std::sync::atomic::AtomicU64,
 }
 
 impl Mempool {
@@ -216,6 +223,9 @@ impl Mempool {
             slots_pending: false,
             slots_len_synced,
             flush_mark_armed: false,
+            free_scan_from: 0,
+            #[cfg(debug_assertions)]
+            slots_scanned: std::sync::atomic::AtomicU64::new(0),
         };
         let mut body_hdr = [0u8; BODY_HEADER];
         body_hdr.copy_from_slice(&mp.body[..BODY_HEADER]);
@@ -460,6 +470,7 @@ impl Mempool {
                 n = n.saturating_add(1);
             }
         }
+        self.free_scan_from = 0;
         if n > 0 {
             self.live_count = 0;
             self.live_body_bytes = 0;
@@ -486,6 +497,7 @@ impl Mempool {
         let body_off = le_u64!(rec, 4);
         let body_len = le_u32!(rec, 12) as u64;
         self.slots[off] = SLOT_DEAD;
+        self.free_scan_from = self.free_scan_from.min(slot);
         self.live_count = self.live_count.saturating_sub(1);
         self.live_body_bytes = self.live_body_bytes.saturating_sub(body_len);
         // A slot whose record is durable may be LIVE on disk: a persist, or
@@ -821,6 +833,7 @@ impl Mempool {
                 continue;
             }
             self.slots[off] = SLOT_FREE;
+            self.free_scan_from = self.free_scan_from.min(slot);
             self.live_count = self.live_count.saturating_sub(1);
             self.live_body_bytes = self.live_body_bytes.saturating_sub(body_len);
             changed = true;
@@ -836,25 +849,40 @@ impl Mempool {
         self.find_free_slot().is_some()
     }
 
+    /// The lowest FREE or DEAD slot. The search starts at
+    /// `free_scan_from` and wraps to slot 0, so a status byte written
+    /// straight into `slots` is still found.
     #[doc(hidden)]
     pub fn find_free_slot(&self) -> Option<u32> {
-        for slot in 0..self.slot_cap {
+        let from = self.free_scan_from.min(self.slot_cap);
+        (from..self.slot_cap).chain(0..from).find(|&slot| {
+            #[cfg(debug_assertions)]
+            self.slots_scanned
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             let off = SLOTS_HEADER + (slot as usize) * SLOT_REC;
-            if self.slots[off] == SLOT_FREE || self.slots[off] == SLOT_DEAD {
-                return Some(slot);
-            }
-        }
-        None
+            self.slots[off] == SLOT_FREE || self.slots[off] == SLOT_DEAD
+        })
+    }
+
+    /// Sample-and-reset the status bytes the free-slot search read.
+    #[cfg(debug_assertions)]
+    #[doc(hidden)]
+    pub fn sample_reset_slots_scanned(&self) -> u64 {
+        self.slots_scanned
+            .swap(0, std::sync::atomic::Ordering::Relaxed)
     }
 
     #[doc(hidden)]
     pub fn alloc_slot(&mut self) -> Result<u32, MempoolError> {
         if let Some(s) = self.find_free_slot() {
+            self.free_scan_from = s;
             return Ok(s);
         }
         // Grow once so a full live set under a small legacy cap is not a hard fail.
         self.grow_slots()?;
-        self.find_free_slot().ok_or(MempoolError::Full)
+        let s = self.find_free_slot().ok_or(MempoolError::Full)?;
+        self.free_scan_from = s;
+        Ok(s)
     }
 
     /// Pretend the slot table is at its cap and already full of LIVE rows.
@@ -864,6 +892,7 @@ impl Mempool {
     pub fn testing_pin_full_slot_table(&mut self) {
         self.slot_cap = self.live_count.max(1);
         self.grow_pinned = true;
+        self.free_scan_from = 0;
     }
 
     /// Tests set the logical slot cap. The slots image must already cover it.
@@ -876,6 +905,7 @@ impl Mempool {
         );
         self.slots[8..12].copy_from_slice(&cap.to_le_bytes());
         self.slot_cap = cap;
+        self.free_scan_from = 0;
     }
 
     /// Double slot capacity (up to [`MAX_SLOT_CAP`]) and extend the slots image with FREE records.
@@ -915,6 +945,9 @@ impl Mempool {
     ) -> Result<(), MempoolError> {
         let off = SLOTS_HEADER + (slot as usize) * SLOT_REC;
         self.slots[off] = status;
+        if status != SLOT_LIVE {
+            self.free_scan_from = self.free_scan_from.min(slot);
+        }
         self.slots[off + 1..off + 4].fill(0);
         self.slots[off + 4..off + 12].copy_from_slice(&body_off.to_le_bytes());
         self.slots[off + 12..off + 16].copy_from_slice(&body_len.to_le_bytes());
@@ -1444,6 +1477,7 @@ impl Mempool {
         self.slots_len_synced = slots.len() as u64;
         self.slots = slots;
         self.slots_file = slots_file;
+        self.free_scan_from = 0;
         self.live_count = live_count;
         self.live_body_bytes = live_body_bytes;
         self.death_slots.clear();
