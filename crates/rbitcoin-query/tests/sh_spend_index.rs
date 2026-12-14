@@ -24,6 +24,7 @@ use std::sync::atomic::AtomicBool;
 
 mod catch_up;
 mod naming;
+mod outputs_probe;
 mod reader;
 mod refusal;
 mod scan_budget;

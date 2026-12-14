@@ -4907,6 +4907,48 @@ fn sh_totals_seeder_runs_only_with_the_flag_and_drains_the_queue() {
 }
 
 #[test]
+fn the_outputs_probe_runs_with_its_flag_after_the_backfill_probes() {
+    use rbitcoin_query::sh_spend_backfill::ShSpendProbe;
+    let (dir, q) = rbitcoin_query::testutil::tiny_query_labeled("node-sh-outputs-probe");
+    let q = Arc::new(q);
+    let stop = Arc::new(AtomicBool::new(false));
+    let mut config = NodeConfig::default();
+    config.sh_outputs_probe = true;
+    let lines = spawn_sh_spend_probes(&q, &config, &stop)
+        .expect("the outputs probe flag starts the thread")
+        .join()
+        .unwrap();
+    assert_eq!(lines.len(), 1, "{lines:?}");
+    assert!(
+        lines[0].starts_with(
+            "sh-outputs probe: done cap=10000 last_fk=0 creates=0 outputs=0 entries=0 extra=0 "
+        ),
+        "{}",
+        lines[0]
+    );
+    config
+        .sh_spend_backfill_probes
+        .push(ShSpendProbe::first(1, 5));
+    let lines = spawn_sh_spend_probes(&q, &config, &stop)
+        .expect("both flags start the thread")
+        .join()
+        .unwrap();
+    assert_eq!(lines.len(), 3, "{lines:?}");
+    assert!(
+        lines[0].starts_with("sh-spend-backfill probe: census "),
+        "{}",
+        lines[0]
+    );
+    assert!(
+        lines[2].starts_with("sh-outputs probe: done "),
+        "{}",
+        lines[2]
+    );
+    drop(q);
+    drop(dir);
+}
+
+#[test]
 fn sh_spend_probes_run_only_with_the_flag() {
     use rbitcoin_query::sh_spend_backfill::ShSpendProbe;
     let (dir, q) = rbitcoin_query::testutil::tiny_query_labeled("node-sh-probe");

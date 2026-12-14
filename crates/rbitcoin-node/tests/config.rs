@@ -1441,6 +1441,29 @@ fn sh_spend_backfill_flags_apply_and_validate() {
     );
 }
 
+/// `sh_outputs_probe` applies from the conf file and needs the scripthash
+/// index and a cap, as the backfill probe does.
+#[test]
+fn sh_outputs_probe_applies_and_validates() {
+    let mut c = NodeConfig::default().with_datadir(tmp());
+    assert!(!c.sh_outputs_probe, "sh_outputs_probe defaults off");
+    c.validate().expect("no probe, nothing to check");
+    c.apply_kv("sh_outputs_probe", "1").unwrap();
+    assert!(c.sh_outputs_probe);
+    let err = c.validate().unwrap_err().to_string();
+    assert!(err.contains("--sh-outputs-probe needs --sh-index"), "{err}");
+    c.apply_kv("sh_index", "1").unwrap();
+    c.validate().expect("probe with --sh-index");
+    c.apply_kv("max_sh_creates", "0").unwrap();
+    let err = c.validate().unwrap_err().to_string();
+    assert!(
+        err.contains("--sh-outputs-probe needs --max-sh-creates above 0"),
+        "{err}"
+    );
+    c.apply_kv("sh_outputs_probe", "0").unwrap();
+    c.validate().expect("probe off, no cap needed");
+}
+
 /// `sh_unspent` and `sh_unspent_max_bytes` apply from the conf file; the
 /// kept sets need the spend index.
 #[test]

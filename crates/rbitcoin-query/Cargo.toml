@@ -43,6 +43,10 @@ name = "sh_totals_peak"
 path = "tests/sh_totals_peak.rs"
 
 [[test]]
+name = "sh_outputs_table_bytes"
+path = "tests/sh_outputs_table_bytes.rs"
+
+[[test]]
 name = "sh_join_outputs_peak"
 path = "tests/sh_join_outputs_peak.rs"
 

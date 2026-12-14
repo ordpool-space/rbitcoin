@@ -891,7 +891,7 @@ fn sweep_tags(keys: &ShSpendKeys) -> HashMap<u64, Vec<[u8; 32]>> {
 
 /// Sleep for the read budget and the pause, as the pass does; the time
 /// slept.
-fn sweep_pace(
+pub(crate) fn sweep_pace(
     pacer: &mut dyn ShSpendPacer,
     start: Option<crate::sh_spend_backfill::ProcIo>,
     throttle: ShSpendBackfillThrottle,

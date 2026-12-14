@@ -3078,31 +3078,46 @@ pub async fn run_ibd_or_skip(
     catch_up
 }
 
-/// `--sh-spend-backfill-probe`: the dry runs on a thread of their own,
-/// each result one INFO line, also returned by the thread. No thread
-/// without the flag.
+/// `--sh-spend-backfill-probe` and `--sh-outputs-probe`: the dry runs on a
+/// thread of their own, the backfill probes first, each result one INFO
+/// line, also returned by the thread. No thread without either flag.
 pub fn spawn_sh_spend_probes(
     query: &Arc<Query>,
     config: &NodeConfig,
     stop: &Arc<AtomicBool>,
 ) -> Option<std::thread::JoinHandle<Vec<String>>> {
-    if config.sh_spend_backfill_probes.is_empty() {
+    if config.sh_spend_backfill_probes.is_empty() && !config.sh_outputs_probe {
         return None;
     }
     let (query, stop) = (Arc::clone(query), Arc::clone(stop));
     let probes = config.sh_spend_backfill_probes.clone();
+    let outputs = config.sh_outputs_probe;
     let throttle = config.sh_spend_backfill_throttle;
     let min_creates = config.max_sh_creates;
     let spawned = std::thread::Builder::new()
         .name("sh-spend-probe".into())
         .spawn(move || {
-            query.sh_spend_backfill_probes(
-                &probes,
-                throttle,
-                min_creates,
-                &mut || Box::new(rbitcoin_query::sh_spend_backfill::ProcPacer::new(&stop)),
-                &mut |line| info!("{line}"),
-            )
+            let mut lines = if probes.is_empty() {
+                Vec::new()
+            } else {
+                query.sh_spend_backfill_probes(
+                    &probes,
+                    throttle,
+                    min_creates,
+                    &mut || Box::new(rbitcoin_query::sh_spend_backfill::ProcPacer::new(&stop)),
+                    &mut |line| info!("{line}"),
+                )
+            };
+            if outputs {
+                let mut pacer = rbitcoin_query::sh_spend_backfill::ProcPacer::new(&stop);
+                let line = match query.sh_outputs_probe(throttle, &mut pacer) {
+                    Ok(r) => r.to_string(),
+                    Err(e) => format!("sh-outputs probe failed: {e}"),
+                };
+                info!("{line}");
+                lines.push(line);
+            }
+            lines
         });
     match spawned {
         Ok(handle) => Some(handle),

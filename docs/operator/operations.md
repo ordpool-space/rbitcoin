@@ -957,6 +957,37 @@ With io_uring, reads the kernel completes in its own workers do not show in
 or whose script does not resolve, logs `failed` with the reason. A node shutdown
 stops the loop before its next wave.
 
+## Scripthash extra-outputs probe (dry run)
+
+`rbitcoin-node --sh-index --sh-outputs-probe [--sh-spend-backfill-read-kib-s N] [--sh-spend-backfill-pause-ms N]`
+
+A script's create count counts each transaction paying it once; an unpaged
+read counts every output paying it against `--max-sh-creates`. A
+transaction that pays a script several times adds one create and several
+outputs, so a script at or below the cap in creates can be above it in
+outputs, and the census, which counts creates, does not list it.
+
+After `node: catch-up complete`, on the probe thread and after any
+`--sh-spend-backfill-probe`, the probe reads every output of the chain once,
+in fk order, in chunks of 65536 creates, as the sibling sweep of the spend
+index reads them, paced the same way. For each transaction it keeps, per
+script the transaction pays more than once, the outputs beyond the first.
+After the last create it reads the create count of every script it kept,
+pacing every 4096 reads. It writes nothing and logs one line:
+
+| Field | Meaning |
+|---|---|
+| `done`, `stopped` | it read every create, or a shutdown stopped it; the counts cover what it read |
+| `cap` | `--max-sh-creates` |
+| `last_fk`, `creates`, `outputs` | the highest connected fk at its start, and the creates and outputs read |
+| `entries`, `extra` | scripts some transaction pays more than once, and their outputs beyond the first in each such transaction |
+| `capacity`, `table_bytes` | the map's capacity at the end, and the bytes of its table: one 36-byte slot and one control byte per bucket, without a fixed tail of at most 16 bytes |
+| `over_cap`, `over_cap_max_outputs` | scripts at or below the cap in creates and above it in outputs, and the most outputs one of them has |
+| `read_bytes`, `slept_ms`, `elapsed_ms` | `/proc/self/io` read bytes of the process over the run (`unknown` without it), and the time |
+
+The map holds at most one entry per two outputs read. Its memory is the
+reason for the probe: the line gives it before anything keeps such a map.
+
 ## Logging
 
 Operational logs go to **stderr** with UTC timestamps:

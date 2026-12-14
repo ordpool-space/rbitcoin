@@ -526,6 +526,9 @@ pub struct NodeConfig {
     /// Dry runs of the scripthash spend backfill after catch-up, one per
     /// `--sh-spend-backfill-probe RANK:N[/K][@SKIP][:random]`. Empty runs none.
     pub sh_spend_backfill_probes: Vec<rbitcoin_query::sh_spend_backfill::ShSpendProbe>,
+    /// The dry run of the extra-outputs count after catch-up
+    /// (`--sh-outputs-probe`).
+    pub sh_outputs_probe: bool,
     /// Read budget and pause of the spend backfill.
     pub sh_spend_backfill_throttle: rbitcoin_query::sh_spend_backfill::ShSpendBackfillThrottle,
     /// Max `blockchain.scripthash.subscribe` entries per Electrum connection
@@ -728,6 +731,7 @@ impl Default for NodeConfig {
             sh_unspent_max_bytes: rbitcoin_query::sh_unspent::DEFAULT_SH_UNSPENT_MAX_BYTES,
             sh_spend_index: false,
             sh_spend_backfill_probes: Vec::new(),
+            sh_outputs_probe: false,
             sh_spend_backfill_throttle: Default::default(),
             electrum_max_subs: rbitcoin_electrum::DEFAULT_MAX_SCRIPTHASH_SUBS,
             electrum_max_sp_subs: rbitcoin_electrum::DEFAULT_MAX_SP_SUBS,
@@ -1066,18 +1070,22 @@ impl NodeConfig {
                 "--sh-unspent needs --sh-spend-index".into(),
             ));
         }
-        if self.sh_spend_backfill_probes.is_empty() {
-            return Ok(());
-        }
-        if !self.shindex {
-            return Err(NodeError::Config(
-                "--sh-spend-backfill-probe needs --sh-index".into(),
-            ));
-        }
-        if self.max_sh_creates == 0 {
-            return Err(NodeError::Config(
-                "--sh-spend-backfill-probe needs --max-sh-creates above 0".into(),
-            ));
+        let probes = [
+            (
+                !self.sh_spend_backfill_probes.is_empty(),
+                "--sh-spend-backfill-probe",
+            ),
+            (self.sh_outputs_probe, "--sh-outputs-probe"),
+        ];
+        for (_, flag) in probes.iter().filter(|(on, _)| *on) {
+            if !self.shindex {
+                return Err(NodeError::Config(format!("{flag} needs --sh-index")));
+            }
+            if self.max_sh_creates == 0 {
+                return Err(NodeError::Config(format!(
+                    "{flag} needs --max-sh-creates above 0"
+                )));
+            }
         }
         Ok(())
     }
@@ -1819,6 +1827,7 @@ impl NodeConfig {
             "sh_totals" => self.sh_totals = conf_bool("sh_totals", val)?,
             "sh_spend_index" => self.sh_spend_index = conf_bool("sh_spend_index", val)?,
             "sh_unspent" => self.sh_unspent = conf_bool("sh_unspent", val)?,
+            "sh_outputs_probe" => self.sh_outputs_probe = conf_bool("sh_outputs_probe", val)?,
             "sh_unspent_max_bytes" => {
                 self.sh_unspent_max_bytes = val
                     .parse()
