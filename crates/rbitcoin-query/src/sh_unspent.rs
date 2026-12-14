@@ -16,6 +16,7 @@ use crate::sh_spend_backfill::{ShSpendBackfillThrottle, ShSpendPacer};
 use crate::sh_spend_index::{sh_spend_history_key, sh_spend_live_key};
 use crate::sh_totals::{pace_reads, FoldSide, SeedQueue};
 use bitcoin::hashes::{sha256, Hash};
+use rbitcoin_store::error::ShSpendRefusal;
 use std::sync::atomic::AtomicUsize;
 use std::sync::Mutex;
 
@@ -637,5 +638,103 @@ impl Query {
     /// `anchor`'s block is at its height on the best chain.
     fn sh_unspent_anchor_live(&self, (height, hash): (u32, [u8; 32])) -> Result<bool, QueryError> {
         Ok(matches!(self.header_at_height(Height(height))?, Some((_, rec)) if rec.hash == hash))
+    }
+}
+
+impl Query {
+    /// Confirmed unspent outputs of `sh` at `view` from its kept set, for a
+    /// script above `--max-sh-creates` on a thread that holds
+    /// [`crate::sh_spend_reader::ShSpendReaderAllowed`]: the set at its
+    /// anchor with the creates and spending transactions above the anchor
+    /// applied in fk order, within the page budget of a
+    /// reader page. In listunspent order.
+    ///
+    /// `None` leaves the read to the join: `--sh-unspent` off, a script at
+    /// or below the cap, a thread without the reader, or a view below the
+    /// anchor. Refusals: a spend history that is not complete is
+    /// [`ShSpendRefusal::Building`]; a script without a set, whose anchor
+    /// left the best chain, or whose blocks above the anchor read more than
+    /// the budget is queued for the background seed and is
+    /// [`StoreError::ShTotalsSeeding`]; a set larger than the byte cap is
+    /// [`ShSpendRefusal::PageBudget`]; a set that grew past
+    /// `--utxos-limit` is [`StoreError::TooManyUtxos`].
+    pub fn sh_unspent_listunspent(
+        &self,
+        sh: &[u8; 32],
+        view: &ChainView,
+    ) -> Result<Option<Vec<ScriptHashUtxo>>, QueryError> {
+        if !self.sh_unspent_enabled() || !crate::sh_spend_reader::sh_spend_reader_allowed() {
+            return Ok(None);
+        }
+        if !self.sh_creates_over_cap(self.scripthash_create_count(sh)?) {
+            return Ok(None);
+        }
+        if self.sh_spend.history_complete(sh) != Some(true) {
+            return Err(StoreError::ShSpendUnavailable(ShSpendRefusal::Building));
+        }
+        if self.sh_unspent.unkeepable(sh) {
+            return Err(StoreError::ShSpendUnavailable(ShSpendRefusal::PageBudget));
+        }
+        let Some(set) = self.sh_unspent_load(sh)? else {
+            return self.sh_unspent_seeding(sh);
+        };
+        if set.anchor.0 > view.height.0 {
+            return Ok(None);
+        }
+        if !self.sh_unspent_anchor_live(set.anchor)? {
+            self.drop_sh_unspent(sh);
+            return self.sh_unspent_seeding(sh);
+        }
+        let limit = self.utxos_limit();
+        let too_many = StoreError::TooManyUtxos {
+            utxos: (limit as usize).saturating_add(1),
+            limit,
+        };
+        if set.too_many {
+            if view.height.0 >= set.anchor.0.saturating_add(SH_UNSPENT_TOO_MANY_RECHECK) {
+                self.sh_unspent.queue_seed(sh);
+            }
+            return Err(too_many);
+        }
+        let anchor = set.anchor.0;
+        let folded = if anchor == view.height.0 {
+            if !view.still_live(self)? {
+                return Err(StoreError::Stale("chain view moved"));
+            }
+            ShUnspentFolded {
+                coins: set.coins,
+                entries: 0,
+                too_many: false,
+            }
+        } else {
+            let budget = crate::sh_spend_reader::ShSpendReadBudget {
+                start: rbitcoin_store::read_count::now(),
+                limit: crate::sh_spend_reader::sh_spend_reader_page_limit(self.max_sh_creates()),
+            };
+            let lo = self.first_fk_above(anchor)?;
+            match self.sh_unspent_fold(sh, set.coins, lo, None, view, &mut || {
+                budget.check().map(|()| true)
+            }) {
+                Ok(Some(folded)) => folded,
+                Ok(None) => return Err(StoreError::Corrupt("invariant: SH unspent read stopped")),
+                Err(StoreError::ShSpendUnavailable(ShSpendRefusal::PageBudget)) => {
+                    return self.sh_unspent_seeding(sh);
+                }
+                Err(e) => return Err(e),
+            }
+        };
+        if folded.too_many {
+            return Err(too_many);
+        }
+        let mut coins = folded.coins;
+        crate::scripthash::sort_listunspent(&mut coins);
+        Ok(Some(coins))
+    }
+
+    /// Queue `sh` for the background seed and refuse the read with the
+    /// seeding text, as kept totals do.
+    fn sh_unspent_seeding<T>(&self, sh: &[u8; 32]) -> Result<T, QueryError> {
+        self.sh_unspent.queue_seed(sh);
+        Err(StoreError::ShTotalsSeeding)
     }
 }

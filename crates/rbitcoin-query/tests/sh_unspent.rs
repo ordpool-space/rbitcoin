@@ -370,3 +370,204 @@ fn every_tracked_script_seeds_to_the_join() {
     assert!(a.coins.iter().all(|u| u.height > 0), "genesis left out");
     let _ = Height(0);
 }
+
+/// The read as Esplora makes it: the reader allowed, the page budget lifted
+/// unless `budget` is given.
+fn kept_read(
+    c: &Chain,
+    sh: &[u8; 32],
+    view: &rbitcoin_query::ChainView,
+    budget: Option<u64>,
+) -> Result<Option<Vec<ScriptHashUtxo>>, String> {
+    let _allow = rbitcoin_query::sh_spend_reader::allow_sh_spend_reader();
+    let _budget = rbitcoin_query::sh_spend_reader::set_sh_spend_reader_page_budget(
+        budget.unwrap_or(u64::MAX),
+    );
+    c.q.sh_unspent_listunspent(sh, view)
+        .map_err(|e| e.to_string())
+}
+
+/// The join's answer at `view` with the cap lifted, in listunspent order.
+fn lifted_list(c: &Chain, sh: &[u8; 32], view: &rbitcoin_query::ChainView) -> Vec<ScriptHashUtxo> {
+    let _lift = rbitcoin_query::scripthash::lift_max_sh_creates();
+    c.q.scripthash_listunspent_in(sh, view).unwrap()
+}
+
+fn tip_view(c: &Chain) -> rbitcoin_query::ChainView {
+    c.q.pin_sh_chain_view().unwrap().expect("sh view")
+}
+
+/// The read equals the lifted join at the tip through every shape a kept
+/// set meets: spends of coins below the anchor, pays and a pay spent in
+/// its own block above it, blocks the spend index has not applied yet, a
+/// reorg above the anchor (no new seed), a reorg below it (the set is
+/// dropped, the read refused with the seeding text and the script queued,
+/// then seeded again), and a view below the anchor, which the set leaves
+/// to the join.
+#[test]
+fn the_read_is_the_join_across_reorgs_and_unapplied_blocks() {
+    const SEEDING: &str = "scripthash totals not yet kept, seeding";
+    let (mut c, coins) = busy_chain("sh-unspent-read");
+    let sh = script_hash(A);
+    c.q.set_sh_unspent(true, u64::MAX);
+    quiet_blocks(&mut c, 6);
+    assert_eq!(kept_read(&c, &sh, &tip_view(&c), None), Err(SEEDING.into()));
+    assert_eq!(c.q.sh_unspent.seeds_pending(), 1, "the read queued A");
+    seed_queue(&c);
+    let check = |c: &Chain, what: &str| {
+        let view = tip_view(c);
+        assert_eq!(
+            kept_read(c, &sh, &view, None),
+            Ok(Some(lifted_list(c, &sh, &view))),
+            "{what}"
+        );
+    };
+    check(&c, "at the seed");
+
+    // Above the anchor: an old coin spent, a pay, a pay spent in its own
+    // block, two pays in one tx.
+    let cb = c.coinbase(&[(4, A), (1, C)]);
+    let cb_id = cb.tx.txid;
+    let old = c.spend(&[(coins[1], 0)], &[(13, B)]);
+    let pay = c.spend(&[(cb_id, 1)], &[(1, A)]);
+    let same = c.spend(&[(pay.tx.txid, 0)], &[(1, C)]);
+    c.block(&[cb, old, pay, same], 0);
+    let cb = c.coinbase(&[(2, A), (3, A)]);
+    c.block(&[cb], 0);
+    check(&c, "two blocks above");
+
+    // Blocks the spend index has not applied: read from the blocks.
+    let cb = c.coinbase(&[(5, A)]);
+    let cb_id = cb.tx.txid;
+    c.block_unapplied(&[cb], 0);
+    let cb = c.coinbase(&[(1, C)]);
+    let t = c.spend(&[(cb_id, 0), (coins[2], 0)], &[(20, C)]);
+    c.block_unapplied(&[cb, t], 0);
+    check(&c, "unapplied blocks");
+    c.q.apply_sh_pending().unwrap();
+
+    // A reorg above the anchor: two blocks out, a replacement that spends
+    // other coins.
+    let anchor = c.q.sh_unspent_load(&sh).unwrap().unwrap().anchor;
+    c.disconnect();
+    c.disconnect();
+    let cb = c.coinbase(&[(1, C)]);
+    let t = c.spend(&[(coins[3], 0)], &[(8, A)]);
+    c.block(&[cb, t], 5);
+    check(&c, "after a reorg above the anchor");
+    assert_eq!(c.q.sh_unspent.seeds_pending(), 0, "no seed for it");
+    assert_eq!(c.q.sh_unspent_load(&sh).unwrap().unwrap().anchor, anchor);
+
+    // A view below the anchor is the join's.
+    let below = c.view_at(anchor.0 - 1);
+    assert_eq!(kept_read(&c, &sh, &below, None), Ok(None));
+
+    // A reorg below the anchor: its block leaves the chain.
+    let tip = c.q.tip_height().unwrap().0;
+    for _ in anchor.0..=tip {
+        c.disconnect();
+    }
+    let cb = c.coinbase(&[(6, A)]);
+    c.block(&[cb], 11);
+    quiet_blocks(&mut c, tip - anchor.0 + 1);
+    assert_eq!(kept_read(&c, &sh, &tip_view(&c), None), Err(SEEDING.into()));
+    assert_eq!(c.q.sh_unspent_load(&sh).unwrap(), None, "dropped");
+    assert_eq!(c.q.sh_unspent.seeds_pending(), 1);
+    seed_queue(&c);
+    check(&c, "seeded again after a reorg below the anchor");
+}
+
+/// Above the anchor the read stays within the page budget of a reader
+/// page: past it, it is refused with the seeding text and queues the
+/// script, whose seed moves the anchor up so the read fits again. A set
+/// that grows past `--utxos-limit` above the anchor is electrs' 400; a
+/// marker set is the same 400 at once.
+#[test]
+fn the_read_keeps_the_budget_and_the_limit() {
+    const SEEDING: &str = "scripthash totals not yet kept, seeding";
+    let (mut c, _) = busy_chain("sh-unspent-budget");
+    let sh = script_hash(A);
+    c.q.set_sh_unspent(true, u64::MAX);
+    quiet_blocks(&mut c, 6);
+    c.q.sh_unspent.queue_seed(&sh);
+    seed_queue(&c);
+    for v in 0..20 {
+        let cb = c.coinbase(&[(v + 1, A)]);
+        c.block(&[cb], 0);
+    }
+    let view = tip_view(&c);
+    assert_eq!(kept_read(&c, &sh, &view, Some(1)), Err(SEEDING.into()));
+    assert_eq!(c.q.sh_unspent.seeds_pending(), 1);
+    seed_queue(&c);
+    let read = kept_read(&c, &sh, &view, Some(1_000)).unwrap();
+    assert_eq!(read, Some(lifted_list(&c, &sh, &view)));
+
+    let n = read.unwrap().len() as u32;
+    c.q.set_utxos_limit(n - 1);
+    let too_many = format!(
+        "Too many unspent transaction outputs (>{}). Contact support to raise limits.",
+        n - 1
+    );
+    assert_eq!(kept_read(&c, &sh, &view, None), Err(too_many));
+    let kept = c.q.sh_unspent_load(&sh).unwrap().unwrap().coins.len() as u32;
+    c.q.set_utxos_limit(kept - 1);
+    c.q.sh_unspent.queue_seed(&sh);
+    quiet_blocks(&mut c, 1);
+    seed_queue(&c);
+    assert!(c.q.sh_unspent_load(&sh).unwrap().unwrap().too_many);
+    let too_many = format!(
+        "Too many unspent transaction outputs (>{}). Contact support to raise limits.",
+        kept - 1
+    );
+    assert_eq!(kept_read(&c, &sh, &tip_view(&c), None), Err(too_many));
+}
+
+/// The kept set answers only where it applies: `--sh-unspent` off, a
+/// thread without the reader (Electrum), a script at or below the cap all
+/// leave the read to the join. A script whose history is not complete is
+/// refused as building; one whose set alone is above the byte cap is
+/// refused with the page budget's text.
+#[test]
+fn the_read_answers_only_where_it_applies() {
+    let (mut c, _) = busy_chain("sh-unspent-applies");
+    let sh = script_hash(A);
+    quiet_blocks(&mut c, 6);
+    let view = tip_view(&c);
+    assert_eq!(kept_read(&c, &sh, &view, None), Ok(None), "off");
+    c.q.set_sh_unspent(true, u64::MAX);
+    assert_eq!(
+        c.q.sh_unspent_listunspent(&sh, &view).unwrap(),
+        None,
+        "no reader"
+    );
+    assert_eq!(
+        kept_read(&c, &script_hash(B), &view, None),
+        Ok(None),
+        "below the cap"
+    );
+    c.q.sh_unspent.queue_seed(&sh);
+    seed_queue(&c);
+    assert!(kept_read(&c, &sh, &view, None).unwrap().is_some());
+
+    c.q.set_sh_unspent(false, u64::MAX);
+    c.q.set_sh_unspent(true, 64);
+    c.q.sh_unspent.queue_seed(&sh);
+    seed_queue(&c);
+    assert!(c.q.sh_unspent.unkeepable(&sh));
+    assert_eq!(
+        kept_read(&c, &sh, &view, None),
+        Err("scripthash spend index: page read budget exceeded".into())
+    );
+
+    let (c2, _) = busy_chain("sh-unspent-applies-building");
+    c2.q.set_sh_spend_index(false).unwrap();
+    c2.q.set_sh_spend_index(true).unwrap();
+    c2.q.set_sh_unspent(true, u64::MAX);
+    let view = tip_view(&c2);
+    if c2.q.sh_spend.history_complete(&sh) != Some(true) {
+        assert_eq!(
+            kept_read(&c2, &sh, &view, None),
+            Err("scripthash spend index: building".into())
+        );
+    }
+}
