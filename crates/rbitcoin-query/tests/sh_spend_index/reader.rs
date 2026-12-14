@@ -1967,3 +1967,53 @@ fn the_seed_advances_from_a_checkpoint_on_the_best_chain() {
     }
     assert_offsets_with_checkpoints_are_join(&q);
 }
+
+/// Blocks with no reorg free no page: blocks that pay A, spend A's coins,
+/// and grow B's lists from one create through a slab to an extent with
+/// linked pages, then a seal of the overflow body, leave the free count of
+/// every body as it was, so A's checkpoints still start its reads at their
+/// pages.
+#[test]
+fn blocks_without_a_reorg_keep_the_free_counts() {
+    let (_dir, q) = new_query("shsr-rows-steady");
+    let mut g = Gen::default();
+    let a = large_script(&q, &mut g, 32_000, 800);
+    for _ in 0..7 {
+        quiet(&q, &mut g);
+    }
+    q.set_max_sh_creates(200);
+    q.set_sh_unspent(true, u64::MAX);
+    q.sh_rows.set_every(500);
+    seed_rows(&q);
+    let counts = q.sh_free_counts();
+    assert!(counts.len() >= 4, "both tables open: {counts:?}");
+    let hinted = || {
+        let (f, b) = rbitcoin_store::scripthash_range::hinted_reads();
+        f + b
+    };
+    let h0 = hinted();
+    assert_offsets_with_checkpoints_are_join(&q);
+    assert!(hinted() > h0, "reads start at checkpoint pages");
+    let mut b = Vec::new();
+    for n in [1u32, 2, 4, 8, 16, 32, 64, 128, 256, 512, 1024, 2048] {
+        b.extend(g.pay_each(&q, B, n));
+        g.pay_each(&q, A, 200);
+    }
+    for c in a[16_000..20_000].chunks(800) {
+        g.spend(&q, c, 1);
+    }
+    for c in b.chunks(1_000) {
+        g.spend(&q, c, 1);
+    }
+    let sh_b = script_hash(B);
+    assert_eq!(
+        q.sh_list_layout(&sh_b).unwrap().creates.kind,
+        rbitcoin_store::scripthash_range::ShListKind::Extent,
+        "B's creates grew to an extent"
+    );
+    q.store.scripthash.seal_ingest().unwrap();
+    assert_eq!(q.sh_free_counts(), counts, "no body freed a page");
+    let h1 = hinted();
+    assert_offsets_with_checkpoints_are_join(&q);
+    assert!(hinted() > h1, "reads still start at checkpoint pages");
+}

@@ -242,6 +242,28 @@ impl Query {
         out
     }
 
+    /// The free count of every body: the scripthash table's shards and
+    /// overflow body, then the spend table's when it is open. For a test
+    /// that a run of blocks frees no page, so checkpoint pages still count.
+    #[doc(hidden)]
+    pub fn sh_free_counts(&self) -> Vec<u64> {
+        fn of(t: &rbitcoin_store::scripthash::ScriptHashTable, out: &mut Vec<u64>) {
+            let count = |m: &std::sync::Mutex<rbitcoin_store::scripthash::AllocState>| {
+                m.lock().unwrap_or_else(|e| e.into_inner()).free_seq
+            };
+            for i in 0..t.head_shard_count() {
+                out.push(count(t.shard_alloc(i)));
+            }
+            out.push(count(t.ovf_alloc_mutex()));
+        }
+        let mut out = Vec::new();
+        of(&self.store.scripthash, &mut out);
+        if let Some(t) = self.sh_spend.table_read().as_ref() {
+            of(t, &mut out);
+        }
+        out
+    }
+
     /// Remove the checkpoints of `sh`.
     pub fn drop_sh_rows(&self, sh: &[u8; 32]) {
         let _ = std::fs::remove_file(self.sh_rows_path(sh));
