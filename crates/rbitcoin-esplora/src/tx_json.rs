@@ -137,25 +137,71 @@ pub fn confirmed_status_json_in(
     Ok(out)
 }
 
+/// One `/utxo` row's status. Fields in key order, so the body is the
+/// one a `serde_json::Value` (sorted keys) encodes.
 #[derive(Serialize)]
-#[doc(hidden)]
-pub struct EsploraUtxoStatus {
-    pub confirmed: bool,
+struct UtxoStatus<'a> {
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub block_height: Option<u32>,
+    block_hash: Option<&'a str>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub block_hash: Option<String>,
+    block_height: Option<u32>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub block_time: Option<u32>,
+    block_time: Option<u32>,
+    confirmed: bool,
 }
 
+/// One `/utxo` row, fields in key order as [`UtxoStatus`]'s.
 #[derive(Serialize)]
+struct UtxoRow<'a> {
+    status: UtxoStatus<'a>,
+    txid: String,
+    value: i64,
+    vout: u32,
+}
+
+/// An Esplora `/utxo` array that serializes straight from the listing and
+/// the status of each create height, one row at a time. A confirmed row
+/// has `block_height` and, when that height has a header, `block_hash` and
+/// `block_time`; a mempool row (`create_tx_fk` null) is `{ confirmed:
+/// false }`. It owns both, so a large body can be encoded on another
+/// thread.
 #[doc(hidden)]
-pub struct EsploraUtxo {
-    pub txid: String,
-    pub vout: u32,
-    pub value: i64,
-    pub status: EsploraUtxoStatus,
+pub struct UtxoListBody {
+    list: Vec<ScriptHashUtxo>,
+    by_h: HashMap<u32, (String, u32)>,
+}
+
+impl Serialize for UtxoListBody {
+    fn serialize<S: serde::Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+        use serde::ser::SerializeSeq;
+        let mut seq = s.serialize_seq(Some(self.list.len()))?;
+        for u in &self.list {
+            let status = if u.create_tx_fk.is_null() {
+                UtxoStatus {
+                    block_hash: None,
+                    block_height: None,
+                    block_time: None,
+                    confirmed: false,
+                }
+            } else {
+                let height = u32::try_from(u.height).unwrap_or(0);
+                let at = self.by_h.get(&height);
+                UtxoStatus {
+                    block_hash: at.map(|(h, _)| h.as_str()),
+                    block_height: Some(height),
+                    block_time: at.map(|(_, t)| *t),
+                    confirmed: true,
+                }
+            };
+            seq.serialize_element(&UtxoRow {
+                status,
+                txid: block_hash_hex(&u.tx_hash),
+                value: u.value,
+                vout: u.tx_pos,
+            })?;
+        }
+        seq.end()
+    }
 }
 
 /// Unique create-height → `(block_hash, block_time)` for Esplora `/utxo` status.
@@ -175,52 +221,19 @@ pub fn utxo_status_by_height(
     Ok(map)
 }
 
-/// Confirmed (and optional mempool) Esplora `/utxo` array.
-///
-/// Mempool rows (`create_tx_fk` null) are `{ confirmed: false }` with no block_*.
-pub fn utxo_list_json(query: &Query, list: &[ScriptHashUtxo]) -> Result<Value, QueryError> {
+/// The Esplora `/utxo` array of `list` ([`UtxoListBody`]), with the
+/// block hash and time of each create height read once.
+pub fn utxo_list_body(
+    query: &Query,
+    list: Vec<ScriptHashUtxo>,
+) -> Result<UtxoListBody, QueryError> {
     let by_h = utxo_status_by_height(
         query,
         list.iter()
             .filter(|u| !u.create_tx_fk.is_null())
             .filter_map(|u| u32::try_from(u.height).ok()),
     )?;
-    let rows: Vec<EsploraUtxo> = list
-        .iter()
-        .map(|u| {
-            if u.create_tx_fk.is_null() {
-                return EsploraUtxo {
-                    txid: block_hash_hex(&u.tx_hash),
-                    vout: u.tx_pos,
-                    value: u.value,
-                    status: EsploraUtxoStatus {
-                        confirmed: false,
-                        block_height: None,
-                        block_hash: None,
-                        block_time: None,
-                    },
-                };
-            }
-            let height = u32::try_from(u.height).unwrap_or(0);
-            let (block_hash, block_time) = match by_h.get(&height) {
-                Some((h, t)) => (Some(h.clone()), Some(*t)),
-                None => (None, None),
-            };
-            EsploraUtxo {
-                txid: block_hash_hex(&u.tx_hash),
-                vout: u.tx_pos,
-                value: u.value,
-                status: EsploraUtxoStatus {
-                    confirmed: true,
-                    block_height: Some(height),
-                    block_hash,
-                    block_time,
-                },
-            }
-        })
-        .collect();
-    serde_json::to_value(rows)
-        .map_err(|_| rbitcoin_store::StoreError::Corrupt("invariant: utxo json"))
+    Ok(UtxoListBody { list, by_h })
 }
 
 /// Confirmed history rows → Esplora tx JSON using join fks (no `tx.head`).

@@ -9,7 +9,7 @@ use crate::server::{
 };
 use crate::tx_json::{
     build_tx_json, build_tx_json_from_tx, confirmed_status_json_in, history_items_to_tx_json,
-    settle_unless_asof, tx_status_json_in, utxo_list_json, vout_fields, Listing,
+    settle_unless_asof, tx_status_json_in, utxo_list_body, vout_fields, Listing,
 };
 use axum::body::Bytes;
 use axum::extract::{Path, Query as AxumQuery, State};
@@ -1567,8 +1567,8 @@ pub fn utxo_response(
         Err(r) => return r,
     };
     maybe_attach_view(
-        match utxo_list_json(&st.query, &list) {
-            Ok(v) => json_reply_here(v),
+        match utxo_list_body(&st.query, list) {
+            Ok(body) => crate::server::json_body_reply(body),
             Err(e) => store_err(e),
         },
         view,

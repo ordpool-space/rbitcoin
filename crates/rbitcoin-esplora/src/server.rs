@@ -177,6 +177,29 @@ pub fn json_reply_here(v: impl Serialize) -> Response {
     resp
 }
 
+/// A body that serializes itself, encoded on `rbtc-scripts-*` by
+/// [`ensure_json`]: no `serde_json::Value` tree is built, and no
+/// blocking-pool thread is held across the encode.
+#[derive(Clone)]
+struct HeavyBody(Arc<std::sync::Mutex<Option<EncodeBody>>>);
+
+/// The encode of a [`HeavyBody`], run once.
+type EncodeBody = Box<dyn FnOnce() -> Vec<u8> + Send>;
+
+/// A reply whose body `v` serializes on `rbtc-scripts-*` ([`HeavyBody`]).
+#[doc(hidden)]
+pub fn json_body_reply(v: impl Serialize + Send + 'static) -> Response {
+    let encode: EncodeBody =
+        Box::new(move || serde_json::to_vec(&v).unwrap_or_else(|_| b"{}".to_vec()));
+    let mut resp = Response::builder()
+        .header(header::CONTENT_TYPE, "application/json")
+        .body(axum::body::Body::empty())
+        .expect("json response");
+    resp.extensions_mut()
+        .insert(HeavyBody(Arc::new(std::sync::Mutex::new(Some(encode)))));
+    resp
+}
+
 /// A JSON body the handler already encoded.
 #[doc(hidden)]
 pub fn json_bytes_reply(body: Vec<u8>) -> Response {
@@ -187,6 +210,16 @@ pub fn json_bytes_reply(body: Vec<u8>) -> Response {
 #[doc(hidden)]
 pub async fn ensure_json(resp: Response) -> Response {
     let (mut parts, body) = resp.into_parts();
+    if let Some(heavy) = parts.extensions.remove::<HeavyBody>() {
+        let encode = heavy.0.lock().ok().and_then(|mut e| e.take());
+        let Some(encode) = encode else {
+            return (StatusCode::INTERNAL_SERVER_ERROR, "json body taken").into_response();
+        };
+        return match rbitcoin_consensus::script_pool::run_cpu(encode).await {
+            Some(bytes) => Response::from_parts(parts, axum::body::Body::from(bytes)),
+            None => (StatusCode::INTERNAL_SERVER_ERROR, "json encode join failed").into_response(),
+        };
+    }
     let Some(heavy) = parts.extensions.remove::<HeavyJson>() else {
         return Response::from_parts(parts, body);
     };

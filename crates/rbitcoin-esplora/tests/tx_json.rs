@@ -328,8 +328,22 @@ fn block_hash_hex_reverses_bytes() {
     assert!(s.ends_with("ab"));
 }
 
+/// The `/utxo` body of `list` as JSON, after checking its bytes are the
+/// ones the sorted-key `Value` of the same JSON encodes to.
+fn utxo_json(q: &Query, list: Vec<rbitcoin_query::ScriptHashUtxo>) -> serde_json::Value {
+    let body = rbitcoin_esplora::tx_json::utxo_list_body(q, list).unwrap();
+    let bytes = serde_json::to_vec(&body).unwrap();
+    let v: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+    assert_eq!(
+        String::from_utf8(bytes).unwrap(),
+        serde_json::to_string(&v).unwrap(),
+        "the body keeps the key order of the Value encoding"
+    );
+    v
+}
+
 #[test]
-fn utxo_list_json_status_from_join_height_without_tx_head() {
+fn utxo_list_body_status_from_join_height_without_tx_head() {
     use rbitcoin_query::TxApply;
     use rbitcoin_store::{script_hash, HeaderRecord, InputRecord, OutputRecord, TxRecord};
     use std::time::{SystemTime, UNIX_EPOCH};
@@ -410,7 +424,7 @@ fn utxo_list_json_status_from_join_height_without_tx_head() {
     assert_eq!(at0, 1);
     assert_eq!(at1, 2);
 
-    let arr = utxo_list_json(&q, &list).unwrap();
+    let arr = utxo_json(&q, list.clone());
     let rows = arr.as_array().unwrap();
     assert_eq!(rows.len(), 3);
     for u in &list {
@@ -441,7 +455,7 @@ fn utxo_list_json_status_from_join_height_without_tx_head() {
         value: 42,
         create_tx_fk: Fk(1),
     };
-    let miss = utxo_list_json(&q, &[orphan]).unwrap();
+    let miss = utxo_json(&q, vec![orphan]);
     let row = &miss.as_array().unwrap()[0];
     let (_fk, rec1) = q.header_at_height(Height(1)).unwrap().unwrap();
     assert_eq!(row["status"]["confirmed"], true);
@@ -458,7 +472,7 @@ fn utxo_list_json_status_from_join_height_without_tx_head() {
         value: 99,
         create_tx_fk: Fk::NULL,
     };
-    let mem = utxo_list_json(&q, &[mempool_row]).unwrap();
+    let mem = utxo_json(&q, vec![mempool_row]);
     let mrow = &mem.as_array().unwrap()[0];
     assert_eq!(mrow["status"]["confirmed"], false);
     assert!(mrow["status"].get("block_height").is_none());
