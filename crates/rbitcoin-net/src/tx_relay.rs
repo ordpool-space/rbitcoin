@@ -2368,14 +2368,18 @@ impl MempoolHub {
             let Some(vouts) = by_txid.get(&tid) else {
                 continue;
             };
-            for &vout in vouts {
-                if let Ok(rec) = self.query.tx_output_at_fk(fk, vout) {
-                    let op = OutPoint {
-                        txid: Txid::from_byte_array(tid),
-                        vout,
-                    };
-                    out.insert(op, script_hash(&rec.script));
-                }
+            // One body read per parent: a read walks the parent's packed
+            // outputs through the end of the row, so a read per vout costs
+            // the parent's output count once per pooled input spending it.
+            let Ok(recs) = self.query.tx_outputs_at_fk(fk, vouts) else {
+                continue;
+            };
+            for (vout, rec) in recs {
+                let op = OutPoint {
+                    txid: Txid::from_byte_array(tid),
+                    vout,
+                };
+                out.insert(op, script_hash(&rec.script));
             }
         }
         out
