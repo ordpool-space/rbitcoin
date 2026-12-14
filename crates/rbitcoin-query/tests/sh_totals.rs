@@ -13,15 +13,15 @@ const U: &[u8] = &[0x6a, 0x01, 0x02];
 
 /// A best chain built one block at a time with `commit_class_a_only` and
 /// `confirm_block`, then the scripthash write-behind drained.
-struct Chain {
+pub(crate) struct Chain {
     _dir: TempDir,
-    q: Query,
+    pub(crate) q: Query,
     seed: u32,
     tip: Option<(u32, Fk, [u8; 32])>,
 }
 
 impl Chain {
-    fn new(label: &str) -> Self {
+    pub(crate) fn new(label: &str) -> Self {
         let (dir, q) = tiny_query_labeled(label);
         q.set_max_sh_creates(0);
         Self {
@@ -40,7 +40,7 @@ impl Chain {
         txid
     }
 
-    fn coinbase(&mut self, outs: &[(i64, &[u8])]) -> TxApply {
+    pub(crate) fn coinbase(&mut self, outs: &[(i64, &[u8])]) -> TxApply {
         let txid = self.txid();
         TxApply {
             tx: TxRecord {
@@ -60,7 +60,7 @@ impl Chain {
 
     /// `ins` are `(parent txid, vout)`. Connect resolves the parent fk from
     /// the txid, in an earlier block or earlier in the same one.
-    fn spend(&mut self, ins: &[([u8; 32], u32)], outs: &[(i64, &[u8])]) -> TxApply {
+    pub(crate) fn spend(&mut self, ins: &[([u8; 32], u32)], outs: &[(i64, &[u8])]) -> TxApply {
         let txid = self.txid();
         TxApply {
             tx: TxRecord {
@@ -88,14 +88,14 @@ impl Chain {
     }
 
     /// Connect `txs` on the tip.
-    fn block(&mut self, txs: &[TxApply], nonce: u32) {
+    pub(crate) fn block(&mut self, txs: &[TxApply], nonce: u32) {
         self.block_unapplied(txs, nonce);
         self.q.apply_sh_pending().unwrap();
     }
 
     /// A block on the tip that the scripthash view holds before the
     /// write-behind applies it.
-    fn block_unapplied(&mut self, txs: &[TxApply], nonce: u32) {
+    pub(crate) fn block_unapplied(&mut self, txs: &[TxApply], nonce: u32) {
         let (h, prev_fk, prev_hash) = match self.tip {
             None => (0, Fk::NULL, None),
             Some((h, fk, hash)) => (h + 1, fk, Some(hash)),
@@ -106,7 +106,7 @@ impl Chain {
         self.tip = Some((h, hfk, header.hash));
     }
 
-    fn disconnect(&mut self) {
+    pub(crate) fn disconnect(&mut self) {
         self.q.disconnect_tip().unwrap();
         let h = self.q.tip_height().unwrap();
         let (hfk, rec) = self.q.header_at_height(h).unwrap().unwrap();
@@ -156,7 +156,7 @@ impl Chain {
         self.q.chain_stats_from_joined(&joined).unwrap()
     }
 
-    fn view_at(&self, h: u32) -> rbitcoin_query::ChainView {
+    pub(crate) fn view_at(&self, h: u32) -> rbitcoin_query::ChainView {
         let (_, rec) = self.q.header_at_height(Height(h)).unwrap().unwrap();
         self.q
             .pin_sh_chain_view_at(&rec.hash)
@@ -585,7 +585,7 @@ fn several_outputs_to_one_script_in_one_tx_count_each() {
 
 /// A pacer without a clock or read counters that never sleeps, cancelled
 /// when `stop` is set.
-struct Free(bool);
+pub(crate) struct Free(pub(crate) bool);
 
 impl rbitcoin_query::sh_spend_backfill::ShSpendPacer for Free {
     fn io(&mut self) -> Option<rbitcoin_query::sh_spend_backfill::ProcIo> {
@@ -602,7 +602,7 @@ impl rbitcoin_query::sh_spend_backfill::ShSpendPacer for Free {
 
 /// Turn the spend index on with `cap` as `--max-sh-creates` and its
 /// threshold, track every script above it and fill their histories.
-fn track(c: &Chain, cap: u32) {
+pub(crate) fn track(c: &Chain, cap: u32) {
     use rbitcoin_query::sh_spend_backfill::ShSpendBackfillThrottle;
     c.q.set_max_sh_creates(cap);
     c.q.set_sh_spend_index(true).unwrap();
@@ -614,7 +614,7 @@ fn track(c: &Chain, cap: u32) {
 }
 
 /// A history round on the per-script path.
-fn fill(c: &Chain) {
+pub(crate) fn fill(c: &Chain) {
     c.q.sh_spend_backfill_round_on(
         Default::default(),
         &mut || Box::new(Free(false)),

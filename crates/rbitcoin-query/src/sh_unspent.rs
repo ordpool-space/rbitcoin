@@ -11,7 +11,10 @@
 
 use super::*;
 use crate::scripthash::ScriptHashUtxo;
-use crate::sh_totals::SeedQueue;
+use crate::scripthash::ShJoinNeed;
+use crate::sh_spend_backfill::{ShSpendBackfillThrottle, ShSpendPacer};
+use crate::sh_spend_index::{sh_spend_history_key, sh_spend_live_key};
+use crate::sh_totals::{pace_reads, FoldSide, SeedQueue};
 use bitcoin::hashes::{sha256, Hash};
 use std::sync::atomic::AtomicUsize;
 use std::sync::Mutex;
@@ -33,6 +36,14 @@ pub const DEFAULT_SH_UNSPENT_MAX_BYTES: u64 = 2 << 30;
 /// Scripts waiting for the background seed, counting the one being
 /// seeded, as for kept totals.
 pub const SH_UNSPENT_SEED_QUEUE: usize = 64;
+/// A kept set is anchored this many blocks below the scripthash view, so a
+/// reorg up to that depth leaves its block on the best chain.
+pub const SH_UNSPENT_ANCHOR_DEPTH: u32 = 6;
+/// Fks per list read of a fold.
+const SH_UNSPENT_WINDOW: usize = 4096;
+/// A set that grew past `--utxos-limit` is seeded again once the view is
+/// this many blocks above its anchor, as spends may have brought it under.
+pub const SH_UNSPENT_TOO_MANY_RECHECK: u32 = 144;
 
 /// The unspent outputs of one script as of its anchor block.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -372,5 +383,259 @@ impl Query {
         }
         k.bytes += len;
         Ok(())
+    }
+}
+
+/// A script's creates and spending transactions, read in fk order, folded
+/// into its unspent outputs.
+pub struct ShUnspentFolded {
+    /// In create fk, then vout order. Empty when `too_many`.
+    pub coins: Vec<ScriptHashUtxo>,
+    /// Creates and spenders folded.
+    pub entries: u64,
+    /// The set grew past `--utxos-limit`; the fold stopped there.
+    pub too_many: bool,
+}
+
+impl Query {
+    /// The unspent outputs of `sh` at `view`: `base`, the set at the block
+    /// below fk `lo`, with the creates and spending transactions from `lo`
+    /// (and below `hi`, when given) applied in fk order. Fks ascend with
+    /// height on the best chain, so a create below `lo` that is unspent at
+    /// `view` was unspent at that block and is in `base`. Each list read
+    /// is a window of [`SH_UNSPENT_WINDOW`]; after it `step` runs, and a
+    /// `false` from it ends the fold with `None`. Stops with `too_many`
+    /// once the set holds more than `--utxos-limit` outputs.
+    ///
+    /// Needs a complete spend history and a view near the spend index
+    /// ([`Self::sh_spend_fold_gap`]). A view a disconnect took out
+    /// meanwhile is [`StoreError::Stale`].
+    #[allow(clippy::too_many_arguments)]
+    fn sh_unspent_fold(
+        &self,
+        sh: &[u8; 32],
+        base: Vec<ScriptHashUtxo>,
+        lo: u64,
+        hi: Option<u64>,
+        view: &ChainView,
+        step: &mut dyn FnMut() -> Result<bool, QueryError>,
+    ) -> Result<Option<ShUnspentFolded>, QueryError> {
+        let gap = self.sh_spend_fold_gap(sh, view)?;
+        let genesis = self.genesis_coinbase_fk()?;
+        let keys = (sh_spend_history_key(sh), sh_spend_live_key(sh));
+        let limit = self.utxos_limit() as usize;
+        let mut coins: BTreeMap<(u64, u32), ScriptHashUtxo> = base
+            .into_iter()
+            .map(|c| ((c.create_tx_fk.0, c.tx_pos), c))
+            .collect();
+        let (mut creates, mut spends) = (FoldSide::from(lo), FoldSide::from(lo));
+        let mut entries = 0u64;
+        loop {
+            if coins.len() > limit {
+                return Ok(Some(ShUnspentFolded {
+                    coins: Vec::new(),
+                    entries,
+                    too_many: true,
+                }));
+            }
+            if creates.pending.is_empty() && !creates.done {
+                let fks = self.stable_sh_create_fks_from(sh, creates.lo, SH_UNSPENT_WINDOW)?;
+                creates.take_below(fks, SH_UNSPENT_WINDOW, hi);
+                if !step()? {
+                    return Ok(None);
+                }
+                continue;
+            }
+            if spends.pending.is_empty() && !spends.done {
+                let fks = self.sh_spend_window(&keys, &gap, spends.lo, SH_UNSPENT_WINDOW)?;
+                spends.take_below(fks, SH_UNSPENT_WINDOW, hi);
+                if !step()? {
+                    return Ok(None);
+                }
+                continue;
+            }
+            let next_spend = spends.pending.front().copied();
+            match creates.pending.front() {
+                Some(&c) if next_spend.is_none_or(|s| c <= s) => {
+                    let mut run = Vec::new();
+                    while let Some(&c) = creates.pending.front() {
+                        if next_spend.is_some_and(|s| c > s) {
+                            break;
+                        }
+                        run.push(Fk(c));
+                        creates.pending.pop_front();
+                    }
+                    entries += run.len() as u64;
+                    self.fold_unspent_creates(sh, &run, genesis, view, &mut coins)?;
+                }
+                _ => {
+                    let Some(s) = spends.pending.pop_front() else {
+                        break;
+                    };
+                    entries += 1;
+                    if self.confirmed_strong_in(Fk(s), view)? {
+                        for (parent, vout) in self.tx_prevouts_for_fk(Fk(s))? {
+                            coins.remove(&(parent.0, vout));
+                        }
+                    }
+                }
+            }
+        }
+        if !view.still_live(self)? {
+            return Err(StoreError::Stale("chain view moved"));
+        }
+        Ok(Some(ShUnspentFolded {
+            coins: coins.into_values().collect(),
+            entries,
+            too_many: false,
+        }))
+    }
+
+    /// Add the coins of `sh` that the creates in `run` confirmed-strong at
+    /// `view` pay (the genesis coinbase's never: it is unspendable).
+    fn fold_unspent_creates(
+        &self,
+        sh: &[u8; 32],
+        run: &[Fk],
+        genesis: Option<Fk>,
+        view: &ChainView,
+        coins: &mut BTreeMap<(u64, u32), ScriptHashUtxo>,
+    ) -> Result<(), QueryError> {
+        let mut wave = Vec::with_capacity(run.len());
+        for &fk in run {
+            if Some(fk) != genesis && self.confirmed_strong_in(fk, view)? {
+                wave.push(fk);
+            }
+        }
+        if wave.is_empty() {
+            return Ok(());
+        }
+        let txids = self.store.txids_get_many(&wave)?;
+        if txids.len() != wave.len() {
+            return Err(StoreError::Corrupt(
+                "invariant: SH unspent identity batch length",
+            ));
+        }
+        let mut by_fk = HashMap::with_capacity(wave.len());
+        for (fk, txid) in wave.iter().zip(txids) {
+            let Some(txid) = txid else {
+                return Err(StoreError::Corrupt(
+                    "invariant: SH create missing txid.body",
+                ));
+            };
+            by_fk.insert(fk.0, txid);
+        }
+        for out in self.expand_create_fks_waved_uncounted(sh, &wave, ShJoinNeed::BALANCE)? {
+            if out.unspendable {
+                continue;
+            }
+            let Some(&tx_hash) = by_fk.get(&out.create_tx_fk.0) else {
+                return Err(StoreError::Corrupt("invariant: SH create identity miss"));
+            };
+            coins.insert(
+                (out.create_tx_fk.0, out.vout),
+                ScriptHashUtxo {
+                    tx_hash,
+                    tx_pos: out.vout,
+                    height: i64::from(out.create_height),
+                    value: out.value,
+                    create_tx_fk: out.create_tx_fk,
+                },
+            );
+        }
+        Ok(())
+    }
+
+    /// Seed or move forward the kept set of the oldest queued script
+    /// ([`ShUnspent::queue_seed`]). `None` with an empty queue. The script
+    /// leaves the queue whatever the outcome.
+    pub fn sh_unspent_seed_next(
+        &self,
+        throttle: ShSpendBackfillThrottle,
+        pacer: &mut dyn ShSpendPacer,
+    ) -> Result<Option<[u8; 32]>, QueryError> {
+        let Some(sh) = self.sh_unspent.seeds.take() else {
+            return Ok(None);
+        };
+        let res = self.sh_unspent_seed(&sh, throttle, pacer);
+        self.sh_unspent.seeds.done(&sh);
+        res.map(|()| Some(sh))
+    }
+
+    /// Keep the set of `sh` as of [`SH_UNSPENT_ANCHOR_DEPTH`] blocks below
+    /// the pinned scripthash view, so a reorg that deep leaves it on the
+    /// best chain. A kept set on the best chain below that block is moved
+    /// forward by the creates and spenders above it; without one, the fold
+    /// reads the script's whole history. Paced to the read budget after
+    /// every list read; nothing kept when the pacer is cancelled.
+    fn sh_unspent_seed(
+        &self,
+        sh: &[u8; 32],
+        throttle: ShSpendBackfillThrottle,
+        pacer: &mut dyn ShSpendPacer,
+    ) -> Result<(), QueryError> {
+        if !self.sh_unspent_enabled() || self.sh_spend.history_complete(sh) != Some(true) {
+            return Ok(());
+        }
+        let Some(view) = self.pin_sh_chain_view()? else {
+            return Ok(());
+        };
+        let target = view.height.0.saturating_sub(SH_UNSPENT_ANCHOR_DEPTH);
+        let Some((_, rec)) = self.header_at_height(Height(target))? else {
+            return Err(StoreError::Stale("chain view moved"));
+        };
+        let hi = if target < view.height.0 {
+            Some(self.first_fk_above(target)?)
+        } else {
+            None
+        };
+        let (base, lo) = match self.sh_unspent_load(sh)? {
+            Some(set)
+                if !set.too_many
+                    && set.anchor.0 <= target
+                    && self.sh_unspent_anchor_live(set.anchor)? =>
+            {
+                if set.anchor.0 == target {
+                    return Ok(());
+                }
+                (set.coins, self.first_fk_above(set.anchor.0)?)
+            }
+            _ => (Vec::new(), 0),
+        };
+        let start = pacer.io();
+        let folded = self.sh_unspent_fold(sh, base, lo, hi, &view, &mut || {
+            pace_reads(start, throttle, pacer);
+            Ok(!pacer.cancelled())
+        })?;
+        let Some(folded) = folded else {
+            return Ok(());
+        };
+        let coins = folded.coins.len();
+        self.keep_sh_unspent(
+            sh,
+            &ShUnspentSet {
+                anchor: (target, rec.hash),
+                too_many: folded.too_many,
+                coins: folded.coins,
+            },
+        )?;
+        rbitcoin_log::info!(
+            "sh-unspent: kept scripthash={} anchor={target} coins={coins} too_many={} from={lo} entries={}",
+            sh_hex(sh),
+            folded.too_many,
+            folded.entries
+        );
+        Ok(())
+    }
+
+    /// The first fk of the block above `height` on the best chain.
+    fn first_fk_above(&self, height: u32) -> Result<u64, QueryError> {
+        self.height_first_fk(height.saturating_add(1))?
+            .ok_or(StoreError::Stale("chain view moved"))
+    }
+
+    /// `anchor`'s block is at its height on the best chain.
+    fn sh_unspent_anchor_live(&self, (height, hash): (u32, [u8; 32])) -> Result<bool, QueryError> {
+        Ok(matches!(self.header_at_height(Height(height))?, Some((_, rec)) if rec.hash == hash))
     }
 }

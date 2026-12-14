@@ -177,3 +177,196 @@ fn turning_on_lists_the_directory_within_the_cap() {
     assert_eq!(on_disk(&dir), vec![hex(&key(2))]);
     assert_eq!(q.sh_unspent.usage(), (1, one));
 }
+
+use crate::sh_totals::{fill, track, Chain, Free};
+use rbitcoin_primitives::Height;
+use rbitcoin_query::sh_unspent::SH_UNSPENT_ANCHOR_DEPTH;
+use rbitcoin_store::script_hash;
+
+const A: &[u8] = &[0x52];
+const B: &[u8] = &[0x53];
+const C: &[u8] = &[0x54];
+
+/// The join's unspent outputs of `sh` at `view` with the cap lifted, in
+/// create fk, then vout order: the reference.
+fn lifted_coins(c: &Chain, sh: &[u8; 32], view: &rbitcoin_query::ChainView) -> Vec<ScriptHashUtxo> {
+    let _lift = rbitcoin_query::scripthash::lift_max_sh_creates();
+    let mut coins = c.q.scripthash_listunspent_in(sh, view).unwrap();
+    coins.sort_by_key(|u| (u.create_tx_fk.0, u.tx_pos));
+    coins
+}
+
+/// Run the background seed until the queue is empty; the log lines it
+/// wrote.
+fn seed_queue(c: &Chain) -> Vec<String> {
+    rbitcoin_log::capture_logs(true);
+    while c
+        .q
+        .sh_unspent_seed_next(Default::default(), &mut Free(false))
+        .unwrap()
+        .is_some()
+    {}
+    let logs = rbitcoin_log::take_logs();
+    rbitcoin_log::capture_logs(false);
+    logs.into_iter()
+        .map(|l| l.1)
+        .filter(|l| l.contains("sh-unspent: kept"))
+        .collect()
+}
+
+/// A chain where A is paid in every block, some coins of A are spent long
+/// after their create, one tx spends A and pays A and B, one pays A twice,
+/// one spends two coins of A at once, and one pay is spent in its own
+/// block. A is above the cap of 2 and tracked with its history filled.
+/// Returns the chain and the txids of A's coins still unspent, oldest
+/// first.
+fn busy_chain(label: &str) -> (Chain, Vec<[u8; 32]>) {
+    let mut c = Chain::new(label);
+    let g = c.coinbase(&[(50, A)]);
+    c.q.set_genesis_coinbase_txid(g.tx.txid);
+    c.block(&[g], 0);
+    let mut coins = Vec::new();
+    for v in 1..=6 {
+        let cb = c.coinbase(&[(10 * v, A), (1, C)]);
+        coins.push(cb.tx.txid);
+        c.block(&[cb], 0);
+    }
+    let cb = c.coinbase(&[(3, C)]);
+    let change = c.spend(&[(coins[0], 0)], &[(7, A), (2, B)]);
+    let twice = c.spend(&[(coins[1], 0)], &[(4, A), (5, A)]);
+    let pay = c.spend(&[(coins[2], 1)], &[(1, A)]);
+    let same = c.spend(&[(pay.tx.txid, 0)], &[(1, C)]);
+    let (change_id, twice_id) = (change.tx.txid, twice.tx.txid);
+    c.block(&[cb, change, twice, pay, same], 0);
+    let cb = c.coinbase(&[(3, C)]);
+    let both = c.spend(&[(twice_id, 0), (twice_id, 1)], &[(9, A)]);
+    let both_id = both.tx.txid;
+    c.block(&[cb, both], 0);
+    track(&c, 2);
+    coins.drain(..2);
+    coins.extend([change_id, both_id]);
+    (c, coins)
+}
+
+/// Blocks that only pay C, to move the tip.
+fn quiet_blocks(c: &mut Chain, n: u32) {
+    for _ in 0..n {
+        let cb = c.coinbase(&[(1, C)]);
+        c.block(&[cb], 0);
+    }
+}
+
+/// The background seed keeps A's unspent outputs as of
+/// `SH_UNSPENT_ANCHOR_DEPTH` blocks below the scripthash view: the join's
+/// at that block. A later seed moves the set forward from its anchor and
+/// reads only the blocks above it, giving the same set as a seed from
+/// scratch. A script whose history is not complete is not seeded.
+#[test]
+fn the_seed_keeps_the_join_at_the_anchor_and_moves_it_forward() {
+    let (mut c, coins) = busy_chain("sh-unspent-seed");
+    let sh = script_hash(A);
+    c.q.set_sh_unspent(true, u64::MAX);
+    quiet_blocks(&mut c, 2);
+    assert!(c.q.sh_unspent.queue_seed(&sh));
+    let lines = seed_queue(&c);
+    let tip = c.q.tip_height().unwrap().0;
+    let anchor = tip - SH_UNSPENT_ANCHOR_DEPTH;
+    let set = c.q.sh_unspent_load(&sh).unwrap().expect("kept");
+    let view = c.view_at(anchor);
+    assert_eq!(set.anchor, (anchor, view.hash));
+    assert!(!set.too_many);
+    assert_eq!(set.coins, lifted_coins(&c, &sh, &view));
+    assert!(lines[0].contains("from=0 "), "{lines:?}");
+
+    // Spends of old coins and new pays above the anchor.
+    let cb = c.coinbase(&[(2, C)]);
+    let t = c.spend(&[(coins[0], 0), (coins[3], 0)], &[(11, A), (12, C)]);
+    c.block(&[cb, t], 0);
+    quiet_blocks(&mut c, 3);
+    fill(&c);
+    c.q.sh_unspent.queue_seed(&sh);
+    let lines = seed_queue(&c);
+    let tip = c.q.tip_height().unwrap().0;
+    let moved = c.q.sh_unspent_load(&sh).unwrap().expect("kept");
+    let view = c.view_at(tip - SH_UNSPENT_ANCHOR_DEPTH);
+    assert_eq!(moved.anchor.0, tip - SH_UNSPENT_ANCHOR_DEPTH);
+    assert_eq!(moved.coins, lifted_coins(&c, &sh, &view));
+    assert!(
+        !lines[0].contains("from=0 "),
+        "moved from its anchor: {lines:?}"
+    );
+    let from_scratch = {
+        c.q.drop_sh_unspent(&sh);
+        c.q.sh_unspent.queue_seed(&sh);
+        assert!(seed_queue(&c)[0].contains("from=0 "));
+        c.q.sh_unspent_load(&sh).unwrap().expect("kept")
+    };
+    assert_eq!(moved, from_scratch);
+
+    // Another script above the cap whose history is not filled yet.
+    let (c2, _) = busy_chain("sh-unspent-seed-building");
+    c2.q.set_sh_unspent(true, u64::MAX);
+    let sh_c = script_hash(C);
+    assert_eq!(c2.q.sh_spend.history_complete(&sh_c), Some(true));
+    c2.q.sh_unspent.queue_seed(&script_hash(&[0x60]));
+    assert!(
+        seed_queue(&c2).is_empty(),
+        "an untracked script is not seeded"
+    );
+}
+
+/// A set that grows past `--utxos-limit` while it is folded is kept as a
+/// marker without coins, as electrs refuses once its set exceeds the
+/// limit at any point. A cancelled seed keeps nothing.
+#[test]
+fn the_seed_marks_too_many_and_keeps_nothing_when_cancelled() {
+    let (mut c, _) = busy_chain("sh-unspent-too-many");
+    let sh = script_hash(A);
+    c.q.set_sh_unspent(true, u64::MAX);
+    quiet_blocks(&mut c, 7);
+    c.q.sh_unspent.queue_seed(&sh);
+    assert_eq!(
+        c.q.sh_unspent_seed_next(Default::default(), &mut Free(true))
+            .unwrap(),
+        Some(sh)
+    );
+    assert_eq!(c.q.sh_unspent_load(&sh).unwrap(), None, "cancelled");
+    let view = c.view_at(c.q.tip_height().unwrap().0 - SH_UNSPENT_ANCHOR_DEPTH);
+    let n = lifted_coins(&c, &sh, &view).len() as u32;
+    c.q.set_utxos_limit(n - 1);
+    c.q.sh_unspent.queue_seed(&sh);
+    seed_queue(&c);
+    let set = c.q.sh_unspent_load(&sh).unwrap().expect("marker kept");
+    assert!(set.too_many);
+    assert!(set.coins.is_empty());
+    // The fold counts the outputs unspent at each point of the history,
+    // as electrs does: coins spent later count while they are unspent.
+    c.q.set_utxos_limit(n + 8);
+    c.q.sh_unspent.queue_seed(&sh);
+    seed_queue(&c);
+    let set = c.q.sh_unspent_load(&sh).unwrap().expect("kept");
+    assert!(!set.too_many, "a marker is seeded again from scratch");
+    assert_eq!(set.coins, lifted_coins(&c, &sh, &view));
+}
+
+/// The seeded set is the join's for every script of the chain at the
+/// anchor, the genesis coinbase's output to A left out.
+#[test]
+fn every_tracked_script_seeds_to_the_join() {
+    let (mut c, _) = busy_chain("sh-unspent-every");
+    c.q.set_sh_unspent(true, u64::MAX);
+    quiet_blocks(&mut c, 6);
+    let anchor = c.q.tip_height().unwrap().0 - SH_UNSPENT_ANCHOR_DEPTH;
+    let view = c.view_at(anchor);
+    for s in [A, C] {
+        let sh = script_hash(s);
+        assert_eq!(c.q.sh_spend.history_complete(&sh), Some(true));
+        c.q.sh_unspent.queue_seed(&sh);
+        seed_queue(&c);
+        let set = c.q.sh_unspent_load(&sh).unwrap().expect("kept");
+        assert_eq!(set.coins, lifted_coins(&c, &sh, &view));
+    }
+    let a = c.q.sh_unspent_load(&script_hash(A)).unwrap().unwrap();
+    assert!(a.coins.iter().all(|u| u.height > 0), "genesis left out");
+    let _ = Height(0);
+}

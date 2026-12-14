@@ -72,12 +72,33 @@ pub(crate) struct FoldSide {
 }
 
 impl FoldSide {
+    /// A side whose first list read starts at fk `lo`.
+    pub(crate) fn from(lo: u64) -> Self {
+        Self {
+            lo,
+            ..Self::default()
+        }
+    }
+
     /// Move past a list read of `n` that returned `fks`: fewer than `n`
     /// means none is left above the last.
     pub(crate) fn advance(&mut self, fks: &[Fk], n: usize) {
         match fks.last() {
             Some(last) if fks.len() >= n => self.lo = last.0.saturating_add(1),
             _ => self.done = true,
+        }
+    }
+
+    /// Queue the fks of a list read of `n` below `hi`; the first at or
+    /// above `hi` ends the side.
+    pub(crate) fn take_below(&mut self, fks: Vec<Fk>, n: usize, hi: Option<u64>) {
+        self.advance(&fks, n);
+        for fk in fks {
+            if hi.is_some_and(|h| fk.0 >= h) {
+                self.done = true;
+                break;
+            }
+            self.pending.push_back(fk.0);
         }
     }
 }
