@@ -375,6 +375,7 @@ pub async fn get_internal_scripthash(
 /// A list's layout as JSON: `kind` (`absent`, `inline`, `slab`,
 /// `extent`), `ovf`, `extent_pages`, `tail_pages`, `tail_fks`,
 /// `tail_complete`.
+#[cfg(unix)]
 fn list_pages_json(p: rbitcoin_store::scripthash_range::ShListPages) -> Value {
     use rbitcoin_store::scripthash_range::ShListKind;
     json!({
