@@ -41,7 +41,7 @@ pub struct ShListLayout {
 /// Directory of the row checkpoint files, next to the scripthash head.
 /// One file per script, named by its scripthash in hex.
 pub const SH_ROWS_DIR: &str = "scripthash.rows";
-const SH_ROWS_MAGIC: &[u8; 8] = b"SHROWS02";
+const SH_ROWS_MAGIC: &[u8; 8] = b"SHROWS03";
 /// Lists a checkpoint names a page of: creates, spend history, live spends.
 pub const SH_ROWS_LISTS: usize = 3;
 /// A list's page in a checkpoint: a present flag and the hint.

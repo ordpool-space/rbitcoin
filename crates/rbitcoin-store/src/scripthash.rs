@@ -676,6 +676,38 @@ pub struct AllocState {
     pub live_count: u64,
     pub bump: u64,
     pub free_head: [u64; SH_MAX_CLASS as usize + 1],
+    /// Pages of this body freed, counted from a random start
+    /// ([`fresh_free_seq`]): a page hint
+    /// ([`crate::scripthash_range::ShPageHint`]) taken at another count may
+    /// name a page that no longer holds what it says. Never goes back: a
+    /// restore of the other words keeps the count it finds.
+    pub free_seq: u64,
+}
+
+/// Where [`AllocState::free_seq`] sits in the alloc header, after the free
+/// heads and before the unlink undo record.
+pub(crate) const SH_ALLOC_FREE_SEQ_AT: usize = 24 + 8 * (SH_MAX_CLASS as usize + 1);
+const _: () = assert!(SH_ALLOC_FREE_SEQ_AT + 8 <= unlink::UNDO_AT);
+
+/// A new body's first free count: random, so that a hint taken from a body
+/// that was wiped or deleted and made again does not carry its count.
+/// Within one body the count only grows from there.
+pub(crate) fn fresh_free_seq() -> u64 {
+    use std::hash::BuildHasher;
+    std::collections::hash_map::RandomState::new().hash_one(SH_ALLOC_FREE_SEQ_AT)
+}
+
+impl AllocState {
+    /// `self` with the free count of `current`, the state it is put back
+    /// over: the words of a restore, the count of the frees since. A count
+    /// that went back could match a hint taken before those frees.
+    #[doc(hidden)]
+    pub fn restored_over(self, current: &AllocState) -> AllocState {
+        AllocState {
+            free_seq: current.free_seq,
+            ..self
+        }
+    }
 }
 
 /// Allocator words from before this batch's first mutation of one body.
@@ -875,6 +907,7 @@ pub fn init_empty_body(body: &TableFile) -> Result<AllocState, StoreError> {
         live_count: 0,
         bump: payload0,
         free_head: [0; SH_MAX_CLASS as usize + 1],
+        free_seq: fresh_free_seq(),
     };
     // The alloc page is synced before the length names it, then the length
     // is synced. A crash between the two leaves a bare header, not a length
@@ -1684,22 +1717,26 @@ impl ScriptHashTable {
     #[doc(hidden)]
     pub fn reset_all_bodies(&self) -> Result<(), StoreError> {
         let payload0 = payload_start(FILE_HEADER_LEN);
-        let empty = AllocState {
+        // A wipe drops every page: the body starts a fresh free count.
+        let empty = |_: &AllocState| AllocState {
             live_count: 0,
             bump: payload0,
             free_head: [0; SH_MAX_CLASS as usize + 1],
+            free_seq: fresh_free_seq(),
         };
         clear_own_sh_marks(&self.store_dir, self.files)?;
         // The unlink undo record shares the prefix block with the header. An
         // armed one names pages of the old body, so it goes with them.
         for (i, body) in self.bodies.iter().enumerate() {
-            *self.allocs[i].lock().unwrap() = empty;
-            unlink::persist_undo(body, &empty, None)?;
+            let mut alloc = self.allocs[i].lock().unwrap_or_else(|e| e.into_inner());
+            *alloc = empty(&alloc);
+            unlink::persist_undo(body, &alloc, None)?;
             body.set_logical_len(payload0)?;
         }
         if let (Some(ovf), Some(oa)) = (&self.ovf_body, &self.ovf_alloc) {
-            *oa.lock().unwrap() = empty;
-            unlink::persist_undo(ovf, &empty, None)?;
+            let mut alloc = oa.lock().unwrap_or_else(|e| e.into_inner());
+            *alloc = empty(&alloc);
+            unlink::persist_undo(ovf, &alloc, None)?;
             ovf.set_logical_len(payload0)?;
         }
         Ok(())
@@ -2646,7 +2683,8 @@ impl ScriptHashTable {
         }
         if self.dirty.mark_locked(&self.store_dir).is_err() {
             for snap in snaps {
-                *snap.alloc.lock().unwrap() = snap.state;
+                let mut alloc = snap.alloc.lock().unwrap_or_else(|e| e.into_inner());
+                *alloc = snap.state.restored_over(&alloc);
             }
         } else {
             self.dirty.hold();
@@ -3434,6 +3472,9 @@ impl ScriptHashTable {
         class: u8,
         off: u64,
     ) -> Result<(), StoreError> {
+        if class == SH_PAGE_SLAB_CLASS {
+            alloc.free_seq = alloc.free_seq.wrapping_add(1);
+        }
         push_free_head(body, &mut alloc.free_head, class, off)
     }
 
@@ -3724,9 +3765,9 @@ impl ScriptHashTable {
 
     /// Seal the already-written shard body and install `scripthash.head/NN`.
     pub fn publish_packed_shard(&self, shard: usize, pack: ShShardPack) -> Result<u64, StoreError> {
-        let (live, free_head) = {
+        let (live, free_head, free_seq) = {
             let a = self.shard_alloc(shard).lock().unwrap();
-            (a.live_count, a.free_head)
+            (a.live_count, a.free_head, a.free_seq)
         };
         let bump = pack.bump;
         let n_shards = self.n_shards;
@@ -3752,6 +3793,7 @@ impl ScriptHashTable {
             live_count: live,
             bump,
             free_head,
+            free_seq,
         };
         write_alloc_header(body, &state)?;
         // `.packed` makes open trust these chains. Body bytes, length, and
@@ -3960,16 +4002,19 @@ impl<'a> ScriptHashBulkSession<'a> {
         if bump > body.logical_len() {
             body.set_logical_len(bump)?;
         }
+        let alloc = match self.active_shard {
+            Some(si) => self.table.shard_alloc(si),
+            None => &self.table.allocs[0],
+        };
+        let mut alloc = alloc.lock().unwrap_or_else(|e| e.into_inner());
         let state = AllocState {
             live_count,
             bump,
             free_head: self.free_head,
+            free_seq: alloc.free_seq,
         };
         write_alloc_header(body, &state)?;
-        match self.active_shard {
-            Some(si) => *self.table.shard_alloc(si).lock().unwrap() = state,
-            None => *self.table.allocs[0].lock().unwrap() = state,
-        }
+        *alloc = state;
         Ok(())
     }
 
@@ -4382,8 +4427,9 @@ pub fn write_alloc_header(body: &TableFile, state: &AllocState) -> Result<(), St
 }
 
 fn alloc_header_bytes(state: &AllocState) -> Vec<u8> {
-    // Stop at the freelist. Bytes after that hold an in-progress unlink undo.
-    let mut buf = vec![0u8; 24 + 8 * (SH_MAX_CLASS as usize + 1)];
+    // Stop at the free count. Bytes after that hold an in-progress unlink
+    // undo.
+    let mut buf = vec![0u8; SH_ALLOC_FREE_SEQ_AT + 8];
     buf[0..4].copy_from_slice(&SH_ALLOC_MAGIC);
     buf[4..6].copy_from_slice(&SH_ALLOC_VERSION.to_le_bytes());
     buf[8..16].copy_from_slice(&state.live_count.to_le_bytes());
@@ -4396,6 +4442,8 @@ fn alloc_header_bytes(state: &AllocState) -> Vec<u8> {
         buf[off..off + 8].copy_from_slice(&h.to_le_bytes());
         off += 8;
     }
+    buf[SH_ALLOC_FREE_SEQ_AT..SH_ALLOC_FREE_SEQ_AT + 8]
+        .copy_from_slice(&state.free_seq.to_le_bytes());
     buf
 }
 
@@ -4448,11 +4496,20 @@ pub fn read_alloc_header(body: &TableFile) -> Result<(AllocState, u16), StoreErr
         }
         off += 8;
     }
+    // A header written before the count has none: zero.
+    let free_seq = if avail >= SH_ALLOC_FREE_SEQ_AT + 8 {
+        let mut word = [0u8; 8];
+        word.copy_from_slice(&buf[SH_ALLOC_FREE_SEQ_AT..SH_ALLOC_FREE_SEQ_AT + 8]);
+        u64::from_le_bytes(word)
+    } else {
+        0
+    };
     Ok((
         AllocState {
             live_count,
             bump,
             free_head,
+            free_seq,
         },
         ver,
     ))

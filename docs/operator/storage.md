@@ -285,6 +285,8 @@ One join near a raised cap of 100000 was measured at 2.1 GiB peak RSS, so severa
 
 A waiting join holds no blocking-pool thread and no store-read permit: it waits on its request, then runs again holding the turn for that whole request. Lighter joins and paged history do not wait.
 
+With `--sh-unspent`, a deep `offset` starts each list read at a page a row checkpoint (`scripthash.rows`) names. A checkpoint's page counts only while the body file that holds the list has freed no page since the checkpoint was taken: a reorg that disconnects blocks frees pages in every body file its scripts touch, as does a spend history the spend index empties to backfill again. From then on those scripts read each list from its start, within the page read budget, until the checkpoint seed takes new checkpoints as it advances. A wipe and rebuild of the index starts every body afresh, so the checkpoints from before it name no page.
+
 Order-of-magnitude costs (mainnet-class SSD; not a warranty):
 
 - **During IBD with sh_index=1:** modest extra work (run stream); after IBD, bulk materialize is typically **tens of minutes to a few hours**.

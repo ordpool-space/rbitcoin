@@ -9,6 +9,7 @@ use rbitcoin_store::scripthash_layout::ShHeadValue;
 use rbitcoin_store::scripthash_pages::{
     sh_page_as_array, sh_page_entries, sh_page_extent, sh_page_next, SH_PAGE_SIZE,
 };
+use rbitcoin_store::scripthash_range::{ShPageHint, SH_HINT_OVF_BODY};
 
 fn tmp() -> rbitcoin_store::testutil::TempDir {
     rbitcoin_store::testutil::TempDir::labeled("shrange").expect("temp dir")
@@ -464,5 +465,214 @@ fn list_pages_counts_extent_and_linked_pages() {
         t.list_pages(&rbitcoin_store::script_hash(&[0x63]), u64::MAX)
             .unwrap(),
         ShListPages::default()
+    );
+}
+
+/// Hints taken before an unlink of a list's suffix, which frees the pages
+/// they name, and before another list takes the freed pages: every read
+/// from them gives what the plain read gives, never fails on a freed page
+/// and never walks into the other list.
+#[test]
+fn hints_of_freed_pages_fall_back_to_the_plain_read() {
+    let dir = tmp();
+    let t = ScriptHashTable::create_tiny(&dir).unwrap();
+    let (sh, all) = linked_list(&t, 0x74);
+    let mut hints = Vec::new();
+    for pct in (5..100).step_by(5) {
+        let at = all[all.len() * pct / 100].0;
+        let h = t
+            .page_hint(&sh, at, hints.last().copied())
+            .unwrap()
+            .expect("hint");
+        if hints.last() != Some(&h) {
+            hints.push(h);
+        }
+    }
+    let cut = all.len() * 55 / 100;
+    let gone: Vec<Fk> = all[cut..].to_vec();
+    assert!(t.unlink_creates(&sh, &gone).unwrap());
+    let kept = &all[..cut];
+    assert_eq!(t.create_fks(&sh).unwrap(), kept);
+    let check = |t: &ScriptHashTable, sh: &[u8; 32], hints: &[_], label: &str| {
+        for b in bounds(&all) {
+            for n in [1, 25, 5_000] {
+                assert_eq!(
+                    t.create_fks_from_hints(sh, b, n, hints).unwrap(),
+                    t.create_fks_from(sh, b, n).unwrap(),
+                    "{label}: from {b} n={n}"
+                );
+                assert_eq!(
+                    t.create_fks_before_hints(sh, b, n, hints).unwrap(),
+                    t.create_fks_before(sh, b, n).unwrap(),
+                    "{label}: before {b} n={n}"
+                );
+            }
+        }
+    };
+    check(&t, &sh, &hints, "freed");
+    let mut taker = sh;
+    taker[3] ^= 0x5a;
+    for chunk in gone.chunks(2_000) {
+        let recs: Vec<_> = chunk
+            .iter()
+            .map(|f| ScriptHashRecord::from_fk(taker, *f))
+            .collect();
+        t.put_create_batch_append(&recs).unwrap();
+    }
+    assert_eq!(t.create_fks(&taker).unwrap(), gone);
+    check(&t, &sh, &hints, "taken");
+}
+
+/// The free count of `sh`'s body.
+fn free_seq(t: &ScriptHashTable, sh: &[u8; 32]) -> u64 {
+    let home = t.key_home(sh).unwrap();
+    t.alloc_for(sh, home).lock().unwrap().free_seq
+}
+
+/// Reads from just above `hint`'s page that went through the hinted path.
+fn hinted_from(t: &ScriptHashTable, sh: &[u8; 32], hint: &ShPageHint) -> u64 {
+    let (before, _) = rbitcoin_store::scripthash_range::hinted_reads();
+    let lo = hint.last_fk + 1;
+    assert_eq!(
+        t.create_fks_from_hints(sh, lo, 25, &[*hint]).unwrap(),
+        t.create_fks_from(sh, lo, 25).unwrap()
+    );
+    rbitcoin_store::scripthash_range::hinted_reads().0 - before
+}
+
+/// The free count is in the body's alloc header: an unlink, the writer of
+/// every freeing path above the store (a history list emptied, a live
+/// list cleared, a disconnected block's creates and spends), moves it, and
+/// a reopen reads it back. A hint taken after the unlink starts a read
+/// after the reopen; one taken before it, whose page the unlink kept,
+/// does not.
+#[test]
+fn the_free_count_survives_a_reopen() {
+    let dir = tmp();
+    let t = ScriptHashTable::create_tiny(&dir).unwrap();
+    let (sh, all) = linked_list(&t, 0x75);
+    let at = all[all.len() / 4].0;
+    let old = t.page_hint(&sh, at, None).unwrap().expect("hint");
+    let seq = free_seq(&t, &sh);
+    let cut = all.len() * 55 / 100;
+    t.unlink_creates_batch(&[(sh, all[cut..].to_vec())])
+        .unwrap();
+    t.commit_deferred_empty_heads().unwrap();
+    assert!(free_seq(&t, &sh) > seq, "the unlink freed pages");
+    let new = t.page_hint(&sh, at, None).unwrap().expect("hint");
+    assert_eq!(
+        (new.page, new.first_fk, new.last_fk),
+        (old.page, old.first_fk, old.last_fk),
+        "the unlink kept the hinted page"
+    );
+    assert_eq!(hinted_from(&t, &sh, &new), 1);
+    assert_eq!(hinted_from(&t, &sh, &old), 0);
+    let seq = free_seq(&t, &sh);
+    t.flush().unwrap();
+    drop(t);
+    let t = ScriptHashTable::open_tiny(&dir).unwrap();
+    assert_eq!(free_seq(&t, &sh), seq);
+    assert_eq!(t.create_fks(&sh).unwrap(), &all[..cut]);
+    assert_eq!(hinted_from(&t, &sh, &new), 1);
+    assert_eq!(hinted_from(&t, &sh, &old), 0);
+}
+
+/// A hint names its list's body: one from another body, as a list has
+/// after a seal moves it, is not read even when the page and the count
+/// match.
+#[test]
+fn a_hint_from_another_body_is_not_read() {
+    let dir = tmp();
+    let t = ScriptHashTable::create_tiny(&dir).unwrap();
+    let (sh, all) = linked_list(&t, 0x76);
+    let hint = t
+        .page_hint(&sh, all[all.len() / 2].0, None)
+        .unwrap()
+        .expect("hint");
+    assert_eq!(hinted_from(&t, &sh, &hint), 1);
+    for body in [hint.body ^ 1, SH_HINT_OVF_BODY] {
+        assert_ne!(body, hint.body);
+        assert_eq!(
+            hinted_from(&t, &sh, &ShPageHint { body, ..hint }),
+            0,
+            "{body}"
+        );
+    }
+    let wiped = ShPageHint {
+        free_seq: hint.free_seq.wrapping_add(1),
+        ..hint
+    };
+    assert_eq!(hinted_from(&t, &sh, &wiped), 0);
+}
+
+/// A body made afresh, by a wipe or as a new file, starts its own free
+/// count, so a hint from the body before is not read from a list written
+/// page for page the same. The wipe writes its count with the header it
+/// clears, so a reopen reads it.
+#[test]
+fn a_new_body_starts_a_fresh_free_count() {
+    let (dir_a, dir_b) = (tmp(), tmp());
+    let a = ScriptHashTable::create_tiny(&dir_a).unwrap();
+    let b = ScriptHashTable::create_tiny(&dir_b).unwrap();
+    let (sh, all) = linked_list(&a, 0x77);
+    assert_eq!(linked_list(&b, 0x77), (sh, all.clone()));
+    let at = all[all.len() / 2].0;
+    let hint = a.page_hint(&sh, at, None).unwrap().expect("hint");
+    let same = b.page_hint(&sh, at, None).unwrap().expect("hint");
+    assert_eq!(
+        ShPageHint {
+            free_seq: hint.free_seq,
+            ..same
+        },
+        hint,
+        "the list was written page for page the same"
+    );
+    assert_eq!(hinted_from(&b, &sh, &same), 1);
+    assert_eq!(hinted_from(&b, &sh, &hint), 0);
+    let main = || {
+        a.alloc_for(&sh, rbitcoin_store::scripthash::KeyHome::Main)
+            .lock()
+            .unwrap()
+            .free_seq
+    };
+    let seq = main();
+    assert_eq!(free_seq(&a, &sh), seq, "the list is in its main shard");
+    a.reinit_empty_for_cold_materialize().unwrap();
+    let fresh = main();
+    assert_ne!(fresh, seq, "a wipe starts a fresh count");
+    drop(a);
+    let a = ScriptHashTable::open_tiny(&dir_a).unwrap();
+    assert_eq!(
+        a.alloc_for(&sh, rbitcoin_store::scripthash::KeyHome::Main)
+            .lock()
+            .unwrap()
+            .free_seq,
+        fresh,
+        "the wipe wrote its count"
+    );
+}
+
+/// A restore puts the allocator's words back and keeps the free count it
+/// finds: frees between the snapshot and the restore are not undone in
+/// the count, so a hint taken before them stays refused.
+#[test]
+fn a_restore_keeps_the_free_count() {
+    use rbitcoin_store::scripthash::AllocState;
+    let saved = AllocState {
+        live_count: 3,
+        bump: 4096,
+        free_head: [0; 25],
+        free_seq: 7,
+    };
+    let current = AllocState {
+        live_count: 5,
+        bump: 8192,
+        free_head: [1; 25],
+        free_seq: 9,
+    };
+    let back = saved.restored_over(&current);
+    assert_eq!(
+        (back.live_count, back.bump, back.free_head, back.free_seq),
+        (3, 4096, [0; 25], 9)
     );
 }

@@ -442,7 +442,7 @@ fn the_reader_serves_within_its_page_budget_counting_the_lists() {
 
 /// A done script of `n` creates, `per_block` to a block, half spent before
 /// the scan and half after.
-fn large_script(q: &Query, g: &mut Gen, n: u32, per_block: u32) {
+fn large_script(q: &Query, g: &mut Gen, n: u32, per_block: u32) -> Vec<[u8; 32]> {
     g.first(q);
     let mut a = Vec::new();
     for _ in 0..n / per_block {
@@ -460,6 +460,7 @@ fn large_script(q: &Query, g: &mut Gen, n: u32, per_block: u32) {
     for c in a[(n as usize) / 2..].chunks(per_block as usize) {
         g.spend(q, c, 1);
     }
+    a
 }
 
 /// The budget is on pages read, not on list length: 2000 creates and 2000
@@ -1610,6 +1611,8 @@ fn a_checkpoint_file_decodes_only_from_its_own_whole_bytes() {
         first_fk: n + 2,
         last_fk: n + 3,
         n_fks: n as u16 + 4,
+        body: n as u16 + 5,
+        free_seq: n + 6,
     };
     let paged = ShRowsCheckpoint {
         pages: [Some(page(10)), None, Some(page(20))],
@@ -1846,4 +1849,95 @@ fn list_layout_names_creates_history_and_live_by_their_own_lists() {
     assert_eq!(history.kind, ShListKind::Absent, "{layout:?}");
     assert_ne!(live.kind, ShListKind::Absent, "{layout:?}");
     assert_eq!(layout.max_tail_pages, 3 * u64::from(q.max_sh_creates()));
+}
+
+/// A's large script with row checkpoints, then a reorg that takes out the
+/// quiet blocks, every live spend block and the last `back` history spend
+/// blocks. With `same` the same blocks connect again; else the coins those
+/// history blocks spent are spent again in new blocks, half as many to a
+/// block, so every height above the fork holds other rows than before. Either way the
+/// spends the history list held above the fork are now in the live list,
+/// and the history pages they filled were freed.
+fn reorg_below_the_history(q: &Query, g: &mut Gen, same: bool) {
+    let a = large_script(q, g, 32_000, 800);
+    for _ in 0..7 {
+        quiet(q, g);
+    }
+    q.set_max_sh_creates(200);
+    q.set_sh_unspent(true, u64::MAX);
+    q.sh_rows.set_every(500);
+    seed_rows(q);
+    let sh = script_hash(A);
+    let tip = q.tip_height().unwrap().0;
+    let back = 16u32;
+    // 7 quiet blocks, 20 live spend blocks, `back` history spend blocks.
+    let fork = tip - 7 - 20 - back;
+    assert!(
+        q.sh_rows_checkpoints(&sh)
+            .expect("kept")
+            .iter()
+            .any(|cp| cp.height > fork && cp.pages[1].is_some()),
+        "a checkpoint above the fork names a history page"
+    );
+    let hashes: Vec<[u8; 32]> = (fork + 1..=tip)
+        .map(|h| q.header_at_height(Height(h)).unwrap().unwrap().1.hash)
+        .collect();
+    for _ in fork + 1..=tip {
+        g.disconnect(q);
+    }
+    if same {
+        for (h, hash) in (fork + 1..=tip).zip(hashes) {
+            g.reconnect(q, h, hash);
+        }
+    } else {
+        let spent = &a[..16_000];
+        for c in spent[spent.len() - 800 * back as usize..].chunks(400) {
+            g.spend(q, c, 1);
+        }
+        for _ in 0..7 {
+            quiet(q, g);
+        }
+    }
+}
+
+/// Every offset of A, in both orders and spread over its rows, is the
+/// join's when the reader starts its list reads at checkpoint pages.
+fn assert_offsets_with_checkpoints_are_join(q: &Query) {
+    let rows = joined_all(q, A).len();
+    for order in [HistoryOrder::HeightAsc, HistoryOrder::NewestFirst] {
+        for offset in (0..rows).step_by(rows / 23) {
+            assert_eq!(
+                offset_page(q, offset, order, 25, true),
+                offset_page(q, offset, order, 25, false),
+                "{order:?} {offset}"
+            );
+        }
+    }
+}
+
+/// A reorg below the history whose blocks do not come back leaves
+/// checkpoints above the fork off the best chain, with row counts the new
+/// blocks do not have. Their pages, some of them history pages the reorg
+/// freed, are not read from, and their row counts are not used: every
+/// offset, past the reorged blocks too, is the join's. This pins the
+/// best-chain check on a checkpoint's rows (`sh_rows_live`).
+#[test]
+fn checkpoints_off_the_best_chain_name_no_pages() {
+    let (_dir, q) = new_query("shsr-rows-off-chain");
+    let mut g = Gen::default();
+    reorg_below_the_history(&q, &mut g, false);
+    assert_offsets_with_checkpoints_are_join(&q);
+}
+
+/// A reorg below the history whose blocks come back moves their spends to
+/// the live list and frees the history pages a checkpoint above the fork
+/// names, while that checkpoint is on the best chain again. A read does
+/// not start at a freed page or follow it into the live list: every
+/// offset is the join's.
+#[test]
+fn a_page_freed_by_a_reorg_is_not_read_from() {
+    let (_dir, q) = new_query("shsr-rows-freed");
+    let mut g = Gen::default();
+    reorg_below_the_history(&q, &mut g, true);
+    assert_offsets_with_checkpoints_are_join(&q);
 }

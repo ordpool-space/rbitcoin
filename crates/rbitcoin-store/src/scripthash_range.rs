@@ -34,6 +34,25 @@ struct Chain<'a> {
     last_page: u64,
     tail: u64,
     pages: HashMap<u64, Page>,
+    /// Set on a chain whose hints apply ([`ScriptHashTable::hint_chain`]).
+    stamp: Option<ChainStamp<'a>>,
+}
+
+/// A chain's body and that body's count of frees when it was read.
+#[derive(Clone, Copy)]
+struct ChainStamp<'a> {
+    body: u16,
+    free_seq: u64,
+    alloc: &'a std::sync::Mutex<crate::scripthash::AllocState>,
+}
+
+impl ChainStamp<'_> {
+    fn free_seq_now(&self) -> u64 {
+        self.alloc
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .free_seq
+    }
 }
 
 /// Why a range read falls back to the whole list.
@@ -255,6 +274,7 @@ fn extent_chain<'a>(
         last_page,
         tail: 0,
         pages: HashMap::new(),
+        stamp: None,
     };
     chain.pages.insert(last_page, Page { next: 0, fks });
     if last_page != last_in_ext {
@@ -349,10 +369,14 @@ fn from_on(chain: &mut Chain<'_>, lo: u64, n: usize) -> Result<Walk<Vec<Fk>>, St
 /// page instead of at the list's first linked page. An interior page (one
 /// with a next page) changes only when its list is rewritten: an append
 /// writes the last page, and an unlink rewrites the page that keeps its
-/// last fks and frees the pages after it. A hint applies while the page at
-/// `page` still has this extent base, a next page, and exactly these first
-/// fk, last fk and fk count; a page freed and taken by another list does
-/// not pass that.
+/// last fks and frees the pages after it. A hint applies while its list
+/// is in the same body (`body`) and that body has freed no page since the
+/// hint was taken (`free_seq`, the body's
+/// [`crate::scripthash::AllocState::free_seq`]), and the page at `page`
+/// still has this extent base, a next page, and exactly these first fk,
+/// last fk and fk count. A freed page can be taken by another list with
+/// the same first and last fk and count, so the count of frees, not the
+/// page, tells a freed page apart.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct ShPageHint {
     pub extent_base: u64,
@@ -360,7 +384,13 @@ pub struct ShPageHint {
     pub first_fk: u64,
     pub last_fk: u64,
     pub n_fks: u16,
+    /// The list's body: its main shard, or [`SH_HINT_OVF_BODY`].
+    pub body: u16,
+    pub free_seq: u64,
 }
+
+/// [`ShPageHint::body`] of a list in the overflow body.
+pub const SH_HINT_OVF_BODY: u16 = u16::MAX;
 
 thread_local! {
     static HINTED_READS: std::cell::Cell<(u64, u64)> = const { std::cell::Cell::new((0, 0)) };
@@ -387,13 +417,15 @@ fn note_hinted(from: bool) {
 
 impl ShPageHint {
     /// Bytes of [`Self::encode`].
-    pub const LEN: usize = 8 * 4 + 2;
+    pub const LEN: usize = 8 * 4 + 2 + 2 + 8;
 
     pub fn encode(&self, out: &mut Vec<u8>) {
         for v in [self.extent_base, self.page, self.first_fk, self.last_fk] {
             out.extend_from_slice(&v.to_le_bytes());
         }
         out.extend_from_slice(&self.n_fks.to_le_bytes());
+        out.extend_from_slice(&self.body.to_le_bytes());
+        out.extend_from_slice(&self.free_seq.to_le_bytes());
     }
 
     /// `None` unless `b` is exactly [`Self::LEN`] bytes.
@@ -412,10 +444,12 @@ impl ShPageHint {
             first_fk: u(16)?,
             last_fk: u(24)?,
             n_fks: u16::from_le_bytes(b.get(32..34)?.try_into().ok()?),
+            body: u16::from_le_bytes(b.get(34..36)?.try_into().ok()?),
+            free_seq: u(36)?,
         })
     }
 
-    fn of(base: u64, page: u64, p: &Page) -> Option<Self> {
+    fn of(stamp: ChainStamp<'_>, base: u64, page: u64, p: &Page) -> Option<Self> {
         let (first, last) = (p.fks.first()?, p.fks.last()?);
         if p.next == 0 {
             return None;
@@ -426,21 +460,36 @@ impl ShPageHint {
             first_fk: first.0,
             last_fk: last.0,
             n_fks: u16::try_from(p.fks.len()).ok()?,
+            body: stamp.body,
+            free_seq: stamp.free_seq,
         })
     }
 }
 
 impl Chain<'_> {
-    /// The page `hint` names, when it applies to this chain.
+    /// The page `hint` names, when it applies to this chain. A hint from
+    /// another body or another count of its body's frees is not read.
     fn hinted(&self, hint: &ShPageHint) -> Result<Option<Page>, StoreError> {
+        let Some(stamp) = self.stamp else {
+            return Ok(None);
+        };
+        if hint.body != stamp.body || hint.free_seq != stamp.free_seq {
+            return Ok(None);
+        }
         if hint.page == 0
             || hint.extent_base != self.base
             || hint.page.saturating_add(SH_PAGE_SIZE as u64) > self.body.logical_len()
         {
             return Ok(None);
         }
-        let page = self.read_page(hint.page)?;
-        Ok((ShPageHint::of(self.base, hint.page, &page) == Some(*hint)).then_some(page))
+        let page = self.read_page(hint.page);
+        // A free that ran while the page was read moved the count first, so
+        // a page it freed, torn or not, is not taken.
+        if stamp.free_seq_now() != stamp.free_seq {
+            return Ok(None);
+        }
+        let page = page?;
+        Ok((ShPageHint::of(stamp, self.base, hint.page, &page) == Some(*hint)).then_some(page))
     }
 
     /// `start` and the pages after it in chain order, each passed to `keep`
@@ -464,11 +513,28 @@ impl Chain<'_> {
 }
 
 impl ScriptHashTable {
+    /// The chain of `scripthash` stamped with its body and that body's
+    /// count of frees, read before any page.
     fn hint_chain(&self, scripthash: &[u8; 32]) -> Result<Option<Chain<'_>>, StoreError> {
         let Some((val, home)) = self.locate_head(scripthash)? else {
             return Ok(None);
         };
-        extent_chain(self.body_for(scripthash, KeyHome::from(home)), &val)
+        let home = KeyHome::from(home);
+        let alloc = self.alloc_for(scripthash, home);
+        let stamp = ChainStamp {
+            body: match home {
+                KeyHome::Main => u16::try_from(self.shard_index(scripthash))
+                    .map_err(|_| StoreError::Corrupt("scripthash shard index above u16"))?,
+                _ => SH_HINT_OVF_BODY,
+            },
+            free_seq: alloc.lock().unwrap_or_else(|e| e.into_inner()).free_seq,
+            alloc,
+        };
+        let chain = extent_chain(self.body_for(scripthash, home), &val)?;
+        Ok(chain.map(|chain| Chain {
+            stamp: Some(stamp),
+            ..chain
+        }))
     }
 
     /// The last interior page of `scripthash`'s list whose fks are all below
@@ -485,8 +551,11 @@ impl ScriptHashTable {
         let Some(mut chain) = self.hint_chain(scripthash)? else {
             return Ok(None);
         };
-        let base = chain.base;
-        let below = |off: u64, p: &Page| ShPageHint::of(base, off, p).filter(|h| h.last_fk < at);
+        let (base, Some(stamp)) = (chain.base, chain.stamp) else {
+            return Ok(None);
+        };
+        let below =
+            |off: u64, p: &Page| ShPageHint::of(stamp, base, off, p).filter(|h| h.last_fk < at);
         let mut start = None;
         if let Some(h) = from.filter(|h| h.last_fk < at) {
             start = chain.hinted(&h)?.map(|p| (h, p));
