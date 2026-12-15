@@ -957,25 +957,36 @@ impl Query {
             };
             by_fk.insert(fk.0, txid);
         }
-        for out in self.expand_create_fks_waved_uncounted(sh, &wave, ShJoinNeed::BALANCE)? {
-            if coins.len() > stop {
-                break;
-            }
-            if out.unspendable {
-                continue;
-            }
-            let Some(&tx_hash) = by_fk.get(&out.create_tx_fk.0) else {
-                return Err(StoreError::Corrupt("invariant: SH create identity miss"));
-            };
-            coins.insert(ScriptHashUtxo {
-                tx_hash,
-                tx_pos: out.vout,
-                height: i64::from(out.create_height),
-                value: out.value,
-                create_tx_fk: out.create_tx_fk,
-            });
-        }
-        Ok(())
+        // Each decode wave's outputs are added before the next is decoded,
+        // so the fold holds one wave of outputs beside its coins, not every
+        // output of the run.
+        self.for_each_expanded_wave(
+            sh,
+            &wave,
+            ShJoinNeed::BALANCE,
+            |_| Ok(()),
+            |outs| {
+                for out in outs {
+                    if coins.len() > stop {
+                        break;
+                    }
+                    if out.unspendable {
+                        continue;
+                    }
+                    let Some(&tx_hash) = by_fk.get(&out.create_tx_fk.0) else {
+                        return Err(StoreError::Corrupt("invariant: SH create identity miss"));
+                    };
+                    coins.insert(ScriptHashUtxo {
+                        tx_hash,
+                        tx_pos: out.vout,
+                        height: i64::from(out.create_height),
+                        value: out.value,
+                        create_tx_fk: out.create_tx_fk,
+                    });
+                }
+                Ok(())
+            },
+        )
     }
 
     /// Seed or move forward the kept sets of the oldest queued script

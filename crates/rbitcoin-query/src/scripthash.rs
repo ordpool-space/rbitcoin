@@ -1649,10 +1649,10 @@ impl Query {
 
     /// Decode `fks` in output-bounded waves ([`Self::expand_create_fks_waved`])
     /// with no counting and no refusal, for a caller that is served regardless
-    /// of outputs: the /internal history walk, the spend read of a newest
-    /// page whose list is no longer than the page, and the fold of the kept
-    /// unspent sets. The decode is bounded the same way the counted read's
-    /// is; only the refusal and the heavy escalation are left out.
+    /// of outputs: the /internal history walk, and the spend read of a
+    /// newest page whose list is no longer than the page. The decode is
+    /// bounded the same way the counted read's is; only the refusal and the
+    /// heavy escalation are left out.
     pub(crate) fn expand_create_fks_waved_uncounted(
         &self,
         scripthash: &[u8; 32],
