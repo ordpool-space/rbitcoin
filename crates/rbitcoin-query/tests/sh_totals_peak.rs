@@ -2,7 +2,7 @@
 //! with one test, so no other test's allocations land in the count.
 
 use rbitcoin_primitives::{Fk, Height};
-use rbitcoin_query::scripthash::ShJoinNeed;
+use rbitcoin_query::scripthash::{ScriptHashOutpoint, ShJoinNeed};
 use rbitcoin_query::sh_spend_backfill::{ProcIo, ShSpendBackfillThrottle, ShSpendPacer};
 use rbitcoin_query::sh_spend_index::ShSpendHistoryPath;
 use rbitcoin_query::sh_totals::SH_TOTALS_FOLD_WINDOW;
@@ -240,12 +240,23 @@ fn peaks(small: u32, large: u32, shape: Shape) -> (u64, u64) {
     (s_peak, l_peak)
 }
 
+/// The outpoints of a whole window of creates in `shape`, each paying A
+/// at every output: what a fold holding a window's outputs at once holds
+/// for them alone, a floor.
+fn window_outpoints_floor(shape: Shape) -> u64 {
+    (SH_TOTALS_FOLD_WINDOW as u64)
+        * u64::from(shape.outs_per_tx)
+        * std::mem::size_of::<ScriptHashOutpoint>() as u64
+}
+
 /// Folding the kept totals of a script holds memory bounded by a window of
 /// its creates, on every thread, not by how many creates it has. With
 /// transactions of 1,000 outputs each, the fold at 100,000 creates holds
 /// less than twice what it holds at 10,000, and less than twice what
-/// decoding one window of those transactions holds. With 10 outputs per
-/// transaction the create list spans many pages, read one at a time:
+/// decoding one window of those transactions holds. It consumes each
+/// decode wave's outputs before the next, so it holds less than the
+/// outpoints of one window ([`window_outpoints_floor`]). With 10 outputs
+/// per transaction the create list spans many pages, read one at a time:
 /// 400,000 creates hold less than twice what 50,000 hold. One test, so the
 /// shapes run one after the other in the one counter.
 #[test]
@@ -259,6 +270,12 @@ fn the_totals_seed_holds_memory_independent_of_the_create_count() {
     assert!(
         large < 2 * window,
         "fold peak {large} bytes at 100,000 creates, one window {window}"
+    );
+    let floor = window_outpoints_floor(WIDE_TXS);
+    assert!(
+        large < floor,
+        "fold peak {large} bytes at 100,000 creates, a window's outpoints {floor}: \
+         the fold holds a whole window's outputs, not one wave's"
     );
     let (small, large) = peaks(50_000, 400_000, LONG_LIST);
     assert!(

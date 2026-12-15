@@ -1622,8 +1622,7 @@ impl Query {
         mut on_wave: impl FnMut(&[ScriptHashOutpoint]) -> Result<(), QueryError>,
     ) -> Result<Vec<ScriptHashOutpoint>, QueryError> {
         let mut creates = Vec::new();
-        self.for_each_create_wave(fks, inspect, |chunk, _| {
-            let wave = self.expand_create_fks_wave(scripthash, chunk, need)?;
+        self.for_each_expanded_wave(scripthash, fks, need, inspect, |wave| {
             on_wave(&wave)?;
             creates.extend(wave);
             Ok(())
@@ -1631,13 +1630,29 @@ impl Query {
         Ok(creates)
     }
 
+    /// Expand `fks` in the waves of [`Self::for_each_create_wave`] and hand
+    /// each wave's outputs to `on_wave`, keeping none: a fold that consumes
+    /// the outputs as they come holds one wave of them, not every output of
+    /// `fks`. `inspect` runs per create before its wave is decoded.
+    pub(crate) fn for_each_expanded_wave(
+        &self,
+        scripthash: &[u8; 32],
+        fks: &[Fk],
+        need: ShJoinNeed,
+        inspect: impl FnMut(u64) -> Result<(), QueryError>,
+        mut on_wave: impl FnMut(Vec<ScriptHashOutpoint>) -> Result<(), QueryError>,
+    ) -> Result<(), QueryError> {
+        self.for_each_create_wave(fks, inspect, |chunk, _| {
+            on_wave(self.expand_create_fks_wave(scripthash, chunk, need)?)
+        })
+    }
+
     /// Decode `fks` in output-bounded waves ([`Self::expand_create_fks_waved`])
     /// with no counting and no refusal, for a caller that is served regardless
     /// of outputs: the /internal history walk, the spend read of a newest
-    /// page whose list is no longer than the page, and the folds of the kept
-    /// chain stats and the kept unspent sets. The decode is bounded the same
-    /// way the counted read's is; only the refusal and the heavy escalation
-    /// are left out.
+    /// page whose list is no longer than the page, and the fold of the kept
+    /// unspent sets. The decode is bounded the same way the counted read's
+    /// is; only the refusal and the heavy escalation are left out.
     pub(crate) fn expand_create_fks_waved_uncounted(
         &self,
         scripthash: &[u8; 32],
