@@ -542,6 +542,7 @@ pub type PrevoutJson = (Value, u64, Vec<u8>);
 /// inputs spend of it: by its stored create fk first, then by txid for an
 /// input the stored fk does not answer. The lookups and their fallbacks are
 /// those of [`prevout_json`], input by input, so the results are the same.
+/// A `tx_fk_by_txid` error ends the call, as it ends [`prevout_json`].
 #[doc(hidden)]
 pub fn prevouts_json(
     query: &Query,
@@ -558,19 +559,19 @@ pub fn prevouts_json(
             .map(|inp| (inp.create_fk(), inp.prev_index()))
     };
     let spends = |tin: &&bitcoin::TxIn| !tin.previous_output.is_null();
-    let mut by_fk: Vec<(Fk, Vec<u32>)> = Vec::new();
+    let mut by_fk = VoutsByParent::default();
     for (i, _) in wire.input.iter().enumerate().filter(|(_, t)| spends(t)) {
         if let Some((fk, vout)) = stored(i) {
-            push_vout(&mut by_fk, fk, vout);
+            by_fk.push(fk, vout);
         }
     }
-    for (fk, vouts) in &by_fk {
+    for (fk, vouts) in &by_fk.parents {
         outs.read(query, *fk, vouts);
     }
     // Inputs the stored fk does not answer: parent by txid, in input order.
     let mut parent_fk: HashMap<Txid, Option<Fk>> = HashMap::new();
     let mut by_txid: Vec<(usize, Option<Fk>)> = Vec::new();
-    let mut by_pfk: Vec<(Fk, Vec<u32>)> = Vec::new();
+    let mut by_pfk = VoutsByParent::default();
     for (i, tin) in wire.input.iter().enumerate().filter(|(_, t)| spends(t)) {
         if stored(i).is_some_and(|(fk, vout)| outs.get(fk, vout).is_some()) {
             continue;
@@ -585,11 +586,11 @@ pub fn prevouts_json(
             }
         };
         if let Some(pfk) = pfk {
-            push_vout(&mut by_pfk, pfk, prev.vout);
+            by_pfk.push(pfk, prev.vout);
         }
         by_txid.push((i, pfk));
     }
-    for (fk, vouts) in &by_pfk {
+    for (fk, vouts) in &by_pfk.parents {
         outs.read(query, *fk, vouts);
     }
     let mut out: Vec<Option<PrevoutJson>> = vec![None; wire.input.len()];
@@ -615,17 +616,30 @@ pub fn prevouts_json(
     Ok(out)
 }
 
-fn push_vout(by_fk: &mut Vec<(Fk, Vec<u32>)>, fk: Fk, vout: u32) {
-    match by_fk.iter_mut().find(|(f, _)| *f == fk) {
-        Some((_, vouts)) => vouts.push(vout),
-        None => by_fk.push((fk, vec![vout])),
+/// The vouts spent of each parent, parents in first-spent order.
+#[derive(Default)]
+struct VoutsByParent {
+    parents: Vec<(Fk, Vec<u32>)>,
+    at: HashMap<Fk, usize>,
+}
+
+impl VoutsByParent {
+    fn push(&mut self, fk: Fk, vout: u32) {
+        let next = self.parents.len();
+        let i = *self.at.entry(fk).or_insert(next);
+        if i == next {
+            self.parents.push((fk, Vec::new()));
+        }
+        self.parents[i].1.push(vout);
     }
 }
 
 /// Parent outputs read for one tx, by create fk and vout: `None` where
-/// [`Query::tx_output_at_fk`] would not answer `Ok`. One body read per fk;
-/// when that read fails, each vout is read alone, so a failure that one
-/// vout's read would not meet does not hide the others.
+/// [`Query::tx_output_at_fk`] would not answer `Ok`. One body read per fk.
+/// Whether a read fails does not depend on the vouts asked: it walks every
+/// output through the end of the row, decoding the asked ones and skipping
+/// the others by the same length rules. So a failed read leaves every vout
+/// of that fk unanswered, as a read of each vout alone would.
 #[derive(Default)]
 struct ParentOutputs {
     read: HashMap<(Fk, u32), Option<rbitcoin_store::OutputRecord>>,
@@ -643,19 +657,12 @@ impl ParentOutputs {
         if need.is_empty() {
             return;
         }
-        match query.tx_outputs_at_fk(fk, &need) {
-            Ok(recs) => {
-                for v in &need {
-                    self.read.insert((fk, *v), None);
-                }
-                for (v, rec) in recs {
-                    self.read.insert((fk, v), Some(rec));
-                }
-            }
-            Err(_) => {
-                for v in need {
-                    self.read.insert((fk, v), query.tx_output_at_fk(fk, v).ok());
-                }
+        for v in &need {
+            self.read.insert((fk, *v), None);
+        }
+        if let Ok(recs) = query.tx_outputs_at_fk(fk, &need) {
+            for (v, rec) in recs {
+                self.read.insert((fk, v), Some(rec));
             }
         }
     }

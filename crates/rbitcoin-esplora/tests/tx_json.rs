@@ -951,3 +951,242 @@ fn tx_json_reads_each_parent_body_once() {
         );
     }
 }
+
+/// A store whose block 0 holds one parent per entry of `outs`, each paying
+/// those (value, script) outputs. Returns the parent txids.
+#[cfg(debug_assertions)]
+fn parents_store(
+    label: &str,
+    outs: &[Vec<(u64, Vec<u8>)>],
+) -> (rbitcoin_query::testutil::TempDir, Query, Vec<[u8; 32]>) {
+    use rbitcoin_query::TxApply;
+    use rbitcoin_store::{HeaderRecord, InputRecord, OutputRecord, TxRecord};
+
+    let (dir, q) = rbitcoin_query::testutil::tiny_query_labeled(label);
+    let header = HeaderRecord {
+        prev_fk: Fk::NULL,
+        version: 1,
+        timestamp: 1,
+        bits: 0x207fffff,
+        nonce: 0,
+        merkle_root: [1u8; 32],
+        hash: [1u8; 32],
+        size: 0,
+        weight: 0,
+    };
+    let parents: Vec<TxApply> = outs
+        .iter()
+        .enumerate()
+        .map(|(p, outs)| {
+            let mut txid = [0u8; 32];
+            txid[..2].copy_from_slice(&(p as u16).to_le_bytes());
+            txid[31] = 0xcb;
+            TxApply {
+                tx: TxRecord {
+                    txid,
+                    version: 1,
+                    locktime: 0,
+                    input_count: 1,
+                    output_count: outs.len() as u32,
+                },
+                inputs: vec![InputRecord::coinbase(
+                    u32::MAX,
+                    (p as u16).to_le_bytes().to_vec(),
+                    vec![],
+                )],
+                outputs: outs
+                    .iter()
+                    .map(|(v, s)| OutputRecord::unspent(*v, s.clone()))
+                    .collect(),
+            }
+        })
+        .collect();
+    let ids = parents.iter().map(|p| p.tx.txid).collect();
+    q.connect_block(Height(0), &header, &parents).unwrap();
+    (dir, q, ids)
+}
+
+/// A wire tx spending `spent` (txid, vout), paying one output.
+#[cfg(debug_assertions)]
+fn wire_spending(spent: &[([u8; 32], u32)]) -> bitcoin::Transaction {
+    use bitcoin::hashes::Hash;
+    bitcoin::Transaction {
+        version: bitcoin::transaction::Version::TWO,
+        lock_time: bitcoin::absolute::LockTime::ZERO,
+        input: spent
+            .iter()
+            .map(|(txid, vout)| bitcoin::TxIn {
+                previous_output: bitcoin::OutPoint {
+                    txid: bitcoin::Txid::from_byte_array(*txid),
+                    vout: *vout,
+                },
+                script_sig: bitcoin::ScriptBuf::new(),
+                sequence: bitcoin::Sequence::MAX,
+                witness: bitcoin::Witness::new(),
+            })
+            .collect(),
+        output: vec![bitcoin::TxOut {
+            value: bitcoin::Amount::from_sat(500),
+            script_pubkey: bitcoin::ScriptBuf::from_bytes(vec![0x51]),
+        }],
+    }
+}
+
+/// The JSON of `wire` with `stored` inputs, the parent reads it took (calls
+/// and body decodes), and a check that every input's prevout equals
+/// [`prevout_json`]'s for that input alone.
+#[cfg(debug_assertions)]
+fn json_and_reads(
+    q: &Query,
+    wire: &bitcoin::Transaction,
+    stored: &[rbitcoin_store::InputParent],
+) -> (serde_json::Value, u64, u64) {
+    use bitcoin::hashes::Hash;
+    let _ = q.store().txs.sample_reset_outputs_at_calls();
+    let _ = q.store().txs.sample_reset_body_decodes();
+    let obj = tx_json_from_wire(
+        q,
+        wire,
+        Network::Regtest,
+        serde_json::json!({"confirmed": false}),
+        stored,
+        wire.compute_txid().to_byte_array(),
+        None,
+        None,
+    )
+    .unwrap();
+    let calls = q.store().txs.sample_reset_outputs_at_calls();
+    let decodes = q.store().txs.sample_reset_body_decodes();
+    let vin = obj["vin"].as_array().unwrap();
+    for (i, tin) in wire.input.iter().enumerate() {
+        let alone = prevout_json(q, stored, i, tin, Network::Regtest, None).unwrap();
+        assert_eq!(
+            vin[i].get("prevout"),
+            alone.as_ref().map(|(prev, _, _)| prev),
+            "input {i}"
+        );
+    }
+    (obj, calls, decodes)
+}
+
+/// A tx spending two outputs each of 40 parents reads each parent once, by
+/// stored create fk and by txid, and every input gets its own prevout.
+#[cfg(debug_assertions)]
+#[test]
+fn tx_json_reads_many_parents_once_each() {
+    const PARENTS: u32 = 40;
+    let outs: Vec<Vec<(u64, Vec<u8>)>> = (0..PARENTS)
+        .map(|p| {
+            (0..2u32)
+                .map(|v| {
+                    (
+                        10_000 + u64::from(p * 2 + v),
+                        vec![0x01, p as u8, 0x75, 0x51],
+                    )
+                })
+                .collect()
+        })
+        .collect();
+    let (_dir, q, ids) = parents_store("esplora-prevout-many", &outs);
+    let spent: Vec<([u8; 32], u32)> = ids.iter().flat_map(|id| [(*id, 1), (*id, 0)]).collect();
+    let wire = wire_spending(&spent);
+    let stored: Vec<rbitcoin_store::InputParent> = spent
+        .iter()
+        .map(|(id, vout)| rbitcoin_store::InputParent::Prevout {
+            create_fk: q.tx_fk_by_txid(id).unwrap().unwrap(),
+            vout: *vout,
+        })
+        .collect();
+    for (path, inputs) in [("stored fk", &stored[..]), ("txid", &[][..])] {
+        let (obj, calls, decodes) = json_and_reads(&q, &wire, inputs);
+        assert_eq!((calls, decodes), (40, 40), "parent reads by {path}");
+        let values: Vec<u64> = obj["vin"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|v| v["prevout"]["value"].as_u64().unwrap())
+            .collect();
+        let want: Vec<u64> = (0..PARENTS)
+            .flat_map(|p| [10_000 + u64::from(p * 2 + 1), 10_000 + u64::from(p * 2)])
+            .collect();
+        assert_eq!(values, want, "by {path}");
+    }
+}
+
+/// A parent whose read fails is read once, not once more per vout: its
+/// inputs get no prevout (as a read of each vout alone gives) and the fee
+/// is left out, while the other parent's input keeps its prevout. Shown
+/// with a stored create fk the store does not hold, and with a held parent
+/// whose read the store refuses.
+#[cfg(debug_assertions)]
+#[test]
+fn tx_json_failed_parent_read_is_read_once() {
+    use rbitcoin_store::InputParent;
+    let outs = vec![
+        vec![
+            (5_000, vec![0x51]),
+            (5_001, vec![0x52]),
+            (5_002, vec![0x53]),
+        ],
+        vec![(9_000, vec![0x54])],
+    ];
+    let (_dir, q, ids) = parents_store("esplora-prevout-failed-read", &outs);
+    let fk0 = q.tx_fk_by_txid(&ids[0]).unwrap().unwrap();
+    let fk1 = q.tx_fk_by_txid(&ids[1]).unwrap().unwrap();
+
+    // Stored fks the store does not hold, of a txid it does not hold.
+    let unknown_txid = [0xee; 32];
+    let unknown_fk = Fk(fk1.0 + 1_000);
+    let wire = wire_spending(&[
+        (unknown_txid, 0),
+        (unknown_txid, 1),
+        (unknown_txid, 2),
+        (ids[1], 0),
+    ]);
+    let stored: Vec<InputParent> = [(unknown_fk, 0), (unknown_fk, 1), (unknown_fk, 2), (fk1, 0)]
+        .iter()
+        .map(|(fk, vout)| InputParent::Prevout {
+            create_fk: *fk,
+            vout: *vout,
+        })
+        .collect();
+    let (obj, calls, decodes) = json_and_reads(&q, &wire, &stored);
+    assert_eq!((calls, decodes), (2, 1), "unknown fk read once");
+    let has_prevout: Vec<bool> = obj["vin"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|v| v.get("prevout").is_some())
+        .collect();
+    assert_eq!(has_prevout, vec![false, false, false, true]);
+    assert!(obj.get("fee").is_none());
+
+    // A held parent whose read fails, reached by stored fk and then by txid.
+    let wire = wire_spending(&[(ids[0], 0), (ids[0], 1), (ids[0], 2), (ids[1], 0)]);
+    let stored: Vec<InputParent> = [(fk0, 0), (fk0, 1), (fk0, 2), (fk1, 0)]
+        .iter()
+        .map(|(fk, vout)| InputParent::Prevout {
+            create_fk: *fk,
+            vout: *vout,
+        })
+        .collect();
+    let refuse = &q.store().txs.refuse_outputs_at_fk;
+    refuse.store(fk0.0, std::sync::atomic::Ordering::Relaxed);
+    for (path, inputs) in [("stored fk", &stored[..]), ("txid", &[][..])] {
+        let (obj, calls, decodes) = json_and_reads(&q, &wire, inputs);
+        assert_eq!(
+            (calls, decodes),
+            (2, 1),
+            "refused parent read once by {path}"
+        );
+        let values: Vec<Option<u64>> = obj["vin"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|v| v["prevout"]["value"].as_u64())
+            .collect();
+        assert_eq!(values, vec![None, None, None, Some(9_000)], "by {path}");
+        assert!(obj.get("fee").is_none());
+    }
+    refuse.store(0, std::sync::atomic::Ordering::Relaxed);
+}
