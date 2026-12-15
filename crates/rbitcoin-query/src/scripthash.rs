@@ -182,6 +182,13 @@ impl Drop for MaxShCreatesLifted {
 /// Class A expand / spend-join wave. Bounds decoded `txout` pages in RAM.
 #[doc(hidden)]
 pub const SH_JOIN_WAVE: usize = 4096;
+
+/// Creates whose `create.loc` rows a height-ascending page reads in one
+/// batch ([`Query::join_page_waves`]). Bounds the rows held and the rows
+/// read past the page's stop.
+#[doc(hidden)]
+pub const SH_PAGE_LOC_CHUNK: usize = 1024;
+
 /// Decoded outputs one unpaged expand wave holds at most, counting every
 /// output of each create (`create.loc` `n_out`), so a wave's decode is
 /// bounded by outputs and not only by creates. A create with more outputs
@@ -1044,7 +1051,21 @@ impl Query {
         fks: &[Fk],
         need: ShJoinNeed,
     ) -> Result<Vec<ScriptHashOutpoint>, QueryError> {
-        self.expand_create_fks_wave_inner(scripthash, fks, need, None)
+        self.expand_create_fks_wave_inner(scripthash, fks, None, need, None)
+    }
+
+    /// [`Self::expand_create_fks_wave`] for creates whose `create.loc` rows
+    /// the caller already read: `locs[i]` is the row of `fks[i]`, passed to
+    /// the body load ([`super::combined_stage::load_creates_at_locs`]).
+    #[doc(hidden)]
+    pub fn expand_create_fks_wave_at_locs(
+        &self,
+        scripthash: &[u8; 32],
+        fks: &[Fk],
+        locs: &[Option<rbitcoin_store::CreateLocPair>],
+        need: ShJoinNeed,
+    ) -> Result<Vec<ScriptHashOutpoint>, QueryError> {
+        self.expand_create_fks_wave_inner(scripthash, fks, Some(locs), need, None)
     }
 
     /// [`Self::expand_create_fks_wave`], adding to `siblings` every other
@@ -1058,13 +1079,14 @@ impl Query {
         need: ShJoinNeed,
         siblings: &mut Vec<[u8; 32]>,
     ) -> Result<Vec<ScriptHashOutpoint>, QueryError> {
-        self.expand_create_fks_wave_inner(scripthash, fks, need, Some(siblings))
+        self.expand_create_fks_wave_inner(scripthash, fks, None, need, Some(siblings))
     }
 
     fn expand_create_fks_wave_inner(
         &self,
         scripthash: &[u8; 32],
         fks: &[Fk],
+        locs: Option<&[Option<rbitcoin_store::CreateLocPair>]>,
         need: ShJoinNeed,
         mut siblings: Option<&mut Vec<[u8; 32]>>,
     ) -> Result<Vec<ScriptHashOutpoint>, QueryError> {
@@ -1074,7 +1096,10 @@ impl Query {
         if fks.is_empty() {
             return Ok(Vec::new());
         }
-        let loaded = self.load_sh_create_wave(fks)?;
+        let loaded = match locs {
+            Some(locs) => self.load_sh_create_wave_at_locs(fks, locs)?,
+            None => self.load_sh_create_wave(fks)?,
+        };
         if loaded.len() != fks.len() {
             return Err(StoreError::Corrupt(
                 "invariant: SH create body missing after load",
@@ -1974,6 +1999,11 @@ impl Query {
     /// when the next create has no spend slots, or those slots leave the open
     /// peek group, then the page-full stop runs on [`PageFill`], which reads
     /// each flushed wave once. The remainder flushes once.
+    ///
+    /// The `create.loc` rows of the next [`SH_PAGE_LOC_CHUNK`] creates are
+    /// read in one batch; a create's body load and its spend slots both come
+    /// from its row there, so no row is read per create. Rows past the stop
+    /// are read ahead by at most one chunk.
     #[doc(hidden)]
     pub fn join_page_waves(
         &self,
@@ -1992,14 +2022,33 @@ impl Query {
         let mut spends_us = 0u128;
         let mut i = 0usize;
         let mut stop_at: Option<usize> = None;
+        let mut locs: Vec<Option<rbitcoin_store::CreateLocPair>> = Vec::new();
+        let mut locs_at = 0usize;
         while i < fks.len() {
             if stop_at.is_some_and(|end| i >= end) {
                 break;
             }
             let t_a = std::time::Instant::now();
-            let created = self.expand_create_fks_wave(scripthash, &fks[i..i + 1], need)?;
+            if i >= locs_at.saturating_add(locs.len()) {
+                let end = i.saturating_add(SH_PAGE_LOC_CHUNK).min(fks.len());
+                locs = self.store.tx_create_loc_range_batch(&fks[i..end])?;
+                if locs.len() != end - i {
+                    return Err(StoreError::Corrupt("invariant: SH create loc batch length"));
+                }
+                locs_at = i;
+            }
+            let loc = locs[i - locs_at];
+            let created =
+                self.expand_create_fks_wave_at_locs(scripthash, &fks[i..i + 1], &[loc], need)?;
             class_a_us = class_a_us.saturating_add(t_a.elapsed().as_micros());
-            let offs = self.spend_abs_offs(&created)?;
+            let offs: Vec<Option<u64>> = if self.spend_index_enabled() {
+                created
+                    .iter()
+                    .map(|c| loc.map(|l| spent_abs(l.spent.0, c.vout)))
+                    .collect()
+            } else {
+                vec![None; created.len()]
+            };
             let slots: Vec<u64> = offs.iter().copied().flatten().collect();
             // An empty slot list does not extend a peek group (`accepts_all`
             // of nothing is true). Closing here is what lets the page stop
