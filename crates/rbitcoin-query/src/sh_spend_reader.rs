@@ -291,6 +291,12 @@ impl Query {
             .ok())
     }
 
+    /// This thread does not hold [`ShSpendReaderAllowed`], or the index is
+    /// off: no reader serves a read here ([`ShSpendMiss::Unused`]).
+    pub(crate) fn sh_spend_reader_unused(&self) -> bool {
+        !sh_spend_reader_allowed() || !self.sh_spend_index_enabled()
+    }
+
     /// The reader for a read the cap would refuse, or the error that read
     /// answers: [`StoreError::ShSpendUnavailable`] with the reason when the
     /// index is on and allowed on this thread, else
@@ -335,7 +341,7 @@ impl Query {
     ) -> Result<Result<ShSpendReader, ShSpendMiss>, QueryError> {
         use rbitcoin_store::error::ShSpendRefusal;
         let refused = |r| Ok(Err(ShSpendMiss::Refused(r)));
-        if !sh_spend_reader_allowed() || !self.sh_spend_index_enabled() {
+        if self.sh_spend_reader_unused() {
             return Ok(Err(ShSpendMiss::Unused));
         }
         // The applied height is read before the lists. A block applied in

@@ -2412,7 +2412,7 @@ impl Query {
                 cursor_missing: true,
             }));
         };
-        if !self.cursor_in_script(scripthash, filter)? {
+        if !self.cursor_in_script(scripthash, filter, creates)? {
             return Ok(Some(FilteredHistory {
                 rows: Vec::new(),
                 cursor_missing: true,
@@ -2426,11 +2426,16 @@ impl Query {
     /// The page's cursor pays the script or spends one of its outputs; true
     /// without a cursor. A page that keeps rows older than an absent cursor
     /// (`after_absent_keeps_older`) does not ask. Checked from the cursor's own outputs and inputs,
-    /// so it answers before the script's lists are read.
+    /// so it answers before the script's lists are read. The page is of a
+    /// script with `creates` above the cap, which only the reader serves, so
+    /// the cursor and its parents decode under the cap
+    /// ([`Self::sh_matched_outs_within`]); where no reader serves, a cursor
+    /// that bound refuses answers the create cap, as the page would next.
     fn cursor_in_script(
         &self,
         scripthash: &[u8; 32],
         filter: &HistoryFilter,
+        creates: u32,
     ) -> Result<bool, QueryError> {
         let Some(txid) = filter.after_txid else {
             return Ok(true);
@@ -2438,8 +2443,20 @@ impl Query {
         let Some((fk, _)) = self.store.get_fk_by_txid_tip_height(&txid)? else {
             return Ok(false);
         };
+        let cap = self.sh_decode_cap();
+        let unused = self.sh_spend_reader_unused();
+        let refusal = |e| match e {
+            StoreError::ShTxOutputsCap { .. } | StoreError::ShOutputsCap { .. } if unused => {
+                StoreError::ShCreatesCap {
+                    creates,
+                    cap: self.max_sh_creates(),
+                }
+            }
+            e => e,
+        };
         if self
-            .sh_matched_outs(scripthash, &[fk])?
+            .sh_matched_outs_within(scripthash, &[fk], cap)
+            .map_err(refusal)?
             .get(&fk)
             .is_some_and(|outs| !outs.is_empty())
         {
@@ -2453,7 +2470,9 @@ impl Query {
             .collect();
         parents.sort_unstable_by_key(|f| f.0);
         parents.dedup();
-        let matched = self.sh_matched_outs(scripthash, &parents)?;
+        let matched = self
+            .sh_matched_outs_within(scripthash, &parents, cap)
+            .map_err(refusal)?;
         Ok(prevouts.iter().any(|(p, vout)| {
             matched
                 .get(p)
@@ -2907,17 +2926,38 @@ impl Query {
         scripthash: &[u8; 32],
         fks: &[Fk],
     ) -> Result<HashMap<Fk, Vec<(u32, i64)>>, QueryError> {
+        self.sh_matched_outs_within(scripthash, fks, 0)
+    }
+
+    /// [`Self::sh_matched_outs`] under `cap` (0: none): a transaction with
+    /// more outputs than `cap` is refused from its `create.loc` row before
+    /// its body is decoded ([`StoreError::ShTxOutputsCap`]), and more than
+    /// `cap` outputs paying the script beyond the first of each transaction
+    /// are refused after the wave that passed it
+    /// ([`StoreError::ShOutputsCap`]). Every row of a page pays the script
+    /// or spends from it at least once, so the extra outputs, not the rows,
+    /// are what a page can hold without bound. For the reads of a script
+    /// above the cap that no counted read has bounded: a reader page's rows
+    /// and its spenders' parents, and its cursor.
+    fn sh_matched_outs_within(
+        &self,
+        scripthash: &[u8; 32],
+        fks: &[Fk],
+        cap: u32,
+    ) -> Result<HashMap<Fk, Vec<(u32, i64)>>, QueryError> {
         if fks.is_empty() {
             return Ok(HashMap::new());
         }
         // The bodies decode in the waves the spend read uses, so no decode
-        // holds more than one wave of outputs. Their outputs were counted by
-        // that read, if it counts, so nothing is counted or refused here; a
-        // heavy turn it took is held by the caller until the page returns.
+        // holds more than one wave of outputs. With `cap` 0 their outputs
+        // were counted by that read, if it counts, so nothing is counted or
+        // refused here; a heavy turn it took is held by the caller until the
+        // page returns.
         let mut matched = HashMap::new();
+        let mut extra = 0u64;
         self.for_each_create_wave(
             fks,
-            |_| Ok(()),
+            |n_out| refuse_tx_outputs_past(n_out, cap),
             |chunk, locs| {
                 for create in self.load_sh_create_wave_at_locs(chunk, locs)? {
                     let Some((_tx, outs, _rels)) = &create.decoded_outs else {
@@ -2939,7 +2979,14 @@ impl Query {
                         };
                         rows.push((vout as u32, value));
                     }
+                    extra = extra.saturating_add(rows.len().saturating_sub(1) as u64);
                     matched.insert(create.fk, rows);
+                }
+                if cap > 0 && extra > u64::from(cap) {
+                    return Err(StoreError::ShOutputsCap {
+                        outputs: u32::try_from(extra).unwrap_or(u32::MAX),
+                        cap,
+                    });
                 }
                 Ok(())
             },
@@ -3068,7 +3115,9 @@ impl Query {
         // create walk below widens its window by the rows the offset skips.
         let creates = self.scripthash_create_count(scripthash)?;
         if self.sh_creates_over_cap(creates) && usize::try_from(creates).map_or(true, |n| n > k) {
-            if !filter.after_absent_keeps_older && !self.cursor_in_script(scripthash, filter)? {
+            if !filter.after_absent_keeps_older
+                && !self.cursor_in_script(scripthash, filter, creates)?
+            {
                 return Ok(FilteredHistory {
                     rows: Vec::new(),
                     cursor_missing: true,
@@ -3557,7 +3606,7 @@ impl Query {
         creates: Vec<(u32, Fk)>,
         hits: Vec<SpendHit>,
     ) -> Result<FilteredHistory<ScriptHashTxSummary>, QueryError> {
-        let (net, height_of) = self.page_net(scripthash, creates, hits)?;
+        let (net, height_of) = self.page_net(scripthash, creates, hits, 0)?;
         let items = self.page_items(net.keys().copied(), &height_of)?;
         let filtered = apply_history_filter(&items, &page_filter(filter, scan));
         let rows = filtered
@@ -3580,11 +3629,13 @@ impl Query {
     /// height: a create counts the outputs paying the script, a spender
     /// the spent outputs of `hits` that pay it. A create paying nothing
     /// and a hit on an output that does not pay the script are left out.
+    /// The bodies decode under `cap` ([`Self::sh_matched_outs_within`]).
     fn page_net(
         &self,
         scripthash: &[u8; 32],
         creates: Vec<(u32, Fk)>,
         hits: Vec<SpendHit>,
+        cap: u32,
     ) -> Result<PageNet, QueryError> {
         let mut decode = creates.iter().map(|(_, fk)| *fk).collect::<Vec<_>>();
         for hit in &hits {
@@ -3593,7 +3644,7 @@ impl Query {
         decode.sort_unstable_by_key(|fk| fk.0);
         decode.dedup();
         note_sh_page_body(self);
-        let matched = self.sh_matched_outs(scripthash, &decode)?;
+        let matched = self.sh_matched_outs_within(scripthash, &decode, cap)?;
         let mut net: HashMap<Fk, i64> = HashMap::new();
         let mut height_of: HashMap<Fk, u32> = HashMap::new();
         for (h, fk) in creates {
@@ -3702,7 +3753,9 @@ impl Query {
                 });
             }
         }
-        let (net, _) = self.page_net(scripthash, creates, hits)?;
+        // No counted read bounded these bodies: the page's rows and its
+        // spenders' parents decode under the cap.
+        let (net, _) = self.page_net(scripthash, creates, hits, self.sh_decode_cap())?;
         let mut rows = Vec::with_capacity(filtered.rows.len());
         for item in filtered.rows {
             let Some(value) = net.get(&item.tx_fk).copied() else {

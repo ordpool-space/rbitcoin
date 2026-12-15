@@ -5,8 +5,10 @@
 //! script count against the reader's bound and its heavy turn.
 
 use super::*;
+use rbitcoin_query::scripthash::{HistoryFilter, ScriptHashTxSummary};
 use rbitcoin_query::sh_spend_reader::{
-    allow_sh_spend_reader, set_sh_spend_reader_max_entries, ShSpendBound,
+    allow_sh_spend_reader, set_sh_spend_reader_max_entries, set_sh_spend_reader_page_budget,
+    ShSpendBound,
 };
 use rbitcoin_store::error::{ShSpendRefusal, StoreError as QueryError};
 
@@ -68,6 +70,23 @@ fn all_err(u: &Unpaged, is: impl Fn(&QueryError) -> bool) -> bool {
 
 fn all_ok(u: &Unpaged) -> bool {
     u.0.is_ok() && u.1.is_ok() && u.2.is_ok()
+}
+
+/// A newest-first page of A from the reader, `k` rows after `after`.
+fn reader_page(
+    q: &Query,
+    after: Option<[u8; 32]>,
+    k: usize,
+) -> Result<Vec<ScriptHashTxSummary>, QueryError> {
+    let view = q.pin_sh_chain_view().unwrap().expect("sh view");
+    let _allow = allow_sh_spend_reader();
+    let _budget = set_sh_spend_reader_page_budget(u64::MAX);
+    let f = HistoryFilter {
+        limit: Some(k),
+        ..HistoryFilter::esplora_chain_page(after)
+    };
+    q.scripthash_history_summary_filtered_in(&script_hash(A), &f, &view)
+        .map(|p| p.rows)
 }
 
 /// A's reader entries counted on creates, and the outputs paying A, from
@@ -172,5 +191,70 @@ fn an_unpaged_reader_answer_takes_the_heavy_turn_on_outputs() {
             |e| matches!(e, QueryError::Rejected(m) if *m == "heavy turn busy")
         ),
         "{busy:?}"
+    );
+}
+
+/// A reader page values only its own rows, and refuses a body past the cap
+/// before decoding it: a page row from a transaction with `T + 1`
+/// outputs, a page spender with an input from such a transaction, and a
+/// cursor that is one, each with [`QueryError::ShTxOutputsCap`].
+#[test]
+fn a_reader_page_refuses_a_transaction_past_the_cap_before_its_decode() {
+    let tx_cap = |r: &Result<Vec<ScriptHashTxSummary>, QueryError>| {
+        matches!(
+            r,
+            Err(QueryError::ShTxOutputsCap { outputs, cap }) if *outputs == T + 1 && *cap == T
+        )
+    };
+    // A row of the page.
+    let (_dir, q) = new_query("shoc-page-tx");
+    let mut g = Gen::default();
+    tracked_a(&q, &mut g);
+    assert_eq!(reader_page(&q, None, 5).unwrap().len(), 5);
+    pay_wide(&q, &mut g, 1, T);
+    let _ = q.sample_reset_sh_decode_wave_peak();
+    let r = reader_page(&q, None, 5);
+    assert!(tx_cap(&r), "{r:?}");
+    assert!(q.sample_reset_sh_decode_wave_peak() <= u64::from(T));
+
+    // A spender on the page whose other input comes from a wide
+    // transaction that pays A nothing; and that transaction as a cursor.
+    let (_dir, q) = new_query("shoc-page-parent");
+    let mut g = Gen::default();
+    let a = tracked_a(&q, &mut g);
+    let wide = pay_wide(&q, &mut g, 0, T + 1);
+    let cb = g.tx(&[], &[(10_000, C)]);
+    let spend = g.tx(&[(a[1], 0), (wide, 0)], &[(900, C)]);
+    g.block(&q, &[cb, spend]);
+    let _ = q.sample_reset_sh_decode_wave_peak();
+    let r = reader_page(&q, None, 5);
+    assert!(tx_cap(&r), "{r:?}");
+    assert!(q.sample_reset_sh_decode_wave_peak() <= u64::from(T));
+    let r = reader_page(&q, Some(wide), 5);
+    assert!(tx_cap(&r), "{r:?}");
+    assert!(q.sample_reset_sh_decode_wave_peak() <= u64::from(T));
+}
+
+/// A reader page counts the outputs paying the script beyond the first of
+/// each transaction it decodes: two rows paying A `T` times each put the
+/// page past the cap, refused with [`QueryError::ShOutputsCap`]. A page of
+/// rows paying A once each, below them, is served.
+#[test]
+fn a_reader_page_counts_the_outputs_its_rows_pay() {
+    let (_dir, q) = new_query("shoc-page-outputs");
+    let mut g = Gen::default();
+    tracked_a(&q, &mut g);
+    let first = pay_wide(&q, &mut g, T, 0);
+    pay_wide(&q, &mut g, T, 0);
+    let r = reader_page(&q, None, 5);
+    assert!(
+        matches!(r, Err(QueryError::ShOutputsCap { outputs, cap }) if outputs > T && cap == T),
+        "{r:?}"
+    );
+    let below = reader_page(&q, Some(first), 25).unwrap();
+    assert_eq!(
+        below.len(),
+        25,
+        "the rows older than both, more than the cap"
     );
 }
