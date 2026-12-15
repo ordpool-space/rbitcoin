@@ -1063,36 +1063,25 @@ impl Query {
 
     /// [`Self::sh_confirmed_coin`] for each of `prevs` (txid, vout), in
     /// order. Each parent is resolved and its body read once for all the
-    /// vouts `prevs` spend of it. On any error the outpoints are looked up
-    /// one by one as [`Self::sh_confirmed_coin`] does, so the answer and
-    /// the error are the same as for that loop.
+    /// vouts `prevs` spend of it, parents in first-spent order. The first
+    /// error ends the call; whether a body read fails does not depend on
+    /// the vouts asked, so it is an error [`Self::sh_confirmed_coin`] meets
+    /// for every outpoint of that parent.
     pub fn sh_confirmed_coins(
         &self,
         sh: &[u8; 32],
         prevs: &[([u8; 32], u32)],
         view: &ChainView,
     ) -> Result<Vec<Option<i64>>, QueryError> {
-        self.sh_confirmed_coins_by_parent(sh, prevs, view)
-            .or_else(|_| {
-                prevs
-                    .iter()
-                    .map(|(txid, vout)| self.sh_confirmed_coin(sh, txid, *vout, view))
-                    .collect()
-            })
-    }
-
-    fn sh_confirmed_coins_by_parent(
-        &self,
-        sh: &[u8; 32],
-        prevs: &[([u8; 32], u32)],
-        view: &ChainView,
-    ) -> Result<Vec<Option<i64>>, QueryError> {
         let mut parents: Vec<([u8; 32], Vec<u32>)> = Vec::new();
+        let mut at: HashMap<[u8; 32], usize> = HashMap::new();
         for (txid, vout) in prevs {
-            match parents.iter_mut().find(|(t, _)| t == txid) {
-                Some((_, vouts)) => vouts.push(*vout),
-                None => parents.push((*txid, vec![*vout])),
+            let next = parents.len();
+            let i = *at.entry(*txid).or_insert(next);
+            if i == next {
+                parents.push((*txid, Vec::new()));
             }
+            parents[i].1.push(*vout);
         }
         let mut coins: HashMap<([u8; 32], u32), i64> = HashMap::new();
         for (txid, vouts) in &parents {

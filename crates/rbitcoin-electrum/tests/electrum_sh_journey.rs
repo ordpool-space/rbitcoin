@@ -1422,7 +1422,10 @@ fn mempool_stats_over_the_cap_count_a_spend_of_a_covered_pooled_parent() {
 /// pooled txs of a script spend are read once per parent for the whole
 /// request: two and then four pooled txs spending one parent read its body
 /// once, and a tx that adds a second parent reads two. The stats match the
-/// listunspent walk the same script gets with no cap.
+/// listunspent walk the same script gets with no cap. Outpoints of ten
+/// parents read ten bodies, with the answers of the outpoint-by-outpoint
+/// lookup, and a parent whose read fails ends the lookup with that error
+/// after one read.
 #[cfg(debug_assertions)]
 #[test]
 fn mempool_stats_over_the_cap_read_each_parent_once() {
@@ -1438,8 +1441,8 @@ fn mempool_stats_over_the_cap_read_each_parent_once() {
         genesis.block_hash(),
         genesis.header.time,
         1,
-        maturity + 1,
-        2,
+        maturity + 10,
+        10,
     );
     let pay = |cb: bitcoin::Txid, n: u64| {
         let mut tx = spend_coinbase(cb, 0);
@@ -1453,14 +1456,17 @@ fn mempool_stats_over_the_cap_read_each_parent_once() {
     };
     let p1 = pay(cbs[0], 6);
     let p2 = pay(cbs[1], 1);
+    let more: Vec<Transaction> = cbs[2..].iter().map(|cb| pay(*cb, 2)).collect();
+    let mut txs = vec![p1.clone(), p2.clone()];
+    txs.extend(more.iter().cloned());
     let block = rbitcoin_consensus::mine_regtest_paying(
         tip,
         tip_time + 600,
-        maturity + 2,
+        maturity + 11,
         ScriptBuf::from_bytes(vec![0x51]),
-        vec![p1.clone(), p2.clone()],
+        txs.clone(),
     );
-    accept_and_connect_block(&q, &params, Height(maturity + 2), &block, Milestone::NONE).unwrap();
+    accept_and_connect_block(&q, &params, Height(maturity + 11), &block, Milestone::NONE).unwrap();
     let q = Arc::new(q);
     let hub = MempoolHub::open(dir.join("mempool"), Arc::clone(&q)).unwrap();
     hub.set_relay_enabled(true);
@@ -1521,6 +1527,47 @@ fn mempool_stats_over_the_cap_read_each_parent_once() {
         .expect("accept spend of two parents");
     want_sum += coin(&p1, 4) + coin(&p1, 5) + coin(&p2, 0);
     assert_eq!(stats_and_reads(), (7, want_sum, 2), "a second parent");
+
+    // Ten parents, outpoints interleaved across them.
+    let view = q.pin_sh_chain_view().unwrap().expect("sh view");
+    let mut prevs = Vec::new();
+    for v in 0..6u32 {
+        for tx in &txs {
+            if (v as usize) < tx.output.len() {
+                prevs.push((tx.compute_txid().to_byte_array(), v));
+            }
+        }
+    }
+    let txs_store = &q.store().txs;
+    let _ = txs_store.sample_reset_outputs_at_calls();
+    let coins = q.sh_confirmed_coins(&sh, &prevs, &view).unwrap();
+    assert_eq!(txs_store.sample_reset_outputs_at_calls(), 10, "ten parents");
+    let alone: Vec<Option<i64>> = prevs
+        .iter()
+        .map(|(txid, vout)| q.sh_confirmed_coin(&sh, txid, *vout, &view).unwrap())
+        .collect();
+    assert_eq!(coins, alone);
+    assert_eq!(coins.iter().flatten().count(), prevs.len());
+
+    // A parent whose read fails: one read, then its error.
+    let p1_id = p1.compute_txid().to_byte_array();
+    let p1_fk = q.tx_fk_by_txid(&p1_id).unwrap().unwrap();
+    let prevs = [
+        (p1_id, 0),
+        (p1_id, 1),
+        (p1_id, 2),
+        (p2.compute_txid().to_byte_array(), 0),
+    ];
+    let refuse = &txs_store.refuse_outputs_at_fk;
+    refuse.store(p1_fk.0, std::sync::atomic::Ordering::Relaxed);
+    let _ = txs_store.sample_reset_outputs_at_calls();
+    let err = q.sh_confirmed_coins(&sh, &prevs, &view).unwrap_err();
+    assert_eq!(txs_store.sample_reset_outputs_at_calls(), 1, "{err}");
+    assert_eq!(
+        err.to_string(),
+        "corrupt record: outputs read refused for a test"
+    );
+    refuse.store(0, std::sync::atomic::Ordering::Relaxed);
 }
 
 /// A heavy join waiting for the node's one heavy turn holds neither a
