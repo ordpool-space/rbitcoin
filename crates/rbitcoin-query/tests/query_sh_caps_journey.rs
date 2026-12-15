@@ -374,6 +374,10 @@ fn sh_history_caps() {
     q.set_max_sh_creates(2);
     assert_unspent_newest_page_stops(&q, quiet_sh, tip_cb_txid);
 
+    // A short page decodes no transaction past the cap, and the fixture's
+    // coinbases carry 3 outputs: at cap 3 the 7 creates are still over it.
+    q.set_max_sh_creates(3);
+
     let view = q.pin_sh_chain_view().unwrap().expect("sh view");
     let page = rbitcoin_query::scripthash::HistoryFilter::esplora_chain_page(None);
     let mut slot = None;
@@ -392,6 +396,7 @@ fn sh_history_caps() {
         .rows;
     assert!(!sums.is_empty());
     assert!(slot.is_none());
+    q.set_max_sh_creates(2);
     let err = q
         .scripthash_history_filtered_slot_in(
             &sh,
@@ -802,7 +807,9 @@ fn newest_page_ignores_cap_and_sibling_spends() {
     assert_newest_page_leaves_slot_empty(&q, &sh);
     q.set_max_sh_creates(100);
     assert_newest_page_leaves_slot_empty(&q, &sh);
-    q.set_max_sh_creates(1);
+    // A short page decodes no transaction past the cap, and the oldest
+    // create carries 2 outputs: at cap 2 the 4 creates are still over it.
+    q.set_max_sh_creates(2);
     assert_eq!(
         short_newest_summary(&q, &sh, None),
         open,
@@ -810,6 +817,7 @@ fn newest_page_ignores_cap_and_sibling_spends() {
     );
     assert_eq!(short_newest_summary(&q, &sh, Some(hi)), after_hi);
     assert_newest_page_leaves_slot_empty(&q, &sh);
+    q.set_max_sh_creates(1);
     let err = q.scripthash_chain_stats(&sh).unwrap_err();
     assert!(
         err.to_string() == "scripthash join exceeds --max-sh-creates (4 creates, cap 1)",
