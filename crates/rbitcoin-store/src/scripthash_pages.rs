@@ -309,8 +309,20 @@ pub fn sh_page_stream(page: &[u8; SH_PAGE_SIZE]) -> &[u8] {
     &page[sh_page_stream_off(page)..]
 }
 
+thread_local! {
+    static TAIL_DECODES: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+/// [`sh_page_stream_tail`] calls on this thread: each decodes a page's
+/// whole fk stream.
+#[doc(hidden)]
+pub fn sh_page_tail_decodes() -> u64 {
+    TAIL_DECODES.with(std::cell::Cell::get)
+}
+
 #[doc(hidden)]
 pub fn sh_page_stream_tail(page: &[u8; SH_PAGE_SIZE]) -> Result<(usize, Option<Fk>), StoreError> {
+    TAIL_DECODES.with(|c| c.set(c.get().saturating_add(1)));
     sh_page_require_delta(page)?;
     let n = sh_page_n_fks(page)? as usize;
     if n == 0 {
@@ -468,7 +480,15 @@ pub fn sh_page_pack_fks(
 /// Requires `fk` **strictly greater** than the page's last FK when non-empty
 /// (sorted page chain invariant). Equal/lower is a pack/encode bug — durable
 /// re-queue of lower FKs is filtered **before** append by table writers.
+///
+/// Decodes the page's stream to find its end. A run of appends to one page
+/// takes a [`ShPageAppender`], which decodes it once.
 pub fn sh_page_try_append(page: &mut [u8; SH_PAGE_SIZE], fk: Fk) -> Result<bool, StoreError> {
+    sh_page_check_append_fk(fk)?;
+    ShPageAppender::new(page)?.try_append(page, fk)
+}
+
+fn sh_page_check_append_fk(fk: Fk) -> Result<(), StoreError> {
     if fk.is_null() {
         return Err(StoreError::InvalidFk);
     }
@@ -477,33 +497,65 @@ pub fn sh_page_try_append(page: &mut [u8; SH_PAGE_SIZE], fk: Fk) -> Result<bool,
             "scripthash: create_fk must have bit63 clear",
         ));
     }
-    let (used, last) = sh_page_stream_tail(page)?;
-    let n = sh_page_n_fks(page)? as usize;
-    let delta = match last {
-        None => fk.0,
-        Some(prev) => {
-            if fk.0 <= prev.0 {
-                return Err(StoreError::Corrupt(
-                    "invariant: scripthash page append create_fk not strictly increasing",
-                ));
+    Ok(())
+}
+
+/// The end of a page's fk stream, kept across appends: the stream bytes
+/// used, the last fk and the fk count, decoded once by [`Self::new`].
+/// [`Self::try_append`] writes what [`sh_page_try_append`] writes, byte for
+/// byte, as long as nothing else changes the page's stream, version or
+/// count in between; after another write to those, take a new one.
+#[doc(hidden)]
+#[derive(Clone, Copy, Debug)]
+pub struct ShPageAppender {
+    used: usize,
+    last: Option<Fk>,
+    n: usize,
+}
+
+impl ShPageAppender {
+    pub fn new(page: &[u8; SH_PAGE_SIZE]) -> Result<Self, StoreError> {
+        let (used, last) = sh_page_stream_tail(page)?;
+        let n = sh_page_n_fks(page)? as usize;
+        Ok(Self { used, last, n })
+    }
+
+    /// [`sh_page_try_append`] at the kept end.
+    pub fn try_append(
+        &mut self,
+        page: &mut [u8; SH_PAGE_SIZE],
+        fk: Fk,
+    ) -> Result<bool, StoreError> {
+        sh_page_check_append_fk(fk)?;
+        let delta = match self.last {
+            None => fk.0,
+            Some(prev) => {
+                if fk.0 <= prev.0 {
+                    return Err(StoreError::Corrupt(
+                        "invariant: scripthash page append create_fk not strictly increasing",
+                    ));
+                }
+                fk.0 - prev.0
             }
-            fk.0 - prev.0
+        };
+        let add = uleb128_len(delta);
+        if self.used + add > sh_page_stream_cap(page) {
+            return Ok(false);
         }
-    };
-    let add = uleb128_len(delta);
-    if used + add > sh_page_stream_cap(page) {
-        return Ok(false);
+        let mut tmp = [0u8; 10];
+        let wrote = write_uleb128_into(&mut tmp, delta)?;
+        debug_assert_eq!(wrote, add);
+        let off = sh_page_stream_off(page) + self.used;
+        page[off..off + wrote].copy_from_slice(&tmp[..wrote]);
+        if page[SH_PAGE_OFF_VER] != SH_PAGE_EXTENT_VER {
+            page[SH_PAGE_OFF_VER] = SH_PAGE_DELTA_VER;
+        }
+        self.used += wrote;
+        self.last = Some(fk);
+        self.n += 1;
+        sh_page_set_n_fks(page, self.n as u16);
+        Ok(true)
     }
-    let mut tmp = [0u8; 10];
-    let wrote = write_uleb128_into(&mut tmp, delta)?;
-    debug_assert_eq!(wrote, add);
-    let off = sh_page_stream_off(page) + used;
-    page[off..off + wrote].copy_from_slice(&tmp[..wrote]);
-    if page[SH_PAGE_OFF_VER] != SH_PAGE_EXTENT_VER {
-        page[SH_PAGE_OFF_VER] = SH_PAGE_DELTA_VER;
-    }
-    sh_page_set_n_fks(page, (n + 1) as u16);
-    Ok(true)
 }
 
 /// Decode next-off and append page FKs onto `out` (rejects len ≠ 4096).
