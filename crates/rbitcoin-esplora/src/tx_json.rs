@@ -526,6 +526,7 @@ pub fn tx_json_from_wire(
     let mut vin = Vec::with_capacity(wire.input.len());
     let mut fee_in: Option<i64> = Some(0);
     let mut prev_spks: Vec<Vec<u8>> = Vec::with_capacity(wire.input.len());
+    let mut prevouts = prevouts_json(query, stored_inputs, wire, network, mempool)?;
     for (i, tin) in wire.input.iter().enumerate() {
         let is_coinbase = tin.previous_output.is_null();
         let mut vin_obj = json!({
@@ -555,9 +556,7 @@ pub fn tx_json_from_wire(
 
         if is_coinbase {
             prev_spks.push(Vec::new());
-        } else if let Some((prev, sats, spk)) =
-            prevout_json(query, stored_inputs, i, tin, network, mempool)?
-        {
+        } else if let Some((prev, sats, spk)) = prevouts.get_mut(i).and_then(Option::take) {
             match i64::try_from(sats) {
                 Ok(v) => {
                     if let Some(acc) = fee_in.as_mut() {
@@ -657,6 +656,144 @@ pub fn prevout_json(
         }
     }
     Ok(None)
+}
+
+/// One input's prevout: its JSON, its value in sats and its script.
+pub type PrevoutJson = (Value, u64, Vec<u8>);
+
+/// [`prevout_json`] for every input of `wire`, in input order (`None` for a
+/// coinbase input). Each parent body is read once for all the vouts the
+/// inputs spend of it: by its stored create fk first, then by txid for an
+/// input the stored fk does not answer. The lookups and their fallbacks are
+/// those of [`prevout_json`], input by input, so the results are the same.
+/// A `tx_fk_by_txid` error ends the call, as it ends [`prevout_json`].
+#[doc(hidden)]
+pub fn prevouts_json(
+    query: &Query,
+    stored_inputs: &[InputParent],
+    wire: &Transaction,
+    network: Network,
+    mempool: Option<&MempoolHub>,
+) -> Result<Vec<Option<PrevoutJson>>, QueryError> {
+    let mut outs = ParentOutputs::default();
+    let stored = |i: usize| {
+        stored_inputs
+            .get(i)
+            .filter(|inp| !inp.create_fk().is_null())
+            .map(|inp| (inp.create_fk(), inp.prev_index()))
+    };
+    let spends = |tin: &&bitcoin::TxIn| !tin.previous_output.is_null();
+    let mut by_fk = VoutsByParent::default();
+    for (i, _) in wire.input.iter().enumerate().filter(|(_, t)| spends(t)) {
+        if let Some((fk, vout)) = stored(i) {
+            by_fk.push(fk, vout);
+        }
+    }
+    for (fk, vouts) in &by_fk.parents {
+        outs.read(query, *fk, vouts);
+    }
+    // Inputs the stored fk does not answer: parent by txid, in input order.
+    let mut parent_fk: HashMap<Txid, Option<Fk>> = HashMap::new();
+    let mut by_txid: Vec<(usize, Option<Fk>)> = Vec::new();
+    let mut by_pfk = VoutsByParent::default();
+    for (i, tin) in wire.input.iter().enumerate().filter(|(_, t)| spends(t)) {
+        if stored(i).is_some_and(|(fk, vout)| outs.get(fk, vout).is_some()) {
+            continue;
+        }
+        let prev = tin.previous_output;
+        let pfk = match parent_fk.get(&prev.txid) {
+            Some(pfk) => *pfk,
+            None => {
+                let pfk = query.tx_fk_by_txid(&prev.txid.to_byte_array())?;
+                parent_fk.insert(prev.txid, pfk);
+                pfk
+            }
+        };
+        if let Some(pfk) = pfk {
+            by_pfk.push(pfk, prev.vout);
+        }
+        by_txid.push((i, pfk));
+    }
+    for (fk, vouts) in &by_pfk.parents {
+        outs.read(query, *fk, vouts);
+    }
+    let mut out: Vec<Option<PrevoutJson>> = vec![None; wire.input.len()];
+    for (i, _) in wire.input.iter().enumerate().filter(|(_, t)| spends(t)) {
+        if let Some(rec) = stored(i).and_then(|(fk, vout)| outs.get(fk, vout)) {
+            out[i] = Some(prevout_value(rec.script.clone(), rec.value, network));
+        }
+    }
+    for (i, pfk) in by_txid {
+        let prev = wire.input[i].previous_output;
+        if let Some(rec) = pfk.and_then(|pfk| outs.get(pfk, prev.vout)) {
+            out[i] = Some(prevout_value(rec.script.clone(), rec.value, network));
+        } else if let Some(tx) = mempool.and_then(|m| m.get_tx(&prev.txid)) {
+            if let Some(o) = tx.output.get(prev.vout as usize) {
+                out[i] = Some(prevout_value(
+                    o.script_pubkey.as_bytes().to_vec(),
+                    o.value.to_sat(),
+                    network,
+                ));
+            }
+        }
+    }
+    Ok(out)
+}
+
+/// The vouts spent of each parent, parents in first-spent order.
+#[derive(Default)]
+struct VoutsByParent {
+    parents: Vec<(Fk, Vec<u32>)>,
+    at: HashMap<Fk, usize>,
+}
+
+impl VoutsByParent {
+    fn push(&mut self, fk: Fk, vout: u32) {
+        let next = self.parents.len();
+        let i = *self.at.entry(fk).or_insert(next);
+        if i == next {
+            self.parents.push((fk, Vec::new()));
+        }
+        self.parents[i].1.push(vout);
+    }
+}
+
+/// Parent outputs read for one tx, by create fk and vout: `None` where
+/// [`Query::tx_output_at_fk`] would not answer `Ok`. One body read per fk.
+/// Whether a read fails does not depend on the vouts asked: it walks every
+/// output through the end of the row, decoding the asked ones and skipping
+/// the others by the same length rules. So a failed read leaves every vout
+/// of that fk unanswered, as a read of each vout alone would.
+#[derive(Default)]
+struct ParentOutputs {
+    read: HashMap<(Fk, u32), Option<rbitcoin_store::OutputRecord>>,
+}
+
+impl ParentOutputs {
+    fn read(&mut self, query: &Query, fk: Fk, vouts: &[u32]) {
+        let mut need: Vec<u32> = vouts
+            .iter()
+            .copied()
+            .filter(|v| !self.read.contains_key(&(fk, *v)))
+            .collect();
+        need.sort_unstable();
+        need.dedup();
+        if need.is_empty() {
+            return;
+        }
+        for v in &need {
+            self.read.insert((fk, *v), None);
+        }
+        if let Ok(recs) = query.tx_outputs_at_fk(fk, &need) {
+            for (v, rec) in recs {
+                self.read.insert((fk, v), Some(rec));
+            }
+        }
+    }
+
+    fn get(&self, fk: Fk, vout: u32) -> Option<&rbitcoin_store::OutputRecord> {
+        self.read.get(&(fk, vout)).and_then(Option::as_ref)
+    }
 }
 
 fn prevout_value(script: Vec<u8>, value: u64, network: Network) -> (Value, u64, Vec<u8>) {
