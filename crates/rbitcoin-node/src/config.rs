@@ -997,39 +997,11 @@ impl NodeConfig {
                 "block-reserved-sigops must be <= 80000".into(),
             ));
         }
-        if self.datadir.path().as_os_str().is_empty() {
-            return Err(NodeError::Config("datadir must not be empty".into()));
-        }
-        if let Some(cold) = &self.datadir.cold {
-            if cold.as_os_str().is_empty() {
-                return Err(NodeError::Config("datadir-cold must not be empty".into()));
-            }
-            if cold == &self.datadir.path {
-                return Err(NodeError::Config(
-                    "datadir-cold must differ from datadir".into(),
-                ));
-            }
-        }
+        self.validate_datadir()?;
         if self.listen.max_outbound == 0 {
             return Err(NodeError::Config("max-outbound must be >= 1".into()));
         }
-        if (self.signet_challenge.is_some() || self.signet_block_time.is_some())
-            && self.network != Network::Signet
-        {
-            return Err(NodeError::Config(
-                "signet-challenge and signet-block-time require network=signet".into(),
-            ));
-        }
-        if self.signet_block_time.is_some() && self.signet_challenge.is_none() {
-            return Err(NodeError::Config(
-                "signet-block-time requires signet-challenge".into(),
-            ));
-        }
-        if self.signet_block_time == Some(0) {
-            return Err(NodeError::Config(
-                "signet-block-time must be greater than zero".into(),
-            ));
-        }
+        self.validate_signet()?;
         // Core `BlockAssembler` reads `-blockversion` only on regtest
         // (`MineBlocksOnDemand`) and ignores it elsewhere. Refusing keeps a
         // leftover flag from silently stopping a miner's signals.
@@ -1059,6 +1031,48 @@ impl NodeConfig {
         self.validate_fixed_tor_bind()?;
         self.validate_wallet_overlays()?;
         self.validate_rpc_cookie()
+    }
+
+    /// The datadir is set, and a cold datadir is set and is another
+    /// directory.
+    fn validate_datadir(&self) -> Result<(), NodeError> {
+        if self.datadir.path().as_os_str().is_empty() {
+            return Err(NodeError::Config("datadir must not be empty".into()));
+        }
+        if let Some(cold) = &self.datadir.cold {
+            if cold.as_os_str().is_empty() {
+                return Err(NodeError::Config("datadir-cold must not be empty".into()));
+            }
+            if cold == &self.datadir.path {
+                return Err(NodeError::Config(
+                    "datadir-cold must differ from datadir".into(),
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    /// A custom signet's challenge and block time are signet only, the
+    /// block time needs the challenge, and it is above zero.
+    fn validate_signet(&self) -> Result<(), NodeError> {
+        if (self.signet_challenge.is_some() || self.signet_block_time.is_some())
+            && self.network != Network::Signet
+        {
+            return Err(NodeError::Config(
+                "signet-challenge and signet-block-time require network=signet".into(),
+            ));
+        }
+        if self.signet_block_time.is_some() && self.signet_challenge.is_none() {
+            return Err(NodeError::Config(
+                "signet-block-time requires signet-challenge".into(),
+            ));
+        }
+        if self.signet_block_time == Some(0) {
+            return Err(NodeError::Config(
+                "signet-block-time must be greater than zero".into(),
+            ));
+        }
+        Ok(())
     }
 
     /// With Esplora on, the reply budget holds one `/utxo` answer at
