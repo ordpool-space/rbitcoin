@@ -1182,42 +1182,12 @@ impl Query {
             return Err(StoreError::ShSpendUnavailable(ShSpendRefusal::PageBudget));
         }
         let limit = self.utxos_limit();
-        let mut kept = false;
-        let mut base = None;
-        for depth in ShUnspentDepth::ALL {
-            let Some(set) = self.sh_unspent_load_within(sh, depth, ceiling as u64)? else {
-                continue;
-            };
-            kept = true;
-            match set {
-                Ok(set) => {
-                    if set.anchor.0 <= view.height.0 && self.sh_unspent_anchor_live(set.anchor)? {
-                        base = Some(set);
-                        break;
-                    }
-                }
-                Err((anchor, coins)) => {
-                    if anchor.0 <= view.height.0 && self.sh_unspent_anchor_live(anchor)? {
-                        let need = if anchor.0 == view.height.0 {
-                            usize::try_from(coins).unwrap_or(usize::MAX)
-                        } else {
-                            limit as usize
-                        };
-                        return Ok(Some(Err(need)));
-                    }
-                }
-            }
-        }
-        if !kept {
-            self.sh_unspent.queue_seed(sh);
-            return Err(StoreError::ShTotalsSeeding);
-        }
-        let too_many = StoreError::TooManyUtxos {
-            utxos: (limit as usize).saturating_add(1),
-            limit,
+        let base = match self.sh_unspent_base_within(sh, view, ceiling, limit)? {
+            Ok(base) => base,
+            Err(need) => return Ok(Some(Err(need))),
         };
         let (coins, lo) = match base {
-            Some(set) if set.too_many => return Err(too_many),
+            Some(set) if set.too_many => return Err(sh_unspent_too_many(limit)),
             Some(set) if set.anchor.0 == view.height.0 => (set.coins, None),
             Some(set) => {
                 let lo = self.first_fk_above(set.anchor.0)?;
@@ -1239,42 +1209,114 @@ impl Query {
                 }
                 coins
             }
-            Some(lo) => {
-                let budget = crate::sh_spend_reader::ShSpendReadBudget {
-                    start: rbitcoin_store::read_count::now(),
-                    limit: if self.heavy_turn_held() {
-                        u64::MAX
-                    } else {
-                        crate::sh_spend_reader::sh_spend_reader_page_limit(self.max_sh_creates())
-                    },
-                };
-                let folded =
-                    match self.sh_unspent_fold(sh, coins, lo, None, view, ceiling, &mut || {
-                        budget.check().map(|()| true)
-                    }) {
-                        Ok(Some(folded)) => folded,
-                        Ok(None) => {
-                            return Err(StoreError::Corrupt("invariant: SH unspent read stopped"));
-                        }
-                        Err(StoreError::ShSpendUnavailable(ShSpendRefusal::PageBudget)) => {
-                            self.sh_unspent.queue_seed(sh);
-                            self.require_heavy_turn()?;
-                            return Err(StoreError::Corrupt(
-                                "invariant: SH unspent budget with the heavy turn held",
-                            ));
-                        }
-                        Err(e) => return Err(e),
-                    };
-                if folded.too_many {
-                    return Err(too_many);
-                }
-                if folded.over_ceiling {
-                    return Ok(Some(Err(limit as usize)));
-                }
-                folded.coins
-            }
+            Some(lo) => match self.sh_unspent_fold_within(sh, coins, lo, view, ceiling, limit)? {
+                Ok(coins) => coins,
+                Err(need) => return Ok(Some(Err(need))),
+            },
         };
         crate::scripthash::sort_listunspent(&mut coins);
         Ok(Some(Ok(coins)))
+    }
+
+    /// The kept set [`Self::sh_unspent_listunspent_within`] starts from:
+    /// the first of [`ShUnspentDepth::ALL`] whose block is on the best
+    /// chain at or below `view`, or `None` when no kept set's block is.
+    /// `Err` is the rows a read needs room for when that set is larger
+    /// than `ceiling`: its count when it is the answer (its block is
+    /// `view`), else `limit`. A script without either set is queued for
+    /// the seed and refused with [`StoreError::ShTotalsSeeding`].
+    fn sh_unspent_base_within(
+        &self,
+        sh: &[u8; 32],
+        view: &ChainView,
+        ceiling: usize,
+        limit: u32,
+    ) -> Result<Result<Option<ShUnspentSet>, usize>, QueryError> {
+        let mut kept = false;
+        for depth in ShUnspentDepth::ALL {
+            let Some(set) = self.sh_unspent_load_within(sh, depth, ceiling as u64)? else {
+                continue;
+            };
+            kept = true;
+            match set {
+                Ok(set) => {
+                    if set.anchor.0 <= view.height.0 && self.sh_unspent_anchor_live(set.anchor)? {
+                        return Ok(Ok(Some(set)));
+                    }
+                }
+                Err((anchor, coins)) => {
+                    if anchor.0 <= view.height.0 && self.sh_unspent_anchor_live(anchor)? {
+                        let need = if anchor.0 == view.height.0 {
+                            usize::try_from(coins).unwrap_or(usize::MAX)
+                        } else {
+                            limit as usize
+                        };
+                        return Ok(Err(need));
+                    }
+                }
+            }
+        }
+        if !kept {
+            self.sh_unspent.queue_seed(sh);
+            return Err(StoreError::ShTotalsSeeding);
+        }
+        Ok(Ok(None))
+    }
+
+    /// `coins` with the creates and spending transactions of `sh` from fk
+    /// `lo` up to `view` folded in, for
+    /// [`Self::sh_unspent_listunspent_within`]. Without the heavy turn the
+    /// fold reads at most a reader page's budget; past it the script is
+    /// queued for the seed and the read needs the heavy turn. `Err` is
+    /// `limit`, the rows a read needs room for when the fold holds more
+    /// than `ceiling` coins.
+    fn sh_unspent_fold_within(
+        &self,
+        sh: &[u8; 32],
+        coins: Vec<ScriptHashUtxo>,
+        lo: u64,
+        view: &ChainView,
+        ceiling: usize,
+        limit: u32,
+    ) -> Result<Result<Vec<ScriptHashUtxo>, usize>, QueryError> {
+        let budget = crate::sh_spend_reader::ShSpendReadBudget {
+            start: rbitcoin_store::read_count::now(),
+            limit: if self.heavy_turn_held() {
+                u64::MAX
+            } else {
+                crate::sh_spend_reader::sh_spend_reader_page_limit(self.max_sh_creates())
+            },
+        };
+        let folded = match self.sh_unspent_fold(sh, coins, lo, None, view, ceiling, &mut || {
+            budget.check().map(|()| true)
+        }) {
+            Ok(Some(folded)) => folded,
+            Ok(None) => {
+                return Err(StoreError::Corrupt("invariant: SH unspent read stopped"));
+            }
+            Err(StoreError::ShSpendUnavailable(ShSpendRefusal::PageBudget)) => {
+                self.sh_unspent.queue_seed(sh);
+                self.require_heavy_turn()?;
+                return Err(StoreError::Corrupt(
+                    "invariant: SH unspent budget with the heavy turn held",
+                ));
+            }
+            Err(e) => return Err(e),
+        };
+        if folded.too_many {
+            return Err(sh_unspent_too_many(limit));
+        }
+        if folded.over_ceiling {
+            return Ok(Err(limit as usize));
+        }
+        Ok(Ok(folded.coins))
+    }
+}
+
+/// The refusal of a script with more than `limit` unspent outputs.
+fn sh_unspent_too_many(limit: u32) -> StoreError {
+    StoreError::TooManyUtxos {
+        utxos: (limit as usize).saturating_add(1),
+        limit,
     }
 }
