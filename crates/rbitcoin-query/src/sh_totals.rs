@@ -1060,4 +1060,62 @@ impl Query {
             })
             .map(|(_, o)| o.value as i64))
     }
+
+    /// [`Self::sh_confirmed_coin`] for each of `prevs` (txid, vout), in
+    /// order. Each parent is resolved and its body read once for all the
+    /// vouts `prevs` spend of it. On any error the outpoints are looked up
+    /// one by one as [`Self::sh_confirmed_coin`] does, so the answer and
+    /// the error are the same as for that loop.
+    pub fn sh_confirmed_coins(
+        &self,
+        sh: &[u8; 32],
+        prevs: &[([u8; 32], u32)],
+        view: &ChainView,
+    ) -> Result<Vec<Option<i64>>, QueryError> {
+        self.sh_confirmed_coins_by_parent(sh, prevs, view)
+            .or_else(|_| {
+                prevs
+                    .iter()
+                    .map(|(txid, vout)| self.sh_confirmed_coin(sh, txid, *vout, view))
+                    .collect()
+            })
+    }
+
+    fn sh_confirmed_coins_by_parent(
+        &self,
+        sh: &[u8; 32],
+        prevs: &[([u8; 32], u32)],
+        view: &ChainView,
+    ) -> Result<Vec<Option<i64>>, QueryError> {
+        let mut parents: Vec<([u8; 32], Vec<u32>)> = Vec::new();
+        for (txid, vout) in prevs {
+            match parents.iter_mut().find(|(t, _)| t == txid) {
+                Some((_, vouts)) => vouts.push(*vout),
+                None => parents.push((*txid, vec![*vout])),
+            }
+        }
+        let mut coins: HashMap<([u8; 32], u32), i64> = HashMap::new();
+        for (txid, vouts) in &parents {
+            let Some((fk, height)) = self.store.get_fk_by_txid_tip_height(txid)? else {
+                continue;
+            };
+            if height > view.height.0
+                || Some(fk) == self.genesis_coinbase_fk()?
+                || !self.confirmed_strong_in(fk, view)?
+            {
+                continue;
+            }
+            for (vout, o) in self.tx_outputs_at_fk(fk, vouts)? {
+                if script_hash(&o.script) == *sh
+                    && !rbitcoin_consensus::policy::is_unspendable(&o.script)
+                {
+                    coins.insert((*txid, vout), o.value as i64);
+                }
+            }
+        }
+        Ok(prevs
+            .iter()
+            .map(|(txid, vout)| coins.get(&(*txid, *vout)).copied())
+            .collect())
+    }
 }

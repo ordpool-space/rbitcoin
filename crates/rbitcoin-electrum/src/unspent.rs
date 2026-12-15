@@ -149,19 +149,22 @@ fn mempool_spent_of_confirmed(
     let Some(view) = query.pin_sh_chain_view()? else {
         return Ok(());
     };
-    for prev in inputs {
-        // Saves store reads only: a parent in `live` is not confirmed at
-        // the view, so `Query::sh_confirmed_coin` (rbitcoin-query
-        // `sh_totals.rs`) returns `None` for it anyway.
-        if live.contains(&prev.txid) {
-            continue;
-        }
-        if let Some(value) =
-            query.sh_confirmed_coin(sh, &prev.txid.to_byte_array(), prev.vout, &view)?
-        {
-            stats.spent_txo_count = stats.spent_txo_count.saturating_add(1);
-            stats.spent_txo_sum = stats.spent_txo_sum.saturating_add(value);
-        }
+    // Saves store reads only: a parent in `live` is not confirmed at the
+    // view, so `Query::sh_confirmed_coin` (rbitcoin-query `sh_totals.rs`)
+    // returns `None` for it anyway. The outpoints of all the pooled txs go
+    // in one call, so a parent several of them spend is read once.
+    let prevs: Vec<([u8; 32], u32)> = inputs
+        .iter()
+        .filter(|prev| !live.contains(&prev.txid))
+        .map(|prev| (prev.txid.to_byte_array(), prev.vout))
+        .collect();
+    for value in query
+        .sh_confirmed_coins(sh, &prevs, &view)?
+        .into_iter()
+        .flatten()
+    {
+        stats.spent_txo_count = stats.spent_txo_count.saturating_add(1);
+        stats.spent_txo_sum = stats.spent_txo_sum.saturating_add(value);
     }
     Ok(())
 }
