@@ -855,6 +855,29 @@ impl Query {
     /// outputs any one decode held.
     fn load_sh_create_wave(&self, fks: &[Fk]) -> Result<Vec<super::CombinedCreate>, QueryError> {
         let loaded = super::load_creates_once(&self.store, fks, IdxBodyMode::Outs)?;
+        self.note_sh_decode(&loaded);
+        Ok(loaded)
+    }
+
+    /// [`Self::load_sh_create_wave`] for creates whose `create.loc` rows
+    /// [`Self::for_each_create_wave`] already read: the rows are passed on
+    /// ([`super::combined_stage::load_creates_at_locs`]), so no row is read
+    /// twice.
+    fn load_sh_create_wave_at_locs(
+        &self,
+        fks: &[Fk],
+        locs: &[Option<rbitcoin_store::CreateLocPair>],
+    ) -> Result<Vec<super::CombinedCreate>, QueryError> {
+        let loaded =
+            super::combined_stage::load_creates_at_locs(&self.store, fks, locs, IdxBodyMode::Outs)?;
+        self.note_sh_decode(&loaded);
+        Ok(loaded)
+    }
+
+    /// Record in the debug meter `sh_decode_wave_peak` the outputs one
+    /// decode held.
+    #[cfg_attr(not(debug_assertions), allow(clippy::unused_self, unused_variables))]
+    fn note_sh_decode(&self, loaded: &[super::CombinedCreate]) {
         #[cfg(debug_assertions)]
         {
             let decoded: usize = loaded
@@ -866,7 +889,6 @@ impl Query {
                 std::sync::atomic::Ordering::Relaxed,
             );
         }
-        Ok(loaded)
     }
 
     /// Expand confirmed-strong create fks in one idx→body wave (`load_creates_once`).
@@ -1338,7 +1360,7 @@ impl Query {
         &self,
         fks: &[Fk],
         mut inspect: impl FnMut(u64) -> Result<(), QueryError>,
-        mut wave: impl FnMut(&[Fk]) -> Result<(), QueryError>,
+        mut wave: impl FnMut(&[Fk], &[Option<rbitcoin_store::CreateLocPair>]) -> Result<(), QueryError>,
     ) -> Result<(), QueryError> {
         let wave_budget = self.sh_join_wave_budget();
         for chunk in fks.chunks(SH_JOIN_WAVE) {
@@ -1352,13 +1374,13 @@ impl Query {
                 let n_out = loc.map_or(1, |l| u64::from(l.n_out));
                 inspect(n_out)?;
                 if i > start && decoded.saturating_add(n_out) > wave_budget {
-                    wave(&chunk[start..i])?;
+                    wave(&chunk[start..i], &locs[start..i])?;
                     start = i;
                     decoded = 0;
                 }
                 decoded = decoded.saturating_add(n_out);
             }
-            wave(&chunk[start..])?;
+            wave(&chunk[start..], &locs[start..])?;
         }
         Ok(())
     }
@@ -1378,7 +1400,7 @@ impl Query {
         mut on_wave: impl FnMut(&[ScriptHashOutpoint]) -> Result<(), QueryError>,
     ) -> Result<Vec<ScriptHashOutpoint>, QueryError> {
         let mut creates = Vec::new();
-        self.for_each_create_wave(fks, inspect, |chunk| {
+        self.for_each_create_wave(fks, inspect, |chunk, _| {
             let wave = self.expand_create_fks_wave(scripthash, chunk, need)?;
             on_wave(&wave)?;
             creates.extend(wave);
@@ -2584,8 +2606,8 @@ impl Query {
         self.for_each_create_wave(
             fks,
             |_| Ok(()),
-            |chunk| {
-                for create in self.load_sh_create_wave(chunk)? {
+            |chunk, locs| {
+                for create in self.load_sh_create_wave_at_locs(chunk, locs)? {
                     let Some((_tx, outs, _rels)) = &create.decoded_outs else {
                         return Err(StoreError::Corrupt(
                             "invariant: SH create missing decoded outs",

@@ -1,7 +1,8 @@
 //! Combined archive-prep + confirm-load stage (single parent-body path).
 //!
 //! Production confirm load calls [`load_creates_once`] for Class A create decode
-//! and pin_new denserels. Always idx→body with `range=None` (no process pin FIFO).
+//! and pin_new denserels. Always idx→body with `range=None` (no process pin FIFO),
+//! except [`load_creates_at_locs`], which takes `create.loc` rows already read.
 //! Pipeline pins live on the plan (`batch_pin`, `BatchParents`); ancient
 //! parents use cold Class A by stamped range.
 
@@ -36,8 +37,9 @@ pub struct CombinedCreate {
 
 /// Load creates by fk via loc→body, decode once.
 ///
-/// Ranges are always
-/// resolved from `create.loc` (`range=None` on jobs). Callers fill schema-13 zero
+/// Ranges are resolved from `create.loc` (`range=None` on jobs). The one
+/// exception is [`load_creates_at_locs`], which takes the `create.loc` rows
+/// its caller already read. Callers fill schema-13 zero
 /// body `TxRecord.txid` from plan RAM maps when needed — this path never seeds
 /// a process pin map and does not fill txid from `txid.body` for that purpose.
 ///
@@ -47,12 +49,57 @@ pub fn load_creates_once(
     fks: &[Fk],
     mode: IdxBodyMode,
 ) -> Result<Vec<CombinedCreate>, rbitcoin_store::StoreError> {
+    load_creates_inner(store, fks, None, mode)
+}
+
+/// [`load_creates_once`] for creates whose `create.loc` rows the caller
+/// already read: `locs[i]` is the row of `fks[i]`, and its `txout` range and
+/// `n_out` go on the job, so the pipeline does not read `create.loc` again
+/// for it. A `None` row is resolved from `create.loc` as usual. Used by the
+/// scripthash page body decode, which reads the rows first to split its
+/// creates into output-bounded waves; resolving them again would read each
+/// row twice. The rows come from `create.loc` itself, never from a pin map.
+///
+/// The read of a row and the read of its body are not under one lock, as
+/// the pipeline's own loc fill and body read are not. Both rest on Class A
+/// being append-only while the store is open: a create's `create.loc` row
+/// and its `txout.body` range never change once appended. A disconnect
+/// keeps the archived create, clearing an archived body drops only the
+/// header's association, and `create.loc` and `txout.body` are cut only by
+/// the count repair at open. The decode does not check that a body belongs
+/// to its fk, so this invariant is what makes a reused row correct.
+pub fn load_creates_at_locs(
+    store: &Store,
+    fks: &[Fk],
+    locs: &[Option<rbitcoin_store::CreateLocPair>],
+    mode: IdxBodyMode,
+) -> Result<Vec<CombinedCreate>, rbitcoin_store::StoreError> {
+    if locs.len() != fks.len() {
+        return Err(StoreError::Corrupt("invariant: create loc rows length"));
+    }
+    load_creates_inner(store, fks, Some(locs), mode)
+}
+
+fn load_creates_inner(
+    store: &Store,
+    fks: &[Fk],
+    locs: Option<&[Option<rbitcoin_store::CreateLocPair>]>,
+    mode: IdxBodyMode,
+) -> Result<Vec<CombinedCreate>, rbitcoin_store::StoreError> {
     if fks.is_empty() {
         return Ok(Vec::new());
     }
     let mut jobs: Vec<IdxBodyJob> = fks
         .iter()
-        .map(|fk| IdxBodyJob::new(fk.get().unwrap_or(0), None))
+        .enumerate()
+        .map(|(i, fk)| {
+            let mut j = IdxBodyJob::new(fk.get().unwrap_or(0), None);
+            if let Some(Some(l)) = locs.and_then(|l| l.get(i)) {
+                j.range = Some(l.txout);
+                j.n_out = l.n_out;
+            }
+            j
+        })
         .collect();
     store.idx_body_pipeline(&mut jobs, mode)?;
     let mut seqsigwit_jobs: Vec<IdxBodyJob> = if mode == IdxBodyMode::Full {
