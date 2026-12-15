@@ -279,9 +279,13 @@ fn history_page_full_sees_after_on_the_unfiltered_join() {
 }
 
 /// `PageFill` answers what `history_page_full` answers on the join so far,
-/// wave after wave: over joins whose txids repeat across creates and
-/// spenders at other heights, and filters with a height window, offset,
-/// limit, a cursor in or out of the join, and both orders.
+/// wave after wave, empty waves and the empty join included: over joins
+/// whose txids repeat across creates and spenders at other heights (a row
+/// that moves to a lower height when a later wave holds its txid lower,
+/// as the rows of a reorged block do), and filters with and without a
+/// height window, offset 0 and above, with and without a limit, a cursor
+/// in or out of the join, and both orders. Every combination of order,
+/// cursor, offset 0, window and answer is reached.
 #[test]
 fn page_fill_is_history_page_full_of_the_join_so_far() {
     let mut seed = 0x9e37_79b9_7f4a_7c15u64;
@@ -291,8 +295,8 @@ fn page_fill_is_history_page_full_of_the_join_so_far() {
         seed ^= seed << 17;
         seed % n
     };
-    let mut fulls = 0;
-    for _ in 0..2_000 {
+    let mut seen = std::collections::HashSet::new();
+    for _ in 0..5_000 {
         let n = next(14) as usize;
         let joined: Vec<ShJoinedOut> = (0..n)
             .map(|i| {
@@ -317,18 +321,25 @@ fn page_fill_is_history_page_full_of_the_join_so_far() {
             offset: next(4) as usize,
         };
         let mut fill = PageFill::new(&f);
+        assert_eq!(fill.full(), Query::history_page_full(&[], &f), "{f:?}");
         let mut at = 0;
         while at < joined.len() {
-            let end = (at + 1 + next(4) as usize).min(joined.len());
+            let end = (at + next(4) as usize).min(joined.len());
             fill.add(&joined[at..end]);
             at = end;
             let want = Query::history_page_full(&joined[..at], &f);
             let rows = history_items_from_joined(&joined[..at], &HistoryFilter::open()).rows;
             assert_eq!(fill.full(), want, "{f:?} {rows:?}");
-            fulls += usize::from(want);
+            seen.insert((
+                f.order == HistoryOrder::HeightAsc,
+                f.after_txid.is_some(),
+                f.offset == 0,
+                f.from_height > 0 || f.to_height.is_some(),
+                want,
+            ));
         }
     }
-    assert!(fulls > 500, "full answers {fulls}");
+    assert_eq!(seen.len(), 32, "{seen:?}");
 }
 
 /// Already-filled spenders are left alone. `||` to `&&` would look up a
