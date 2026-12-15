@@ -123,6 +123,65 @@ fn height_asc_page_stops_when_the_first_row_fills_it() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// The page-full checks of a height-ascending page read each flushed wave
+/// once: 100 creates, each its own wave with spend slots off, and a page at
+/// offset 80 read at most the 100 joined outputs, where a check over the
+/// whole join so far per wave reads 1 + 2 + ... + 90 of them. The page is
+/// the filtered join's.
+#[test]
+fn height_asc_page_full_checks_read_each_wave_once() {
+    let (dir, q, fks, _) = chain(100);
+    q.set_spend_index(false);
+    let view = q.pin_sh_chain_view().unwrap().expect("view");
+    let mut filter = HistoryFilter::open();
+    filter.limit = Some(10);
+    filter.offset = 80;
+    filter.order = HistoryOrder::HeightAsc;
+    let r0 = rbitcoin_query::scripthash::page_fill_rows();
+    let (out, _, _) = q
+        .join_page_waves(&sh(), &fks, ShJoinNeed::HISTORY, &view, &filter)
+        .unwrap();
+    let read = rbitcoin_query::scripthash::page_fill_rows() - r0;
+    assert!(
+        read <= fks.len() as u64,
+        "page-full checks read {read} outputs"
+    );
+    let page = rbitcoin_query::scripthash::history_items_from_joined(&out, &filter).rows;
+    assert_eq!(
+        page.iter().map(|i| i.height).collect::<Vec<_>>(),
+        (80..90).collect::<Vec<i64>>()
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A height-ascending page reads its creates' `create.loc` rows in
+/// batches, not per create: 100 creates, a page at offset 80, and the
+/// walk decodes at most the windows one batch of 100 rows spans, where a
+/// row read per create (body load and spend slots each) decodes two
+/// windows per create walked. The page is the filtered join's.
+#[test]
+fn height_asc_page_reads_create_loc_rows_in_batches() {
+    let (dir, q, fks, _) = chain(100);
+    let view = q.pin_sh_chain_view().unwrap().expect("view");
+    let mut filter = HistoryFilter::open();
+    filter.limit = Some(10);
+    filter.offset = 80;
+    filter.order = HistoryOrder::HeightAsc;
+    let w0 = rbitcoin_store::create_loc::loc_windows_decoded();
+    let (out, _, _) = q
+        .join_page_waves(&sh(), &fks, ShJoinNeed::HISTORY, &view, &filter)
+        .unwrap();
+    let windows = rbitcoin_store::create_loc::loc_windows_decoded() - w0;
+    let spanned = fks.len() as u64 / rbitcoin_store::delta_loc::LOC_WINDOW + 2;
+    assert!(windows <= spanned, "decoded {windows} create.loc windows");
+    let page = rbitcoin_query::scripthash::history_items_from_joined(&out, &filter).rows;
+    assert_eq!(
+        page.iter().map(|i| i.height).collect::<Vec<_>>(),
+        (80..90).collect::<Vec<i64>>()
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// Cap 0 never skips the join. A cap below the create count does. Deleting
 /// either `if` would skip an uncapped script or fill a capped one.
 #[test]

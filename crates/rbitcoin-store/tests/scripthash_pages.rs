@@ -492,3 +492,126 @@ fn split_last_chunk_keeps_an_exact_extent_page() {
     split_last_chunk_for_extent(&small, &mut one);
     assert_eq!(one, vec![(0, 2)]);
 }
+
+/// One append as a page did it with nothing kept: decode the stream to its
+/// end, then write. The reference [`ShPageAppender`] is checked against.
+fn append_decoding_the_stream(page: &mut [u8; SH_PAGE_SIZE], fk: Fk) -> Result<bool, StoreError> {
+    if fk.is_null() {
+        return Err(StoreError::InvalidFk);
+    }
+    if fk.0 & SH_FLAG_BIT != 0 {
+        return Err(StoreError::Corrupt("flag bit"));
+    }
+    let (used, last) = sh_page_stream_tail(page)?;
+    let n = sh_page_n_fks(page)? as usize;
+    let delta = match last {
+        None => fk.0,
+        Some(prev) => {
+            if fk.0 <= prev.0 {
+                return Err(StoreError::Corrupt("not increasing"));
+            }
+            fk.0 - prev.0
+        }
+    };
+    let add = rbitcoin_primitives::uleb128_len(delta);
+    if used + add > sh_page_stream_cap(page) {
+        return Ok(false);
+    }
+    let mut tmp = [0u8; 10];
+    let wrote = rbitcoin_primitives::write_uleb128_into(&mut tmp, delta)?;
+    let off = sh_page_stream_off(page) + used;
+    page[off..off + wrote].copy_from_slice(&tmp[..wrote]);
+    if page[SH_PAGE_OFF_VER] != SH_PAGE_EXTENT_VER {
+        page[SH_PAGE_OFF_VER] = SH_PAGE_DELTA_VER;
+    }
+    sh_page_set_n_fks(page, (n + 1) as u16);
+    Ok(true)
+}
+
+/// An appender writes every byte of the page, header included, as a
+/// stream decode per append does: on a zeroed page, an empty page, a packed delta page
+/// and an extent tail page with its header, creates count and next or
+/// last link set, with deltas of one to nine uleb128 bytes, up to the
+/// append the page refuses as full, and the refusal itself. It decodes the
+/// stream once for the whole run.
+#[test]
+fn appender_writes_the_bytes_of_an_append_per_fk() {
+    let mut seed = 0x2545_f491_4f6c_dd1du64;
+    let mut next = |n: u64| {
+        seed ^= seed << 13;
+        seed ^= seed >> 7;
+        seed ^= seed << 17;
+        seed % n
+    };
+    let mut refusals = 0;
+    for case in 0..60u64 {
+        let mut page = [0u8; SH_PAGE_SIZE];
+        let mut fk = 1 + next(1_000);
+        match case % 4 {
+            0 => sh_page_init_empty(&mut page),
+            1 => {
+                let fks: Vec<u64> = (0..next(400)).map(|i| fk + i * 3).collect();
+                fk += 3 * fks.len() as u64;
+                sh_page_pack_fks(&mut page, &fks, 4096 * (1 + next(9))).unwrap();
+            }
+            // A zeroed page: version 0 with no fks, which the first append
+            // turns into a delta page.
+            3 => {}
+            _ => {
+                let fks: Vec<u64> = (0..1 + next(400)).map(|i| fk + i * 5).collect();
+                fk += 5 * fks.len() as u64;
+                let next_off = [0, 4096 * (2 + next(9))][next(2) as usize];
+                sh_page_pack_extent_last_fks(&mut page, &fks, 4096, 1 + next(4) as u32, next_off)
+                    .unwrap();
+                sh_page_set_extent_creates(&mut page, next(100_000) as u32);
+            }
+        }
+        let mut reference = page;
+        let d0 = sh_page_tail_decodes();
+        let mut at_end = ShPageAppender::new(&page).unwrap();
+        let mut decodes = sh_page_tail_decodes() - d0;
+        loop {
+            // Deltas of 1, 2, 3 and 5 uleb128 bytes, and now and then 9.
+            fk += if next(200) == 0 {
+                1 << 56
+            } else {
+                [1, 200, 20_000, 1 << 30][next(4) as usize] + next(2)
+            };
+            if fk & SH_FLAG_BIT != 0 {
+                break;
+            }
+            let want = append_decoding_the_stream(&mut reference, Fk(fk)).unwrap();
+            let d1 = sh_page_tail_decodes();
+            let got = at_end.try_append(&mut page, Fk(fk)).unwrap();
+            decodes += sh_page_tail_decodes() - d1;
+            assert_eq!(got, want, "case {case} fk {fk}");
+            assert_eq!(page, reference, "case {case} fk {fk}");
+            if !got {
+                refusals += 1;
+                break;
+            }
+        }
+        assert_eq!(decodes, 1, "case {case}");
+    }
+    assert!(refusals > 50, "full pages {refusals}");
+}
+
+/// A lone append and an appender refuse the same fks: null, the flag bit,
+/// and one not above the page's last.
+#[test]
+fn appender_refuses_what_a_lone_append_refuses() {
+    let mut page = [0u8; SH_PAGE_SIZE];
+    sh_page_init_empty(&mut page);
+    assert!(sh_page_try_append(&mut page, Fk(10)).unwrap());
+    let mut at_end = ShPageAppender::new(&page).unwrap();
+    for bad in [Fk::NULL, Fk(SH_FLAG_BIT | 11), Fk(10), Fk(9)] {
+        assert!(
+            sh_page_try_append(&mut page.clone(), bad).is_err(),
+            "{bad:?}"
+        );
+        assert!(
+            at_end.try_append(&mut page.clone(), bad).is_err(),
+            "{bad:?}"
+        );
+    }
+}

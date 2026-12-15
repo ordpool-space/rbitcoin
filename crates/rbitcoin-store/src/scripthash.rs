@@ -21,8 +21,8 @@ use crate::scripthash_overflow::wipe_legacy_fullsize_overflow;
 use crate::scripthash_pages::{
     sh_page_as_array, sh_page_chunk_ranges, sh_page_decode_slice_into, sh_page_extent,
     sh_page_first_off, sh_page_is_last, sh_page_last_fk, sh_page_next,
-    sh_page_pack_extent_last_fks, sh_page_pack_fks, sh_page_set_next, sh_page_try_append,
-    SH_PAGE_SIZE, SH_PAGE_STREAM_MAX,
+    sh_page_pack_extent_last_fks, sh_page_pack_fks, sh_page_set_next, ShPageAppender, SH_PAGE_SIZE,
+    SH_PAGE_STREAM_MAX,
 };
 use crate::scripthash_slabs::{
     decode_slab_payload_into, encode_slab_payload_into, slab_class_for_n_fks_with_slack,
@@ -819,6 +819,26 @@ pub(crate) fn publish_bump(body: &TableFile, alloc: &AllocState) -> Result<(), S
         body.set_logical_len(alloc.bump)?;
     }
     Ok(())
+}
+
+#[cfg(debug_assertions)]
+thread_local! {
+    static APPEND_READS_EACH_FK: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Debug builds: [`ScriptHashTable::append_fks_to_pages`] on this thread
+/// decodes the tail page's stream again before every fk, as a lone
+/// [`crate::scripthash_pages::sh_page_try_append`] does. A test writes the
+/// same blocks both ways and compares the files byte for byte.
+#[cfg(debug_assertions)]
+#[doc(hidden)]
+pub fn set_append_reads_each_fk(on: bool) {
+    APPEND_READS_EACH_FK.with(|c| c.set(on));
+}
+
+#[cfg(debug_assertions)]
+fn append_reads_each_fk() -> bool {
+    APPEND_READS_EACH_FK.with(std::cell::Cell::get)
 }
 
 pub struct ScriptHashTable {
@@ -3349,8 +3369,15 @@ impl ScriptHashTable {
             let existing = self.collect_entries_from(body, &ShHeadValue::extent(last_page))?;
             creates = u32::try_from(existing.len()).unwrap_or(u32::MAX);
         }
+        // The tail page's stream is decoded once here and once per new
+        // page, not once per appended fk.
+        let mut at_end = ShPageAppender::new(&page)?;
         for fk in tail {
-            if !sh_page_try_append(&mut page, *fk)? {
+            #[cfg(debug_assertions)]
+            if append_reads_each_fk() {
+                at_end = ShPageAppender::new(&page)?;
+            }
+            if !at_end.try_append(&mut page, *fk)? {
                 let new_off = self.alloc_page(body, alloc, &mut staged.gaps)?;
                 sh_page_set_next(&mut page, new_off)?;
                 staged.write(last, &page);
@@ -3362,6 +3389,7 @@ impl ScriptHashTable {
                     crate::scripthash_pages::sh_page_set_extent_creates(&mut page, creates);
                 }
                 last = new_off;
+                at_end = ShPageAppender::new(&page)?;
             } else if creates > 0 {
                 creates = creates.saturating_add(1);
             }

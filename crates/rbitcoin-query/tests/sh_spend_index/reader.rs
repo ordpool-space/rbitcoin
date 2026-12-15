@@ -463,6 +463,53 @@ fn large_script(q: &Query, g: &mut Gen, n: u32, per_block: u32) -> Vec<[u8; 32]>
     a
 }
 
+/// A height-ascending page takes each output's spend slot from its
+/// create's row at the output's own vout: A is paid at vout 1 of every
+/// tx, next to an output of C at vout 0, and half of A's outputs are spent.
+/// Every offset of the paged join, ascending, is the unpaged join's.
+#[test]
+fn an_ascending_page_reads_the_spend_slot_of_its_own_vout() {
+    let (_dir, q) = new_query("shsr-asc-vout");
+    let mut g = Gen::default();
+    g.first(&q);
+    let mut paid = Vec::new();
+    for _ in 0..4 {
+        let fund: Vec<(u64, &[u8])> = (0..30).map(|_| (10_000u64, C)).collect();
+        let cb = g.tx(&[], &fund);
+        let cb_id = cb.tx.txid;
+        let mut txs = vec![cb];
+        for i in 0..30 {
+            txs.push(g.tx(&[(cb_id, i)], &[(8_000, C), (1_000, A)]));
+        }
+        paid.extend(txs[1..].iter().map(|t| t.tx.txid));
+        g.block(&q, &txs);
+    }
+    q.set_sh_spend_index(true).unwrap();
+    let stop = AtomicBool::new(false);
+    q.sh_spend_activate(ShSpendBackfillThrottle::default(), &stop)
+        .unwrap()
+        .expect("scan ran");
+    assert!(!round(&q).stopped);
+    for group in paid[..60].chunks(20) {
+        let mut txs = vec![g.tx(&[], &[(50, C)])];
+        for id in group {
+            txs.push(g.tx(&[(*id, 1)], &[(900, C)]));
+        }
+        g.block(&q, &txs);
+    }
+    let mut all = joined_all(&q, A);
+    all.reverse();
+    assert_eq!(all.len(), 180, "120 creates and 60 spenders");
+    for offset in (0..all.len()).step_by(7) {
+        let want: Vec<_> = all.iter().skip(offset).take(10).cloned().collect();
+        assert_eq!(
+            offset_page(&q, offset, HistoryOrder::HeightAsc, 10, false),
+            want,
+            "offset {offset}"
+        );
+    }
+}
+
 /// The budget is on pages read, not on list length: 2000 creates and 2000
 /// spenders spread 100 to a block are served in both orders under the
 /// default budget of a cap of 200 (600 pages), far more entries than that

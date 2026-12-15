@@ -31,6 +31,18 @@ pub fn loc_window_need_n(max_id: u64, win_first: u64, win_last: u64) -> usize {
     (max_id.min(win_last) - win_first + 1) as usize
 }
 
+thread_local! {
+    static LOC_WINDOWS_DECODED: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+/// `create.loc` windows [`CreateLoc::finish_range_batch`] decoded on this
+/// thread. Each decode walks its window from the start, so a read per
+/// create costs a window per create.
+#[doc(hidden)]
+pub fn loc_windows_decoded() -> u64 {
+    LOC_WINDOWS_DECODED.with(std::cell::Cell::get)
+}
+
 /// One create's txout range, spent range, and true output count.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct CreateLocPair {
@@ -409,6 +421,7 @@ impl CreateLoc {
         &self,
         plan: &LocPlan,
     ) -> Result<Vec<Option<CreateLocPair>>, StoreError> {
+        LOC_WINDOWS_DECODED.with(|c| c.set(c.get().saturating_add(plan.windows.len() as u64)));
         let mut out = vec![None; plan.out_len];
         for win in &plan.windows {
             self.extract_win_pairs(win, &plan.jobs, &mut out)?;

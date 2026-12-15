@@ -182,6 +182,13 @@ impl Drop for MaxShCreatesLifted {
 /// Class A expand / spend-join wave. Bounds decoded `txout` pages in RAM.
 #[doc(hidden)]
 pub const SH_JOIN_WAVE: usize = 4096;
+
+/// Creates whose `create.loc` rows a height-ascending page reads in one
+/// batch ([`Query::join_page_waves`]). Bounds the rows held and the rows
+/// read past the page's stop.
+#[doc(hidden)]
+pub const SH_PAGE_LOC_CHUNK: usize = 1024;
+
 /// Decoded outputs one unpaged expand wave holds at most, counting every
 /// output of each create (`create.loc` `n_out`), so a wave's decode is
 /// bounded by outputs and not only by creates. A create with more outputs
@@ -711,6 +718,106 @@ pub fn history_items_from_joined(
     apply_history_filter(&items, filter)
 }
 
+thread_local! {
+    static PAGE_FILL_ROWS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+/// Joined outputs the page-full checks of a paged join read on this
+/// thread ([`PageFill::add`]).
+#[doc(hidden)]
+pub fn page_fill_rows() -> u64 {
+    PAGE_FILL_ROWS.with(std::cell::Cell::get)
+}
+
+/// [`Query::history_page_full`] of a join that grows by flushed waves,
+/// kept as it grows: each wave is read once, so the checks of a page cost
+/// its join, not the join so far once per wave. The rows are those of
+/// [`history_items_from_joined`]: one per txid at its lowest height, a
+/// create at or above `to_height` left out with its spenders, and a spend
+/// at or above it left out.
+#[doc(hidden)]
+pub struct PageFill<'a> {
+    filter: &'a HistoryFilter,
+    by_txid: HashMap<[u8; 32], i64>,
+    /// The rows inside the height window, in height-ascending order.
+    rows: std::collections::BTreeSet<(i64, [u8; 32])>,
+}
+
+impl<'a> PageFill<'a> {
+    pub fn new(filter: &'a HistoryFilter) -> Self {
+        Self {
+            filter,
+            by_txid: HashMap::new(),
+            rows: Default::default(),
+        }
+    }
+
+    /// A height [`Self::note`] keeps is below `to_height`, so the window
+    /// is this check.
+    fn in_window(&self, height: i64) -> bool {
+        height >= i64::from(self.filter.from_height)
+    }
+
+    fn note(&mut self, txid: [u8; 32], height: i64) {
+        if self.filter.to_height.is_some_and(|to| height >= to) {
+            return;
+        }
+        let old = match self.by_txid.get(&txid).copied() {
+            Some(old) if old <= height => return,
+            old => old,
+        };
+        if let Some(old) = old {
+            self.rows.remove(&(old, txid));
+        }
+        self.by_txid.insert(txid, height);
+        if self.in_window(height) {
+            self.rows.insert((height, txid));
+        }
+    }
+
+    /// Adds one flushed wave of the join.
+    pub fn add(&mut self, joined: &[ShJoinedOut]) {
+        PAGE_FILL_ROWS.with(|c| c.set(c.get().saturating_add(joined.len() as u64)));
+        for rec in joined {
+            let created = i64::from(rec.out.create_height);
+            if self.filter.to_height.is_some_and(|to| created >= to) {
+                continue;
+            }
+            self.note(rec.out.txid, created);
+            for sp in &rec.spenders {
+                self.note(sp.txid, i64::from(sp.height));
+            }
+        }
+    }
+
+    /// [`Query::history_page_full`] of every wave added so far.
+    pub fn full(&self) -> bool {
+        let Some(limit) = self.filter.limit else {
+            return false;
+        };
+        let need = self.filter.offset.saturating_add(limit);
+        let Some(after) = self.filter.after_txid else {
+            return self.rows.len() >= need;
+        };
+        let Some(&height) = self.by_txid.get(&after) else {
+            return false;
+        };
+        if !self.in_window(height) {
+            return false;
+        }
+        let at = (height, after);
+        let past = match self.filter.order {
+            HistoryOrder::HeightAsc => self
+                .rows
+                .range((std::ops::Bound::Excluded(at), std::ops::Bound::Unbounded))
+                .take(need)
+                .count(),
+            HistoryOrder::NewestFirst => self.rows.range(..at).rev().take(need).count(),
+        };
+        past >= need
+    }
+}
+
 #[doc(hidden)]
 pub fn summaries_from_joined(
     joined: &[ShJoinedOut],
@@ -944,7 +1051,21 @@ impl Query {
         fks: &[Fk],
         need: ShJoinNeed,
     ) -> Result<Vec<ScriptHashOutpoint>, QueryError> {
-        self.expand_create_fks_wave_inner(scripthash, fks, need, None)
+        self.expand_create_fks_wave_inner(scripthash, fks, None, need, None)
+    }
+
+    /// [`Self::expand_create_fks_wave`] for creates whose `create.loc` rows
+    /// the caller already read: `locs[i]` is the row of `fks[i]`, passed to
+    /// the body load ([`super::combined_stage::load_creates_at_locs`]).
+    #[doc(hidden)]
+    pub fn expand_create_fks_wave_at_locs(
+        &self,
+        scripthash: &[u8; 32],
+        fks: &[Fk],
+        locs: &[Option<rbitcoin_store::CreateLocPair>],
+        need: ShJoinNeed,
+    ) -> Result<Vec<ScriptHashOutpoint>, QueryError> {
+        self.expand_create_fks_wave_inner(scripthash, fks, Some(locs), need, None)
     }
 
     /// [`Self::expand_create_fks_wave`], adding to `siblings` every other
@@ -958,13 +1079,14 @@ impl Query {
         need: ShJoinNeed,
         siblings: &mut Vec<[u8; 32]>,
     ) -> Result<Vec<ScriptHashOutpoint>, QueryError> {
-        self.expand_create_fks_wave_inner(scripthash, fks, need, Some(siblings))
+        self.expand_create_fks_wave_inner(scripthash, fks, None, need, Some(siblings))
     }
 
     fn expand_create_fks_wave_inner(
         &self,
         scripthash: &[u8; 32],
         fks: &[Fk],
+        locs: Option<&[Option<rbitcoin_store::CreateLocPair>]>,
         need: ShJoinNeed,
         mut siblings: Option<&mut Vec<[u8; 32]>>,
     ) -> Result<Vec<ScriptHashOutpoint>, QueryError> {
@@ -974,7 +1096,10 @@ impl Query {
         if fks.is_empty() {
             return Ok(Vec::new());
         }
-        let loaded = self.load_sh_create_wave(fks)?;
+        let loaded = match locs {
+            Some(locs) => self.load_sh_create_wave_at_locs(fks, locs)?,
+            None => self.load_sh_create_wave(fks)?,
+        };
         if loaded.len() != fks.len() {
             return Err(StoreError::Corrupt(
                 "invariant: SH create body missing after load",
@@ -1872,7 +1997,13 @@ impl Query {
 
     /// Height-ascending page. Expand one create at a time. Spend slots flush
     /// when the next create has no spend slots, or those slots leave the open
-    /// peek group, then the page-full stop runs. The remainder flushes once.
+    /// peek group, then the page-full stop runs on [`PageFill`], which reads
+    /// each flushed wave once. The remainder flushes once.
+    ///
+    /// The `create.loc` rows of the next [`SH_PAGE_LOC_CHUNK`] creates are
+    /// read in one batch; a create's body load and its spend slots both come
+    /// from its row there, so no row is read per create. Rows past the stop
+    /// are read ahead by at most one chunk.
     #[doc(hidden)]
     pub fn join_page_waves(
         &self,
@@ -1883,6 +2014,7 @@ impl Query {
         filter: &HistoryFilter,
     ) -> Result<(Vec<ShJoinedOut>, u128, u128), QueryError> {
         let mut out = Vec::new();
+        let mut fill = PageFill::new(filter);
         let mut pending = Vec::new();
         let mut pending_offs = Vec::new();
         let mut run = SpendSlotRun::new();
@@ -1890,14 +2022,33 @@ impl Query {
         let mut spends_us = 0u128;
         let mut i = 0usize;
         let mut stop_at: Option<usize> = None;
+        let mut locs: Vec<Option<rbitcoin_store::CreateLocPair>> = Vec::new();
+        let mut locs_at = 0usize;
         while i < fks.len() {
             if stop_at.is_some_and(|end| i >= end) {
                 break;
             }
             let t_a = std::time::Instant::now();
-            let created = self.expand_create_fks_wave(scripthash, &fks[i..i + 1], need)?;
+            if i >= locs_at.saturating_add(locs.len()) {
+                let end = i.saturating_add(SH_PAGE_LOC_CHUNK).min(fks.len());
+                locs = self.store.tx_create_loc_range_batch(&fks[i..end])?;
+                if locs.len() != end - i {
+                    return Err(StoreError::Corrupt("invariant: SH create loc batch length"));
+                }
+                locs_at = i;
+            }
+            let loc = locs[i - locs_at];
+            let created =
+                self.expand_create_fks_wave_at_locs(scripthash, &fks[i..i + 1], &[loc], need)?;
             class_a_us = class_a_us.saturating_add(t_a.elapsed().as_micros());
-            let offs = self.spend_abs_offs(&created)?;
+            let offs: Vec<Option<u64>> = if self.spend_index_enabled() {
+                created
+                    .iter()
+                    .map(|c| loc.map(|l| spent_abs(l.spent.0, c.vout)))
+                    .collect()
+            } else {
+                vec![None; created.len()]
+            };
             let slots: Vec<u64> = offs.iter().copied().flatten().collect();
             // An empty slot list does not extend a peek group (`accepts_all`
             // of nothing is true). Closing here is what lets the page stop
@@ -1910,12 +2061,16 @@ impl Query {
             if group_closed {
                 if !pending.is_empty() {
                     let t_s = std::time::Instant::now();
-                    out.extend(self.join_known_offs(&pending, &pending_offs, need, view)?);
+                    let wave = self.join_known_offs(&pending, &pending_offs, need, view)?;
                     spends_us = spends_us.saturating_add(t_s.elapsed().as_micros());
+                    if stop_at.is_none() {
+                        fill.add(&wave);
+                    }
+                    out.extend(wave);
                     pending.clear();
                     pending_offs.clear();
                     run.clear();
-                    if stop_at.is_none() && Self::history_page_full(&out, filter) {
+                    if stop_at.is_none() && fill.full() {
                         let keep = self.history_tail_keep(&out, filter, &fks[i..])?;
                         stop_at = Some(i.saturating_add(keep));
                     }
