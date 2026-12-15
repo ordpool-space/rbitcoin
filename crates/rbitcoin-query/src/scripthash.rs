@@ -210,7 +210,11 @@ fn refuse_extra_outputs_past(extra: u64, cap: u32) -> Result<(), QueryError> {
 }
 
 /// The outputs of `wave` beyond the first of each transaction they belong
-/// to.
+/// to. Summing this per wave counts each transaction's first output once,
+/// because a create's outputs never span two waves:
+/// [`Query::for_each_create_wave`] splits only between creates, and puts a
+/// create whose `n_out` alone exceeds the wave budget into a wave of its
+/// own.
 fn extra_outputs_of(wave: &[ScriptHashOutpoint]) -> u64 {
     let mut fks: Vec<u64> = wave.iter().map(|o| o.create_tx_fk.0).collect();
     fks.sort_unstable();
