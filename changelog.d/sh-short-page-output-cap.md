@@ -1,0 +1,3 @@
+Changed
+
+- **A newest-first page no longer than its limit decodes no transaction past `--max-sh-creates` outputs.** An Esplora history page of a script with no more transactions than the page holds refuses a row or a spender's parent whose transaction has more outputs than the cap before decoding it (Esplora 503), and refuses a page whose transactions pay the script more than the cap times beyond once each. Its spend read takes the same two bounds before it joins the spends, so neither read holds more than the cap of extra outputs paying the script plus one decode wave. With the cap lifted nothing is refused.

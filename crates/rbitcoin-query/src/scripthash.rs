@@ -194,6 +194,30 @@ fn refuse_tx_outputs_past(n_out: u64, cap: u32) -> Result<(), QueryError> {
     Ok(())
 }
 
+/// [`StoreError::ShOutputsCap`] once `extra`, the outputs paying the script
+/// beyond the first of each transaction, passes `cap` (0: no cap). Every
+/// row of a newest page pays the script or spends from it at least once,
+/// so the extra outputs, not the rows, are what such a page can hold
+/// without bound.
+fn refuse_extra_outputs_past(extra: u64, cap: u32) -> Result<(), QueryError> {
+    if cap > 0 && extra > u64::from(cap) {
+        return Err(StoreError::ShOutputsCap {
+            outputs: u32::try_from(extra).unwrap_or(u32::MAX),
+            cap,
+        });
+    }
+    Ok(())
+}
+
+/// The outputs of `wave` beyond the first of each transaction they belong
+/// to.
+fn extra_outputs_of(wave: &[ScriptHashOutpoint]) -> u64 {
+    let mut fks: Vec<u64> = wave.iter().map(|o| o.create_tx_fk.0).collect();
+    fks.sort_unstable();
+    fks.dedup();
+    (wave.len() - fks.len()) as u64
+}
+
 /// Class A expand / spend-join wave. Bounds decoded `txout` pages in RAM.
 #[doc(hidden)]
 pub const SH_JOIN_WAVE: usize = 4096;
@@ -1649,10 +1673,9 @@ impl Query {
 
     /// Decode `fks` in output-bounded waves ([`Self::expand_create_fks_waved`])
     /// with no counting and no refusal, for a caller that is served regardless
-    /// of outputs: the /internal history walk, and the spend read of a
-    /// newest page whose list is no longer than the page. The decode is
-    /// bounded the same way the counted read's is; only the refusal and the
-    /// heavy escalation are left out.
+    /// of outputs: the /internal history walk. The decode is bounded the same
+    /// way the counted read's is; only the refusal and the heavy escalation
+    /// are left out.
     pub(crate) fn expand_create_fks_waved_uncounted(
         &self,
         scripthash: &[u8; 32],
@@ -2895,8 +2918,9 @@ impl Query {
     /// admit (`counted` is `Some`): its expanded outputs count against
     /// `--max-sh-creates` and `--heavy-sh-creates` as the unpaged join's do.
     /// `counted` belongs to the enclosing read, so a heavy turn taken here
-    /// stays held until that read returns. `None` counts nothing, for a page
-    /// no longer than its limit.
+    /// stays held until that read returns. `None` is a page no longer than
+    /// its limit: no create count admits it, so the read takes the bounds of
+    /// the page's body decode ([`Self::expand_creates_short`]).
     fn spends_of_creates_admitted<'q>(
         &'q self,
         scripthash: &[u8; 32],
@@ -2916,7 +2940,7 @@ impl Query {
         let outs = if let Some(counted) = counted {
             self.expand_creates_counted(scripthash, &fks, need, counted)?
         } else {
-            self.expand_create_fks_waved_uncounted(scripthash, &fks, need)?
+            self.expand_creates_short(scripthash, &fks, need)?
         };
         let mut hits = Vec::new();
         for row in self.join_spends_wave(&outs, need, view)? {
@@ -2935,6 +2959,34 @@ impl Query {
         Ok(hits)
     }
 
+    /// The spend read of a page no longer than its limit, under the bounds
+    /// [`Self::sh_matched_outs_within`] puts on the page's body decode: a
+    /// transaction past `--max-sh-creates` outputs is refused from its
+    /// `create.loc` row before its decode ([`StoreError::ShTxOutputsCap`]),
+    /// and more than the cap of outputs paying the script beyond the first
+    /// of each transaction after the wave that passed it
+    /// ([`StoreError::ShOutputsCap`]), so the read holds no more than that
+    /// many outputs plus one wave. With the cap lifted nothing is refused.
+    fn expand_creates_short(
+        &self,
+        scripthash: &[u8; 32],
+        fks: &[Fk],
+        need: ShJoinNeed,
+    ) -> Result<Vec<ScriptHashOutpoint>, QueryError> {
+        let cap = self.sh_decode_cap();
+        let mut extra = 0u64;
+        self.expand_create_fks_waved(
+            scripthash,
+            fks,
+            need,
+            |n_out| refuse_tx_outputs_past(n_out, cap),
+            |wave| {
+                extra = extra.saturating_add(extra_outputs_of(wave));
+                refuse_extra_outputs_past(extra, cap)
+            },
+        )
+    }
+
     #[doc(hidden)]
     pub fn sh_matched_outs(
         &self,
@@ -2949,11 +3001,9 @@ impl Query {
     /// its body is decoded ([`StoreError::ShTxOutputsCap`]), and more than
     /// `cap` outputs paying the script beyond the first of each transaction
     /// are refused after the wave that passed it
-    /// ([`StoreError::ShOutputsCap`]). Every row of a page pays the script
-    /// or spends from it at least once, so the extra outputs, not the rows,
-    /// are what a page can hold without bound. For the reads of a script
-    /// above the cap that no counted read has bounded: a reader page's rows
-    /// and its spenders' parents, and its cursor.
+    /// ([`refuse_extra_outputs_past`]). For every page body: a newest page's
+    /// rows and its spenders' parents, a reader page's, and a reader
+    /// cursor.
     fn sh_matched_outs_within(
         &self,
         scripthash: &[u8; 32],
@@ -2964,10 +3014,9 @@ impl Query {
             return Ok(HashMap::new());
         }
         // The bodies decode in the waves the spend read uses, so no decode
-        // holds more than one wave of outputs. With `cap` 0 their outputs
-        // were counted by that read, if it counts, so nothing is counted or
-        // refused here; a heavy turn it took is held by the caller until the
-        // page returns.
+        // holds more than one wave of outputs. A heavy turn that read took is
+        // held by the caller until the page returns. With `cap` 0 nothing is
+        // counted or refused.
         let mut matched = HashMap::new();
         let mut extra = 0u64;
         self.for_each_create_wave(
@@ -2997,13 +3046,7 @@ impl Query {
                     extra = extra.saturating_add(rows.len().saturating_sub(1) as u64);
                     matched.insert(create.fk, rows);
                 }
-                if cap > 0 && extra > u64::from(cap) {
-                    return Err(StoreError::ShOutputsCap {
-                        outputs: u32::try_from(extra).unwrap_or(u32::MAX),
-                        cap,
-                    });
-                }
-                Ok(())
+                refuse_extra_outputs_past(extra, cap)
             },
         )?;
         for fk in fks {
@@ -3611,7 +3654,8 @@ impl Query {
     /// the spend hits that can land on it: per row the net value for the
     /// script, funded minus spent, then [`apply_history_filter`] with the
     /// scan's cursor rule. A hit whose output does not pay the script is
-    /// left out.
+    /// left out. The bodies decode under `--max-sh-creates`
+    /// ([`Self::sh_matched_outs_within`]).
     #[doc(hidden)]
     pub fn newest_page_rows(
         &self,
@@ -3621,7 +3665,7 @@ impl Query {
         creates: Vec<(u32, Fk)>,
         hits: Vec<SpendHit>,
     ) -> Result<FilteredHistory<ScriptHashTxSummary>, QueryError> {
-        let (net, height_of) = self.page_net(scripthash, creates, hits, 0)?;
+        let (net, height_of) = self.page_net(scripthash, creates, hits, self.sh_decode_cap())?;
         let items = self.page_items(net.keys().copied(), &height_of)?;
         let filtered = apply_history_filter(&items, &page_filter(filter, scan));
         let rows = filtered
