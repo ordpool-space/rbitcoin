@@ -711,6 +711,106 @@ pub fn history_items_from_joined(
     apply_history_filter(&items, filter)
 }
 
+thread_local! {
+    static PAGE_FILL_ROWS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+/// Joined outputs the page-full checks of a paged join read on this
+/// thread ([`PageFill::add`]).
+#[doc(hidden)]
+pub fn page_fill_rows() -> u64 {
+    PAGE_FILL_ROWS.with(std::cell::Cell::get)
+}
+
+/// [`Query::history_page_full`] of a join that grows by flushed waves,
+/// kept as it grows: each wave is read once, so the checks of a page cost
+/// its join, not the join so far once per wave. The rows are those of
+/// [`history_items_from_joined`]: one per txid at its lowest height, a
+/// create at or above `to_height` left out with its spenders, and a spend
+/// at or above it left out.
+#[doc(hidden)]
+pub struct PageFill<'a> {
+    filter: &'a HistoryFilter,
+    by_txid: HashMap<[u8; 32], i64>,
+    /// The rows inside the height window, in height-ascending order.
+    rows: std::collections::BTreeSet<(i64, [u8; 32])>,
+}
+
+impl<'a> PageFill<'a> {
+    pub fn new(filter: &'a HistoryFilter) -> Self {
+        Self {
+            filter,
+            by_txid: HashMap::new(),
+            rows: Default::default(),
+        }
+    }
+
+    /// A height [`Self::note`] keeps is below `to_height`, so the window
+    /// is this check.
+    fn in_window(&self, height: i64) -> bool {
+        height >= i64::from(self.filter.from_height)
+    }
+
+    fn note(&mut self, txid: [u8; 32], height: i64) {
+        if self.filter.to_height.is_some_and(|to| height >= to) {
+            return;
+        }
+        let old = match self.by_txid.get(&txid).copied() {
+            Some(old) if old <= height => return,
+            old => old,
+        };
+        if let Some(old) = old {
+            self.rows.remove(&(old, txid));
+        }
+        self.by_txid.insert(txid, height);
+        if self.in_window(height) {
+            self.rows.insert((height, txid));
+        }
+    }
+
+    /// Adds one flushed wave of the join.
+    pub fn add(&mut self, joined: &[ShJoinedOut]) {
+        PAGE_FILL_ROWS.with(|c| c.set(c.get().saturating_add(joined.len() as u64)));
+        for rec in joined {
+            let created = i64::from(rec.out.create_height);
+            if self.filter.to_height.is_some_and(|to| created >= to) {
+                continue;
+            }
+            self.note(rec.out.txid, created);
+            for sp in &rec.spenders {
+                self.note(sp.txid, i64::from(sp.height));
+            }
+        }
+    }
+
+    /// [`Query::history_page_full`] of every wave added so far.
+    pub fn full(&self) -> bool {
+        let Some(limit) = self.filter.limit else {
+            return false;
+        };
+        let need = self.filter.offset.saturating_add(limit);
+        let Some(after) = self.filter.after_txid else {
+            return self.rows.len() >= need;
+        };
+        let Some(&height) = self.by_txid.get(&after) else {
+            return false;
+        };
+        if !self.in_window(height) {
+            return false;
+        }
+        let at = (height, after);
+        let past = match self.filter.order {
+            HistoryOrder::HeightAsc => self
+                .rows
+                .range((std::ops::Bound::Excluded(at), std::ops::Bound::Unbounded))
+                .take(need)
+                .count(),
+            HistoryOrder::NewestFirst => self.rows.range(..at).rev().take(need).count(),
+        };
+        past >= need
+    }
+}
+
 #[doc(hidden)]
 pub fn summaries_from_joined(
     joined: &[ShJoinedOut],
@@ -1872,7 +1972,8 @@ impl Query {
 
     /// Height-ascending page. Expand one create at a time. Spend slots flush
     /// when the next create has no spend slots, or those slots leave the open
-    /// peek group, then the page-full stop runs. The remainder flushes once.
+    /// peek group, then the page-full stop runs on [`PageFill`], which reads
+    /// each flushed wave once. The remainder flushes once.
     #[doc(hidden)]
     pub fn join_page_waves(
         &self,
@@ -1883,6 +1984,7 @@ impl Query {
         filter: &HistoryFilter,
     ) -> Result<(Vec<ShJoinedOut>, u128, u128), QueryError> {
         let mut out = Vec::new();
+        let mut fill = PageFill::new(filter);
         let mut pending = Vec::new();
         let mut pending_offs = Vec::new();
         let mut run = SpendSlotRun::new();
@@ -1910,12 +2012,16 @@ impl Query {
             if group_closed {
                 if !pending.is_empty() {
                     let t_s = std::time::Instant::now();
-                    out.extend(self.join_known_offs(&pending, &pending_offs, need, view)?);
+                    let wave = self.join_known_offs(&pending, &pending_offs, need, view)?;
                     spends_us = spends_us.saturating_add(t_s.elapsed().as_micros());
+                    if stop_at.is_none() {
+                        fill.add(&wave);
+                    }
+                    out.extend(wave);
                     pending.clear();
                     pending_offs.clear();
                     run.clear();
-                    if stop_at.is_none() && Self::history_page_full(&out, filter) {
+                    if stop_at.is_none() && fill.full() {
                         let keep = self.history_tail_keep(&out, filter, &fks[i..])?;
                         stop_at = Some(i.saturating_add(keep));
                     }

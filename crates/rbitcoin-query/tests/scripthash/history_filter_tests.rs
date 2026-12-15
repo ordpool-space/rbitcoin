@@ -278,6 +278,59 @@ fn history_page_full_sees_after_on_the_unfiltered_join() {
     assert!(!Query::history_page_full(&[newest, mid, old], &oldest));
 }
 
+/// `PageFill` answers what `history_page_full` answers on the join so far,
+/// wave after wave: over joins whose txids repeat across creates and
+/// spenders at other heights, and filters with a height window, offset,
+/// limit, a cursor in or out of the join, and both orders.
+#[test]
+fn page_fill_is_history_page_full_of_the_join_so_far() {
+    let mut seed = 0x9e37_79b9_7f4a_7c15u64;
+    let mut next = |n: u64| {
+        seed ^= seed << 13;
+        seed ^= seed >> 7;
+        seed ^= seed << 17;
+        seed % n
+    };
+    let mut fulls = 0;
+    for _ in 0..2_000 {
+        let n = next(14) as usize;
+        let joined: Vec<ShJoinedOut> = (0..n)
+            .map(|i| {
+                let spenders = (0..next(3))
+                    .map(|j| (next(9) as u8, next(12) as u32, 100 + j))
+                    .collect();
+                joined_out(next(9) as u8, next(12) as u32, i as u64 + 1, spenders)
+            })
+            .collect();
+        let f = HistoryFilter {
+            from_height: next(4) as u32,
+            to_height: [None, Some(next(13) as i64)][next(2) as usize],
+            limit: [None, Some(1 + next(4) as usize)][usize::from(next(5) != 0)],
+            after_txid: (next(2) == 0).then(|| {
+                let mut txid = [0u8; 32];
+                txid[0] = next(10) as u8;
+                txid
+            }),
+            order: [HistoryOrder::HeightAsc, HistoryOrder::NewestFirst][next(2) as usize],
+            after_absent_keeps_older: next(2) == 0,
+            after_height: None,
+            offset: next(4) as usize,
+        };
+        let mut fill = PageFill::new(&f);
+        let mut at = 0;
+        while at < joined.len() {
+            let end = (at + 1 + next(4) as usize).min(joined.len());
+            fill.add(&joined[at..end]);
+            at = end;
+            let want = Query::history_page_full(&joined[..at], &f);
+            let rows = history_items_from_joined(&joined[..at], &HistoryFilter::open()).rows;
+            assert_eq!(fill.full(), want, "{f:?} {rows:?}");
+            fulls += usize::from(want);
+        }
+    }
+    assert!(fulls > 500, "full answers {fulls}");
+}
+
 /// Already-filled spenders are left alone. `||` to `&&` would look up a
 /// fk the store does not hold.
 #[test]
