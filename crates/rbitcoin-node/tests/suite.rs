@@ -6,6 +6,7 @@ mod error;
 mod health;
 mod inhibit;
 mod lock;
+mod outputs_over_cap;
 mod regtest_rpc;
 mod run;
 mod tor_control;
