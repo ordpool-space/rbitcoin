@@ -1,0 +1,3 @@
+Changed
+
+- **An unpaged answer the spend-index reader serves counts outputs, not only creates.** Esplora chain stats, `/utxo` and the balance of a script above `--max-sh-creates` are admitted on the reader's entries (creates plus spend-list entries) as before, then count the outputs paying the script as they expand them: past the reader's entry bound the answer is refused with the bound's cause (Esplora 503, as a script with too many entries), and past `--heavy-sh-creates` outputs it takes the heavy turn. A transaction paying the script with more outputs in total than `--max-sh-creates` is refused before it is decoded, as on the counted join.

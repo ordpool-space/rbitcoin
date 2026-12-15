@@ -1,5 +1,6 @@
 use rbitcoin_consensus::Milestone;
 use rbitcoin_node::config::*;
+use rbitcoin_node::error::NodeError;
 use rbitcoin_primitives::Network;
 use rbitcoin_store::HeadScale;
 use std::path::{Path, PathBuf};
@@ -1596,4 +1597,47 @@ fn esplora_reply_bytes_holds_one_utxo_answer_or_the_node_refuses() {
         assert!(err.contains("must be >= 1"), "{bad}: {err}");
     }
     assert!(c.apply_kv("esplora_reply_bytes", "-1").is_err());
+}
+
+#[test]
+fn validate_refuses_an_empty_cold_datadir() {
+    let mut cfg = NodeConfig::default().with_datadir(tmp());
+    cfg.datadir.cold = Some(PathBuf::new());
+    assert_eq!(
+        cfg.validate().unwrap_err().to_string(),
+        NodeError::Config("datadir-cold must not be empty".into()).to_string()
+    );
+    cfg.datadir.cold = Some(tmp());
+    cfg.validate().unwrap();
+}
+
+#[test]
+fn validate_refuses_custom_signet_keys_out_of_place() {
+    let refusal = |cfg: &NodeConfig| cfg.validate().unwrap_err().to_string();
+    let config = |msg: &str| NodeError::Config(msg.into()).to_string();
+    let mut cfg = NodeConfig::default().with_datadir(tmp());
+    cfg.signet_challenge = Some(bitcoin::ScriptBuf::from_bytes(vec![0x51]));
+    assert_eq!(
+        refusal(&cfg),
+        config("signet-challenge and signet-block-time require network=signet")
+    );
+    cfg.network = Network::Signet;
+    cfg.validate().unwrap();
+    cfg.signet_block_time = Some(0);
+    assert_eq!(
+        refusal(&cfg),
+        config("signet-block-time must be greater than zero")
+    );
+    cfg.signet_block_time = Some(60);
+    cfg.validate().unwrap();
+    cfg.signet_challenge = None;
+    assert_eq!(
+        refusal(&cfg),
+        config("signet-block-time requires signet-challenge")
+    );
+    cfg.network = Network::Regtest;
+    assert_eq!(
+        refusal(&cfg),
+        config("signet-challenge and signet-block-time require network=signet")
+    );
 }

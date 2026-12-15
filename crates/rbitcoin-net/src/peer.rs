@@ -4229,27 +4229,16 @@ pub async fn handle_decoded_peer_msg(
     follow: &mut PeerFollowState,
     session: Option<&crate::peers::LivePeer>,
 ) -> Result<(), NetError> {
-    match msg.into_payload() {
+    let payload = msg.into_payload();
+    if ignored_over_send_budget(&payload, session) {
+        return Ok(());
+    }
+    match payload {
         NetworkMessage::GetData(inv) => serve_getdata(hub, out_tx, follow, session, inv).await?,
-        NetworkMessage::Inv(items) => {
-            if session.is_some_and(|s| s.send_over_budget()) {
-                return Ok(());
-            }
-            on_inv(hub, out_tx, follow, session, &items).await?
-        }
+        NetworkMessage::Inv(items) => on_inv(hub, out_tx, follow, session, &items).await?,
         NetworkMessage::NotFound(items) => on_notfound_job(hub, session, items).await?,
-        NetworkMessage::GetHeaders(gh) => {
-            if session.is_some_and(|s| s.send_over_budget()) {
-                return Ok(());
-            }
-            on_getheaders(hub, out_tx, follow, session, &gh).await?
-        }
-        NetworkMessage::GetBlocks(gb) => {
-            if session.is_some_and(|s| s.send_over_budget()) {
-                return Ok(());
-            }
-            on_getblocks(hub, out_tx, follow, session, &gb).await?
-        }
+        NetworkMessage::GetHeaders(gh) => on_getheaders(hub, out_tx, follow, session, &gh).await?,
+        NetworkMessage::GetBlocks(gb) => on_getblocks(hub, out_tx, follow, session, &gb).await?,
         NetworkMessage::Headers(headers) => {
             // The frame is already off the socket. Store it and clear the
             // locator latch. Getdata and the next getheaders wait in
@@ -4273,6 +4262,19 @@ pub async fn handle_decoded_peer_msg(
         other => handle_peer_sync_msg(&other, hub, out_tx, follow, session)?,
     }
     Ok(())
+}
+
+/// An `inv`, `getheaders` or `getblocks` from a peer whose send queue is
+/// over its budget is not handled: each can queue more for a peer that is
+/// not reading.
+fn ignored_over_send_budget(
+    payload: &NetworkMessage,
+    session: Option<&crate::peers::LivePeer>,
+) -> bool {
+    matches!(
+        payload,
+        NetworkMessage::Inv(_) | NetworkMessage::GetHeaders(_) | NetworkMessage::GetBlocks(_)
+    ) && session.is_some_and(|s| s.send_over_budget())
 }
 
 #[doc(hidden)]

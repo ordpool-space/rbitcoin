@@ -3,6 +3,7 @@
 //! pays a script beyond the first.
 
 use super::*;
+use rbitcoin_store::StoreError;
 
 /// One block per transaction, each paying `outs`.
 fn pays(g: &mut Gen, q: &Query, outs: &[&[u8]]) {
@@ -130,5 +131,41 @@ fn a_cancelled_probe_reports_what_it_read() {
     assert!(
         r.to_string().starts_with("sh-outputs probe: stopped "),
         "{r}"
+    );
+}
+
+/// A wave naming an fk past the last transaction loads no body for it,
+/// and the expand refuses it as corrupt rather than answering without
+/// that create's outputs.
+#[test]
+fn a_wave_with_an_fk_past_the_last_transaction_is_refused() {
+    let (_dir, q) = extra_outputs("sh-wave-unknown-fk");
+    let sh = script_hash(A);
+    let fks = q.store.scripthash.create_fks(&sh).unwrap();
+    let last = *q
+        .store
+        .scripthash
+        .create_fks(&script_hash(D))
+        .unwrap()
+        .last()
+        .unwrap();
+    let past = Fk(last.0 + 1);
+    let wave = [fks[0], past];
+    let missing = "invariant: SH create body missing after load";
+    match q.expand_create_fks_wave(&sh, &wave, ShJoinNeed::BALANCE) {
+        Err(StoreError::Corrupt(m)) => assert_eq!(m, missing),
+        other => panic!("expected the missing-body refusal, got {other:?}"),
+    }
+    let mut siblings = Vec::new();
+    match q.expand_create_fks_wave_siblings(&sh, &wave, ShJoinNeed::BALANCE, &mut siblings) {
+        Err(StoreError::Corrupt(m)) => assert_eq!(m, missing),
+        other => panic!("expected the missing-body refusal, got {other:?}"),
+    }
+    assert_eq!(
+        q.expand_create_fks_wave(&sh, &fks[..1], ShJoinNeed::BALANCE)
+            .unwrap()
+            .len(),
+        6,
+        "the same wave without the unknown fk expands A's first create"
     );
 }

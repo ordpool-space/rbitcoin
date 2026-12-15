@@ -332,12 +332,7 @@ impl Query {
             .get(sh)
             .map(|c| c.as_ref().clone())
             .unwrap_or_default();
-        while let Some(last) = cps.last() {
-            if last.height <= target && self.sh_rows_live(last, view)? {
-                break;
-            }
-            cps.pop();
-        }
+        self.sh_rows_trim(&mut cps, target, view)?;
         let every = self.sh_rows.every();
         let (from, mut rows) = cps.last().map_or((0, 0), |cp| (cp.height, cp.rows_below));
         let lo = match from {
@@ -353,21 +348,8 @@ impl Query {
         let mut last_rows = cps.last().map_or(0, |cp| cp.rows_below);
         let added = cps.len();
         loop {
-            if creates.needs_fill() {
-                creates.fill_with(SH_ROWS_WINDOW, &mut |b, n| {
-                    self.stable_sh_create_fks_from(sh, b, n)
-                })?;
-                if !step()? {
-                    return Ok(false);
-                }
-            }
-            if spenders.needs_fill() {
-                spenders.fill_with(SH_ROWS_WINDOW, &mut |b, n| {
-                    self.sh_spend_window(sh, &keys, &gap, b, n)
-                })?;
-                if !step()? {
-                    return Ok(false);
-                }
+            if !self.sh_rows_fill(sh, &keys, &gap, (&mut creates, &mut spenders), step)? {
+                return Ok(false);
             }
             let Some(fk) = FkWalk::next_of(&mut creates, &mut spenders) else {
                 break;
@@ -413,6 +395,53 @@ impl Query {
             cps.len() - added
         );
         self.keep_sh_rows(sh, cps)?;
+        Ok(true)
+    }
+
+    /// Drop the checkpoints at the end of `cps` above `target` or whose
+    /// blocks left the best chain at `view`.
+    fn sh_rows_trim(
+        &self,
+        cps: &mut Vec<ShRowsCheckpoint>,
+        target: u32,
+        view: &ChainView,
+    ) -> Result<(), QueryError> {
+        while let Some(last) = cps.last() {
+            if last.height <= target && self.sh_rows_live(last, view)? {
+                break;
+            }
+            cps.pop();
+        }
+        Ok(())
+    }
+
+    /// Read the next window of each of `sh`'s creates and spenders walks
+    /// that has none left, and run `step` after each read. `Ok(false)` as
+    /// soon as `step` is `false`.
+    fn sh_rows_fill(
+        &self,
+        sh: &[u8; 32],
+        keys: &([u8; 32], [u8; 32]),
+        gap: &[Fk],
+        (creates, spenders): (&mut FkWalk, &mut FkWalk),
+        step: &mut dyn FnMut() -> Result<bool, QueryError>,
+    ) -> Result<bool, QueryError> {
+        if creates.needs_fill() {
+            creates.fill_with(SH_ROWS_WINDOW, &mut |b, n| {
+                self.stable_sh_create_fks_from(sh, b, n)
+            })?;
+            if !step()? {
+                return Ok(false);
+            }
+        }
+        if spenders.needs_fill() {
+            spenders.fill_with(SH_ROWS_WINDOW, &mut |b, n| {
+                self.sh_spend_window(sh, keys, gap, b, n)
+            })?;
+            if !step()? {
+                return Ok(false);
+            }
+        }
         Ok(true)
     }
 

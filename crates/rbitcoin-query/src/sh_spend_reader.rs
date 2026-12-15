@@ -178,6 +178,14 @@ impl Drop for ShSpendReaderPageBudget {
     }
 }
 
+/// The entry bound on this thread: [`set_sh_spend_reader_max_entries`]'s
+/// while held, else [`sh_spend_reader_max_entries`] of `cap`.
+pub(crate) fn sh_spend_reader_entry_limit(cap: u32) -> u64 {
+    SH_SPEND_READER_MAX_ENTRIES
+        .with(std::cell::Cell::get)
+        .unwrap_or_else(|| sh_spend_reader_max_entries(cap))
+}
+
 /// The page budget on this thread: [`set_sh_spend_reader_page_budget`]'s
 /// while held, else [`sh_spend_reader_page_budget`] of `cap`.
 pub(crate) fn sh_spend_reader_page_limit(cap: u32) -> u64 {
@@ -283,6 +291,12 @@ impl Query {
             .ok())
     }
 
+    /// This thread does not hold [`ShSpendReaderAllowed`], or the index is
+    /// off: no reader serves a read here ([`ShSpendMiss::Unused`]).
+    pub(crate) fn sh_spend_reader_unused(&self) -> bool {
+        !sh_spend_reader_allowed() || !self.sh_spend_index_enabled()
+    }
+
     /// The reader for a read the cap would refuse, or the error that read
     /// answers: [`StoreError::ShSpendUnavailable`] with the reason when the
     /// index is on and allowed on this thread, else
@@ -327,7 +341,7 @@ impl Query {
     ) -> Result<Result<ShSpendReader, ShSpendMiss>, QueryError> {
         use rbitcoin_store::error::ShSpendRefusal;
         let refused = |r| Ok(Err(ShSpendMiss::Refused(r)));
-        if !sh_spend_reader_allowed() || !self.sh_spend_index_enabled() {
+        if self.sh_spend_reader_unused() {
             return Ok(Err(ShSpendMiss::Unused));
         }
         // The applied height is read before the lists. A block applied in
@@ -365,9 +379,7 @@ impl Query {
         let limit = match bound {
             ShSpendBound::Pages => sh_spend_reader_page_limit(self.max_sh_creates()),
             ShSpendBound::Entries => {
-                let max = SH_SPEND_READER_MAX_ENTRIES
-                    .with(std::cell::Cell::get)
-                    .unwrap_or_else(|| sh_spend_reader_max_entries(self.max_sh_creates()));
+                let max = sh_spend_reader_entry_limit(self.max_sh_creates());
                 if entries > max {
                     rbitcoin_log::debug!(
                         Query,

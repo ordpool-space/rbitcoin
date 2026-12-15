@@ -1000,22 +1000,30 @@ impl Query {
                     wave.push(fk);
                 }
             }
-            // Decode the window's creates in output-bounded waves, so a
-            // window holding creates with large output bodies does not decode
-            // them all at once.
-            for out in
-                self.expand_create_fks_waved_uncounted(&fold.sh, &wave, ShJoinNeed::BALANCE)?
-            {
-                if side.pending.back() != Some(&out.create_tx_fk.0) {
-                    side.pending.push_back(out.create_tx_fk.0);
-                }
-                if out.unspendable {
-                    continue;
-                }
-                let st = &mut fold.stats;
-                st.funded_txo_count = st.funded_txo_count.saturating_add(1);
-                st.funded_txo_sum = st.funded_txo_sum.saturating_add(out.value);
-            }
+            // Decode the window's creates in output-bounded waves and fold
+            // each wave's outputs before the next is decoded, so the fold
+            // holds one wave of outputs, not every output of the window.
+            let sh = fold.sh;
+            let stats = &mut fold.stats;
+            self.for_each_expanded_wave(
+                &sh,
+                &wave,
+                ShJoinNeed::BALANCE,
+                |_| Ok(()),
+                |outs| {
+                    for out in outs {
+                        if side.pending.back() != Some(&out.create_tx_fk.0) {
+                            side.pending.push_back(out.create_tx_fk.0);
+                        }
+                        if out.unspendable {
+                            continue;
+                        }
+                        stats.funded_txo_count = stats.funded_txo_count.saturating_add(1);
+                        stats.funded_txo_sum = stats.funded_txo_sum.saturating_add(out.value);
+                    }
+                    Ok(())
+                },
+            )?;
             fold.pace(pacer);
         }
         Ok(true)

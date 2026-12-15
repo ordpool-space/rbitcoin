@@ -2361,3 +2361,56 @@ async fn version_user_agent_cap_journey() {
 
     node.shutdown().await;
 }
+
+/// A peer whose send queue is over the budget gets no answer to a block
+/// `inv` or a `getblocks`: both would queue more for a peer that is not
+/// reading. Once the queue drains, the same two messages are answered.
+#[tokio::test]
+async fn inv_and_getblocks_over_the_send_budget_are_not_answered() {
+    let (_dir, hub) = rbitcoin_net::chain::tiny_regtest_hub_labeled("over-budget-inv-getblocks");
+    hub.ensure_genesis().unwrap();
+    hub.confirm_empty_regtest(20).unwrap();
+    let genesis = hub
+        .query
+        .wire_header_at_height(rbitcoin_primitives::Height(0))
+        .unwrap()
+        .block_hash();
+    let peers = rbitcoin_net::peers::PeerHub::new();
+    let bind = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 18446);
+    let peer = peers.register(
+        bind,
+        bind,
+        &hostile_ver(bind),
+        true,
+        rbitcoin_net::peers::PeerConnType::Inbound,
+    );
+    let (out_tx, mut out_rx) = peer.open_out();
+    let mut follow = PeerFollowState::new();
+    let unheld = BlockHash::from_byte_array([0x42; 32]);
+    let inv = || NetworkMessage::Inv(vec![Inventory::Block(unheld)]);
+    let getblocks =
+        || NetworkMessage::GetBlocks(GetBlocksMessage::new(vec![genesis], BlockHash::all_zeros()));
+
+    let held = hold_send_bytes(&peer, 2 * rbitcoin_net::peers::PEER_SEND_BUDGET);
+    assert!(peer.send_over_budget());
+    push(&hub, &out_tx, &mut follow, Some(&peer), inv()).await;
+    assert!(take_msgs(&mut out_rx).is_empty(), "inv over the budget");
+    push(&hub, &out_tx, &mut follow, Some(&peer), getblocks()).await;
+    assert!(take_msgs(&mut out_rx).is_empty(), "getblocks over the budget");
+
+    drop(held);
+    assert!(!peer.send_over_budget());
+    push(&hub, &out_tx, &mut follow, Some(&peer), inv()).await;
+    assert!(
+        take_msgs(&mut out_rx)
+            .iter()
+            .any(|m| matches!(m, NetworkMessage::GetHeaders(_))),
+        "an inv for an unheld block under the budget asks for headers"
+    );
+    push(&hub, &out_tx, &mut follow, Some(&peer), getblocks()).await;
+    let replies = take_msgs(&mut out_rx);
+    let Some(NetworkMessage::Inv(blocks)) = replies.first() else {
+        panic!("getblocks under the budget is answered with an inv: {replies:?}");
+    };
+    assert_eq!(blocks.len(), 20, "blocks 1 to 20 after the genesis locator");
+}
