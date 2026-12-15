@@ -794,6 +794,12 @@ pub struct Query {
     #[cfg(debug_assertions)]
     #[doc(hidden)]
     pub sh_spend_list_loads: AtomicU64,
+    /// Most outputs one scripthash create decode held at once: the join
+    /// expansion ([`Self::expand_create_fks_wave`]) and the body decode of a
+    /// newest-first page. Debug builds only.
+    #[cfg(debug_assertions)]
+    #[doc(hidden)]
+    pub sh_decode_wave_peak: AtomicU64,
     /// [`Self::block_touch`] sets built from the store. Debug builds only.
     #[cfg(debug_assertions)]
     pub block_touch_builds: AtomicU64,
@@ -1246,6 +1252,8 @@ impl Query {
             sh_posting_loads: AtomicU64::new(0),
             #[cfg(debug_assertions)]
             sh_spend_list_loads: AtomicU64::new(0),
+            #[cfg(debug_assertions)]
+            sh_decode_wave_peak: AtomicU64::new(0),
             #[cfg(debug_assertions)]
             block_touch_builds: AtomicU64::new(0),
             genesis_coinbase_txid: std::sync::OnceLock::new(),
@@ -3312,6 +3320,13 @@ impl Query {
     #[cfg(debug_assertions)]
     pub fn sample_reset_sh_posting_loads(&self) -> u64 {
         self.sh_posting_loads.swap(0, AtomicOrdering::Relaxed)
+    }
+
+    /// Sample-and-reset the most outputs one scripthash create decode held.
+    #[cfg(debug_assertions)]
+    #[doc(hidden)]
+    pub fn sample_reset_sh_decode_wave_peak(&self) -> u64 {
+        self.sh_decode_wave_peak.swap(0, AtomicOrdering::Relaxed)
     }
 
     /// Sample-and-reset [`Self::block_touch`] sets built from the store.

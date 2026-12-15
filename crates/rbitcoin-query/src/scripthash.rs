@@ -894,6 +894,48 @@ impl std::fmt::Display for ShJoinNeed {
 }
 
 impl Query {
+    /// Load and decode the output bodies of `fks` in one
+    /// [`super::load_creates_once`] call. Every scripthash create decode goes
+    /// through here, so the debug meter `sh_decode_wave_peak` sees the most
+    /// outputs any one decode held.
+    fn load_sh_create_wave(&self, fks: &[Fk]) -> Result<Vec<super::CombinedCreate>, QueryError> {
+        let loaded = super::load_creates_once(&self.store, fks, IdxBodyMode::Outs)?;
+        self.note_sh_decode(&loaded);
+        Ok(loaded)
+    }
+
+    /// [`Self::load_sh_create_wave`] for creates whose `create.loc` rows
+    /// [`Self::for_each_create_wave`] already read: the rows are passed on
+    /// ([`super::combined_stage::load_creates_at_locs`]), so no row is read
+    /// twice.
+    fn load_sh_create_wave_at_locs(
+        &self,
+        fks: &[Fk],
+        locs: &[Option<rbitcoin_store::CreateLocPair>],
+    ) -> Result<Vec<super::CombinedCreate>, QueryError> {
+        let loaded =
+            super::combined_stage::load_creates_at_locs(&self.store, fks, locs, IdxBodyMode::Outs)?;
+        self.note_sh_decode(&loaded);
+        Ok(loaded)
+    }
+
+    /// Record in the debug meter `sh_decode_wave_peak` the outputs one
+    /// decode held.
+    #[cfg_attr(not(debug_assertions), allow(clippy::unused_self, unused_variables))]
+    fn note_sh_decode(&self, loaded: &[super::CombinedCreate]) {
+        #[cfg(debug_assertions)]
+        {
+            let decoded: usize = loaded
+                .iter()
+                .filter_map(|c| c.decoded_outs.as_ref().map(|(_, outs, _)| outs.len()))
+                .sum();
+            self.sh_decode_wave_peak.fetch_max(
+                u64::try_from(decoded).unwrap_or(u64::MAX),
+                std::sync::atomic::Ordering::Relaxed,
+            );
+        }
+    }
+
     /// Expand confirmed-strong create fks in one idx→body wave (`load_creates_once`).
     #[doc(hidden)]
     pub fn expand_create_fks_wave(
@@ -932,7 +974,7 @@ impl Query {
         if fks.is_empty() {
             return Ok(Vec::new());
         }
-        let loaded = super::load_creates_once(&self.store, fks, IdxBodyMode::Outs)?;
+        let loaded = self.load_sh_create_wave(fks)?;
         if loaded.len() != fks.len() {
             return Err(StoreError::Corrupt(
                 "invariant: SH create body missing after load",
@@ -1352,27 +1394,20 @@ impl Query {
         }
     }
 
-    /// Expand `fks` for an unpaged read, decoding at most [`SH_JOIN_WAVE`]
-    /// creates and [`Self::sh_join_wave_budget`] outputs per
-    /// [`Self::expand_create_fks_wave`] call, so no single decode holds more
-    /// than the wave budget of outputs. A create's `n_out` is read from
-    /// `create.loc` metadata without decoding the body; a create whose
-    /// `n_out` alone exceeds the budget is a wave of its own (its whole
-    /// output body decodes at once, and a create cannot be split below
-    /// itself). `inspect` runs per create before its wave is decoded;
-    /// `on_wave` runs after each decoded wave. Both are no-ops for a read
-    /// that only needs the bound, so every caller decodes in output-bounded
-    /// waves whether or not it counts outputs or refuses.
-    fn expand_create_fks_waved(
+    /// Split `fks` into decode waves of at most [`SH_JOIN_WAVE`] creates and
+    /// [`Self::sh_join_wave_budget`] outputs, and run `wave` on each, so no
+    /// single decode holds more than the wave budget of outputs. A create's
+    /// `n_out` is read from `create.loc` metadata without decoding the body;
+    /// a create whose `n_out` alone exceeds the budget is a wave of its own
+    /// (its whole output body decodes at once, and a create cannot be split
+    /// below itself). `inspect` runs per create before its wave is decoded.
+    fn for_each_create_wave(
         &self,
-        scripthash: &[u8; 32],
         fks: &[Fk],
-        need: ShJoinNeed,
         mut inspect: impl FnMut(u64) -> Result<(), QueryError>,
-        mut on_wave: impl FnMut(&[ScriptHashOutpoint]) -> Result<(), QueryError>,
-    ) -> Result<Vec<ScriptHashOutpoint>, QueryError> {
+        mut wave: impl FnMut(&[Fk], &[Option<rbitcoin_store::CreateLocPair>]) -> Result<(), QueryError>,
+    ) -> Result<(), QueryError> {
         let wave_budget = self.sh_join_wave_budget();
-        let mut creates = Vec::new();
         for chunk in fks.chunks(SH_JOIN_WAVE) {
             let locs = self.store.tx_create_loc_range_batch(chunk)?;
             if locs.len() != chunk.len() {
@@ -1384,18 +1419,38 @@ impl Query {
                 let n_out = loc.map_or(1, |l| u64::from(l.n_out));
                 inspect(n_out)?;
                 if i > start && decoded.saturating_add(n_out) > wave_budget {
-                    let wave = self.expand_create_fks_wave(scripthash, &chunk[start..i], need)?;
-                    on_wave(&wave)?;
-                    creates.extend(wave);
+                    wave(&chunk[start..i], &locs[start..i])?;
                     start = i;
                     decoded = 0;
                 }
                 decoded = decoded.saturating_add(n_out);
             }
-            let wave = self.expand_create_fks_wave(scripthash, &chunk[start..], need)?;
+            wave(&chunk[start..], &locs[start..])?;
+        }
+        Ok(())
+    }
+
+    /// Expand `fks` for an unpaged read in the waves of
+    /// [`Self::for_each_create_wave`], one [`Self::expand_create_fks_wave`]
+    /// call per wave. `inspect` runs per create before its wave is decoded;
+    /// `on_wave` runs after each decoded wave. Both are no-ops for a read
+    /// that only needs the bound, so every caller decodes in output-bounded
+    /// waves whether or not it counts outputs or refuses.
+    fn expand_create_fks_waved(
+        &self,
+        scripthash: &[u8; 32],
+        fks: &[Fk],
+        need: ShJoinNeed,
+        inspect: impl FnMut(u64) -> Result<(), QueryError>,
+        mut on_wave: impl FnMut(&[ScriptHashOutpoint]) -> Result<(), QueryError>,
+    ) -> Result<Vec<ScriptHashOutpoint>, QueryError> {
+        let mut creates = Vec::new();
+        self.for_each_create_wave(fks, inspect, |chunk, _| {
+            let wave = self.expand_create_fks_wave(scripthash, chunk, need)?;
             on_wave(&wave)?;
             creates.extend(wave);
-        }
+            Ok(())
+        })?;
         Ok(creates)
     }
 
@@ -2632,30 +2687,40 @@ impl Query {
         if fks.is_empty() {
             return Ok(HashMap::new());
         }
-        let loaded = super::load_creates_once(&self.store, fks, IdxBodyMode::Outs)?;
+        // The bodies decode in the waves the spend read uses, so no decode
+        // holds more than one wave of outputs. Their outputs were counted by
+        // that read, if it counts, so nothing is counted or refused here; a
+        // heavy turn it took is held by the caller until the page returns.
         let mut matched = HashMap::new();
-        for create in loaded {
-            let Some((_tx, outs, _rels)) = &create.decoded_outs else {
-                return Err(StoreError::Corrupt(
-                    "invariant: SH create missing decoded outs",
-                ));
-            };
-            let mut rows = Vec::new();
-            for (vout, o) in outs.iter().enumerate() {
-                if script_hash(&o.script) != *scripthash {
-                    continue;
+        self.for_each_create_wave(
+            fks,
+            |_| Ok(()),
+            |chunk, locs| {
+                for create in self.load_sh_create_wave_at_locs(chunk, locs)? {
+                    let Some((_tx, outs, _rels)) = &create.decoded_outs else {
+                        return Err(StoreError::Corrupt(
+                            "invariant: SH create missing decoded outs",
+                        ));
+                    };
+                    let mut rows = Vec::new();
+                    for (vout, o) in outs.iter().enumerate() {
+                        if script_hash(&o.script) != *scripthash {
+                            continue;
+                        }
+                        // An unspendable output keeps its row (the tx stays
+                        // on the page) but funds no coin.
+                        let value = if rbitcoin_consensus::policy::is_unspendable(&o.script) {
+                            0
+                        } else {
+                            o.value as i64
+                        };
+                        rows.push((vout as u32, value));
+                    }
+                    matched.insert(create.fk, rows);
                 }
-                // An unspendable output keeps its row (the tx stays on the
-                // page) but funds no coin.
-                let value = if rbitcoin_consensus::policy::is_unspendable(&o.script) {
-                    0
-                } else {
-                    o.value as i64
-                };
-                rows.push((vout as u32, value));
-            }
-            matched.insert(create.fk, rows);
-        }
+                Ok(())
+            },
+        )?;
         for fk in fks {
             if !matched.contains_key(fk) {
                 return Err(StoreError::Corrupt(

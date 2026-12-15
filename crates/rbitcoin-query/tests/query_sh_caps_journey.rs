@@ -1051,6 +1051,110 @@ fn heavy_turn_counts_outputs_not_transactions() {
     assert_eq!(q.heavy_sh_join.available_permits(), 1);
 }
 
+/// A newest-first page longer than its limit decodes the bodies of its
+/// rows in the same output-bounded waves as its spend read. With
+/// `--max-sh-creates` at 4, two transactions at one height each pay the
+/// script once among three outputs; a page of one keeps both (same
+/// height), counts two outputs paying the script and is served, and no
+/// decode holds more than one transaction's three outputs.
+#[cfg(debug_assertions)]
+#[test]
+fn newest_page_body_decodes_in_output_bounded_waves() {
+    let (_dir, q) = rbitcoin_query::testutil::tiny_query_labeled("sh-page-body-waves");
+    q.set_max_sh_creates(4);
+    let (paid, other): (&[u8], &[u8]) = (&[0x63], &[0x64]);
+    let mut first = pay_outputs(2, 3, other);
+    first.outputs[0] = OutputRecord::unspent(1, paid.to_vec());
+    let mut second = pay_outputs(3, 3, other);
+    second.outputs[0] = OutputRecord::unspent(1, paid.to_vec());
+    let tip = outputs_block(&q, None, &[pay_outputs(1, 1, &[0x53])]);
+    outputs_block(&q, tip, &[first, second]);
+    let sh = script_hash(paid);
+    assert_eq!(q.scripthash_create_count(&sh).unwrap(), 2);
+    assert!(q.spend_index_enabled());
+    let mut filter = rbitcoin_query::scripthash::HistoryFilter::esplora_chain_page(None);
+    filter.limit = Some(1);
+    let view = q.pin_sh_chain_view().unwrap().expect("sh view");
+    let _ = q.sample_reset_sh_decode_wave_peak();
+    let rows = q
+        .scripthash_history_summary_filtered_in(&sh, &filter, &view)
+        .expect("newest page of one")
+        .rows;
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].value, 1);
+    assert_eq!(q.sample_reset_sh_decode_wave_peak(), 3);
+}
+
+/// The page body decode reads a create's `create.loc` row to split its
+/// waves, then loads the body at that row
+/// ([`rbitcoin_query::combined_stage::load_creates_at_locs`]). A row read
+/// before the create's block is disconnected and the chain re-extended
+/// still loads that create's own outputs, the same as a fresh load: the
+/// disconnect keeps the archived create and the re-extension appends new
+/// creates past it.
+#[test]
+fn a_create_loc_row_read_before_a_reorg_still_loads_its_own_outputs() {
+    let (_dir, q) = rbitcoin_query::testutil::tiny_query_labeled("sh-loc-across-reorg");
+    let paid: &[u8] = &[0x65];
+    let first = pay_outputs(2, 3, paid);
+    let txid = first.tx.txid;
+    let tip = outputs_block(&q, None, &[pay_outputs(1, 1, &[0x53])]);
+    outputs_block(&q, tip, &[first]);
+    let fk = q.store().get_fk_by_txid(&txid).unwrap().expect("create fk");
+    let locs = q.store().tx_create_loc_range_batch(&[fk]).unwrap();
+    assert!(locs[0].is_some());
+    let load_at_locs = || {
+        rbitcoin_query::combined_stage::load_creates_at_locs(
+            q.store(),
+            &[fk],
+            &locs,
+            rbitcoin_store::IdxBodyMode::Outs,
+        )
+        .unwrap()
+    };
+    let outs = |c: &[rbitcoin_query::CombinedCreate]| {
+        c.iter()
+            .map(|c| {
+                c.decoded_outs
+                    .as_ref()
+                    .expect("decoded outs")
+                    .1
+                    .iter()
+                    .map(|o| (o.value, o.script.clone()))
+                    .collect::<Vec<_>>()
+            })
+            .collect::<Vec<_>>()
+    };
+    let before = outs(&load_at_locs());
+    assert_eq!(
+        before,
+        vec![(1..=3).map(|v| (v, paid.to_vec())).collect::<Vec<_>>()]
+    );
+
+    q.disconnect_tip().unwrap();
+    let other: &[u8] = &[0x66];
+    let mut replacement = pay_outputs(3, 4, other);
+    replacement.tx.locktime = 1;
+    let replacement_txid = replacement.tx.txid;
+    outputs_block(&q, tip, &[replacement]);
+    let appended = q
+        .store()
+        .get_fk_by_txid(&replacement_txid)
+        .unwrap()
+        .expect("replacement fk");
+    assert!(appended.0 > fk.0, "the re-extension appends past the create");
+
+    let after = outs(&load_at_locs());
+    assert_eq!(after, before);
+    let fresh = rbitcoin_query::load_creates_once(
+        q.store(),
+        &[fk],
+        rbitcoin_store::IdxBodyMode::Outs,
+    )
+    .unwrap();
+    assert_eq!(outs(&fresh), before);
+}
+
 #[cfg(debug_assertions)]
 static SH_PAGE_BODY_HELD: std::sync::atomic::AtomicBool =
     std::sync::atomic::AtomicBool::new(false);
