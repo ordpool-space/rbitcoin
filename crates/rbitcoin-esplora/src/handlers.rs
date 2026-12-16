@@ -2598,7 +2598,9 @@ fn collect_bulk_pages<T>(
         };
         for item in items {
             match seen.entry(key(&item).2) {
-                std::collections::hash_map::Entry::Occupied(at) => merge(&mut rows[*at.get()], &item),
+                std::collections::hash_map::Entry::Occupied(at) => {
+                    merge(&mut rows[*at.get()], &item)
+                }
                 std::collections::hash_map::Entry::Vacant(slot) => {
                     slot.insert(rows.len());
                     rows.push(item);
@@ -2870,6 +2872,56 @@ pub async fn post_addresses_txs_summary(
         post_multi_body(
             st.clone(),
             MultiKind::Address,
+            q.clone(),
+            body.clone(),
+            true,
+            client.clone(),
+        )
+    })
+    .await
+}
+
+/// `POST /addresses/txs/summary/:last_seen_txid`: the path cursor of
+/// electrs (ordpool-electrs `9267405` `src/rest.rs:1209-1224`). A query
+/// `after_txid` is not read; an unparseable path cursor is 422 as on the
+/// single-script routes.
+pub async fn post_addresses_txs_summary_cursor(
+    State(st): State<AppState>,
+    JoinClient(client): JoinClient,
+    Path(last): Path<String>,
+    body: Bytes,
+) -> Response {
+    let q = AfterTxidQuery {
+        after_txid: Some(last),
+    };
+    spawn_join(move || {
+        post_multi_body(
+            st.clone(),
+            MultiKind::Address,
+            q.clone(),
+            body.clone(),
+            true,
+            client.clone(),
+        )
+    })
+    .await
+}
+
+/// `POST /scripthashes/txs/summary/:last_seen_txid`, as
+/// [`post_addresses_txs_summary_cursor`].
+pub async fn post_scripthashes_txs_summary_cursor(
+    State(st): State<AppState>,
+    JoinClient(client): JoinClient,
+    Path(last): Path<String>,
+    body: Bytes,
+) -> Response {
+    let q = AfterTxidQuery {
+        after_txid: Some(last),
+    };
+    spawn_join(move || {
+        post_multi_body(
+            st.clone(),
+            MultiKind::Scripthash,
             q.clone(),
             body.clone(),
             true,

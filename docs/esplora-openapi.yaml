@@ -781,6 +781,19 @@ paths:
         "413": { $ref: "#/components/responses/TooLarge" }
         "422": { $ref: "#/components/responses/AfterTxidNotFound" }
         "503": { $ref: "#/components/responses/Unavailable" }
+  /addresses/txs/summary/{last_seen_txid}:
+    post:
+      tags: [addresses]
+      summary: Next merged compact page for several addresses after `last_seen_txid`
+      description: The cursor is the path segment only, as electrs. `?after_txid=` is not read. An unknown or unparseable path txid is 422 `after_txid not found`.
+      parameters: [{ $ref: "#/components/parameters/LastSeenTxid" }, { $ref: "#/components/parameters/ClientHeader" }]
+      requestBody: { $ref: "#/components/requestBodies/AddressArray" }
+      responses:
+        "200": { $ref: "#/components/responses/SummaryList" }
+        "400": { $ref: "#/components/responses/BadRequest" }
+        "413": { $ref: "#/components/responses/TooLarge" }
+        "422": { $ref: "#/components/responses/AfterTxidNotFound" }
+        "503": { $ref: "#/components/responses/Unavailable" }
   /scripthashes/txs:
     post:
       tags: [addresses]
@@ -805,6 +818,20 @@ paths:
       tags: [addresses]
       summary: Merged compact page for several scripthashes (rbitcoin dialect)
       parameters: [{ $ref: "#/components/parameters/AfterTxid" }, { $ref: "#/components/parameters/ClientHeader" }]
+      requestBody: { $ref: "#/components/requestBodies/ScripthashArray" }
+      responses:
+        "200": { $ref: "#/components/responses/SummaryList" }
+        "400": { $ref: "#/components/responses/BadRequest" }
+        "413": { $ref: "#/components/responses/TooLarge" }
+        "422": { $ref: "#/components/responses/AfterTxidNotFound" }
+        "503": { $ref: "#/components/responses/Unavailable" }
+
+  /scripthashes/txs/summary/{last_seen_txid}:
+    post:
+      tags: [addresses]
+      summary: Next merged compact page for several scripthashes after `last_seen_txid`
+      description: The cursor is the path segment only, as electrs. `?after_txid=` is not read. An unknown or unparseable path txid is 422 `after_txid not found`.
+      parameters: [{ $ref: "#/components/parameters/LastSeenTxid" }, { $ref: "#/components/parameters/ClientHeader" }]
       requestBody: { $ref: "#/components/requestBodies/ScripthashArray" }
       responses:
         "200": { $ref: "#/components/responses/SummaryList" }

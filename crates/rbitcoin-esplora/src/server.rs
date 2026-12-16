@@ -2308,6 +2308,14 @@ pub async fn run_esplora(
             "/scripthashes/txs/summary",
             post(handlers::post_scripthashes_txs_summary),
         )
+        .route(
+            "/addresses/txs/summary/{last}",
+            post(handlers::post_addresses_txs_summary_cursor),
+        )
+        .route(
+            "/scripthashes/txs/summary/{last}",
+            post(handlers::post_scripthashes_txs_summary_cursor),
+        )
         .route("/address/{addr}", get(handlers::address_info))
         .route("/address/{addr}/utxo", get(handlers::address_utxo))
         .route("/address/{addr}/txs", get(handlers::address_txs))

@@ -417,8 +417,8 @@ async fn multi_page_same_height_follows_block_order() {
 /// The txids sort the other way, so a txid bound keeps a2 and drops a1.
 #[tokio::test]
 async fn multi_cursor_of_one_script_keeps_the_others_older_in_block_order() {
-    let (_a, spk_a) = regtest_p2wpkh();
-    let (_b, spk_b) = regtest_p2wpkh_sk(9);
+    let (addr_a, spk_a) = regtest_p2wpkh();
+    let (addr_b, spk_b) = regtest_p2wpkh_sk(9);
     let sh_a = hex_encode(script_hash(spk_a.as_bytes()));
     let sh_b = hex_encode(script_hash(spk_b.as_bytes()));
     let (dir, q) = temp_query("multi-cursor-block-order");
@@ -433,7 +433,7 @@ async fn multi_cursor_of_one_script_keeps_the_others_older_in_block_order() {
     let (h1, cb1) = coinbase(1, prev, Some(h0.hash));
     q.connect_block(Height(1), &h1, &[cb1, a1, b1, a2]).unwrap();
     let q = Arc::new(q);
-    let app = app_with_join(q, Arc::new(Mutex::new(JoinCache::default())), true);
+    let app = app_with_join(Arc::clone(&q), Arc::new(Mutex::new(JoinCache::default())), true);
     let body = serde_json::to_vec(&json!([sh_a, sh_b])).unwrap();
     for path in ["/scripthashes/txs", "/scripthashes/txs/summary"] {
         let rows = post_wallet_rows(&app, path, &body, None).await;
@@ -445,6 +445,23 @@ async fn multi_cursor_of_one_script_keeps_the_others_older_in_block_order() {
         let rows = post_wallet_rows(&app, path, &body, Some(&b1_id)).await;
         assert_eq!(row_txids(&rows), vec![a1_id.as_str(), a0_id.as_str()], "{path} after b1");
     }
+    // electrs' path cursor on the summary posts (ordpool-electrs `9267405`
+    // `src/rest.rs:1209-1224`): the same page as `?after_txid=`.
+    let cfg = EsploraConfig::with_network("127.0.0.1:0".parse().unwrap(), Network::Regtest);
+    let handle = run_esplora(cfg, Arc::clone(&q), None).await.expect("listen");
+    for path in ["/addresses/txs/summary", "/scripthashes/txs/summary"] {
+        let body = if path.starts_with("/addresses") {
+            serde_json::to_vec(&json!([addr_a.to_string(), addr_b.to_string()])).unwrap()
+        } else {
+            body.clone()
+        };
+        let (st, resp) = http_post(handle.local_addr, &format!("{path}/{b1_id}"), &body).await;
+        assert_eq!(st, 200, "{path}/:last: {resp}");
+        assert_eq!(txids_of(&resp), vec![a1_id.clone(), a0_id.clone()], "{path}/:last");
+        let (st, resp) = http_post(handle.local_addr, &format!("{path}/zz"), &body).await;
+        assert_eq!((st, resp.as_str()), (422, "after_txid not found"), "{path}/zz");
+    }
+    handle.shutdown().await;
     let _ = std::fs::remove_dir_all(&dir);
 }
 
