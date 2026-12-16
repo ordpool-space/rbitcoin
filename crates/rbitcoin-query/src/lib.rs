@@ -44,6 +44,7 @@ pub mod sh_spend_index;
 pub mod sh_spend_reader;
 #[doc(hidden)]
 pub mod sh_totals;
+pub mod sh_totals_pass;
 pub mod sh_unspent;
 #[doc(hidden)]
 pub mod soft_densify;

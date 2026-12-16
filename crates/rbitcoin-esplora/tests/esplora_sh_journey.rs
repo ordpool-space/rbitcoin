@@ -2130,7 +2130,11 @@ async fn tracked_stats_above_the_cap_answer_without_an_earlier_read() {
     let Tracked { dir, q, .. } = tracked_address("esplora-sh-totals-pass", &spk, 31, 14);
     q.set_sh_totals(true);
     let q = Arc::new(q);
-    while q.sh_totals_seed_next(Default::default(), &mut NoPace).unwrap().is_some() {}
+    // Seed until nothing is left: one script at a time, or the shared
+    // pass the cost picks for the tracked scripts.
+    while q.sh_totals_seed_next(Default::default(), &mut NoPace).unwrap().is_some()
+        || q.sh_totals_pass_pending()
+    {}
     let cfg = EsploraConfig::with_network("127.0.0.1:0".parse().unwrap(), Network::Regtest);
     let handle = run_esplora(cfg, Arc::clone(&q), None).await.expect("listen");
     let reads = [format!("/address/{addr}"), format!("/scripthash/{sh}")];

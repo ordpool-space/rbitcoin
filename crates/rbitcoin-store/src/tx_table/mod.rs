@@ -3462,12 +3462,42 @@ impl TxTable {
     ///
     /// Body IO is libc `pread` (not the TLS uring ring). Collect is nCPU workers
     /// each doing one large sequential span — not a completion machine. The ring
-    /// 5 s wait is a lost-CQE fence for 4 KiB lookup/g-page waves.
+    /// 5 s wait is a lost-CQE fence for 4 KiB lookup/g-page waves.
     pub fn for_each_script_hashes_in_fk_span(
         &self,
         first: u64,
         last: u64,
         mut f: impl FnMut(Fk, [u8; 32]) -> Result<(), StoreError>,
+    ) -> Result<(), StoreError> {
+        self.for_each_packed_create_in_fk_span(first, last, |fk, raw, n_out| {
+            visit_packed_script_hashes(raw, n_out, Some(&self.secret), |sh| f(fk, sh))
+        })
+    }
+
+    /// [`Self::for_each_script_hashes_in_fk_span`] yielding each out's value
+    /// in sats and its script, in fk and vout order.
+    pub fn for_each_output_in_fk_span(
+        &self,
+        first: u64,
+        last: u64,
+        mut f: impl FnMut(Fk, u64, &[u8]) -> Result<(), StoreError>,
+    ) -> Result<(), StoreError> {
+        self.for_each_packed_create_in_fk_span(first, last, |fk, raw, n_out| {
+            visit_packed_outputs(raw, n_out, Some(&self.secret), |value, script| {
+                f(fk, value, script)
+            })
+        })
+    }
+
+    /// The packed `txout.body` row and output count of each create
+    /// `first..=last`, read in coalesced spans of at most
+    /// `SCRIPT_HASH_COLLECT_SPAN` bytes. Stops at the first create without a
+    /// `create.loc` row.
+    fn for_each_packed_create_in_fk_span(
+        &self,
+        first: u64,
+        last: u64,
+        mut f: impl FnMut(Fk, &[u8], u32) -> Result<(), StoreError>,
     ) -> Result<(), StoreError> {
         if last < first {
             return Ok(());
@@ -3511,12 +3541,7 @@ impl TxTable {
                         return Err(StoreError::Corrupt("txout span short for fk range"));
                     }
                     let fk = Fk(first.saturating_add(k as u64));
-                    visit_packed_script_hashes(
-                        &buf[rel..end],
-                        n_outs[k],
-                        Some(&self.secret),
-                        |sh| f(fk, sh),
-                    )?;
+                    f(fk, &buf[rel..end], n_outs[k])?;
                 }
                 Ok(())
             })?;
