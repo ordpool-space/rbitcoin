@@ -7,12 +7,14 @@ use rbitcoin_log::Level;
 use rbitcoin_query::scripthash::{
     set_offset_walk_chunk, HistoryFilter, HistoryOrder, ScriptHashTxSummary,
 };
+use rbitcoin_query::sh_rows::ShRowsList;
 use rbitcoin_query::sh_spend_index::{ShSpendScanAt, SH_SPEND_APPLIED_NAME, SH_SPEND_SCAN_NAME};
 use rbitcoin_query::sh_spend_reader::{
     allow_sh_spend_reader, set_sh_spend_reader_max_entries, set_sh_spend_reader_page_budget,
     sh_spend_reader_max_entries, sh_spend_reader_page_budget, SH_SPEND_READER_MAX_GAP,
 };
 use rbitcoin_store::error::{ShSpendRefusal, StoreError as QueryError};
+use rbitcoin_store::scripthash_range::ShPageHint;
 
 fn filter(after: Option<[u8; 32]>, k: usize) -> HistoryFilter {
     HistoryFilter {
@@ -2011,17 +2013,126 @@ fn checkpoints_off_the_best_chain_name_no_pages() {
     assert_offsets_with_checkpoints_are_join(&q);
 }
 
-/// A reorg below the history whose blocks come back moves their spends to
-/// the live list and frees the history pages a checkpoint above the fork
-/// names, while that checkpoint is on the best chain again. A read does
-/// not start at a freed page or follow it into the live list: every
-/// offset is the join's.
+/// A's checkpoints with each live page they name replaced by `hint`, so
+/// every read of A's live list that starts at a checkpoint page is offered
+/// `hint`.
+fn name_live_page(q: &Query, hint: ShPageHint) {
+    let sh = script_hash(A);
+    let live = ShRowsList::Live as usize;
+    let cps = q
+        .sh_rows_checkpoints(&sh)
+        .expect("kept")
+        .iter()
+        .map(|cp| {
+            let mut cp = *cp;
+            if cp.pages[live].is_some() {
+                cp.pages[live] = Some(hint);
+            }
+            cp
+        })
+        .collect();
+    q.set_sh_rows_checkpoints(&sh, cps).unwrap();
+}
+
+/// Newest-first pages that start at the newest row of each height in
+/// `heights` are the join's.
+fn assert_newest_pages_at_are_join(
+    q: &Query,
+    newest: &[ScriptHashTxSummary],
+    heights: &[u32],
+    label: &str,
+) {
+    for h in heights {
+        let offset = newest
+            .iter()
+            .position(|r| r.height == i64::from(*h))
+            .expect("A has rows at the height");
+        assert_eq!(
+            offset_page(q, offset, HistoryOrder::NewestFirst, 25, true),
+            join_slice(newest, offset, HistoryOrder::NewestFirst, 25),
+            "{label}: newest first from height {h}"
+        );
+    }
+}
+
+/// A reorg below the history whose blocks come back frees the live page
+/// a checkpoint above the fork names, and A's rebuilt live list takes that
+/// page again with later spends, under another extent base. A read does
+/// not start at the freed page: a newest-first page whose bound lies
+/// between the first fk the hint names and the first fk the page holds
+/// would skip the spends in between. Each guard on a hint holds alone:
+/// - the extent base and the fks, for the freed page named with the
+///   body's free count as it is now (a body made afresh starts at a random
+///   count, which can be any);
+/// - the free count, for a hint from before the reorg that names a page of
+///   C's spend history with A's live extent base and that page's own fks,
+///   as when another list takes a freed page with the same first fk, last
+///   fk and count.
 #[test]
 fn a_page_freed_by_a_reorg_is_not_read_from() {
     let (_dir, q) = new_query("shsr-rows-freed");
     let mut g = Gen::default();
     reorg_below_the_history(&q, &mut g, true);
+    let sh = script_hash(A);
+    let live = ShRowsList::Live as usize;
+    let tip = q.tip_height().unwrap().0;
+    let freed = q
+        .sh_rows_checkpoints(&sh)
+        .expect("kept")
+        .iter()
+        .rev()
+        .find_map(|cp| cp.pages[live])
+        .expect("a checkpoint names a live page");
+    let now = (1..=tip)
+        .filter_map(|h| q.sh_rows_fresh_pages(&sh, h).unwrap()[live])
+        .find(|h| h.page == freed.page)
+        .expect("A's live list took the freed page again");
+    assert_ne!(now.free_seq, freed.free_seq, "the reorg freed pages");
+    assert_ne!(
+        now.extent_base, freed.extent_base,
+        "the live list was rebuilt"
+    );
+    assert!(
+        now.first_fk > freed.first_fk,
+        "the page holds later spends: {freed:?} {now:?}"
+    );
+    // Heights whose newest-first page reads the live list below the first
+    // fk of the height above, a bound between the two first fks.
+    let skipped: Vec<u32> = (1..tip)
+        .filter(|h| {
+            let hi = q.tx_fk_at_height(Height(h + 1), 0).unwrap().0;
+            hi > freed.first_fk && hi <= now.first_fk
+        })
+        .collect();
+    assert!(
+        !skipped.is_empty(),
+        "a page bound lies between {freed:?} and {now:?}"
+    );
+    let newest = joined_all(&q, A);
     assert_offsets_with_checkpoints_are_join(&q);
+    assert_newest_pages_at_are_join(&q, &newest, &skipped, "freed page");
+
+    name_live_page(
+        &q,
+        ShPageHint {
+            free_seq: now.free_seq,
+            ..freed
+        },
+    );
+    assert_newest_pages_at_are_join(&q, &newest, &skipped, "count as now");
+
+    let c_page = q.sh_rows_fresh_pages(&script_hash(C), tip).unwrap()[ShRowsList::History as usize]
+        .expect("C's spend history has a linked page");
+    assert_eq!(c_page.body, now.body, "C's and A's lists share a body");
+    name_live_page(
+        &q,
+        ShPageHint {
+            extent_base: now.extent_base,
+            free_seq: freed.free_seq,
+            ..c_page
+        },
+    );
+    assert_newest_pages_at_are_join(&q, &newest, &skipped, "page of C");
 }
 
 /// After a reorg below the history whose blocks do not come back, the
