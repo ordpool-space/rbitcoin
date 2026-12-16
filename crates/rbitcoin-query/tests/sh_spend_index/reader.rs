@@ -1108,7 +1108,9 @@ fn offset_page(
 
 /// The `k` rows after `offset` in `order`, sliced from `newest`, the
 /// whole history newest first ([`joined_all`]): the reference a reader
-/// page is held to, one unpaged join for every offset of a test. The
+/// page is held to, one unpaged join for every offset of a test.
+/// `OldestFirst` is the exact reverse of `newest`; `HeightAsc` (Electrum)
+/// breaks same-height ties by txid bytes, not by block position. The
 /// paged join below the cap answers each offset with a join of its own;
 /// [`assert_every_offset_is_join`] holds it to the same rows.
 fn join_slice(
@@ -1118,10 +1120,13 @@ fn join_slice(
     k: usize,
 ) -> Vec<ScriptHashTxSummary> {
     match order {
-        HistoryOrder::HeightAsc | HistoryOrder::OldestFirst => {
-            newest.iter().rev().skip(offset).take(k).cloned().collect()
-        }
         HistoryOrder::NewestFirst => newest.iter().skip(offset).take(k).cloned().collect(),
+        HistoryOrder::OldestFirst => newest.iter().rev().skip(offset).take(k).cloned().collect(),
+        HistoryOrder::HeightAsc => {
+            let mut asc = newest.to_vec();
+            asc.sort_by(|a, b| a.height.cmp(&b.height).then_with(|| a.txid.cmp(&b.txid)));
+            asc.into_iter().skip(offset).take(k).collect()
+        }
     }
 }
 
