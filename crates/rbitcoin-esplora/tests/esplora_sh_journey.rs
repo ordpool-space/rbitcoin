@@ -2004,6 +2004,42 @@ async fn stats_above_the_cap_without_kept_totals_are_503_seeding() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// With `--sh-totals`, the background seed keeps the totals of a tracked
+/// script above `--max-sh-creates` before any read asks for them: the first
+/// `/address` and `/scripthash` reads are 200 with the body the uncapped
+/// node gives.
+#[tokio::test]
+async fn tracked_stats_above_the_cap_answer_without_an_earlier_read() {
+    let (addr, spk) = regtest_p2wpkh();
+    let script = script_hash(spk.as_bytes());
+    let sh = hex_encode(script);
+    let Tracked { dir, q, .. } = tracked_address("esplora-sh-totals-pass", &spk, 31, 14);
+    q.set_sh_totals(true);
+    let q = Arc::new(q);
+    while q.sh_totals_seed_next(Default::default(), &mut NoPace).unwrap().is_some() {}
+    let cfg = EsploraConfig::with_network("127.0.0.1:0".parse().unwrap(), Network::Regtest);
+    let handle = run_esplora(cfg, Arc::clone(&q), None).await.expect("listen");
+    let reads = [format!("/address/{addr}"), format!("/scripthash/{sh}")];
+    let mut bodies = Vec::new();
+    for r in &reads {
+        let (st, body) = http_get(handle.local_addr, r).await;
+        assert_eq!(st, 200, "{r}: {body}");
+        bodies.push(body);
+    }
+    assert_eq!(q.sh_totals.seeds_pending(), 0, "no read queued a seed");
+    q.set_sh_totals(false);
+    q.set_max_sh_creates(0);
+    for (r, kept) in reads.iter().zip(&bodies) {
+        let (st, joined) = http_get(handle.local_addr, r).await;
+        assert_eq!((st, &joined), (200, kept), "{r}: same body as the uncapped join");
+    }
+    let stats: Value = serde_json::from_str(&bodies[0]).unwrap();
+    assert_eq!(stats["chain_stats"]["funded_txo_count"], 31, "{stats}");
+    assert_eq!(stats["chain_stats"]["spent_txo_count"], 3, "{stats}");
+    handle.shutdown().await;
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// With `--sh-totals`, stats reads of a script above `--max-sh-creates`
 /// that the client abandons after 50 ms, and one more it waits for, start
 /// no scripthash join: no work keeps running for a client that has gone,

@@ -4948,6 +4948,71 @@ fn sh_totals_seeder_runs_only_with_the_flag_and_drains_the_queue() {
     drop(dir);
 }
 
+/// `--sh-totals`: with nothing queued the seeder thread seeds every
+/// tracked script above `--max-sh-creates` on its own, and the kept totals
+/// equal the uncapped join.
+#[test]
+fn sh_totals_seeder_seeds_tracked_scripts_unasked() {
+    use rbitcoin_query::testutil::{fixture_header, fixture_pay, FixtureChain};
+    use rbitcoin_query::ScriptHashChainStats;
+    const PAID: &[u8] = &[0x52];
+    let (dir, q) = rbitcoin_query::testutil::tiny_query_labeled("node-sh-totals-pass");
+    let mut prev: Option<(rbitcoin_primitives::Fk, [u8; 32])> = None;
+    for h in 0..=3u32 {
+        let paid: &[u8] = if h == 0 { &[0x53] } else { PAID };
+        let txs = vec![fixture_pay(70_000 + h, paid)];
+        let header = fixture_header(
+            h,
+            0,
+            prev.map_or(rbitcoin_primitives::Fk::NULL, |p| p.0),
+            prev.map(|p| p.1),
+            &txs,
+        );
+        let fk = q
+            .connect_block(rbitcoin_primitives::Height(h), &header, &txs)
+            .unwrap();
+        prev = Some((fk, header.hash));
+    }
+    q.set_max_sh_creates(2);
+    q.set_sh_spend_index(true).unwrap();
+    let stop = Arc::new(AtomicBool::new(false));
+    q.sh_spend_activate(Default::default(), &stop)
+        .unwrap()
+        .expect("scan ran");
+    let mut pacer = || -> Box<dyn rbitcoin_query::sh_spend_backfill::ShSpendPacer + '_> {
+        Box::new(rbitcoin_query::sh_spend_backfill::ProcPacer::new(&stop))
+    };
+    q.sh_spend_backfill_round(Default::default(), &mut pacer);
+    let sh = rbitcoin_store::script_hash(PAID);
+    assert_eq!(q.sh_spend.history_complete(&sh), Some(true), "tracked");
+    q.set_sh_totals(true);
+    let q = Arc::new(q);
+    let mut config = NodeConfig::default();
+    config.sh_totals = true;
+    let seeder = spawn_sh_totals_seeder(&q, &config, &stop).expect("the flag starts the seeder");
+    let t0 = Instant::now();
+    let kept = loop {
+        if let Some(kept) = q.sh_totals.snapshot().records.get(&sh).cloned() {
+            break kept;
+        }
+        assert!(
+            t0.elapsed() < Duration::from_secs(30),
+            "the seeder seeds unasked"
+        );
+        std::thread::sleep(Duration::from_millis(10));
+    };
+    assert_eq!(q.sh_totals.seeds_pending(), 0, "nothing was queued");
+    stop.store(true, std::sync::atomic::Ordering::SeqCst);
+    seeder.join().unwrap();
+    q.set_sh_totals(false);
+    q.set_max_sh_creates(0);
+    let joined: ScriptHashChainStats = q.scripthash_chain_stats(&sh).unwrap();
+    assert_eq!(kept, joined);
+    assert_eq!((joined.funded_txo_count, joined.funded_txo_sum), (3, 3));
+    drop(q);
+    drop(dir);
+}
+
 #[test]
 fn the_outputs_probe_runs_with_its_flag_after_the_backfill_probes() {
     use rbitcoin_query::sh_spend_backfill::ShSpendProbe;

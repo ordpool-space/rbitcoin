@@ -175,15 +175,17 @@ bounded by the cap and answers whatever its count.
 
 `--sh-totals` (default **off**) keeps the chain stats of scripts above the cap, so Esplora
 `/address/:address` and `/scripthash/:hash` answer them (same body as an uncapped join) instead of
-**503**. No request computes them: the first read of a script without kept totals queues it and
-is **503** `scripthash totals not yet kept, seeding` with `Retry-After: 60` (also when the queue of
-64 scripts is full). One background thread seeds the queue at the spend-index backfill's read
-budget, from the script's creates and its spend lists a window at a time, so it needs
+**503**. No request computes them. One background thread seeds them at the spend-index backfill's
+read budget, from the script's creates and its spend lists a window at a time, so it needs
 `--sh-spend-index` and a complete spend history (until then **503** `scripthash spend index:
-building`). The kept totals then move per connected and disconnected block. A read at most 8 blocks from the kept height
+building`). It goes over every script the spend index tracks above the cap without being asked,
+in passes that begin at most every 10 minutes. A read of a script before its seed queues it and is **503**
+`scripthash totals not yet kept, seeding` with `Retry-After: 60` (also when the queue of 64 scripts
+is full); a queued script is seeded before the pass goes on, and the pass's current seed stops
+for it. The kept totals then move per connected and disconnected block. A read at most 8 blocks from the kept height
 (write-behind lag, a short `?asof=`) adds or subtracts those blocks; a farther view takes the join.
 Its `mempool_stats` count the confirmed coins a pooled tx spends from that tx's prevouts. At most
-4096 scripts are kept; beyond that the stats are refused with the cap's 503. Electrum stays capped; `/utxo`
+65536 scripts are kept; beyond that the stats are refused with the cap's 503. Electrum stays capped; `/utxo`
 answers above the cap only from the spend index (see `--sh-spend-index` and `--sh-unspent`).
 
 `--heavy-sh-creates N` (default **10000**; **0** = off) runs unpaged joins with
