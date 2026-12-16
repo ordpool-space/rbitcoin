@@ -2080,6 +2080,7 @@ fn pay_outputs(tag: u8, outputs: u32, spk: &[u8]) -> TxApply {
 async fn output_cap_counts_outputs_not_transactions() {
     let cap = rbitcoin_query::DEFAULT_MAX_SH_CREATES;
     let bound = rbitcoin_query::scripthash::sh_outputs_bound(cap);
+    assert_eq!(bound, 23076, "N * 3 * 10 / 13 at the default cap, as COMPAT.md states");
     let half = cap / 2;
     let at: &[u8] = &[0x00, 0x14, 0xa1, 0xa1, 0xa1, 0xa1, 0xa1, 0xa1, 0xa1, 0xa1, 0xa1, 0xa1,
         0xa1, 0xa1, 0xa1, 0xa1, 0xa1, 0xa1, 0xa1, 0xa1, 0xa1, 0xa1];
