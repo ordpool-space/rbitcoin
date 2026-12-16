@@ -2172,6 +2172,9 @@ pub fn summary_page_sh(
             Err(e) => return store_err(e),
         }
     }
+    // electrs: `--rest-default-max-address-summary-txs` rows by default.
+    let mut spec = spec;
+    spec.limit.get_or_insert(HISTORY_SUMMARY_MAX_LIMIT);
     let filter = spec.filter(after);
     let (page, view) = match sh_at_view(
         st,
@@ -2755,7 +2758,8 @@ pub fn multi_summary(
             Err(e) => return store_err(e),
         }
     }
-    let filter = multi_page_filter(after, scripts.len());
+    let mut filter = multi_page_filter(after, scripts.len());
+    filter.limit = Some(HISTORY_SUMMARY_MAX_LIMIT);
     sh_bulk_at_view(
         st,
         client,
@@ -3406,8 +3410,9 @@ pub struct PageParams {
 /// `--rest-max-mempool-page-size` (default 1000).
 pub const HISTORY_TXS_MAX_LIMIT: usize = 1000;
 
-/// Largest `limit` of `/txs/summary`: mempool/electrs' summary length,
-/// `--rest-default-max-address-summary-txs` (default 5000).
+/// Default and largest `limit` of `/txs/summary`: electrs' summary length,
+/// `--rest-default-max-address-summary-txs` (default 5000; ordpool-electrs
+/// `9267405` `src/config.rs:253-257`, `src/rest.rs:1175-1181`, `:1256-1262`).
 pub const HISTORY_SUMMARY_MAX_LIMIT: usize = 5000;
 
 /// Rows (`limit`) and direction of one history page. A cursor is keyset:

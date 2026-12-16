@@ -189,10 +189,10 @@ fn row_txids(rows: &[Value]) -> Vec<&str> {
 }
 
 /// Script A has 30 creates, all newer than script B's 30. The merged
-/// `/txs/summary` page is 25: the second page is A's remainder plus the
-/// front of B, and the third page is the rest of B. The merged `/txs` page
-/// is 50: all of A and the front of B, then the rest of B. One script over the create cap still returns 200
-/// and leaves the wallet join slot empty.
+/// `/txs` page is 50: all of A and the front of B, then the rest of B. The
+/// merged `/txs/summary` page is 5000, so it holds all 60, and a cursor
+/// continues in the merged order. One script over the create cap still
+/// returns 200 and leaves the wallet join slot empty.
 #[tokio::test]
 async fn multi_page_is_one_newest_window_per_script() {
     let (_a, spk_a) = regtest_p2wpkh();
@@ -220,10 +220,6 @@ async fn multi_page_is_one_newest_window_per_script() {
     }
     let a_new: Vec<&str> = newer.iter().rev().map(String::as_str).collect();
     let b_new: Vec<&str> = older.iter().rev().map(String::as_str).collect();
-    let page1: Vec<&str> = a_new[..25].to_vec();
-    let mut page2: Vec<&str> = a_new[25..].to_vec();
-    page2.extend_from_slice(&b_new[..20]);
-    let page3: Vec<&str> = b_new[20..].to_vec();
 
     q.set_max_sh_creates(100);
     let q = Arc::new(q);
@@ -257,14 +253,18 @@ async fn multi_page_is_one_newest_window_per_script() {
     );
     assert_eq!(cache.lock().unwrap().bulk_len("wallet"), 0);
 
+    // `/txs/summary` pages are 5000 rows: all 60, then from a cursor the
+    // rest of the merged order.
+    let mut all: Vec<&str> = a_new.clone();
+    all.extend_from_slice(&b_new);
     let rows = post_wallet_rows(&app, "/scripthashes/txs/summary", &body, None).await;
-    assert_eq!(row_txids(&rows), page1);
+    assert_eq!(row_txids(&rows), all);
     assert!(rows.iter().all(|v| v["value"] == 1_0000_0000));
-    let rows = post_wallet_rows(&app, "/scripthashes/txs/summary", &body, Some(page1[24])).await;
-    assert_eq!(row_txids(&rows), page2);
+    let rows = post_wallet_rows(&app, "/scripthashes/txs/summary", &body, Some(all[24])).await;
+    assert_eq!(row_txids(&rows), all[25..].to_vec());
     assert!(rows.iter().all(|v| v["value"] == 1_0000_0000));
-    let rows = post_wallet_rows(&app, "/scripthashes/txs/summary", &body, Some(page2[24])).await;
-    assert_eq!(row_txids(&rows), page3);
+    let rows = post_wallet_rows(&app, "/scripthashes/txs/summary", &body, Some(all[59])).await;
+    assert!(row_txids(&rows).is_empty());
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -1067,7 +1067,8 @@ fn page_txids(body: &str) -> Vec<String> {
 /// `limit` out of range, not a decimal integer, or an `order` other than
 /// `asc` and `desc` is 400 with the reason, on every paged route. Without
 /// the parameters, and with `order=desc` or `limit` at the default page
-/// (50 on `/txs`, 25 on the others), the body is the Esplora page.
+/// (50 on `/txs`, 5000 on `/txs/summary`, 25 on `/txs/chain`), the body is
+/// the electrs page.
 #[tokio::test]
 async fn limit_and_order_are_validated_and_default_to_the_esplora_page() {
     let (addr, spk) = regtest_p2wpkh();
@@ -1108,8 +1109,15 @@ async fn limit_and_order_are_validated_and_default_to_the_esplora_page() {
             }
             let (st, plain) = http_get(handle.local_addr, r).await;
             assert_eq!(st, 200, "{r}: {plain}");
-            // `/txs` is 50 rows in all (no mempool here), the others 25.
-            let page = if r.ends_with("/txs") { 50 } else { 25 };
+            // `/txs` is 50 rows in all (no mempool here), `/txs/summary`
+            // 5000, `/txs/chain` 25.
+            let page = if r.ends_with("/txs") {
+                50
+            } else if r.contains("/txs/summary") {
+                5000
+            } else {
+                25
+            };
             let limit = format!("limit={page}");
             let both = format!("limit={page}&order=desc");
             for same in ["order=desc", limit.as_str(), both.as_str()] {
@@ -1733,8 +1741,8 @@ async fn reads_above_the_cap_while_the_index_builds_are_503_building() {
         format!("/address/{addr}/txs/chain"),
         format!("/address/{addr}/txs/chain/{own}"),
         format!("/address/{addr}/txs/chain/{own}?order=asc"),
-        format!("/address/{addr}/txs/summary"),
-        format!("/scripthash/{sh}/txs/summary?order=asc"),
+        format!("/address/{addr}/txs/summary?limit=25"),
+        format!("/scripthash/{sh}/txs/summary?order=asc&limit=25"),
         format!("/scripthash/{sh}/txs?after_txid={own}&limit=25"),
         format!("/address/{addr}/utxo"),
         format!("/address/{addr}"),

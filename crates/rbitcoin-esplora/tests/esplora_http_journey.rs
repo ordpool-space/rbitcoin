@@ -3106,3 +3106,53 @@ async fn history_inside_a_block_is_in_block_order_newest_last_first() {
     assert_eq!(txids_of(&body), oldest[3..].to_vec(), "asc cursor");
     handle.shutdown().await;
 }
+
+/// Contract with ordpool-electrs 9267405: `/txs/summary` without `max_txs`
+/// answers `--rest-default-max-address-summary-txs` rows, default 5000, and
+/// never more (`src/config.rs:253-257`, `src/rest.rs:1175-1181` for one
+/// script, `:1256-1262` for `POST /scripthashes/txs/summary`). A script
+/// with 60 confirmed txs gets all 60 on the first page, not 25.
+#[tokio::test(flavor = "current_thread")]
+async fn txs_summary_default_page_is_electrs_5000() {
+    assert_eq!(handlers::HISTORY_SUMMARY_MAX_LIMIT, 5000);
+    let (dir, q) = temp_query("txs-summary-5000");
+    let q = Arc::new(q);
+    let mp_dir = dir.join("mp");
+    std::fs::create_dir_all(&mp_dir).unwrap();
+    let hub = rbitcoin_net::MempoolHub::open(&mp_dir, Arc::clone(&q)).unwrap();
+    let cfg = EsploraConfig::with_network("127.0.0.1:0".parse().unwrap(), Network::Regtest);
+    let handle = run_esplora(cfg, Arc::clone(&q), Some(Arc::clone(&hub)))
+        .await
+        .expect("listen");
+    let mut pad = HttpPad {
+        q,
+        hub,
+        addr: handle.local_addr,
+        cbs: Vec::new(),
+        hashes: Vec::new(),
+        tip_fk: Fk::NULL,
+    };
+    for _ in 0..60u32 {
+        pad.connect(Vec::new());
+    }
+    let sh = hex_encode(script_hash(&[0x51]));
+    let newest: Vec<String> = pad.cbs.iter().rev().map(block_hash_hex).collect();
+    let (st, body) = http_get(pad.addr, &format!("/scripthash/{sh}/txs/summary")).await;
+    assert_eq!(st, 200, "{body}");
+    assert_eq!(txids_of(&body), newest, "first page");
+    let cursor = &newest[9];
+    for path in [
+        format!("/scripthash/{sh}/txs/summary/{cursor}"),
+        format!("/scripthash/{sh}/txs/summary?after_txid={cursor}"),
+    ] {
+        let (st, body) = http_get(pad.addr, &path).await;
+        assert_eq!(st, 200, "{body}");
+        assert_eq!(txids_of(&body), newest[10..].to_vec(), "{path}");
+    }
+    let one = serde_json::to_vec(&json!([sh])).unwrap();
+    let (st, body) = http_post(pad.addr, "/scripthashes/txs/summary", &one).await;
+    assert_eq!(st, 200, "{body}");
+    assert_eq!(txids_of(&body), newest, "POST");
+    handle.shutdown().await;
+    let _ = std::fs::remove_dir_all(&dir);
+}

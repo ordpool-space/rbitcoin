@@ -941,7 +941,7 @@ A cursor above `--max-sh-creates` that neither pays the script nor spends one of
 `?limit=N` and `?order=asc|desc` (an extension; not in Esplora) on `/txs`, `/txs/chain[/:last_seen_txid]` and `/txs/summary[/:last_seen_txid]` of `/address/:address` and `/scripthash/:hash` set the confirmed page's length and direction.
 `limit` is 1 to **1000** on `/txs` and `/txs/chain` (mempool/electrs `--rest-max-mempool-page-size`, its largest full-transaction page) and 1 to **5000** on `/txs/summary` (mempool/electrs `--rest-default-max-address-summary-txs`); `order=desc` is newest first, the default.
 Anything else is **400** `limit must be an integer from 1 to <max>` or `order must be asc or desc`.
-Without either parameter the page is electrs', byte for byte: `/txs` answers at most 50 rows in all, its mempool rows first and confirmed rows after them up to that total, as ordpool-electrs `9267405` answers its `max_txs` default (`--rest-default-max-mempool-txs` 50, `src/rest.rs:938-1006`, `src/config.rs:248-251`), so 50 mempool rows leave no confirmed row and a confirmed cursor gives 50 confirmed rows; `/txs/chain` and `/txs/summary` answer 25 rows. Blockstream/electrs `a5e1bd6` answers 50 mempool plus 25 confirmed instead. electrs' `?max_txs=` is not read.
+Without either parameter the page is electrs', byte for byte: `/txs` answers at most 50 rows in all, its mempool rows first and confirmed rows after them up to that total, as ordpool-electrs `9267405` answers its `max_txs` default (`--rest-default-max-mempool-txs` 50, `src/rest.rs:938-1006`, `src/config.rs:248-251`), so 50 mempool rows leave no confirmed row and a confirmed cursor gives 50 confirmed rows; `/txs/chain` answers 25 rows and `/txs/summary` 5000, as electrs' `--rest-default-max-address-summary-txs` default and maximum (ordpool-electrs `9267405` `src/config.rs:253-257`, `src/rest.rs:1175-1181`, `:1256-1262`). Blockstream/electrs `a5e1bd6` answers 50 mempool plus 25 confirmed instead. electrs' `?max_txs=` is not read.
 Newest first is height descending, then the tx's position in its block descending, as electrs walks `TxHistoryKey { confirmed_height, tx_position }` in reverse (ordpool-electrs `9267405` `src/new_index/schema.rs:1947-1952`, re-sorted in `src/rest.rs:990-998`, `:1092-1100`, `:1139-1145`; mempool/electrs `e55bd2a` `src/new_index/schema.rs:1916-1922`, `src/rest.rs:1026-1035`); the block position is Bitcoin Core's tx order. This holds on `/txs`, `/txs/chain`, `/txs/summary` and the merged multi-script pages, and a cursor continues in that order. Electrum `get_history` and the unix-socket history keep height, then txid bytes.
 `order=asc` is oldest first (height, then block position, ascending: the exact reverse of newest first) and keyset: a cursor gives the rows after that tx in that order.
 On `/txs`, `order=asc` pages the confirmed history only; the mempool rows are on `/txs/mempool`.
@@ -949,7 +949,7 @@ On `/txs`, `order=asc` pages the confirmed history only; the mempool rows are on
 With `order=desc`, `limit` sets the confirmed part of `/txs`, whatever the mempool part holds; the mempool part stays up to 50.
 A mempool-only cursor past the first 50 mempool rows returns the confirmed page.
 `POST /addresses/txs` and `POST /scripthashes/txs` (and `/txs/summary`) take a JSON array (max **300**; over → **422** `body too long`).
-Unique scripts join once per request and merge newest-first into one page, on `/txs` 50 rows in all as for one script (mempool rows in front, up to 50 per page merged from each script's first 50, then confirmed rows up to 50 in all), on `/txs/summary` 25 confirmed rows. On `/txs`, continuing through mempool rows beyond 50 requires passing the 50th mempool txid as `?after_txid=`, since a confirmed cursor advances only the confirmed page.
+Unique scripts join once per request and merge newest-first into one page, on `/txs` 50 rows in all as for one script (mempool rows in front, up to 50 per page merged from each script's first 50, then confirmed rows up to 50 in all), on `/txs/summary` 5000 confirmed rows. On `/txs`, continuing through mempool rows beyond 50 requires passing the 50th mempool txid as `?after_txid=`, since a confirmed cursor advances only the confirmed page.
 A later page walks past each script's first 25.
 Unix/loopback `X-Rbitcoin-Client`: last-1 GET join + last-bulk POST (16 MiB packed/client), 30s idle, 256 clients, singleflight on the same `(client, sh)`.
 Public TCP ignores the header (stack-local join).
@@ -968,7 +968,7 @@ The error is for a longer hold or one that starts during the read.
 
 **Not** in Blockstream Esplora [`API.md`](https://github.com/Blockstream/esplora/blob/master/API.md).
 The row is compact `{txid, value, height, time, tx_position}` like mempool.space `/address/:addr/txs/summary`.
-It is confirmed only (25/page, newest first, including a multi-script post of that same merged page; `?limit=` and `?order=` on the single-script routes, see above).
+It is confirmed only (5000/page, newest first, including a multi-script post of that same merged page; `?limit=` and `?order=` on the single-script routes, see above).
 The path cursor is `/:last_seen_txid`, and mempool.space `?after_txid=` works (unknown → **422**).
 `value` is net sats for that script in that tx (funded − spent).
 `time` is the confirming header timestamp (`0` if the header is missing).
