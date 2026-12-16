@@ -2633,13 +2633,33 @@ pub fn spawn_confirm_engine(
                     .collect();
                 // Same lock as a block connect. The chain tip must not move
                 // while the relay-on purge is choosing the tip it stripped.
+                // API reads are held only from the tip move to the strip's end.
                 let mp_hold = hub_wb.mempool().cloned();
-                let mut template_hold = mp_hold.as_ref().map(|mp| mp.template_hold());
-                match write_batch_trusted(&hub_wb, &mut batch) {
+                let mut template_hold = mp_hold.as_ref().map(|mp| mp.connect_hold());
+                let settle_window = mp_hold.as_ref().map(|mp| mp.settle_window());
+                if let Some(window) = &settle_window {
+                    let stats = Arc::clone(&stats);
+                    window.on_close(move |held| {
+                        rbitcoin_query::note_confirm(
+                            &stats.write_settle_window_ns,
+                            u64::try_from(held.as_nanos()).unwrap_or(u64::MAX),
+                        );
+                    });
+                }
+                let written = rbitcoin_net::tx_relay::open_at_tip_move(settle_window.as_ref(), || {
+                    write_batch_trusted(&hub_wb, &mut batch)
+                });
+                match written {
                     Ok(_fks) => {
-                        if let Err(e) =
-                            hub_wb.note_confirmed_tip_while(&meta, &headers, template_hold.as_mut())
-                        {
+                        if let Some(window) = &settle_window {
+                            window.open();
+                        }
+                        if let Err(e) = hub_wb.note_confirmed_tip_while(
+                            &meta,
+                            &headers,
+                            template_hold.as_mut(),
+                            settle_window,
+                        ) {
                             warn!("ibd: confirm write note tip: {e}");
                         }
                         let t_deq = Instant::now();
@@ -2706,10 +2726,14 @@ pub fn spawn_confirm_engine(
                                     &heights_hashes,
                                 ) {
                                     Ok(()) => {
+                                        if let Some(window) = &settle_window {
+                                            window.open();
+                                        }
                                         if let Err(e) = hub_wb.note_confirmed_tip_while(
                                             &meta,
                                             &headers,
                                             template_hold.as_mut(),
+                                            settle_window,
                                         ) {
                                             warn!("ibd: confirm write note tip: {e}");
                                         }

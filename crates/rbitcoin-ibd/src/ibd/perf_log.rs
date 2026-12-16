@@ -123,6 +123,14 @@ pub struct WriteStageSample {
     /// Live filter and tweak put (`idx_put=`)
     pub idx_put_ms: u64,
     pub idx_put_ns: u64,
+    /// API reads held by the settle windows that closed in the sample, an
+    /// upper bound that may include scheduling delay around the transitions. A
+    /// window opens at the tip move and, for a batch that is written,
+    /// closes after the pool strip; a write that fails after the tip move
+    /// closes it too, and that span counts. Overlaps the write, so it is
+    /// not in the inventory.
+    pub settle_window_ms: u64,
+    pub settle_window_ns: u64,
 }
 
 /// Spend-delta checkpoints completed in this window.
@@ -912,6 +920,7 @@ pub fn sample(
     let tip_flush_wait_ns = w.write_tip_flush_wait_ns;
     let dequeue_ns = w.write_dequeue_ns;
     let free_wait_ns = w.write_free_wait_ns;
+    let settle_window_ns = w.write_settle_window_ns;
     let pins_take_ns = w.write_plan_take_ns;
     let pins_map_ns = w.write_create_map_ns;
     let head_sub_ns = w.write_head_sub_ns;
@@ -1013,6 +1022,8 @@ pub fn sample(
             free_wait_ns,
             idx_put_ms: ns_ms(idx_put_ns),
             idx_put_ns,
+            settle_window_ms: ns_ms(settle_window_ns),
+            settle_window_ns,
         },
         ensure_res_hit,
         ensure_cold_n,

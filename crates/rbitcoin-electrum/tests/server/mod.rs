@@ -2316,8 +2316,12 @@ async fn coin_reads_connect_hold_wait_asof_bypass_and_refusal() {
         );
     }
 
-    // 3. A hold that outlasts a zero wait bound refuses every coin read, then
-    // releasing it lets all three answer.
+    // 3. A full hold (`template_hold`: disconnect, reorg) that outlasts a zero
+    // wait bound refuses every coin read, then releasing it lets all three
+    // answer. A block connect holds reads only from its tip move to its strip
+    // (`no_false_unspent_between_the_tip_move_and_the_strip` and
+    // `coin_reads_refuse_until_a_disconnect_reaccepts` in the Esplora suite
+    // run the real connect and disconnect).
     mp.set_settle_wait_max(Duration::ZERO);
     let hold = mp.template_hold();
     for (i, (method, params)) in calls.iter().enumerate() {

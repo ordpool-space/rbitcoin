@@ -464,7 +464,8 @@ An unknown hash or one ahead of visible SH is `asof not on chain`.
 The prefix keeps it off the future positional-string landmine.
 Electrum `protocol_max` is **1.6**.
 While a connect, disconnect or reorg holds the pool, a non-empty `listunspent` and a nonzero `get_balance` answer the error `chain view moved`: a coin whose spend is re-entering the pool would read unspent.
-A read that arrives during such a hold first waits for it to end, up to 5 s (each block connect holds the pool briefly).
+A disconnect or reorg holds the pool from its first tip move until the disconnected transactions are back in it. A block connect holds it only from its tip move to the end of its pool strip; while the block is still checked and written, reads answer from the previous tip and its pool.
+A read that arrives during such a hold first waits for it to end, up to 5 s.
 A read refused because the tip moved during it samples once more, which can wait up to another 5 s on a new hold, and answers at the new tip.
 The error is for a longer hold, or a second tip move during that retry.
 
@@ -755,12 +756,14 @@ The other routes answer 404 for it, and so does `/status?asof=` for a txid the s
 While a connect, disconnect or reorg holds the pool, or one finished since the request began, a stored row that is neither confirmed nor in the mempool yet answers **503** `chain view moved` (a bulk route answers 503 for the whole batch) instead of 404, or of `confirmed: false` on `/status`.
 The disconnected blocks' transactions are not back in the mempool until the reorg ends.
 A request that arrives during the hold first waits for it to end, up to 5 s, so the 503 is for a longer hold or a tip move during the request.
+A block connect holds the pool only from its tip move to the end of its pool strip, as for Electrum above.
+Every `chain view moved` 503 carries `Retry-After: 1`.
 `/status` reads its answer on the pinned view and asks the mempool only for an unconfirmed one.
 `GET /block/:hash/txs` is not covered by that rule.
 It builds each row against the live tip, so a stale block this process disconnected still lists its transactions with `confirmed: false` even when they are not in the mempool.
 `?asof=` never reads the mempool and keeps its answer.
 `/outspend(s)` answers **503** `chain view moved` instead of unspent while a connect, disconnect or reorg holds the pool.
-A read that arrives during such a hold first waits for it to end, up to 5 s (each block connect holds the pool briefly).
+A read that arrives during such a hold first waits for it to end, up to 5 s (a block connect holds the pool from its tip move to the end of its pool strip).
 The error is for a longer hold or one that starts during the read.
 
 ### Output by position
@@ -808,7 +811,8 @@ Stamp is visible SH (durable + pending write-behind), matching live tip while jo
 Headers are the asof hash.
 It is 404 if not on chain or ahead of visible SH.
 A non-empty `/utxo` and the stats of a funded script answer **503** `chain view moved` while a connect, disconnect or reorg holds the pool.
-A read that arrives during such a hold first waits for it to end, up to 5 s (each block connect holds the pool briefly).
+A read that arrives during such a hold first waits for it to end, up to 5 s (a block connect holds the pool from its tip move to the end of its pool strip).
+No read is answered from the new tip joined with the pool before its strip, so a just-confirmed transaction is never listed twice in `/utxo` or counted again in `mempool_stats`. electrs can show both for a moment after a block.
 The error is for a longer hold or one that starts during the read.
 
 ### `/txs/summary`

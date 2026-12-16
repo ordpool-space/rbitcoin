@@ -3367,7 +3367,11 @@ fn maintenance_drops_reloaded_txs_whose_parent_is_gone() {
 /// Template hold semantics: nested holds defer publication until outer drop,
 /// API reads wait out a connect hold (counting wait metrics), give up once per
 /// hold when the bound expires (refusing & counting), and a fresh hold waits again.
+/// A read that waits from one hold into the next gives up only on its own. A
+/// connect holds reads only for its settle window, which reports how long it
+/// held them.
 #[test]
+#[allow(clippy::cognitive_complexity)] // one settle gate: holds, give-ups and connect windows
 fn template_hold_drop_and_api_settle_wait_bounds() {
     let (_dir, mp) = tiny_hub();
 
@@ -3433,10 +3437,108 @@ fn template_hold_drop_and_api_settle_wait_bounds() {
     }
     assert!(t1.elapsed() < Duration::from_millis(100));
     drop(hold);
-    let _again = mp.template_hold();
+    let again = mp.template_hold();
     let t2 = Instant::now();
     assert_eq!(pool_settle(Some(&mp)) % 2, 1);
     assert!(t2.elapsed() >= Duration::from_millis(100));
+    // Holds nest per thread, so this one ends before the next hub's holds.
+    drop(again);
+
+    // 4. A read that waits from one hold into the next gives up on the hold it
+    // started in. A read that starts in the next hold still waits its bound.
+    #[cfg(debug_assertions)]
+    {
+        let (_dir3, mp) = tiny_hub();
+        let bound = Duration::from_millis(300);
+        // The first read cannot reach its bound before the hold moves: the
+        // bound stays long until the next hold is out, then drops to `bound`
+        // for the read already waiting.
+        mp.set_settle_wait_max(Duration::from_secs(30));
+        let hold = mp.template_hold();
+        let first = mp.pool_settle_gen();
+        let bg = Arc::clone(&mp);
+        let read = std::thread::spawn(move || pool_settle(Some(&bg)));
+        let parked = Instant::now();
+        while mp.settle_waiters() == 0 {
+            assert!(parked.elapsed() < Duration::from_secs(10), "never waited");
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        mp.settle_next_hold_unseen();
+        let moved = Instant::now();
+        mp.set_settle_wait_max(bound);
+        // The exact next hold: a read that timed out before the move would
+        // return `first` and fail here instead of passing without the case.
+        assert_eq!(
+            read.join().unwrap(),
+            first + 2,
+            "refused at its bound in the next hold"
+        );
+        assert!(
+            moved.elapsed() < Duration::from_secs(10),
+            "the waiting read kept its old bound"
+        );
+        let t0 = Instant::now();
+        assert_eq!(pool_settle(Some(&mp)), first + 2);
+        assert!(
+            t0.elapsed() >= bound,
+            "a read in the next hold did not wait"
+        );
+        drop(hold);
+    }
+
+    // 5. A connect holds templates for the whole connect, but API reads only
+    // for its settle window. A disconnect or reorg hold (`template_hold`) holds
+    // both. Windows nest inside a full hold without moving the generation, so
+    // a read that sampled during a reorg is still refused when a connect
+    // inside that reorg ends its window.
+    let (_dir4, mp) = tiny_hub();
+    let even = mp.pool_settle_gen();
+    assert_eq!(even % 2, 0);
+    {
+        let _hold = mp.connect_hold();
+        assert_eq!(mp.template_mark_gen() % 2, 1, "templates wait");
+        assert_eq!(mp.pool_settle_gen(), even, "reads go on");
+        let window = mp.settle_window();
+        assert_eq!(mp.pool_settle_gen(), even, "not open until the tip moves");
+        window.open();
+        window.open();
+        assert_eq!(mp.pool_settle_gen(), even + 1, "open once");
+        drop(window);
+        assert_eq!(mp.pool_settle_gen(), even + 2, "closed after the strip");
+        assert_eq!(mp.template_mark_gen() % 2, 1, "templates still wait");
+    }
+    assert_eq!(mp.template_mark_gen() % 2, 0);
+    let even = mp.pool_settle_gen();
+    {
+        let _reorg = mp.template_hold();
+        let held = mp.pool_settle_gen();
+        assert_eq!(held, even + 1, "a reorg holds reads");
+        let _nested = mp.connect_hold();
+        let window = mp.settle_window();
+        window.open();
+        drop(window);
+        assert_eq!(mp.pool_settle_gen(), held, "a nested window moves nothing");
+    }
+    assert_eq!(mp.pool_settle_gen(), even + 2);
+
+    // 6. A window reports how long it held reads when it closes, and a window
+    // that never opened reports nothing.
+    let held = std::rc::Rc::new(std::cell::Cell::new(None));
+    let report = |window: &SettleWindow| {
+        let held = std::rc::Rc::clone(&held);
+        window.on_close(move |d| held.set(Some(d)));
+    };
+    let unopened = mp.settle_window();
+    report(&unopened);
+    drop(unopened);
+    assert_eq!(held.get(), None, "a window that never opened held nothing");
+    let window = mp.settle_window();
+    report(&window);
+    window.open();
+    std::thread::sleep(Duration::from_millis(20));
+    drop(window);
+    let d = held.get().expect("the open window reported");
+    assert!(d >= Duration::from_millis(20), "held {d:?}");
 }
 
 /// A read already parked when another read gives up on the hold stops
