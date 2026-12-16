@@ -3018,3 +3018,91 @@ async fn txs_page_is_fifty_rows_in_all_as_electrs() {
     assert_eq!(st, 200, "{posted}");
     assert_eq!(confirmed(&posted), (50, 0), "POST: 50 mempool rows fill the page");
 }
+
+/// Contract with ordpool-electrs 9267405: confirmed history is newest first
+/// by height, and inside one block by the tx's position in the block,
+/// last first (`TxHistoryKey { confirmed_height, tx_position, .. }`
+/// big-endian, scanned in reverse, `src/new_index/schema.rs:1947-1952`,
+/// and the re-sort `src/rest.rs:990-998`, `:1092-1100`, `:1139-1145`).
+/// Position is the block order Bitcoin Core gives. The txids here sort the
+/// other way round, so a txid tie-break shows. `order=asc` is the exact
+/// reverse, and a cursor continues in that order.
+#[tokio::test(flavor = "current_thread")]
+async fn history_inside_a_block_is_in_block_order_newest_last_first() {
+    let (_dir, q) = temp_query("history-block-order");
+    let q = Arc::new(q);
+    let spk = bitcoin::ScriptBuf::from_bytes(vec![0x52]);
+    let mut tip = Fk::NULL;
+    let mut last = None;
+    // Block 1 holds tags 0x30, 0x10, 0x20 at positions 1 to 3; block 2
+    // holds 0x50, 0x40 at positions 1 and 2.
+    let blocks: [&[u8]; 3] = [&[], &[0x30, 0x10, 0x20], &[0x50, 0x40]];
+    let mut ids: Vec<Vec<String>> = Vec::new();
+    for (h, tags) in blocks.iter().enumerate() {
+        let h = u32::try_from(h).unwrap();
+        let (header, cb) = coinbase(h, tip, last);
+        let mut txs = vec![cb];
+        let mut block_ids = Vec::new();
+        for tag in tags.iter() {
+            let pay = two_script_pay(*tag, spk.clone());
+            block_ids.push(block_hash_hex(&pay.tx.txid));
+            txs.push(pay);
+        }
+        tip = q.connect_block(Height(h), &header, &txs).unwrap();
+        last = Some(header.hash);
+        ids.push(block_ids);
+    }
+    let newest: Vec<String> = ids
+        .iter()
+        .rev()
+        .flat_map(|b| b.iter().rev().cloned())
+        .collect();
+    let cfg = EsploraConfig::with_network("127.0.0.1:0".parse().unwrap(), Network::Regtest);
+    let handle = run_esplora(cfg, Arc::clone(&q), None).await.expect("listen");
+    let addr = handle.local_addr;
+    let sh = hex_encode(script_hash(spk.as_bytes()));
+
+    for path in [
+        format!("/scripthash/{sh}/txs"),
+        format!("/scripthash/{sh}/txs/chain"),
+        format!("/scripthash/{sh}/txs/summary"),
+    ] {
+        let (st, body) = http_get(addr, &path).await;
+        assert_eq!(st, 200, "{path}: {body}");
+        assert_eq!(txids_of(&body), newest, "{path}");
+    }
+    let (st, body) = http_get(addr, &format!("/scripthash/{sh}/txs/summary")).await;
+    assert_eq!(st, 200, "{body}");
+    let rows: Vec<Value> = serde_json::from_str(&body).unwrap();
+    let positions: Vec<u64> = rows
+        .iter()
+        .map(|r| r["tx_position"].as_u64().unwrap())
+        .collect();
+    assert_eq!(positions, vec![2, 1, 3, 2, 1], "{body}");
+    let one = serde_json::to_vec(&json!([sh])).unwrap();
+    let (st, body) = http_post(addr, "/scripthashes/txs", &one).await;
+    assert_eq!(st, 200, "{body}");
+    assert_eq!(txids_of(&body), newest, "POST /scripthashes/txs");
+
+    let oldest: Vec<String> = newest.iter().rev().cloned().collect();
+    let (st, body) = http_get(addr, &format!("/scripthash/{sh}/txs/chain?order=asc")).await;
+    assert_eq!(st, 200, "{body}");
+    assert_eq!(txids_of(&body), oldest, "order=asc");
+
+    // Cursor at block 1's last tx (position 3): the two before it follow.
+    let cursor = &newest[2];
+    let (st, body) = http_get(addr, &format!("/scripthash/{sh}/txs/chain/{cursor}")).await;
+    assert_eq!(st, 200, "{body}");
+    assert_eq!(txids_of(&body), newest[3..].to_vec(), "chain cursor");
+    let (st, body) = http_get(addr, &format!("/scripthash/{sh}/txs?after_txid={cursor}")).await;
+    assert_eq!(st, 200, "{body}");
+    assert_eq!(txids_of(&body), newest[3..].to_vec(), "after_txid");
+    let (st, body) = http_get(
+        addr,
+        &format!("/scripthash/{sh}/txs/chain/{cursor}?order=asc"),
+    )
+    .await;
+    assert_eq!(st, 200, "{body}");
+    assert_eq!(txids_of(&body), oldest[3..].to_vec(), "asc cursor");
+    handle.shutdown().await;
+}

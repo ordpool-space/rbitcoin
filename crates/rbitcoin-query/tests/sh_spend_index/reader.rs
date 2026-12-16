@@ -1482,11 +1482,11 @@ fn a_deep_page_reads_about_the_pages_of_the_first_page() {
     even_script(&q, &mut g, 600);
     assert!(list_entries(&q) > 1_000);
     let all = joined_all(&q, A);
-    for order in [HistoryOrder::NewestFirst, HistoryOrder::HeightAsc] {
+    for order in [HistoryOrder::NewestFirst, HistoryOrder::OldestFirst] {
         let (rows, first) = page_pages(&q, None, order);
         assert_eq!(rows.len(), 25);
         let mut ordered = all.clone();
-        if order == HistoryOrder::HeightAsc {
+        if order == HistoryOrder::OldestFirst {
             ordered.reverse();
         }
         let at = ordered.len() * 2 / 3;

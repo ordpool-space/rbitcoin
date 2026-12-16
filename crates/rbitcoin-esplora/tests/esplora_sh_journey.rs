@@ -377,10 +377,12 @@ fn same_height_pay(mark: u8, second: u8, spk: bitcoin::ScriptBuf) -> TxApply {
     pay
 }
 
-/// Same-height rows are ordered by internal txid, the key the next page
-/// uses. Display hex would put a different row last and repeat the others.
+/// Same-height rows are newest first in block order, as electrs
+/// (`tx_position` desc), and the next page continues from the last of
+/// them. The txids sort neither in block order nor in its reverse, by
+/// internal bytes or by display hex.
 #[tokio::test]
-async fn multi_page_same_height_follows_internal_txid() {
+async fn multi_page_same_height_follows_block_order() {
     let (_a, spk) = regtest_p2wpkh();
     let sh = hex_encode(script_hash(spk.as_bytes()));
     let (dir, q) = temp_query("same-height-page");
@@ -389,17 +391,57 @@ async fn multi_page_same_height_follows_internal_txid() {
     let w = same_height_pay(0x10, 0x00, spk.clone());
     let c = same_height_pay(0x02, 0x00, spk.clone());
     let v = same_height_pay(0x01, 0xff, spk);
-    let ids = [w.tx.txid, c.tx.txid, v.tx.txid].map(|id| block_hash_hex(&id));
+    // Block order w, v, c; newest first c, v, w.
+    let ids = [c.tx.txid, v.tx.txid, w.tx.txid].map(|id| block_hash_hex(&id));
     let (h1, cb1) = coinbase(1, prev, Some(h0.hash));
-    q.connect_block(Height(1), &h1, &[cb1, w, c, v]).unwrap();
+    q.connect_block(Height(1), &h1, &[cb1, w, v, c]).unwrap();
     let q = Arc::new(q);
     let app = app_with_join(q, Arc::new(Mutex::new(JoinCache::default())), true);
     let body = serde_json::to_vec(&json!([sh])).unwrap();
     for path in ["/scripthashes/txs", "/scripthashes/txs/summary"] {
         let rows = post_wallet_rows(&app, path, &body, None).await;
         assert_eq!(row_txids(&rows), ids.iter().map(String::as_str).collect::<Vec<_>>(), "{path}");
+        let rows = post_wallet_rows(&app, path, &body, Some(&ids[0])).await;
+        assert_eq!(row_txids(&rows), vec![ids[1].as_str(), ids[2].as_str()], "{path} after the first");
         let rows = post_wallet_rows(&app, path, &body, Some(&ids[2])).await;
         assert!(row_txids(&rows).is_empty(), "{path} page 2: {rows:?}");
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A cursor of one script keeps the other script's rows older than it in
+/// block order, at its own height too. Block 1 holds a1, b1, a2 at
+/// positions 1 to 3; after b1 the merged page is a1, then block 0's rows.
+/// The txids sort the other way, so a txid bound keeps a2 and drops a1.
+#[tokio::test]
+async fn multi_cursor_of_one_script_keeps_the_others_older_in_block_order() {
+    let (_a, spk_a) = regtest_p2wpkh();
+    let (_b, spk_b) = regtest_p2wpkh_sk(9);
+    let sh_a = hex_encode(script_hash(spk_a.as_bytes()));
+    let sh_b = hex_encode(script_hash(spk_b.as_bytes()));
+    let (dir, q) = temp_query("multi-cursor-block-order");
+    let (h0, cb0) = coinbase(0, Fk::NULL, None);
+    let a0 = same_height_pay(0x40, 0x00, spk_a.clone());
+    let a0_id = block_hash_hex(&a0.tx.txid);
+    let prev = q.connect_block(Height(0), &h0, &[cb0, a0]).unwrap();
+    let a1 = same_height_pay(0x30, 0x00, spk_a.clone());
+    let b1 = same_height_pay(0x20, 0x00, spk_b);
+    let a2 = same_height_pay(0x10, 0x00, spk_a);
+    let [a1_id, b1_id, a2_id] = [a1.tx.txid, b1.tx.txid, a2.tx.txid].map(|id| block_hash_hex(&id));
+    let (h1, cb1) = coinbase(1, prev, Some(h0.hash));
+    q.connect_block(Height(1), &h1, &[cb1, a1, b1, a2]).unwrap();
+    let q = Arc::new(q);
+    let app = app_with_join(q, Arc::new(Mutex::new(JoinCache::default())), true);
+    let body = serde_json::to_vec(&json!([sh_a, sh_b])).unwrap();
+    for path in ["/scripthashes/txs", "/scripthashes/txs/summary"] {
+        let rows = post_wallet_rows(&app, path, &body, None).await;
+        assert_eq!(
+            row_txids(&rows),
+            vec![a2_id.as_str(), b1_id.as_str(), a1_id.as_str(), a0_id.as_str()],
+            "{path}"
+        );
+        let rows = post_wallet_rows(&app, path, &body, Some(&b1_id)).await;
+        assert_eq!(row_txids(&rows), vec![a1_id.as_str(), a0_id.as_str()], "{path} after b1");
     }
     let _ = std::fs::remove_dir_all(&dir);
 }

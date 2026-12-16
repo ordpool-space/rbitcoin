@@ -2575,7 +2575,7 @@ fn collect_bulk_pages<T>(
         rbitcoin_query::FilteredHistory<T>,
         rbitcoin_query::QueryError,
     >,
-    key: impl Fn(&T) -> (i64, [u8; 32]),
+    key: impl Fn(&T) -> (i64, Fk, [u8; 32]),
 ) -> Result<BulkPage<Vec<T>>, rbitcoin_query::QueryError> {
     let mut saw_cursor = filter.after_txid.is_none();
     let mut seen = HashSet::new();
@@ -2592,7 +2592,7 @@ fn collect_bulk_pages<T>(
             return Ok(BulkPage::CursorMissing);
         };
         for item in items {
-            if seen.insert(key(&item).1) {
+            if seen.insert(key(&item).2) {
                 rows.push(item);
             }
         }
@@ -2605,10 +2605,14 @@ fn collect_bulk_pages<T>(
     if !saw_cursor {
         return Ok(BulkPage::CursorMissing);
     }
+    // Newest first in block order, as one script's page
+    // (`HistoryOrder::NewestFirst`).
     rows.sort_by(|a, b| {
-        let (ha, ta) = key(a);
-        let (hb, tb) = key(b);
-        hb.cmp(&ha).then_with(|| tb.cmp(&ta))
+        let (ha, fa, ta) = key(a);
+        let (hb, fb, tb) = key(b);
+        hb.cmp(&ha)
+            .then_with(|| fb.0.cmp(&fa.0))
+            .then_with(|| tb.cmp(&ta))
     });
     rows.truncate(filter.limit.unwrap_or(25));
     Ok(BulkPage::Rows(rows))
@@ -2712,7 +2716,7 @@ pub fn multi_txs(
                 bag,
                 view,
                 |q, sh, slot, v| q.scripthash_history_filtered_slot_in(sh, &filter, slot, v),
-                |item| (item.height, item.txid),
+                |item| (item.height, item.tx_fk, item.txid),
             )? {
                 BulkPage::Rows(items) => items,
                 BulkPage::CursorMissing => return Ok(BulkPage::CursorMissing),
@@ -2764,7 +2768,7 @@ pub fn multi_summary(
                 |q, sh, slot, v| {
                     q.scripthash_history_summary_filtered_slot_in(sh, &filter, slot, v)
                 },
-                |item| (item.height, item.txid),
+                |item| (item.height, item.tx_fk, item.txid),
             )? {
                 BulkPage::Rows(items) => items,
                 BulkPage::CursorMissing => return Ok(BulkPage::CursorMissing),
@@ -3426,7 +3430,7 @@ impl PageSpec {
             filter.limit = Some(limit);
         }
         if self.asc {
-            filter.order = rbitcoin_query::scripthash::HistoryOrder::HeightAsc;
+            filter.order = rbitcoin_query::scripthash::HistoryOrder::OldestFirst;
         }
         filter.offset = self.offset;
         filter
