@@ -159,13 +159,13 @@ pub struct ShSpendPassRun {
     pub done: bool,
 }
 
-fn run_path(dir: &Path, i: u32) -> PathBuf {
+pub(crate) fn run_path(dir: &Path, i: u32) -> PathBuf {
     dir.join(format!("run.{i}"))
 }
 
 /// Sort, deduplicate and write `edges` (script index in the high 64 bits,
 /// spender fk in the low) as a synced run file. Its bytes.
-fn write_run(path: &Path, edges: &mut Vec<u128>) -> Result<u64, QueryError> {
+pub(crate) fn write_run(path: &Path, edges: &mut Vec<u128>) -> Result<u64, QueryError> {
     edges.sort_unstable();
     edges.dedup();
     let file = std::fs::File::create(path).map_err(|e| StoreError::io(path, e))?;
@@ -188,13 +188,22 @@ fn write_run(path: &Path, edges: &mut Vec<u128>) -> Result<u64, QueryError> {
 }
 
 /// One run in the merge.
-struct RunReader {
+pub(crate) struct RunReader {
     r: BufReader<std::fs::File>,
     path: PathBuf,
 }
 
 impl RunReader {
-    fn next(&mut self) -> Result<Option<(u32, u64)>, QueryError> {
+    /// Open the run at `path` for a merge.
+    pub(crate) fn open(path: PathBuf) -> Result<Self, QueryError> {
+        let f = std::fs::File::open(&path).map_err(|e| StoreError::io(&path, e))?;
+        Ok(Self {
+            r: BufReader::with_capacity(SH_SPEND_PASS_MERGE_BUF, f),
+            path,
+        })
+    }
+
+    pub(crate) fn next(&mut self) -> Result<Option<(u32, u64)>, QueryError> {
         let mut buf = [0u8; SH_SPEND_PASS_EDGE_LEN];
         let mut got = 0;
         while got < buf.len() {
@@ -553,12 +562,7 @@ impl Query {
     ) -> Result<bool, QueryError> {
         let mut readers = Vec::with_capacity(state.runs as usize);
         for i in 0..state.runs {
-            let path = run_path(dir, i);
-            let f = std::fs::File::open(&path).map_err(|e| StoreError::io(&path, e))?;
-            readers.push(RunReader {
-                r: BufReader::with_capacity(SH_SPEND_PASS_MERGE_BUF, f),
-                path,
-            });
+            readers.push(RunReader::open(run_path(dir, i))?);
         }
         let mut heap = BinaryHeap::new();
         for (r, reader) in readers.iter_mut().enumerate() {

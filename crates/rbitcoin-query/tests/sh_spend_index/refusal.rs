@@ -282,6 +282,7 @@ fn the_status_shows_readiness_phase_position_and_eta() {
             eta: Some(Duration::from_secs(280)),
             disabled_reason: None,
             unspent_sets: None,
+            totals: None,
         })
     );
     q.sh_spend_progress(

@@ -5,6 +5,8 @@ use rbitcoin_query::testutil::{fixture_header, tiny_query_labeled, FixtureChain,
 use rbitcoin_query::{Query, ScriptHashChainStats, TxApply};
 use rbitcoin_store::{script_hash, InputParent, InputRecord, OutputRecord, TxRecord};
 
+mod pass;
+
 const A: &[u8] = &[0x52];
 const B: &[u8] = &[0x53];
 const C: &[u8] = &[0x54];
@@ -184,6 +186,7 @@ impl Chain {
         let cap = q.max_sh_creates();
         drop(q);
         let q = Query::open_or_create_tiny(dir.path()).unwrap();
+        rbitcoin_query::replay_spend_annotations(&q).unwrap();
         q.set_genesis_coinbase_txid(genesis);
         q.set_max_sh_creates(cap);
         q.set_sh_spend_index(true).unwrap();
@@ -838,7 +841,8 @@ fn reads_queue_and_the_seeder_seeds() {
 }
 
 /// With `--sh-totals`, the background seed keeps the totals of every
-/// tracked script above the cap without a read asking for them: the first
+/// tracked script above the cap without a read asking for them, one script
+/// at a time on the per-script path: the first
 /// read is answered from the kept totals, equal to the lifted join, and
 /// runs no join.
 #[test]
@@ -847,6 +851,7 @@ fn tracked_scripts_are_seeded_without_a_read() {
     let (c, _genesis, _coin) = over_cap_chain("sh-totals-tracked-pass");
     track(&c, 2);
     c.q.set_sh_totals(true);
+    c.q.force_sh_totals_path(Some(PerScript));
     seed_queue(&c);
     let want = c.lifted(&sh);
     assert_eq!(c.q.sh_totals.snapshot().records.get(&sh), Some(&want));
@@ -882,9 +887,11 @@ impl rbitcoin_query::sh_spend_backfill::ShSpendPacer for ReadMidSeed<'_> {
 }
 
 const D: &[u8] = &[0x55];
+use rbitcoin_query::sh_spend_index::ShSpendHistoryPath::PerScript;
 
 /// A chain with scripts A and D above the cap of 2, both tracked with a
-/// complete spend history, and kept totals on. Returns the two scripthashes
+/// complete spend history, and kept totals on, seeded one script at a
+/// time. Returns the two scripthashes
 /// in the order of the pass.
 fn two_tracked(label: &str) -> (Chain, [u8; 32], [u8; 32]) {
     let mut c = Chain::new(label);
@@ -897,6 +904,7 @@ fn two_tracked(label: &str) -> (Chain, [u8; 32], [u8; 32]) {
     }
     track(&c, 2);
     c.q.set_sh_totals(true);
+    c.q.force_sh_totals_path(Some(PerScript));
     let (a, d) = (script_hash(A), script_hash(D));
     let (first, second) = if a < d { (a, d) } else { (d, a) };
     (c, first, second)
@@ -974,7 +982,7 @@ fn the_seeder_waits_between_passes() {
         None
     );
     c.q.set_sh_totals(true);
-    assert_eq!(c.q.sh_totals_queue_tracked(), 2);
+    assert_eq!(c.q.sh_totals_queue_tracked().unwrap(), 2);
     assert_eq!(
         c.q.sh_totals_seed_next(Default::default(), &mut Free(false))
             .unwrap(),
@@ -984,7 +992,11 @@ fn the_seeder_waits_between_passes() {
     seed_queue(&c);
     assert!(c.q.sh_totals.snapshot().records.contains_key(&second));
     assert!(!c.q.sh_totals_wait(Duration::ZERO), "done, not yet due");
-    assert_eq!(c.q.sh_totals_queue_tracked(), 0, "nothing left to seed");
+    assert_eq!(
+        c.q.sh_totals_queue_tracked().unwrap(),
+        0,
+        "nothing left to seed"
+    );
     assert!(c.q.sh_totals.queue_seed(&[9; 32]));
     assert!(c.q.sh_totals_wait(Duration::ZERO), "a queued script");
 }
@@ -1005,8 +1017,48 @@ fn the_pass_leaves_scripts_at_the_cap() {
     seed_queue(&c);
     assert!(c.q.sh_totals.snapshot().records.is_empty(), "no cap");
     c.q.set_max_sh_creates(3);
-    assert_eq!(c.q.sh_totals_queue_tracked(), 1, "tracked from cap 2");
+    assert_eq!(
+        c.q.sh_totals_queue_tracked().unwrap(),
+        1,
+        "tracked from cap 2"
+    );
     seed_queue(&c);
     assert!(c.q.sh_totals.snapshot().records.is_empty());
     assert_eq!(c.joined(&sh), c.lifted(&sh), "the join at the cap");
+}
+
+/// The pass seeds the tracked scripts with the fewest creates first,
+/// whatever their scripthash order: of two scripts above the cap, the one
+/// with the higher scripthash and fewer creates is kept first.
+#[test]
+fn the_pass_seeds_the_fewest_creates_first() {
+    let (a, d) = (script_hash(A), script_hash(D));
+    let (low, high): (&[u8], &[u8]) = if a < d { (A, D) } else { (D, A) };
+    let mut c = Chain::new("sh-totals-pass-smallest");
+    let g = c.coinbase(&[(50, B)]);
+    c.q.set_genesis_coinbase_txid(g.tx.txid);
+    c.block(&[g], 0);
+    for v in 1..=4 {
+        let cb = if v < 4 {
+            c.coinbase(&[(10 * v, low), (7 * v, high)])
+        } else {
+            c.coinbase(&[(10 * v, low)])
+        };
+        c.block(&[cb], 0);
+    }
+    track(&c, 2);
+    c.q.set_sh_totals(true);
+    c.q.force_sh_totals_path(Some(PerScript));
+    let (big, small) = (script_hash(low), script_hash(high));
+    assert!(big < small, "the larger script sorts first by scripthash");
+    assert_eq!(c.q.sh_totals_queue_tracked().unwrap(), 2);
+    let next = || {
+        c.q.sh_totals_seed_next(Default::default(), &mut Free(false))
+            .unwrap()
+    };
+    assert_eq!(next(), Some(small), "3 creates before 4");
+    assert_eq!(next(), Some(big));
+    let kept = c.q.sh_totals.snapshot();
+    assert_eq!(kept.records.get(&small), Some(&c.lifted(&small)));
+    assert_eq!(kept.records.get(&big), Some(&c.lifted(&big)));
 }

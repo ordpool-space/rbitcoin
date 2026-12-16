@@ -804,20 +804,20 @@ fn outspends_pinned(query: &rbitcoin_query::Query) {
 /// The spend index's state as JSON: `null` without `--sh-spend-index`, else
 /// `ready`, `phase`, `scan_done`, `tracked`, `history_done`,
 /// `history_pending`, `done`, `total`, `percent`, `eta_secs`,
-/// `disabled_reason` and `unspent_sets` (`seeded`, `tracked` and `bytes` of
-/// the kept unspent sets, `null` without `--sh-unspent`). The health
-/// `/progress` route carries the same object.
+/// `disabled_reason`, `unspent_sets` (`seeded`, `tracked` and `bytes` of
+/// the kept unspent sets, `null` without `--sh-unspent`) and `totals`
+/// (`kept`, the scripts the kept totals hold, and `pass`, the shared seed
+/// pass under way with `scripts`, `done`, `total`, `percent`, `eta_secs`
+/// and `merging`, or `null`; `totals` is `null` without `--sh-totals`). The
+/// health `/progress` route carries the same object.
 pub fn sh_spend_status_json(
     status: Option<rbitcoin_query::sh_spend_index::ShSpendStatus>,
 ) -> serde_json::Value {
     let Some(s) = status else {
         return serde_json::Value::Null;
     };
-    // Rounded down to hundredths, as the health stage's `percent`.
     let percent = match (s.done, s.total) {
-        (Some(d), Some(t)) if t > 0 => {
-            Some((u128::from(d) * 10_000 / u128::from(t)) as f64 / 100.0)
-        }
+        (Some(d), Some(t)) => percent_of(d, t),
         _ => None,
     };
     serde_json::json!({
@@ -837,7 +837,24 @@ pub fn sh_spend_status_json(
             "tracked": u.tracked,
             "bytes": u.bytes,
         })),
+        "totals": s.totals.map(|t| serde_json::json!({
+            "kept": t.kept,
+            "pass": t.pass.map(|p| serde_json::json!({
+                "scripts": p.scripts,
+                "done": p.done,
+                "total": p.total,
+                "percent": percent_of(p.done, p.total),
+                "eta_secs": p.eta.map(|d| d.as_secs()),
+                "merging": p.merging,
+            })),
+        })),
     })
+}
+
+/// `done` of `total` in percent, rounded down to hundredths as the health
+/// stage's `percent`; `None` for a total of 0.
+fn percent_of(done: u64, total: u64) -> Option<f64> {
+    (total > 0).then(|| (u128::from(done) * 10_000 / u128::from(total)) as f64 / 100.0)
 }
 
 /// `GET /internal/sh-spend-index`: [`sh_spend_status_json`].

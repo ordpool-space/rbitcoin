@@ -201,10 +201,16 @@ bounded by the cap and answers whatever its count.
 read budget, from the script's creates and its spend lists a window at a time, so it needs
 `--sh-spend-index` and a complete spend history (until then **503** `scripthash spend index:
 building`). It goes over every script the spend index tracks above the cap without being asked,
-in passes that begin at most every 10 minutes. A read of a script before its seed queues it and is **503**
+fewest creates first, in passes that begin at most every 10 minutes. When those scripts' creates
+together would read more than one sequential read of every output of the chain, it seeds them all
+in one shared pass instead: every output once, each spend slot of a coin of theirs once, at one
+anchor block, then moved to the kept height. That pass survives a restart (files in
+`scripthash.totals.pass/`, removed when it ends), starts over when a reorg replaces its anchor
+block, and shows its position under `sh_spend_index.totals` on the health `/progress` route. A read of a script before its seed queues it and is **503**
 `scripthash totals not yet kept, seeding` with `Retry-After: 60` (also when the queue of 64 scripts
 is full); a queued script is seeded before the pass goes on, and the pass's current seed stops
-for it. The kept totals then move per connected and disconnected block. A read at most 8 blocks from the kept height
+for it. During a shared pass a queued script is seeded on its own between its chunks, unless it
+is one of the pass's scripts and its creates would read more than the rest of the pass. The kept totals then move per connected and disconnected block. A read at most 8 blocks from the kept height
 (write-behind lag, a short `?asof=`) adds or subtracts those blocks; a farther view takes the join.
 Its `mempool_stats` count the confirmed coins a pooled tx spends from that tx's prevouts. At most
 65536 scripts are kept; beyond that the stats are refused with the cap's 503. Electrum stays capped; `/utxo`

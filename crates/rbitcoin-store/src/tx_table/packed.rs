@@ -1024,6 +1024,17 @@ pub fn visit_packed_scripts(
     secret: Option<&crate::store_secret::StoreSecret>,
     mut f: impl FnMut(&[u8]) -> Result<(), StoreError>,
 ) -> Result<(), StoreError> {
+    visit_packed_outputs(raw, n_out, secret, |_value, script| f(script))
+}
+
+/// Decode every output of one packed create, in vout order: its value in
+/// sats and its script.
+pub fn visit_packed_outputs(
+    raw: &[u8],
+    n_out: u32,
+    secret: Option<&crate::store_secret::StoreSecret>,
+    mut f: impl FnMut(u64, &[u8]) -> Result<(), StoreError>,
+) -> Result<(), StoreError> {
     let (_meta, mut off) = TxRecord::decode_body_meta(raw)?;
     let mut payload = Vec::new();
     for _ in 0..n_out {
@@ -1033,7 +1044,7 @@ pub fn visit_packed_scripts(
         let flags = raw[off];
         let (kind, exp) = split_output_flags(flags)?;
         let mut o = off + 1;
-        let (_v, n) = decode_output_amount(exp, &raw[o..])?;
+        let (value, n) = decode_output_amount(exp, &raw[o..])?;
         o += n;
         let used = crate::compact::script_kind_v17_disk_used(kind, &raw[o..])?;
         payload.clear();
@@ -1042,7 +1053,7 @@ pub fn visit_packed_scripts(
             xor_script_kind_v17_payload(kind, &mut payload, sec);
         }
         let script = crate::compact::decode_script_kind_v17(kind, &payload)?.0;
-        f(&script)?;
+        f(value, &script)?;
         off = o + used;
     }
     check_trailing_zero_pad(raw, off)?;
