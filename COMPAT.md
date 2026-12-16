@@ -156,16 +156,24 @@ bytes they take. Only a script without either set, before its first seed, is **5
 totals not yet kept, seeding` with `Retry-After: 60`, and is queued first. A read that folds the
 whole history, adds blocks that read more than a reader page's budget of `--max-sh-creates × 3`
 store pages, or starts from a set of more than `--heavy-sh-creates` outputs waits for the node's
-heavy turn and holds it until its answer is written. The set counts the unspent outputs at each
-point of the history as electrs' cache does (`ordpool-space/ordpool-electrs@9267405`,
-`src/new_index/schema.rs:917-1022`): once it holds more than `--utxos-limit` the set is kept as a
-marker and `/utxo` is the **400** above, seeded again 144 blocks later. At most 65536 set files and
+heavy turn and holds it until its answer is written. `--utxos-limit` judges the unspent outputs at
+the block a set or a read is folded to, not the most the script held at any earlier block: a fold
+adds a create's outputs only when they are still unspent at that block (their spent slots, read
+as of its height), so it holds at most the limit and one coin. A set with more than the limit is
+kept as a marker holding the limit and one of its coins and is seeded again 144 blocks later. A
+read from a marker answers the **400** below while more than the limit of those coins and of the
+outputs paid since are unspent at the view; once not, it folds the script's whole history under
+the heavy turn and queues the script. This deviates on purpose from electrs, whose cache refuses
+once the running set exceeds the limit at any point of the history
+(`ordpool-space/ordpool-electrs@9267405`, `src/new_index/schema.rs:977-1022`, `utxo_delta`), so a
+script that once held more than the limit and holds fewer today is 400 there for good: `/utxo`
+answers the current unspent set, so the limit judges that set. At most 65536 set files and
 `--sh-unspent-max-bytes` bytes (default 2147483648) are kept; a new set removes the least recently
 read ones. A script that has more than `--max-sh-creates * 3 * 10 / 13` outputs paying it but no
 more creates than `--max-sh-creates` is not served from a set: its `/utxo` stays the cap's 503.
 
-`--utxos-limit N` (default **500**) refuses such a `/utxo` with more than N unspent outputs, before
-or after the mempool is laid over it: **400**
+`--utxos-limit N` (default **500**) refuses such a `/utxo` with more than N unspent outputs at the
+view, before or after the mempool is laid over it: **400**
 `Too many unspent transaction outputs (>N). Contact support to raise limits.` With `--sh-totals`
 holding the script, the confirmed unspent count (funded less spent) is checked before the lists are
 read, so a script that will never be served gets that 400, not the 503 of the read budget. Flag,

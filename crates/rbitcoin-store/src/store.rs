@@ -1937,10 +1937,22 @@ impl Store {
         vouts: &[u32],
         body_range: Option<(u64, u64)>,
     ) -> Result<Vec<u32>, StoreError> {
+        let tip = self.confirmed.tip_height().map(|t| t.0);
+        self.unspent_create_vouts_at(create_tx_fk, vouts, body_range, tip)
+    }
+
+    /// [`Self::unspent_create_vouts`] as of a confirmed height: a spender
+    /// above `tip` leaves its output unspent (`None` = empty chain).
+    pub fn unspent_create_vouts_at(
+        &self,
+        create_tx_fk: Fk,
+        vouts: &[u32],
+        body_range: Option<(u64, u64)>,
+        tip: Option<u32>,
+    ) -> Result<Vec<u32>, StoreError> {
         if vouts.is_empty() {
             return Ok(Vec::new());
         }
-        let tip = self.confirmed.tip_height().map(|t| t.0);
         let metas: Vec<(u32, bool, Fk, u32)> = match body_range {
             // `body_range` here is the create's **spent.body** span (schema 15).
             Some((off, len)) => self.txs.get_output_spender_metas_at(off, len, vouts)?,
@@ -1961,7 +1973,7 @@ impl Store {
                 }
                 continue;
             }
-            if !self.has_confirmed_strong_spender_create(create_tx_fk, v, body_range)? {
+            if !self.has_confirmed_strong_spender_create_at(create_tx_fk, v, body_range, tip)? {
                 unspent.push(v);
             }
         }
@@ -1975,6 +1987,16 @@ impl Store {
         &self,
         items: &[(Fk, Vec<u32>)],
     ) -> Result<Vec<Vec<u32>>, StoreError> {
+        let tip = self.confirmed.tip_height().map(|t| t.0);
+        self.unspent_create_vouts_batch_at(items, tip)
+    }
+
+    /// [`Self::unspent_create_vouts_batch`] as of a confirmed height.
+    pub fn unspent_create_vouts_batch_at(
+        &self,
+        items: &[(Fk, Vec<u32>)],
+        tip: Option<u32>,
+    ) -> Result<Vec<Vec<u32>>, StoreError> {
         if items.is_empty() {
             return Ok(Vec::new());
         }
@@ -1985,7 +2007,7 @@ impl Store {
         }
         let mut out = Vec::with_capacity(items.len());
         for ((fk, vouts), range) in items.iter().zip(ranges) {
-            out.push(self.unspent_create_vouts(*fk, vouts, range)?);
+            out.push(self.unspent_create_vouts_at(*fk, vouts, range, tip)?);
         }
         Ok(out)
     }
