@@ -615,3 +615,16 @@ fn appender_refuses_what_a_lone_append_refuses() {
         );
     }
 }
+
+/// One-byte fills already pin `used + add > STREAM_MAX`. A step of 128 is two
+/// uleb bytes, so the first chunk ends on the byte bound. Reading `fks[i]`
+/// instead of `fks[i - 1]` stores a zero delta and the bound moves.
+#[test]
+fn chunk_ranges_two_byte_deltas_split_on_the_byte_bound() {
+    let fks: Vec<Fk> = (1..=2045).map(|i| Fk(i * 128)).collect();
+    let chunks = sh_page_chunk_ranges(&fks).unwrap();
+    assert_eq!(chunks[0], (0, 2044));
+    let mut one = vec![(0usize, fks.len())];
+    split_last_chunk_for_extent(&fks, &mut one);
+    assert_eq!(one[0], (0, 2036));
+}

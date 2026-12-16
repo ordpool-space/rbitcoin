@@ -3,7 +3,10 @@ use rbitcoin_store::error::StoreError;
 use rbitcoin_store::file::{TableFile, FILE_HEADER_LEN};
 use rbitcoin_store::fuse8_filter::SealedFuse8;
 use rbitcoin_store::hashhead::HeadScale;
-use rbitcoin_store::scripthash::unlink::new_extent_n;
+use rbitcoin_store::scripthash::unlink::{
+    encode_undo, fill_alloc_prefix, new_creates, new_extent_n, note_batch_body, plan_extent_suffix,
+    predecessor, SuffixPlan, UndoRec, UnlinkBatch, UNDO_AT, UNDO_LEN,
+};
 use rbitcoin_store::scripthash::*;
 use rbitcoin_store::scripthash_head::prefix_shard_of;
 use rbitcoin_store::scripthash_layout::{
@@ -13,7 +16,8 @@ use rbitcoin_store::scripthash_layout::{
 };
 use rbitcoin_store::scripthash_mphf::{mix_key16, MphfHead};
 use rbitcoin_store::scripthash_pages::{
-    sh_page_as_array, sh_page_extent, sh_page_set_next, SH_PAGE_SIZE, SH_PAGE_STREAM_MAX,
+    sh_page_as_array, sh_page_extent, sh_page_init_empty, sh_page_set_next, SH_PAGE_SIZE,
+    SH_PAGE_STREAM_MAX,
 };
 use std::path::PathBuf;
 use std::sync::atomic::AtomicBool;
@@ -2083,6 +2087,72 @@ fn undo_record_reads_the_page_fields() {
         matches!(err, StoreError::Corrupt(m) if m.contains("not a page")),
         "{err:?}"
     );
+}
+
+/// Each undo bound refuses on its own.
+///
+/// A file one byte short of a record is absent. A file that holds exactly one
+/// record still rejects pages past that end. A zero target, an image at the
+/// logical end, or a target at the logical end is corrupt when the other page
+/// sits inside the file.
+#[test]
+fn undo_record_refuses_each_page_bound_on_its_own() {
+    use rbitcoin_store::scripthash::unlink::read_undo;
+
+    let page = SH_PAGE_SIZE as u64;
+    let at = FILE_HEADER_LEN as u64 + UNDO_AT as u64;
+    let put = |body: &TableFile, target: u64, image: u64| {
+        let mut raw = [0u8; UNDO_LEN];
+        encode_undo(
+            &mut raw,
+            &UndoRec {
+                target,
+                image,
+                word: None,
+            },
+        )
+        .unwrap();
+        body.write_at(at, &raw).unwrap();
+    };
+    let refuse = |body: &TableFile| {
+        let err = match read_undo(body) {
+            Ok(_) => panic!("undo page bound accepted"),
+            Err(err) => err,
+        };
+        assert!(
+            matches!(err, StoreError::Corrupt(m) if m.contains("not a page")),
+            "{err:?}"
+        );
+    };
+
+    let dir = tmp();
+    let short = TableFile::create(dir.join("short.body"), TableKind::ScriptHash).unwrap();
+    short.set_logical_len(at + UNDO_LEN as u64 - 1).unwrap();
+    match read_undo(&short) {
+        Ok(None) => {}
+        Ok(Some(_)) => panic!("a short tail stored an undo record"),
+        Err(err) => panic!("{err:?}"),
+    }
+
+    let exact = TableFile::create(dir.join("exact.body"), TableKind::ScriptHash).unwrap();
+    put(&exact, page, page * 2);
+    exact.set_logical_len(at + UNDO_LEN as u64).unwrap();
+    refuse(&exact);
+
+    let zero_target = TableFile::create(dir.join("zero.body"), TableKind::ScriptHash).unwrap();
+    put(&zero_target, 0, page);
+    zero_target.set_logical_len(page * 3).unwrap();
+    refuse(&zero_target);
+
+    let image_end = TableFile::create(dir.join("image.body"), TableKind::ScriptHash).unwrap();
+    put(&image_end, page, page * 3);
+    image_end.set_logical_len(page * 3).unwrap();
+    refuse(&image_end);
+
+    let target_end = TableFile::create(dir.join("target.body"), TableKind::ScriptHash).unwrap();
+    put(&target_end, page * 3, page);
+    target_end.set_logical_len(page * 3).unwrap();
+    refuse(&target_end);
 }
 
 #[test]
@@ -6078,4 +6148,166 @@ fn new_extent_n_counts_pages_through_a_boundary_inside_the_extent() {
     // Base 1 keeps the page distance on the grid and takes the sum off it.
     assert_eq!(new_extent_n(1, 4, 1 + page), 2);
     assert_eq!(new_extent_n(page, 1, page * 2), 1);
+    // Each guard keeps the old count on its own: a zero base, a boundary
+    // off the page grid, and a boundary past the old span.
+    assert_eq!(new_extent_n(0, 5, 0), 5);
+    assert_eq!(new_extent_n(page, 4, page + 1), 4);
+    assert_eq!(new_extent_n(page, 4, page * 3), 3);
+    assert_eq!(new_extent_n(page, 2, page * 5), 2);
+}
+
+/// A positive create count loses the removed rows. Zero stays zero.
+#[test]
+fn new_creates_subtracts_only_from_a_positive_count() {
+    assert_eq!(new_creates(5, 2), 3);
+    assert_eq!(new_creates(0, 2), 0);
+}
+
+/// The alloc prefix stores every free-head word, one word apart from byte 24,
+/// and the free count right after them.
+#[test]
+fn alloc_prefix_stores_every_free_head() {
+    let mut state = AllocState {
+        live_count: 3,
+        bump: 4096,
+        free_head: [0; SH_MAX_CLASS as usize + 1],
+        free_seq: 0x5eed,
+    };
+    for (i, head) in state.free_head.iter_mut().enumerate() {
+        *head = 1_000 + i as u64;
+    }
+    let mut buf = vec![0u8; UNDO_AT];
+    fill_alloc_prefix(&mut buf, &state);
+    for (i, head) in state.free_head.iter().enumerate() {
+        let off = 24 + i * 8;
+        let got = u64::from_le_bytes(buf[off..off + 8].try_into().unwrap());
+        assert_eq!(got, *head, "free head {i}");
+    }
+    // The free count follows the last free head.
+    let off = 24 + state.free_head.len() * 8;
+    let got = u64::from_le_bytes(buf[off..off + 8].try_into().unwrap());
+    assert_eq!(got, state.free_seq, "free count");
+}
+
+/// A buffer one byte short of an undo record is refused, not written.
+#[test]
+fn encode_undo_refuses_a_buffer_shorter_than_one_record() {
+    let mut buf = [0u8; UNDO_LEN - 1];
+    let err = encode_undo(
+        &mut buf,
+        &UndoRec {
+            target: 0,
+            image: 0,
+            word: None,
+        },
+    )
+    .unwrap_err();
+    assert!(
+        matches!(err, StoreError::Corrupt(m) if m.contains("undo record short")),
+        "{err:?}"
+    );
+}
+
+/// A main-home unlink notes its shard once, starting from an empty list.
+#[test]
+fn note_batch_body_records_a_main_shard_once() {
+    let dir = tmp();
+    let table = ScriptHashTable::create_tiny(&dir).unwrap();
+    let mut sh = [0u8; 32];
+    sh[0] = 0x07;
+    let mut batch = UnlinkBatch::default();
+    note_batch_body(&table, &mut batch, &sh, LocatedHome::Main);
+    assert_eq!(batch.main_shards, vec![table.shard_index(&sh)]);
+    note_batch_body(&table, &mut batch, &sh, LocatedHome::Main);
+    assert_eq!(batch.main_shards.len(), 1);
+}
+
+/// A dropped fk strictly below a kept one is not a suffix. A higher fk that
+/// was never stored still is. Dropping a whole page stops on an empty
+/// predecessor instead of walking further for a missing higher fk.
+#[test]
+fn plan_extent_suffix_keeps_a_strict_tail() {
+    use std::collections::BTreeSet;
+
+    let page = SH_PAGE_SIZE as u64;
+    let dir = tmp();
+
+    let one = TableFile::create(dir.join("below.body"), TableKind::ScriptHash).unwrap();
+    one.set_logical_len(page * 2).unwrap();
+    let mut below = [0u8; SH_PAGE_SIZE];
+    sh_page_pack_extent_last_fks(&mut below, &[10, 30], page, 1, 0).unwrap();
+    one.write_at(page, &below).unwrap();
+    assert!(
+        matches!(
+            plan_extent_suffix(&one, page, &BTreeSet::from([10])).unwrap(),
+            SuffixPlan::NotSuffix
+        ),
+        "a create below a kept fk is not a suffix"
+    );
+
+    let mut higher = [0u8; SH_PAGE_SIZE];
+    sh_page_pack_extent_last_fks(&mut higher, &[10, 20, 30], page, 1, 0).unwrap();
+    one.write_at(page, &higher).unwrap();
+    match plan_extent_suffix(&one, page, &BTreeSet::from([30, 40])).unwrap() {
+        SuffixPlan::Rewrite { keep, removed, .. } => {
+            assert_eq!(keep, vec![10, 20]);
+            assert_eq!(removed, 1);
+        }
+        SuffixPlan::NotSuffix => panic!("a higher missing fk was treated as not a suffix"),
+        SuffixPlan::Absent => panic!("a higher missing fk dropped the plan"),
+        SuffixPlan::DropAll { .. } => panic!("a higher missing fk dropped the key"),
+    }
+
+    let two = TableFile::create(dir.join("empty-pred.body"), TableKind::ScriptHash).unwrap();
+    two.set_logical_len(page * 3).unwrap();
+    let mut lower = [0u8; SH_PAGE_SIZE];
+    sh_page_pack_extent_last_fks(&mut lower, &[], page, 2, page * 2).unwrap();
+    let mut upper = [0u8; SH_PAGE_SIZE];
+    sh_page_pack_extent_last_fks(&mut upper, &[10, 20], page, 2, 0).unwrap();
+    two.write_at(page, &lower).unwrap();
+    two.write_at(page * 2, &upper).unwrap();
+    match plan_extent_suffix(&two, page * 2, &BTreeSet::from([10, 20, 100])) {
+        Err(StoreError::Corrupt(m)) if m.contains("predecessor page is empty") => {}
+        Err(err) => panic!("expected an empty predecessor, got {err}"),
+        Ok(SuffixPlan::NotSuffix) => panic!("empty predecessor returned not-suffix"),
+        Ok(SuffixPlan::Absent) => panic!("empty predecessor returned absent"),
+        Ok(SuffixPlan::DropAll { .. }) => panic!("empty predecessor dropped the key"),
+        Ok(SuffixPlan::Rewrite { .. }) => panic!("empty predecessor rewrote the tail"),
+    }
+}
+
+/// The previous page is one page below, and only when that page names this
+/// one. Base zero has no slow walk. An unaligned base does not take the page
+/// below unless the distance is a whole page. Adding the base reads past a
+/// short file.
+#[test]
+fn predecessor_uses_the_previous_page_only_on_the_grid() {
+    let page = SH_PAGE_SIZE as u64;
+    let dir = tmp();
+
+    let linked = TableFile::create(dir.join("linked.body"), TableKind::ScriptHash).unwrap();
+    linked.set_logical_len(page * 2).unwrap();
+    let mut head = [0u8; SH_PAGE_SIZE];
+    sh_page_init_empty(&mut head);
+    sh_page_set_next(&mut head, page).unwrap();
+    linked.write_at(0, &head).unwrap();
+    assert_eq!(predecessor(&linked, 0, page).unwrap(), Some(0));
+
+    let offgrid = TableFile::create(dir.join("offgrid.body"), TableKind::ScriptHash).unwrap();
+    offgrid.set_logical_len(page * 3).unwrap();
+    let mut mid = [0u8; SH_PAGE_SIZE];
+    sh_page_init_empty(&mut mid);
+    sh_page_set_next(&mut mid, page * 2).unwrap();
+    offgrid.write_at(page, &mid).unwrap();
+    assert_eq!(predecessor(&offgrid, 1, page * 2).unwrap(), None);
+
+    let short = TableFile::create(dir.join("short.body"), TableKind::ScriptHash).unwrap();
+    short.set_logical_len(1 + page).unwrap();
+    let mut at_one = [0u8; SH_PAGE_SIZE];
+    sh_page_init_empty(&mut at_one);
+    short.write_at(1, &at_one).unwrap();
+    assert!(
+        predecessor(&short, 1, 1 + page * 2).is_err(),
+        "the previous page is past the file"
+    );
 }
