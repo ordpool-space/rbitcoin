@@ -2580,9 +2580,10 @@ fn collect_bulk_pages<T>(
         rbitcoin_query::QueryError,
     >,
     key: impl Fn(&T) -> (i64, Fk, [u8; 32]),
+    merge: impl Fn(&mut T, &T),
 ) -> Result<BulkPage<Vec<T>>, rbitcoin_query::QueryError> {
     let mut saw_cursor = filter.after_txid.is_none();
-    let mut seen = HashSet::new();
+    let mut seen: HashMap<[u8; 32], usize> = HashMap::new();
     let mut rows = Vec::new();
     for sh in scripts {
         let mut slot = bag.remove(sh);
@@ -2596,8 +2597,12 @@ fn collect_bulk_pages<T>(
             return Ok(BulkPage::CursorMissing);
         };
         for item in items {
-            if seen.insert(key(&item).2) {
-                rows.push(item);
+            match seen.entry(key(&item).2) {
+                std::collections::hash_map::Entry::Occupied(at) => merge(&mut rows[*at.get()], &item),
+                std::collections::hash_map::Entry::Vacant(slot) => {
+                    slot.insert(rows.len());
+                    rows.push(item);
+                }
             }
         }
         #[cfg(debug_assertions)]
@@ -2721,6 +2726,7 @@ pub fn multi_txs(
                 view,
                 |q, sh, slot, v| q.scripthash_history_filtered_slot_in(sh, &filter, slot, v),
                 |item| (item.height, item.tx_fk, item.txid),
+                |_, _| {},
             )? {
                 BulkPage::Rows(items) => items,
                 BulkPage::CursorMissing => return Ok(BulkPage::CursorMissing),
@@ -2774,6 +2780,9 @@ pub fn multi_summary(
                     q.scripthash_history_summary_filtered_slot_in(sh, &filter, slot, v)
                 },
                 |item| (item.height, item.tx_fk, item.txid),
+                // electrs `summary_group` keeps one row per tx and sums its
+                // value over every posted script (`collate_summaries`).
+                |row, more| row.value = row.value.saturating_add(more.value),
             )? {
                 BulkPage::Rows(items) => items,
                 BulkPage::CursorMissing => return Ok(BulkPage::CursorMissing),

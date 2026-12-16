@@ -949,7 +949,7 @@ On `/txs`, `order=asc` pages the confirmed history only; the mempool rows are on
 With `order=desc`, `limit` sets the confirmed part of `/txs`, whatever the mempool part holds; the mempool part stays up to 50.
 A mempool-only cursor past the first 50 mempool rows returns the confirmed page.
 `POST /addresses/txs` and `POST /scripthashes/txs` (and `/txs/summary`) take a JSON array (max **300**; over → **422** `body too long`).
-Unique scripts join once per request and merge newest-first into one page, on `/txs` 50 rows in all as for one script (mempool rows in front, up to 50 per page merged from each script's first 50, then confirmed rows up to 50 in all), on `/txs/summary` 5000 confirmed rows. On `/txs`, continuing through mempool rows beyond 50 requires passing the 50th mempool txid as `?after_txid=`, since a confirmed cursor advances only the confirmed page.
+Unique scripts join once per request and merge newest-first into one page, on `/txs` 50 rows in all as for one script (mempool rows in front, up to 50 per page merged from each script's first 50, then confirmed rows up to 50 in all), on `/txs/summary` 5000 confirmed rows, one row per tx with its value summed over every posted script, as electrs' `summary_group` (ordpool-electrs `9267405` `src/new_index/schema.rs:656-753`). On `/txs`, continuing through mempool rows beyond 50 requires passing the 50th mempool txid as `?after_txid=`, since a confirmed cursor advances only the confirmed page.
 A later page walks past each script's first 25.
 Unix/loopback `X-Rbitcoin-Client`: last-1 GET join + last-bulk POST (16 MiB packed/client), 30s idle, 256 clients, singleflight on the same `(client, sh)`.
 Public TCP ignores the header (stack-local join).

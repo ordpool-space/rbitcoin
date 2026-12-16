@@ -358,11 +358,13 @@ async fn multi_shared_confirmed_tx_rebuilds_once() {
 
     let rows = post_wallet_rows(&app, "/scripthashes/txs/summary", &body, None).await;
     assert_eq!(row_txids(&rows), vec![new_id.as_str(), old_id.as_str()]);
-    assert_eq!(rows[0]["value"], 333_000);
-    assert_eq!(rows[1]["value"], 111_000);
+    // One row per tx, its value summed over all 20 scripts, as electrs'
+    // `summary_group`.
+    assert_eq!(rows[0]["value"], 333_000 + 19 * 444_000);
+    assert_eq!(rows[1]["value"], 111_000 + 19 * 222_000);
     let rows = post_wallet_rows(&app, "/scripthashes/txs/summary", &body, Some(&new_id)).await;
     assert_eq!(row_txids(&rows), vec![old_id.as_str()]);
-    assert_eq!(rows[0]["value"], 111_000);
+    assert_eq!(rows[0]["value"], 111_000 + 19 * 222_000);
 
     let _ = std::fs::remove_dir_all(&dir);
 }
@@ -443,6 +445,36 @@ async fn multi_cursor_of_one_script_keeps_the_others_older_in_block_order() {
         let rows = post_wallet_rows(&app, path, &body, Some(&b1_id)).await;
         assert_eq!(row_txids(&rows), vec![a1_id.as_str(), a0_id.as_str()], "{path} after b1");
     }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Contract with ordpool-electrs 9267405 `summary_group`: one row per tx,
+/// its value summed over every posted script (`collate_summaries`,
+/// `src/new_index/schema.rs:656-753`). A tx paying 1 BTC to A and 2 BTC to
+/// B is one row worth 3 BTC on `POST /scripthashes/txs/summary [A, B]`.
+#[tokio::test]
+async fn multi_summary_sums_a_shared_tx_over_the_scripts() {
+    let (_a, spk_a) = regtest_p2wpkh();
+    let (_b, spk_b) = regtest_p2wpkh_sk(9);
+    let sh_a = hex_encode(script_hash(spk_a.as_bytes()));
+    let sh_b = hex_encode(script_hash(spk_b.as_bytes()));
+    let (dir, q) = temp_query("multi-summary-sum");
+    let (h0, cb0) = coinbase(0, Fk::NULL, None);
+    let prev = q.connect_block(Height(0), &h0, &[cb0]).unwrap();
+    let mut both = same_height_pay(0x31, 0x00, spk_a.clone());
+    both.outputs = vec![
+        OutputRecord::unspent(1_0000_0000, spk_a.to_bytes()),
+        OutputRecord::unspent(2_0000_0000, spk_b.to_bytes()),
+    ];
+    both.tx.output_count = 2;
+    let id = block_hash_hex(&both.tx.txid);
+    let (h1, cb1) = coinbase(1, prev, Some(h0.hash));
+    q.connect_block(Height(1), &h1, &[cb1, both]).unwrap();
+    let app = app_with_join(Arc::new(q), Arc::new(Mutex::new(JoinCache::default())), true);
+    let body = serde_json::to_vec(&json!([sh_a, sh_b])).unwrap();
+    let rows = post_wallet_rows(&app, "/scripthashes/txs/summary", &body, None).await;
+    assert_eq!(row_txids(&rows), vec![id.as_str()]);
+    assert_eq!(rows[0]["value"], 3_0000_0000, "{rows:?}");
     let _ = std::fs::remove_dir_all(&dir);
 }
 
