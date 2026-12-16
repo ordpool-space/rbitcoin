@@ -8618,3 +8618,104 @@ fn flush_for_shutdown_waits_for_connect_lock() {
         Err(NetError::Cancelled)
     ));
 }
+
+/// Connect `block` on `tip-accept` and return the `tip: slow connect` lines
+/// it logged there.
+#[cfg(debug_assertions)]
+fn slow_connect_lines(hub: Arc<ChainHub>, block: Block) -> Vec<String> {
+    rbitcoin_net::tip_accept::run_on_tip_accept(move || {
+        rbitcoin_log::capture_logs(true);
+        let _ = rbitcoin_log::take_logs();
+        let accepted = hub.accept_incoming(Arc::new(block), false, false);
+        let lines = rbitcoin_log::take_logs();
+        rbitcoin_log::capture_logs(false);
+        assert!(accepted.is_ok(), "{accepted:?}");
+        lines
+            .into_iter()
+            .filter(|(_, line)| line.contains("tip: slow connect"))
+            .map(|(level, line)| {
+                assert_eq!(level, rbitcoin_log::Level::Info, "{line}");
+                line
+            })
+            .collect()
+    })
+}
+
+/// A connect of at least `SLOW_CONNECT_LOG` logs one info line with its
+/// height, hash and phase times. A quick connect logs none.
+#[cfg(debug_assertions)]
+#[test]
+fn a_slow_connect_logs_its_phases_and_a_quick_one_does_not() {
+    use std::time::Duration;
+    let (_dir, hub) = tmp_hub();
+    let hub = hub.into_arc();
+    hub.ensure_genesis().unwrap();
+    let gen = hub.tip_hash().unwrap();
+    let now = hub.clock.now_secs() as u32;
+    let quick = slow_connect_lines(Arc::clone(&hub), mine(gen, now, 1));
+    assert!(quick.is_empty(), "a quick connect logged {quick:?}");
+
+    let block = mine(hub.tip_hash().unwrap(), now + 1, 2);
+    let hash = block.block_hash();
+    hub.test_park.arm(ParkAt::ConnectBeforeStrip);
+    let bg = Arc::clone(&hub);
+    let connect = std::thread::spawn(move || slow_connect_lines(bg, block));
+    assert!(hub.test_park.wait_parked(Duration::from_secs(10)));
+    std::thread::sleep(SLOW_CONNECT_LOG + Duration::from_millis(100));
+    hub.test_park.release();
+    let slow = connect.join().unwrap();
+    assert_eq!(slow.len(), 1, "{slow:?}");
+    let line = &slow[0];
+    let prefix = format!("tip: slow connect height=2 hash={hash} total_ms=");
+    assert!(line.starts_with(&prefix), "{line}");
+    let field = |name: &str| -> u64 {
+        let at = line
+            .find(&format!(" {name}="))
+            .unwrap_or_else(|| panic!("{name}: {line}"));
+        line[at + name.len() + 2..]
+            .split(' ')
+            .next()
+            .unwrap()
+            .parse()
+            .unwrap()
+    };
+    let total = field("total_ms");
+    assert!(total >= SLOW_CONNECT_LOG.as_millis() as u64, "{line}");
+    let parts = [
+        "script_ms",
+        "write_ms",
+        "sh_collect_ms",
+        "strip_ms",
+        "other_ms",
+    ];
+    let sum: u64 = parts.iter().map(|p| field(p)).sum();
+    assert!(sum <= total && total - sum <= parts.len() as u64, "{line}");
+    assert!(
+        field("other_ms") >= SLOW_CONNECT_LOG.as_millis() as u64,
+        "the park: {line}"
+    );
+}
+
+/// The line only exists at or past the bound, and its field order is fixed
+/// for greps.
+#[test]
+fn slow_connect_line_starts_at_the_bound() {
+    let bound = SLOW_CONNECT_LOG.as_nanos() as u64;
+    let c = |total_ns| SlowConnect {
+        height: 7,
+        hash: BlockHash::all_zeros(),
+        total_ns,
+        script_ns: 1_000_000_000,
+        write_ns: 1_500_000_000,
+        sh_collect_ns: 200_000_000,
+        strip_ns: 100_000_000,
+    };
+    assert_eq!(slow_connect_line(&c(bound - 1)), None);
+    assert_eq!(
+        slow_connect_line(&c(bound)).as_deref(),
+        Some(
+            "tip: slow connect height=7 hash=0000000000000000000000000000000000000000000000000000000000000000 \
+             total_ms=3000 script_ms=1000 write_ms=1500 sh_collect_ms=200 strip_ms=100 other_ms=200"
+        )
+    );
+}

@@ -122,6 +122,9 @@ confirm_window! {
     // IBD write thread parked handing a written batch to `ibd-confirm-drop`,
     // or freeing it when that thread did not start.
     write_free_wait_ns,
+    // Wall of the write stage (Class A, structural, Class C, scripthash
+    // collect, annotate). The slow-connect line reads it.
+    write_wall_ns,
     write_plan_take_ns,
     write_create_map_ns,
     write_head_sub_ns,
