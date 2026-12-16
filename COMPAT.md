@@ -241,10 +241,10 @@ start (`:66-78`), and once the rollback tip is written a failed deletion is not
 retried (`:336-351`). A row left from such a block, whose transaction the
 active chain confirms at the same height, counts a second time in
 `funded_txo_count` and `funded_txo_sum` (and, for an input spending the
-script, in `spent_txo_count` and `spent_txo_sum`). The output is one coin and
-is spent at most once, so funded less spent stays above the script's unspent
-value. `tx_count` is unchanged, because rows of one block count each txid once
-(`:1080-1089`). Regtest: `a_replaced_block_leaves_no_output_in_the_chain_stats`
+script, in `spent_txo_count` and `spent_txo_sum`). Funded less spent stays
+above the script's unspent value by the duplicated outputs, unless the
+transaction spending them left a duplicate row as well. `tx_count` is
+unchanged, because rows of one block count each txid once (`:1080-1089`). Regtest: `a_replaced_block_leaves_no_output_in_the_chain_stats`
 (`crates/rbitcoin-esplora/tests/esplora_sh_journey.rs`).
 
 `GET …/txs/summary` is a **dialect** route (not Blockstream Esplora `API.md`).
