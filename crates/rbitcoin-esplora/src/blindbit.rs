@@ -244,7 +244,17 @@ fn store_error(e: QueryError) -> Response {
     match e {
         StoreError::NotFound => error(StatusCode::NOT_FOUND, "not found"),
         StoreError::Pruned { .. } => error(StatusCode::NOT_FOUND, "pruned"),
-        StoreError::Stale(m) | StoreError::Rejected(m) => error(StatusCode::SERVICE_UNAVAILABLE, m),
+        // As on the Esplora routes: a moved view is transient.
+        StoreError::Stale(m) => (
+            StatusCode::SERVICE_UNAVAILABLE,
+            [(
+                axum::http::header::RETRY_AFTER,
+                crate::server::STALE_RETRY_AFTER_SECS,
+            )],
+            Json(json!({ "error": m })),
+        )
+            .into_response(),
+        StoreError::Rejected(m) => error(StatusCode::SERVICE_UNAVAILABLE, m),
         e @ (StoreError::ShCreatesCap { .. }
         | StoreError::ShOutputsCap { .. }
         | StoreError::ShTxOutputsCap { .. }) => {

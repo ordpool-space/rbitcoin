@@ -2847,7 +2847,22 @@ async fn mempool_recent_value_is_the_input_sum() {
     assert_eq!(rows[0]["txid"], tx.compute_txid().to_string(), "{body}");
     assert_eq!(rows[0]["fee"], 3_000, "{body}");
     assert_eq!(rows[0]["value"], 50_0000_0000u64, "inputs, not outputs: {body}");
+    handle.shutdown().await;
+    let _ = std::fs::remove_dir_all(&dir);
+}
 
+/// A settle refusal is transient, so the 503 tells the client when to ask
+/// again (`Retry-After`, RFC 9110 10.2.3) instead of leaving it to guess.
+#[tokio::test(flavor = "current_thread")]
+async fn a_settle_refusal_says_when_to_retry() {
+    let (dir, pad, handle) = reorg_pad("settle-retry-after").await;
+    let sh = hex_encode(script_hash(&[0x51]));
+    pad.hub.set_settle_wait_max(Duration::ZERO);
+    let hold = pad.hub.template_hold();
+    let (st, raw, body) = http_get_raw(pad.addr, &format!("/scripthash/{sh}/utxo")).await;
+    drop(hold);
+    assert_eq!((st, body.as_str()), (503, "chain view moved"));
+    assert_eq!(header_value(&raw, "retry-after").as_deref(), Some("1"), "{raw}");
     handle.shutdown().await;
     let _ = std::fs::remove_dir_all(&dir);
 }

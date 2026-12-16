@@ -309,11 +309,18 @@ async fn blindbit_v1_routes_serve_the_thin_tweak_index() {
         matches!(block_sp_elements(&q, &served, true, true), Err(rbitcoin_store::StoreError::Stale(m)) if m == CHAIN_MOVED),
         "a disconnected height is a moved view, not a 500"
     );
-    let status = thin_rows(&q, &served, false).err().map(|r| r.status());
+    let moved = thin_rows(&q, &served, false).err();
     assert_eq!(
-        status,
+        moved.as_ref().map(|r| r.status()),
         Some(axum::http::StatusCode::SERVICE_UNAVAILABLE),
         "an unindexed height whose block left is a moved view, not 404"
+    );
+    assert_eq!(
+        moved
+            .as_ref()
+            .and_then(|r| r.headers().get(axum::http::header::RETRY_AFTER)),
+        Some(&axum::http::HeaderValue::from_static("1")),
+        "a moved view says when to retry, as on the Esplora routes"
     );
     let (mut other, cb) = coinbase(2, fk1, Some(h1.hash));
     other.nonce = other.nonce.wrapping_add(1);

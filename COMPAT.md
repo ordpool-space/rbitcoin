@@ -979,7 +979,8 @@ listener's statuses (**404** not found or pruned, **503** rejected or stale)
 with an `{"error"}` body.
 
 A reorg of that height between
-the reads one answer is built from is **503** `chain view moved`; ask again.
+the reads one answer is built from is **503** `chain view moved` with
+`Retry-After: 1`; ask again.
 Eligibility is BIP-352 as for `blockchain.tweaks.subscribe`.
 
 All `/blindbit/v1/` routes share one limit of requests in flight: half the

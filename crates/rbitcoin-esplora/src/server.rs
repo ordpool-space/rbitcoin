@@ -486,7 +486,7 @@ pub async fn stamp_chain_view_mw(State(st): State<AppState>, req: Request, next:
             resp
         }
         Ok(Ok(false)) if asof.is_some() => not_found(),
-        Ok(Ok(false)) => (StatusCode::SERVICE_UNAVAILABLE, "chain view moved").into_response(),
+        Ok(Ok(false)) => store_err(StoreError::Stale("chain view moved")),
         Ok(Err(e)) => store_err(e),
         Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response(),
     }
@@ -2497,11 +2497,22 @@ pub fn not_found() -> Response {
     (StatusCode::NOT_FOUND, "Not Found").into_response()
 }
 
+/// `Retry-After` on a 503 for a moved view or a settling pool, in seconds.
+pub const STALE_RETRY_AFTER_SECS: &str = "1";
+
 pub fn store_err(e: rbitcoin_query::QueryError) -> Response {
     match e {
         StoreError::NotFound => not_found(),
         StoreError::Pruned { .. } => (StatusCode::NOT_FOUND, "pruned").into_response(),
-        StoreError::Stale(m) => (StatusCode::SERVICE_UNAVAILABLE, m).into_response(),
+        // The view moved or the pool is settling. Both are transient, so the
+        // client is told when to ask again; a hold that is still out then
+        // refuses again.
+        StoreError::Stale(m) => (
+            StatusCode::SERVICE_UNAVAILABLE,
+            [(header::RETRY_AFTER, STALE_RETRY_AFTER_SECS)],
+            m,
+        )
+            .into_response(),
         StoreError::Rejected(m) => (StatusCode::SERVICE_UNAVAILABLE, m).into_response(),
         e @ (StoreError::ShCreatesCap { .. }
         | StoreError::ShOutputsCap { .. }
