@@ -1218,27 +1218,7 @@ impl Query {
             Ok(base) => base,
             Err(need) => return Ok(Some(Err(need))),
         };
-        let (coins, lo, marker) = match base {
-            Some(set) if set.too_many && set.coins.len() > limit as usize => {
-                if set.anchor.0 == view.height.0 {
-                    return Err(sh_unspent_too_many(limit));
-                }
-                let lo = self.first_fk_above(set.anchor.0)?;
-                (set.coins, Some(lo), true)
-            }
-            Some(set) if !set.too_many && set.anchor.0 == view.height.0 => (set.coins, None, false),
-            Some(set) if !set.too_many => {
-                let lo = self.first_fk_above(set.anchor.0)?;
-                (set.coins, Some(lo), false)
-            }
-            // No set to start from, or a marker without the coins that
-            // prove it: the whole history.
-            _ => {
-                self.sh_unspent.queue_seed(sh);
-                self.require_heavy_turn()?;
-                (Vec::new(), Some(0), false)
-            }
-        };
+        let (coins, lo, marker) = self.sh_unspent_read_start(sh, base, view, limit)?;
         if coins.len() > self.heavy_sh_creates() as usize {
             self.require_heavy_turn()?;
         }
@@ -1249,24 +1229,75 @@ impl Query {
                 }
                 coins
             }
-            Some(lo) => match self.sh_unspent_fold_within(sh, coins, lo, view, ceiling, limit)? {
-                // A marker whose coins no longer prove the script over the
-                // limit says nothing of the rest of its set: the whole
-                // history, and a new seed.
-                Ok(_) if marker => {
-                    self.sh_unspent.queue_seed(sh);
-                    self.require_heavy_turn()?;
-                    match self.sh_unspent_fold_within(sh, Vec::new(), 0, view, ceiling, limit)? {
-                        Ok(coins) => coins,
-                        Err(need) => return Ok(Some(Err(need))),
-                    }
+            Some(lo) => {
+                match self.sh_unspent_read_fold(sh, coins, lo, marker, view, ceiling, limit)? {
+                    Ok(coins) => coins,
+                    Err(need) => return Ok(Some(Err(need))),
                 }
-                Ok(coins) => coins,
-                Err(need) => return Ok(Some(Err(need))),
-            },
+            }
         };
         crate::scripthash::sort_listunspent(&mut coins);
         Ok(Some(Ok(coins)))
+    }
+
+    /// Where [`Self::sh_unspent_listunspent_within`] folds from `base`:
+    /// its coins, the first fk above its block (`None` when its block is
+    /// `view`), and whether it is a too-many marker. A marker at `view`
+    /// with more than `limit` coins is too many. No set, or a marker
+    /// without more than `limit` coins, is the whole history: the script is
+    /// queued and the read needs the heavy turn.
+    fn sh_unspent_read_start(
+        &self,
+        sh: &[u8; 32],
+        base: Option<ShUnspentSet>,
+        view: &ChainView,
+        limit: u32,
+    ) -> Result<(Vec<ScriptHashUtxo>, Option<u64>, bool), QueryError> {
+        match base {
+            Some(set) if set.too_many && set.coins.len() > limit as usize => {
+                if set.anchor.0 == view.height.0 {
+                    return Err(sh_unspent_too_many(limit));
+                }
+                let lo = self.first_fk_above(set.anchor.0)?;
+                Ok((set.coins, Some(lo), true))
+            }
+            Some(set) if !set.too_many && set.anchor.0 == view.height.0 => {
+                Ok((set.coins, None, false))
+            }
+            Some(set) if !set.too_many => {
+                let lo = self.first_fk_above(set.anchor.0)?;
+                Ok((set.coins, Some(lo), false))
+            }
+            _ => {
+                self.sh_unspent.queue_seed(sh);
+                self.require_heavy_turn()?;
+                Ok((Vec::new(), Some(0), false))
+            }
+        }
+    }
+
+    /// [`Self::sh_unspent_fold_within`] from `coins` at fk `lo`. From a
+    /// marker (`marker`) whose coins no longer prove the script over the
+    /// limit, which says nothing of the rest of its set, the whole history
+    /// instead, under the heavy turn, and the script is queued.
+    #[allow(clippy::too_many_arguments)]
+    fn sh_unspent_read_fold(
+        &self,
+        sh: &[u8; 32],
+        coins: Vec<ScriptHashUtxo>,
+        lo: u64,
+        marker: bool,
+        view: &ChainView,
+        ceiling: usize,
+        limit: u32,
+    ) -> Result<Result<Vec<ScriptHashUtxo>, usize>, QueryError> {
+        let folded = self.sh_unspent_fold_within(sh, coins, lo, view, ceiling, limit)?;
+        if !marker || folded.is_err() {
+            return Ok(folded);
+        }
+        self.sh_unspent.queue_seed(sh);
+        self.require_heavy_turn()?;
+        self.sh_unspent_fold_within(sh, Vec::new(), 0, view, ceiling, limit)
     }
 
     /// The kept set [`Self::sh_unspent_listunspent_within`] starts from:
