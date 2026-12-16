@@ -112,8 +112,13 @@ address/**exact** scripthash history exist so wallets, APIs, and (after 0.8)
 electrs-shaped explorers can verify and sync.
 
 `--max-sh-creates N` (default **10000**; **0** = unlimited) refuses unpaged Electrum/Esplora SH
-joins with more than N creates (transactions paying the script), more than N outputs paying
-the script, or one transaction paying the script with more than N outputs in total. Esplora
+joins with more than N creates (transactions paying the script). Outputs have their own bound,
+`N * 3 * 10 / 13` (23076 at the default cap, the entry bound of the spend-index reader's unpaged
+answers below): such a join is also refused past that many outputs paying the script, or for one
+transaction paying the script with more outputs than that in total, and a newest-first page no
+longer than its limit past that many outputs paying the script beyond the first of each
+transaction. A create can pay the script more than once and can carry more outputs than N, so a
+script the create count admits is not refused until its outputs pass that bound. Esplora
 answers HTTP **503**. Electrum answers the JSON-RPC error
 `scripthash join exceeds --max-sh-creates`. Stats stay full when under the cap.
 
@@ -156,8 +161,8 @@ point of the history as electrs' cache does (`ordpool-space/ordpool-electrs@9267
 `src/new_index/schema.rs:917-1022`): once it holds more than `--utxos-limit` the set is kept as a
 marker and `/utxo` is the **400** above, seeded again 144 blocks later. At most 65536 set files and
 `--sh-unspent-max-bytes` bytes (default 2147483648) are kept; a new set removes the least recently
-read ones. A script that has more than `--max-sh-creates` outputs paying it but no more creates is
-not served from a set: its `/utxo` stays the cap's 503.
+read ones. A script that has more than `--max-sh-creates * 3 * 10 / 13` outputs paying it but no
+more creates than `--max-sh-creates` is not served from a set: its `/utxo` stays the cap's 503.
 
 `--utxos-limit N` (default **500**) refuses such a `/utxo` with more than N unspent outputs, before
 or after the mempool is laid over it: **400**

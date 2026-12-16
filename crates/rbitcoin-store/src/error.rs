@@ -36,9 +36,11 @@ pub enum StoreError {
         creates: u32,
         cap: u32,
     },
-    /// Unpaged scripthash join that would decode more than `--max-sh-creates`
-    /// outputs (resource cap), not on-disk corruption. `outputs` is a lower
-    /// bound: the outputs paying the script counted so far.
+    /// Scripthash join that would hold more outputs paying the script than
+    /// `--max-sh-creates` (`cap`) allows (resource cap), not on-disk
+    /// corruption: an unpaged read past the outputs bound derived from the
+    /// cap, a short page past the cap in outputs beyond the first of each
+    /// transaction. `outputs` is a lower bound: the outputs counted so far.
     ShOutputsCap {
         outputs: u32,
         cap: u32,

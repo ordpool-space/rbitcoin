@@ -1745,14 +1745,22 @@ fn pay_outputs(tag: u8, outputs: u32, spk: &[u8]) -> TxApply {
     }
 }
 
-/// Two scripts, each paid by two transactions, far below the default
-/// `--max-sh-creates`. The cap also counts the outputs paying the script:
-/// at the cap in outputs, `get_balance` and `listunspent` answer; one
-/// output past it, both return the cap's error.
+/// Three scripts far below the default `--max-sh-creates` in creates. The
+/// cap also bounds the outputs paying the script, through the outputs
+/// bound derived from it
+/// ([`rbitcoin_query::scripthash::sh_outputs_bound`]): at the cap in
+/// outputs and one output past it, `get_balance`, `listunspent` and
+/// `get_history` answer; one output past the bound, all three return the
+/// cap's error.
 #[test]
 fn output_cap_counts_outputs_not_transactions() {
     let (_dir, q) = tmp_store();
     let cap = rbitcoin_query::DEFAULT_MAX_SH_CREATES;
+    let bound = rbitcoin_query::scripthash::sh_outputs_bound(cap);
+    assert_eq!(
+        bound, 23076,
+        "N * 3 * 10 / 13 at the default cap, as COMPAT.md states"
+    );
     let half = cap / 2;
     assert_eq!(q.max_sh_creates(), cap);
     assert_eq!(
@@ -1767,6 +1775,17 @@ fn output_cap_counts_outputs_not_transactions() {
         0x00, 0x14, 0xb2, 0xb2, 0xb2, 0xb2, 0xb2, 0xb2, 0xb2, 0xb2, 0xb2, 0xb2, 0xb2, 0xb2, 0xb2,
         0xb2, 0xb2, 0xb2, 0xb2, 0xb2, 0xb2, 0xb2,
     ];
+    let past: &[u8] = &[
+        0x00, 0x14, 0xb3, 0xb3, 0xb3, 0xb3, 0xb3, 0xb3, 0xb3, 0xb3, 0xb3, 0xb3, 0xb3, 0xb3, 0xb3,
+        0xb3, 0xb3, 0xb3, 0xb3, 0xb3, 0xb3, 0xb3,
+    ];
+    // `past` is paid by two transactions of the cap in outputs each (no
+    // transaction past the cap) and a third carrying the rest of bound + 1.
+    let rest = u32::try_from(bound + 1 - 2 * u64::from(cap)).unwrap();
+    assert!(
+        rest > 0 && rest <= cap,
+        "bound {bound} needs a third transaction within the cap"
+    );
     let (fk, hash, _) = connect_script_block(
         &q,
         0,
@@ -1774,12 +1793,23 @@ fn output_cap_counts_outputs_not_transactions() {
         [0u8; 32],
         vec![pay_outputs(1, half, at), pay_outputs(2, half, at)],
     );
-    connect_script_block(
+    let (fk, hash, _) = connect_script_block(
         &q,
         1,
         fk,
         hash,
         vec![pay_outputs(3, half, over), pay_outputs(4, half + 1, over)],
+    );
+    connect_script_block(
+        &q,
+        2,
+        fk,
+        hash,
+        vec![
+            pay_outputs(5, cap, past),
+            pay_outputs(6, cap, past),
+            pay_outputs(7, rest, past),
+        ],
     );
     assert_eq!(
         q.scripthash_create_count(&rbitcoin_store::script_hash(at))
@@ -1811,16 +1841,24 @@ fn output_cap_counts_outputs_not_transactions() {
     let unspent = call("blockchain.scripthash.listunspent", at).unwrap();
     assert_eq!(unspent.as_array().unwrap().len(), cap as usize);
 
+    let over_sum: u64 = (1..=u64::from(half)).sum::<u64>() + (1..=u64::from(half) + 1).sum::<u64>();
+    let bal = call("blockchain.scripthash.get_balance", over).unwrap();
+    assert_eq!(bal["confirmed"], over_sum, "{bal}");
+    let unspent = call("blockchain.scripthash.listunspent", over).unwrap();
+    assert_eq!(unspent.as_array().unwrap().len(), cap as usize + 1);
+    let hist = call("blockchain.scripthash.get_history", over).unwrap();
+    assert_eq!(hist.as_array().unwrap().len(), 2, "{hist}");
+
     let refusal = format!(
         "scripthash join exceeds --max-sh-creates (at least {} outputs, cap {cap})",
-        cap + 1
+        bound + 1
     );
     for method in [
         "blockchain.scripthash.get_balance",
         "blockchain.scripthash.listunspent",
         "blockchain.scripthash.get_history",
     ] {
-        let err = call(method, over).unwrap_err();
+        let err = call(method, past).unwrap_err();
         assert!(err.contains(&refusal), "{method}: {err}");
     }
 
