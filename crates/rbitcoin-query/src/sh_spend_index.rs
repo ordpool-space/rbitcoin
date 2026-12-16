@@ -637,6 +637,11 @@ pub struct ShSpendIndex {
     start: Mutex<ShSpendStart>,
     /// The value last written to [`SH_SPEND_APPLIED_NAME`].
     written: Mutex<Option<Option<u32>>>,
+    /// The generation of the set of scripts with a complete history
+    /// (`history_done`, empty while the index is off): one more on every
+    /// change of the set, a script added or one gone, never less. Changed
+    /// and read under the lock of the keys.
+    history_generation: AtomicU64,
 }
 
 #[derive(Default)]
@@ -796,6 +801,18 @@ impl ShSpendIndex {
         self.keys.write().unwrap_or_else(|e| e.into_inner())
     }
 
+    /// Set the keys, `None` to turn the index off. The history generation
+    /// goes up when the set of scripts with a complete history differs
+    /// from the one before.
+    fn set_keys(&self, keys: Option<ShSpendKeys>) {
+        let mut g = self.keys_write();
+        if history_set(&g) != history_set(&keys) {
+            self.history_generation
+                .fetch_add(1, AtomicOrdering::Relaxed);
+        }
+        *g = keys;
+    }
+
     pub(crate) fn table_read(&self) -> std::sync::RwLockReadGuard<'_, Option<ScriptHashTable>> {
         self.table.read().unwrap_or_else(|e| e.into_inner())
     }
@@ -819,13 +836,23 @@ impl ShSpendIndex {
         self.keys_read().as_ref().map_or(0, |k| k.keys.len())
     }
 
-    /// The number of scripts with a complete history, read under the lock
-    /// without a copy of the keys; 0 with the index off. It grows when the
-    /// backfill completes a newly tracked script.
-    pub fn history_done_len(&self) -> usize {
-        self.keys_read()
-            .as_ref()
-            .map_or(0, |k| k.history_done.len())
+    /// The generation of the set of scripts with a complete history, read
+    /// under the lock without a copy of the keys. It goes up when the
+    /// backfill completes a script and when a script leaves the set, so two
+    /// reads that are equal saw the same set, whatever its size.
+    pub fn history_generation(&self) -> u64 {
+        let _g = self.keys_read();
+        self.history_generation.load(AtomicOrdering::Relaxed)
+    }
+
+    /// [`Self::snapshot`] and the [`Self::history_generation`] of its set,
+    /// read under one lock.
+    pub fn snapshot_with_generation(&self) -> (Option<ShSpendKeys>, u64) {
+        let g = self.keys_read();
+        (
+            g.clone(),
+            self.history_generation.load(AtomicOrdering::Relaxed),
+        )
     }
 
     /// See the `applied` field: the height through which the lists are
@@ -908,7 +935,7 @@ impl Query {
     pub fn set_sh_spend_index(&self, on: bool) -> Result<(), QueryError> {
         self.sh_spend.wanted.store(on, AtomicOrdering::SeqCst);
         if !on {
-            *self.sh_spend.keys_write() = None;
+            self.sh_spend.set_keys(None);
             *self
                 .sh_spend
                 .table
@@ -992,7 +1019,7 @@ impl Query {
             .table
             .write()
             .unwrap_or_else(|e| e.into_inner()) = Some(table);
-        *self.sh_spend.keys_write() = Some(keys);
+        self.sh_spend.set_keys(Some(keys));
         *self
             .sh_spend
             .disabled
@@ -1020,7 +1047,7 @@ impl Query {
         rbitcoin_log::warn!(
             "sh-spend-index: {reason}; the index is off until the next start rebuilds it"
         );
-        *self.sh_spend.keys_write() = None;
+        self.sh_spend.set_keys(None);
         *self
             .sh_spend
             .table
@@ -2564,7 +2591,11 @@ impl Query {
         let Some(live_from) = k.keys.get(scripthash).copied() else {
             return Ok(None);
         };
-        k.history_done.insert(*scripthash);
+        if k.history_done.insert(*scripthash) {
+            self.sh_spend
+                .history_generation
+                .fetch_add(1, AtomicOrdering::Relaxed);
+        }
         drop(g);
         self.sh_spend.dirty.store(true, AtomicOrdering::SeqCst);
         self.persist_sh_spend_inner()?;
@@ -2574,6 +2605,14 @@ impl Query {
             .fetch_add(1, AtomicOrdering::Relaxed);
         Ok(Some(live_from))
     }
+}
+
+/// The scripts with a complete history, `None` when there are none or the
+/// index is off.
+fn history_set(keys: &Option<ShSpendKeys>) -> Option<&HashSet<[u8; 32]>> {
+    keys.as_ref()
+        .map(|k| &k.history_done)
+        .filter(|d| !d.is_empty())
 }
 
 pub(crate) fn dir_bytes(p: &std::path::Path) -> u64 {

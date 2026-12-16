@@ -242,24 +242,26 @@ pub struct ShTotals {
 }
 
 /// The tracked scripts the current pass has still to seed, fewest creates
-/// first, their creates together, when the pass began, and how many
-/// scripts had a complete spend history then.
+/// first, their creates together, when the pass began, and the generation
+/// of the set of scripts with a complete spend history then
+/// ([`crate::sh_spend_index::ShSpendIndex::history_generation`]).
 #[derive(Default)]
 struct TrackedPass {
     order: VecDeque<[u8; 32]>,
     creates: u64,
     began: Option<std::time::Instant>,
-    history_done: usize,
+    history_generation: u64,
 }
 
 impl TrackedPass {
     /// The pass has nothing left, and [`SH_TOTALS_PASS_EVERY`] has gone by
-    /// since it began or the spend index completed the history of a script
-    /// since (`history_done`, the count now): a script that crosses the
-    /// cap after a pass is seeded as soon as its history is there.
-    fn due(&self, history_done: usize) -> bool {
+    /// since it began or the set of scripts with a complete spend history
+    /// changed since (`history_generation`, the generation now): a script
+    /// that crosses the cap after a pass is seeded as soon as its history
+    /// is there, also when another script left the set meanwhile.
+    fn due(&self, history_generation: u64) -> bool {
         self.order.is_empty()
-            && (history_done != self.history_done
+            && (history_generation != self.history_generation
                 || self
                     .began
                     .is_none_or(|t| t.elapsed() >= SH_TOTALS_PASS_EVERY))
@@ -1054,9 +1056,9 @@ impl Query {
     pub fn sh_totals_wait(&self, timeout: Duration) -> bool {
         if self.sh_totals_passes()
             && (self.sh_totals_pass_pending() || {
-                let done = self.sh_spend.history_done_len();
+                let generation = self.sh_spend.history_generation();
                 let pass = self.sh_totals.tracked();
-                !pass.order.is_empty() || pass.due(done)
+                !pass.order.is_empty() || pass.due(generation)
             })
         {
             return true;
@@ -1077,10 +1079,9 @@ impl Query {
     /// kept totals, if any, removed. The scripts the pass holds.
     pub fn sh_totals_queue_tracked(&self) -> Result<usize, QueryError> {
         let mut creates = 0u64;
-        let mut history_done = 0usize;
-        let todo: VecDeque<[u8; 32]> = match self.sh_spend.snapshot() {
+        let (keys, history_generation) = self.sh_spend.snapshot_with_generation();
+        let todo: VecDeque<[u8; 32]> = match keys {
             Some(keys) if self.sh_totals_passes() => {
-                history_done = keys.history_done.len();
                 let mut todo = Vec::new();
                 for sh in keys
                     .history_done
@@ -1103,7 +1104,7 @@ impl Query {
         pass.began = Some(std::time::Instant::now());
         pass.order = todo;
         pass.creates = creates;
-        pass.history_done = history_done;
+        pass.history_generation = history_generation;
         Ok(pass.order.len())
     }
 
@@ -1117,8 +1118,8 @@ impl Query {
         if !self.sh_totals_passes() {
             return Ok(None);
         }
-        let done = self.sh_spend.history_done_len();
-        if self.sh_totals.tracked().due(done) {
+        let generation = self.sh_spend.history_generation();
+        if self.sh_totals.tracked().due(generation) {
             self.sh_totals_queue_tracked()?;
             let shared = {
                 let mut pass = self.sh_totals.tracked();

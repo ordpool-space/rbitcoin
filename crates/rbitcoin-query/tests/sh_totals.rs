@@ -1221,6 +1221,77 @@ fn a_script_crossing_the_cap_after_the_pass_is_seeded_at_once() {
     assert!(!c.q.sh_totals_wait(std::time::Duration::ZERO), "done");
 }
 
+/// A script that crosses the cap after the pass is seeded at once also
+/// when another script leaves the set with a complete history in the same
+/// window, so the number of such scripts is the one the pass began with:
+/// here the keys read again lose A's history mark as D's history
+/// completes.
+#[test]
+fn a_script_crossing_the_cap_while_another_leaves_the_history_set_is_seeded() {
+    use rbitcoin_query::sh_spend_index::SH_SPEND_KEYS_NAME;
+    let (mut c, a, d) = one_tracked_one_at_the_cap("sh-totals-cross-and-leave");
+    c.q.force_sh_totals_path(Some(PerScript));
+    seed_queue(&c);
+    assert!(c.q.sh_totals.snapshot().records.contains_key(&a));
+    assert!(
+        !c.q.sh_totals_wait(std::time::Duration::ZERO),
+        "A kept, not due"
+    );
+    let path = c._dir.path().join(SH_SPEND_KEYS_NAME);
+    d_crosses_the_cap(&mut c, &d);
+    let mut keys = c.q.sh_spend.snapshot().unwrap();
+    assert!(keys.history_done.remove(&a), "A had its history");
+    c.q.set_sh_spend_index(false).unwrap();
+    std::fs::write(&path, keys.encode()).unwrap();
+    c.q.set_sh_spend_index(true).unwrap();
+    let now = c.q.sh_spend.snapshot().unwrap();
+    assert_eq!(
+        now.history_done.iter().copied().collect::<Vec<_>>(),
+        vec![d],
+        "as many scripts with a history as when the pass began"
+    );
+    assert!(c.q.sh_totals_wait(std::time::Duration::ZERO), "D is due");
+    assert_eq!(
+        c.q.sh_totals_seed_next(Default::default(), &mut Free(false))
+            .unwrap(),
+        Some(d)
+    );
+    assert_eq!(
+        c.q.sh_totals.snapshot().records.get(&d),
+        Some(&c.lifted(&d))
+    );
+    assert!(!c.q.sh_totals_wait(std::time::Duration::ZERO), "done");
+}
+
+/// A script that leaves the set with a complete history changes the set
+/// the pass began with, so the next pass is due; with nothing to seed it
+/// ends at once and the seeder waits again.
+#[test]
+fn a_script_leaving_the_history_set_makes_the_next_pass_due() {
+    use rbitcoin_query::sh_spend_index::SH_SPEND_KEYS_NAME;
+    let (c, a, _d) = one_tracked_one_at_the_cap("sh-totals-leave");
+    c.q.force_sh_totals_path(Some(PerScript));
+    seed_queue(&c);
+    assert!(
+        !c.q.sh_totals_wait(std::time::Duration::ZERO),
+        "A kept, not due"
+    );
+    let mut keys = c.q.sh_spend.snapshot().unwrap();
+    assert!(keys.history_done.remove(&a), "A had its history");
+    c.q.set_sh_spend_index(false).unwrap();
+    std::fs::write(c._dir.path().join(SH_SPEND_KEYS_NAME), keys.encode()).unwrap();
+    c.q.set_sh_spend_index(true).unwrap();
+    assert_eq!(c.q.sh_spend.history_complete(&a), Some(false));
+    assert!(c.q.sh_totals_wait(std::time::Duration::ZERO), "due");
+    assert_eq!(
+        c.q.sh_totals_seed_next(Default::default(), &mut Free(false))
+            .unwrap(),
+        None,
+        "nothing to seed"
+    );
+    assert!(!c.q.sh_totals_wait(std::time::Duration::ZERO), "done");
+}
+
 /// `/progress` counts the tracked scripts electrs does not index, which
 /// get no kept totals: with A kept and R left out, kept and skipped
 /// together are the tracked scripts.
