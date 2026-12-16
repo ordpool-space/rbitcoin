@@ -2026,9 +2026,17 @@ fn sh_collect_cold_then_disconnect_clears_tip() {
     assert_eq!(q.tip_height(), None, "disconnect removes the only block");
 }
 
-/// Core's coins view never holds an `OP_RETURN` output or a script over
-/// 10,000 bytes. Balance, listunspent, and funded stats skip them. The
-/// transaction that paid them stays in that script's history.
+/// Scripthash views follow mempool/electrs run without
+/// `--index-unspendables`. It writes a history row for an output only when
+/// `is_spendable` holds (`src/new_index/schema.rs:1547` at `e55bd2a4`,
+/// `schema.rs:1578` in the ordpool-electrs fork, `add_transaction`;
+/// `is_spendable` in `src/util/transaction.rs` calls
+/// `is_provably_unspendable_` in `src/util/script.rs`): the script's first
+/// opcode is not of class `ReturnOp` or `IllegalOp` in the legacy context.
+/// A script that starts with `OP_RETURN` (the witness commitment too),
+/// `OP_RESERVED` or `OP_VERIF` has no history, no `tx_count` and no
+/// stats. A script over 10,000 bytes is
+/// [`sh_views_keep_history_of_an_oversize_script_without_a_coin`].
 #[test]
 fn sh_views_skip_unspendable_outputs() {
     let (_dir, q) = temp_query("sh-unspendable");
@@ -2038,51 +2046,198 @@ fn sh_views_skip_unspendable_outputs() {
     let op_return = vec![0x6a, 0x01, 0x02];
     let mut commitment = vec![0x6a, 0x24, 0xaa, 0x21, 0xa9, 0xed];
     commitment.extend([0x5a; 32]);
-    let oversize = vec![0x51; 10_001];
+    let reserved = vec![0x50, 0x51];
+    let verif = vec![0x65, 0x51];
     let (h1, mut t1) = coinbase_block(1, hfk0, Some(hash0));
     t1.outputs = vec![
         OutputRecord::unspent(49_0000_0000, vec![0x51]),
         OutputRecord::unspent(1_0000, op_return.clone()),
         OutputRecord::unspent(0, commitment.clone()),
-        OutputRecord::unspent(2_0000, oversize.clone()),
+        OutputRecord::unspent(3_0000, reserved.clone()),
+        OutputRecord::unspent(4_0000, verif.clone()),
     ];
-    t1.tx.output_count = 4;
-    let txid1 = t1.tx.txid;
+    t1.tx.output_count = 5;
     q.connect_block(Height(1), &h1, &[t1]).unwrap();
-
-    for script in [&op_return, &commitment, &oversize] {
-        let sh = script_hash(script);
-        assert!(q.scripthash_listunspent(&sh).unwrap().is_empty());
-        assert_eq!(q.scripthash_balance(&sh).unwrap().confirmed, 0);
-        let stats = q.scripthash_chain_stats(&sh).unwrap();
-        assert_eq!(stats.tx_count, 1, "the paying tx is still history");
-        assert_eq!((stats.funded_txo_count, stats.funded_txo_sum), (0, 0));
-        assert_eq!((stats.spent_txo_count, stats.spent_txo_sum), (0, 0));
-        let hist: Vec<_> = q
-            .scripthash_history(&sh)
-            .unwrap()
-            .iter()
-            .map(|row| row.txid)
-            .collect();
-        assert_eq!(hist, vec![txid1]);
-        let view = q.pin_sh_chain_view().unwrap().expect("SH view");
-        for filter in [
+    let view = q.pin_sh_chain_view().unwrap().expect("SH view");
+    let summary = |sh: &[u8; 32]| -> Vec<Vec<([u8; 32], i64)>> {
+        [
             HistoryFilter::open(),
             HistoryFilter::esplora_chain_page(None),
-        ] {
-            let rows: Vec<_> = q
-                .scripthash_history_summary_filtered_in(&sh, &filter, &view)
+        ]
+        .iter()
+        .map(|filter| {
+            q.scripthash_history_summary_filtered_in(sh, filter, &view)
                 .unwrap()
                 .rows
                 .iter()
                 .map(|row| (row.txid, row.value))
-                .collect();
-            assert_eq!(rows, vec![(txid1, 0)], "summary value is funded coins");
-        }
+                .collect()
+        })
+        .collect()
+    };
+
+    for script in [&op_return, &commitment, &reserved, &verif] {
+        let sh = script_hash(script);
+        assert!(q.scripthash_listunspent(&sh).unwrap().is_empty());
+        assert_eq!(q.scripthash_balance(&sh).unwrap().confirmed, 0);
+        let stats = q.scripthash_chain_stats(&sh).unwrap();
+        assert_eq!(stats.tx_count, 0, "electrs indexes no row for it");
+        assert_eq!((stats.funded_txo_count, stats.funded_txo_sum), (0, 0));
+        assert_eq!((stats.spent_txo_count, stats.spent_txo_sum), (0, 0));
+        assert!(q.scripthash_history(&sh).unwrap().is_empty());
+        assert_eq!(q.scripthash_create_count(&sh).unwrap(), 0);
+        assert_eq!(summary(&sh), vec![Vec::new(), Vec::new()]);
     }
+
     let sh = script_hash(&[0x51]);
     assert_eq!(q.scripthash_listunspent(&sh).unwrap().len(), 2);
     assert_eq!(q.scripthash_balance(&sh).unwrap().confirmed, 99_0000_0000);
+}
+
+/// A skipped script is read from one create before its posting list: a
+/// pending create, or the newest durable one from the last page. The views
+/// then stay empty without loading the durable list, however long it is. A
+/// script that is indexed loads its list as before.
+#[cfg(debug_assertions)]
+#[test]
+fn sh_views_of_a_skipped_script_load_no_posting_list() {
+    let (_dir, q) = temp_query("sh-skipped-no-list");
+    let (h0, t0) = coinbase_block(0, Fk::NULL, None);
+    let mut hash = h0.hash;
+    let mut hfk = q.connect_block(Height(0), &h0, &[t0]).unwrap();
+    let reserved = vec![0x50];
+    let indexed = vec![0x51];
+    let verif = vec![0x65];
+    let mut connect = |h: u32, also: Option<&Vec<u8>>| {
+        let (hdr, mut t) = coinbase_block(h, hfk, Some(hash));
+        t.outputs = vec![
+            OutputRecord::unspent(48_0000_0000, indexed.clone()),
+            OutputRecord::unspent(1_0000_0000, reserved.clone()),
+        ];
+        if let Some(script) = also {
+            t.outputs
+                .push(OutputRecord::unspent(1_0000_0000, script.clone()));
+        }
+        t.tx.output_count = t.outputs.len() as u32;
+        hash = hdr.hash;
+        // A block with a second script stays pending: no `apply_sh_pending`.
+        hfk = match also {
+            None => q.connect_block(Height(h), &hdr, &[t]).unwrap(),
+            Some(_) => {
+                q.commit_class_a_only(&hdr, &[t]).unwrap();
+                q.confirm_block(Height(h), &hdr.hash).unwrap()
+            }
+        };
+    };
+    for h in 1..=4 {
+        connect(h, None);
+    }
+    q.apply_sh_pending().unwrap();
+    let skipped = script_hash(&reserved);
+    let kept = script_hash(&indexed);
+    let reads = |sh: &[u8; 32]| {
+        let view = q.pin_sh_chain_view().unwrap().expect("SH view");
+        let _ = q.sample_reset_sh_posting_loads();
+        let history = q.scripthash_history(sh).unwrap().len();
+        let stats = q.scripthash_chain_stats(sh).unwrap().tx_count;
+        let page = q
+            .scripthash_history_summary_filtered_in(
+                sh,
+                &HistoryFilter::esplora_chain_page(None),
+                &view,
+            )
+            .unwrap()
+            .rows
+            .len();
+        let utxos = q.scripthash_listunspent(sh).unwrap().len();
+        (
+            (history, stats, page, utxos),
+            q.sample_reset_sh_posting_loads(),
+        )
+    };
+    let (sizes, loads) = reads(&skipped);
+    assert_eq!(sizes, (0, 0, 0, 0), "durable: no history");
+    assert_eq!(loads, 0, "durable: the skipped script loads no list");
+    let (sizes, loads) = reads(&kept);
+    // Block 0's coinbase pays it too.
+    assert_eq!(sizes.0, 5, "the indexed script keeps its history");
+    assert!(loads > 0, "the indexed script loads its list");
+
+    // A create still pending is the one read first; a script with only a
+    // pending create has no durable one to read.
+    connect(5, Some(&verif));
+    assert_eq!(q.pending_sh_create_fks(&script_hash(&verif)).len(), 1);
+    assert_eq!(q.pending_sh_create_fks(&skipped).len(), 1);
+    for (script, beat) in [(&reserved, "durable and pending"), (&verif, "pending only")] {
+        let (sizes, loads) = reads(&script_hash(script));
+        assert_eq!(sizes, (0, 0, 0, 0), "{beat}: no history");
+        assert_eq!(loads, 0, "{beat}: the skipped script loads no list");
+    }
+    assert_eq!(reads(&kept).0 .0, 6);
+}
+
+/// A script longer than 10,000 bytes (`MAX_SCRIPT_SIZE`) whose first opcode
+/// electrs indexes keeps the paying transaction in its history and
+/// `tx_count`, as in electrs. Unlike electrs, which has no size rule in
+/// `is_spendable`, it funds no coin: Core's coins view never holds it
+/// (`IsUnspendable`), so no transaction can ever spend it, and a balance or
+/// UTXO for it would be wrong. Listunspent, balance, funded stats and the
+/// summary value are empty or zero.
+#[test]
+fn sh_views_keep_history_of_an_oversize_script_without_a_coin() {
+    let (_dir, q) = temp_query("sh-oversize");
+    let (h0, t0) = coinbase_block(0, Fk::NULL, None);
+    let hash0 = h0.hash;
+    let hfk0 = q.connect_block(Height(0), &h0, &[t0]).unwrap();
+    let oversize = vec![0x51; 10_001];
+    let at_limit = vec![0x51; 10_000];
+    let (h1, mut t1) = coinbase_block(1, hfk0, Some(hash0));
+    t1.outputs = vec![
+        OutputRecord::unspent(49_0000_0000, vec![0x52]),
+        OutputRecord::unspent(2_0000, oversize.clone()),
+        OutputRecord::unspent(3_0000, at_limit.clone()),
+    ];
+    t1.tx.output_count = 3;
+    let txid1 = t1.tx.txid;
+    q.connect_block(Height(1), &h1, &[t1]).unwrap();
+    let view = q.pin_sh_chain_view().unwrap().expect("SH view");
+    let summary = |sh: &[u8; 32]| -> Vec<([u8; 32], i64)> {
+        q.scripthash_history_summary_filtered_in(sh, &HistoryFilter::open(), &view)
+            .unwrap()
+            .rows
+            .iter()
+            .map(|row| (row.txid, row.value))
+            .collect()
+    };
+    let history = |sh: &[u8; 32]| -> Vec<[u8; 32]> {
+        q.scripthash_history(sh)
+            .unwrap()
+            .iter()
+            .map(|row| row.txid)
+            .collect()
+    };
+
+    let sh = script_hash(&oversize);
+    let stats = q.scripthash_chain_stats(&sh).unwrap();
+    assert_eq!(stats.tx_count, 1, "electrs indexes the paying tx");
+    assert_eq!(history(&sh), vec![txid1]);
+    assert_eq!(q.scripthash_create_count(&sh).unwrap(), 1);
+    assert_eq!(
+        (stats.funded_txo_count, stats.funded_txo_sum),
+        (0, 0),
+        "not a coin: electrs would count 1 / 20000"
+    );
+    assert!(q.scripthash_listunspent(&sh).unwrap().is_empty());
+    assert_eq!(q.scripthash_balance(&sh).unwrap().confirmed, 0);
+    assert_eq!(summary(&sh), vec![(txid1, 0)]);
+
+    let sh = script_hash(&at_limit);
+    let stats = q.scripthash_chain_stats(&sh).unwrap();
+    assert_eq!(stats.tx_count, 1);
+    assert_eq!((stats.funded_txo_count, stats.funded_txo_sum), (1, 3_0000));
+    assert_eq!(q.scripthash_listunspent(&sh).unwrap().len(), 1);
+    assert_eq!(q.scripthash_balance(&sh).unwrap().confirmed, 3_0000);
+    assert_eq!(summary(&sh), vec![(txid1, 3_0000)]);
 }
 
 /// The genesis coinbase is not a coin and not an ordinary transaction.

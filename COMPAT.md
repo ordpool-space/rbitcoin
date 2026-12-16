@@ -227,7 +227,31 @@ and the `/txs/summary` `value` skip an output Core never adds to the coins view.
 
 That output is a script that starts with
 `OP_RETURN` (the witness commitment too), or one longer than 10,000 bytes.
-The transaction that paid it stays in that script's history and `tx_count`.
+
+**Outputs electrs does not index.** Every scripthash view, confirmed and
+mempool, Esplora and Electrum, leaves out an output whose script starts
+with an opcode of class `ReturnOp` or `IllegalOp` in legacy script
+(`OP_RETURN`, `OP_RESERVED`, `OP_VER`, `OP_VERIF`, `OP_VERNOTIF`,
+`OP_RESERVED1`, `OP_RESERVED2`, the disabled opcodes, `0xba` to `0xff`), as
+mempool/electrs run without `--index-unspendables` does (`is_spendable`
+through `is_provably_unspendable_`). Such a scripthash has no history,
+`tx_count` 0, and zero stats. That holds for a transaction spending such
+an output too: electrs writes a spend row for every prevout, but its
+bitcoind never admits such a spend, because the script fails. Here a script
+fault from the trusted peer is warn-and-applied, so the spend can reach the
+mempool, and it stays out of that scripthash's views, also after a restart
+over a saved pool. Blockstream/electrs `new-index` skips only a script that
+starts with `OP_RETURN` (`is_spendable` through
+`is_op_return`), so there a script starting with another of those opcodes
+keeps its history.
+
+**Deviation from electrs: scripts longer than 10,000 bytes.** electrs'
+`is_spendable` has no size rule, so it counts such an output as funded and
+unspent. Here the transaction that paid it stays in that script's history
+and `tx_count`, as in electrs, but it funds no coin: no balance, no UTXO,
+no funded count or sum, summary `value` 0. Consensus never lets it be
+spent (Core's `IsUnspendable`, `MAX_SCRIPT_SIZE`), so a balance for it
+would be value nobody can move.
 
 mempool/electrs answers such a script differently, and how depends on
 `--index-unspendables` (default off). It indexes an output only if

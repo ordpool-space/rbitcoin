@@ -2276,6 +2276,15 @@ impl MempoolHub {
     }
 
     /// Output + spent-input Electrum scripthashes for a live (or just-accepted) tx.
+    /// An output or prevout electrs does not index
+    /// ([`rbitcoin_query::scripthash::electrs_skips_script`]) adds none.
+    ///
+    /// A restored input's stored prevout hash carries no script, so it is
+    /// used only for a tx without the trust mark: such a prevout fails every
+    /// script check, and only a trusted-session script fault (which sets the
+    /// mark) admits its spend. A marked tx's confirmed inputs are read from
+    /// the store ([`Self::batch_fill_script_hashes`]), which checks the
+    /// script. That holds for a pool record of any age.
     #[doc(hidden)]
     pub fn collect_tx_scripthashes(
         &self,
@@ -2287,22 +2296,28 @@ impl MempoolHub {
         use rbitcoin_store::script_hash;
         let mut out = Vec::with_capacity(tx.output.len() + tx.input.len());
         for o in &tx.output {
-            out.push(script_hash(o.script_pubkey.as_bytes()));
+            let script = o.script_pubkey.as_bytes();
+            if !rbitcoin_query::scripthash::electrs_skips_script(script) {
+                out.push(script_hash(script));
+            }
         }
         let aux = mp.vin_aux(txid);
+        let marked = mp.trust_kept.contains(txid);
         for (i, inp) in tx.input.iter().enumerate() {
             let op = inp.previous_output;
             if let Some(creator) = mp.graph.creator(&op) {
-                if let Some(s) = mp
+                if let Some(o) = mp
                     .get_tx(&creator)
                     .and_then(|t| t.output.get(op.vout as usize))
-                    .map(|o| script_hash(o.script_pubkey.as_bytes()))
                 {
-                    out.push(s);
+                    let script = o.script_pubkey.as_bytes();
+                    if !rbitcoin_query::scripthash::electrs_skips_script(script) {
+                        out.push(script_hash(script));
+                    }
                     continue;
                 }
             }
-            if let Some(sh) = aux.get(i).and_then(|a| a.script_hash) {
+            if let Some(sh) = aux.get(i).and_then(|a| a.script_hash).filter(|_| !marked) {
                 out.push(sh);
                 continue;
             }
@@ -2345,6 +2360,16 @@ impl MempoolHub {
         *self.sh_index.lock().unwrap() = idx;
     }
 
+    /// Scripthashes of confirmed prevouts `ops`, read from the store. A
+    /// prevout with no row (unknown txid, or a vout past the outputs), a
+    /// parent whose read fails, or a prevout whose script no scripthash view
+    /// lists ([`rbitcoin_query::scripthash::electrs_skips_script`]) gets none.
+    ///
+    /// After a power loss `tx.head` can miss a connected create that
+    /// `txid.body` still holds. A txid the head lookup misses is read from
+    /// the unsynced head tail of `txid.body`, as [`Self::chain_create_fks`]
+    /// reads it, so the index keeps the spend of such a parent. That scan
+    /// runs once per call, and only when a lookup missed.
     #[doc(hidden)]
     pub fn batch_fill_script_hashes(&self, ops: &[OutPoint]) -> HashMap<OutPoint, [u8; 32]> {
         use rbitcoin_store::script_hash;
@@ -2360,11 +2385,27 @@ impl MempoolHub {
                 .push(op.vout);
         }
         let txids: Vec<[u8; 32]> = by_txid.keys().copied().collect();
-        let Ok(hits) = self.query.store().get_fk_by_txid_batch(&txids) else {
+        let store = self.query.store();
+        // Read before the head read, so it bounds what that read probed.
+        let unsynced_from = store.head_unsynced_first_fk();
+        let Ok(rows) = store.get_fk_by_txid_batch(&txids) else {
             return out;
         };
-        for (tid, row) in hits {
-            let Some((fk, _pair)) = row else { continue };
+        let mut hits: Vec<([u8; 32], Fk)> = Vec::with_capacity(txids.len());
+        let mut lost: Vec<[u8; 32]> = Vec::new();
+        for (tid, row) in rows {
+            match row {
+                Some((fk, _pair)) => hits.push((tid, fk)),
+                None => lost.push(tid),
+            }
+        }
+        if !lost.is_empty() {
+            lost.sort_unstable();
+            if let Ok(found) = store.connected_in_unsynced_head(unsynced_from, &lost, || false) {
+                hits.extend(found);
+            }
+        }
+        for (tid, fk) in hits {
             let Some(vouts) = by_txid.get(&tid) else {
                 continue;
             };
@@ -2375,6 +2416,9 @@ impl MempoolHub {
                 continue;
             };
             for (vout, rec) in recs {
+                if rbitcoin_query::scripthash::electrs_skips_script(&rec.script) {
+                    continue;
+                }
                 let op = OutPoint {
                     txid: Txid::from_byte_array(tid),
                     vout,
@@ -2385,15 +2429,23 @@ impl MempoolHub {
         out
     }
 
+    /// Index `txid` under the scripthashes of its outputs and `prevouts`,
+    /// as [`Self::collect_tx_scripthashes`] collects them.
     #[doc(hidden)]
     pub fn index_txid(&self, txid: Txid, tx: &Transaction, prevouts: &[TxOut]) {
         use rbitcoin_store::script_hash;
         let mut shs = Vec::with_capacity(tx.output.len() + prevouts.len());
         for o in &tx.output {
-            shs.push(script_hash(o.script_pubkey.as_bytes()));
+            let script = o.script_pubkey.as_bytes();
+            if !rbitcoin_query::scripthash::electrs_skips_script(script) {
+                shs.push(script_hash(script));
+            }
         }
         for o in prevouts {
-            shs.push(script_hash(o.script_pubkey.as_bytes()));
+            let script = o.script_pubkey.as_bytes();
+            if !rbitcoin_query::scripthash::electrs_skips_script(script) {
+                shs.push(script_hash(script));
+            }
         }
         shs.sort_unstable();
         shs.dedup();

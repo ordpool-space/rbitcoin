@@ -10131,3 +10131,312 @@ fn peer_child_of_a_parent_below_min_relay_waits() {
         assert!(hub.contains(&child.compute_txid()));
     }
 }
+
+/// The mempool scripthash index follows mempool/electrs run without
+/// `--index-unspendables` (`src/new_index/mempool.rs:563` at `e55bd2a4`,
+/// `is_spendable`): an output whose script starts with an opcode of class
+/// `ReturnOp` or `IllegalOp` puts its transaction in no scripthash view;
+/// the transaction's other outputs keep it in theirs, also after the hub
+/// opens again over the saved pool.
+#[test]
+fn mempool_scripthash_views_skip_outputs_electrs_does_not_index() {
+    use rbitcoin_store::script_hash;
+    let (_store, q, cbs) = pad_cbs(4);
+    let mp = tmp();
+    let hub = MempoolHub::open(&mp, Arc::clone(&q)).unwrap();
+    hub.set_relay_enabled(true);
+    let spk = ScriptBuf::from_bytes(vec![0x51]);
+    let op_return = ScriptBuf::from_bytes(vec![0x6a, 0x02, 0xab, 0xcd]);
+    let mut tx = spend_true(cbs[3], 2_000, spk.clone());
+    tx.output.push(TxOut {
+        value: Amount::ZERO,
+        script_pubkey: op_return.clone(),
+    });
+    hub.admit(&tx).expect("accept");
+    let txid = tx.compute_txid().to_byte_array();
+    let rows = |s: &ScriptBuf| -> Vec<[u8; 32]> {
+        hub.scripthash_mempool(&script_hash(s.as_bytes()))
+            .iter()
+            .map(|r| r.txid)
+            .collect()
+    };
+    assert_eq!(rows(&spk), vec![txid]);
+    assert!(rows(&op_return).is_empty(), "electrs indexes no row for it");
+    assert!(hub
+        .scripthash_mempool_fees(&script_hash(op_return.as_bytes()))
+        .is_empty());
+    // A hub opened over the saved pool builds the index again from every
+    // live transaction.
+    hub.flush().expect("shutdown flush");
+    drop(hub);
+    let hub = MempoolHub::open(&mp, Arc::clone(&q)).unwrap();
+    let rows = |s: &ScriptBuf| -> Vec<[u8; 32]> {
+        hub.scripthash_mempool(&script_hash(s.as_bytes()))
+            .iter()
+            .map(|r| r.txid)
+            .collect()
+    };
+    assert_eq!(rows(&spk), vec![txid], "the pool came back");
+    assert!(rows(&op_return).is_empty(), "rebuilt without it");
+    let _ = std::fs::remove_dir_all(&mp);
+}
+
+/// A spend of an output whose script no scripthash view lists
+/// (`electrs_skips_script`) stays out of that scripthash's mempool view too.
+/// Consensus never lets such a spend in, but the trusted session's script
+/// fault is warn-and-applied, so the spend reaches the pool. Both kinds of
+/// prevout are covered: a confirmed coin and an output of a pool parent.
+/// The pool record stores the confirmed prevout's scripthash, skipped script
+/// included, as every record written by any version does; the rebuild and
+/// the open over the saved pool do not index it, and the ordinary confirmed
+/// prevout of the same tx stays indexed. The script is `[0x50]`
+/// (`OP_RESERVED`): an `OP_RETURN` coin never enters the UTXO set, so not
+/// even the trusted session can spend one.
+#[test]
+fn trusted_spend_of_a_skipped_script_stays_out_of_its_scripthash_view() {
+    use rbitcoin_consensus::{ChainParams, Milestone};
+    use rbitcoin_primitives::Height;
+    use rbitcoin_query::accept_and_connect_block;
+    use rbitcoin_store::script_hash;
+
+    let (store, q, cbs) = copy_maturity_pad(3);
+    let params = ChainParams::regtest();
+    let tip_h = q.tip_height().expect("tip").0;
+    let fk = q.tip_header_fk().unwrap().expect("tip header");
+    let rec = q.get_header(fk).unwrap();
+    let tip = bitcoin::BlockHash::from_byte_array(rec.hash);
+    let spk = ScriptBuf::from_bytes(vec![0x51]);
+    let skipped = ScriptBuf::from_bytes(vec![0x50]);
+    let paying_skipped = |cb: Txid| {
+        let mut tx = spend_true(cb, 1_000, spk.clone());
+        let total = tx.output[0].value.to_sat();
+        tx.output = vec![
+            TxOut {
+                value: Amount::from_sat(total - 5_000),
+                script_pubkey: spk.clone(),
+            },
+            TxOut {
+                value: Amount::from_sat(5_000),
+                script_pubkey: skipped.clone(),
+            },
+        ];
+        tx
+    };
+    let confirmed = paying_skipped(cbs[0]);
+    let b = rbitcoin_consensus::mine_regtest_paying(
+        tip,
+        rec.timestamp + 600,
+        tip_h + 1,
+        spk.clone(),
+        vec![confirmed.clone()],
+    );
+    accept_and_connect_block(&q, &params, Height(tip_h + 1), &b, Milestone::NONE).unwrap();
+    q.apply_sh_pending().unwrap();
+
+    let mp = tmp();
+    let hub = MempoolHub::open(&mp, Arc::clone(&q)).unwrap();
+    hub.set_relay_enabled(true);
+    q.set_trust_peer(true);
+    let session = 13u64;
+    hub.set_trusted_session(Some(session));
+    let pool_parent = paying_skipped(cbs[1]);
+    hub.admit(&pool_parent).expect("pool parent");
+    let to = ScriptBuf::from_bytes(vec![0x52]);
+    let spend_skipped = |prev: Txid| {
+        let mut tx = spend_vout(
+            OutPoint {
+                txid: prev,
+                vout: 1,
+            },
+            4_000,
+        );
+        tx.output[0].script_pubkey = to.clone();
+        tx
+    };
+    let mut of_confirmed = spend_skipped(confirmed.compute_txid());
+    let mut ordinary = of_confirmed.input[0].clone();
+    ordinary.previous_output.vout = 0;
+    of_confirmed.input.push(ordinary);
+    of_confirmed.output[0].value = Amount::from_sat(
+        confirmed.output[0].value.to_sat() + confirmed.output[1].value.to_sat() - 2_000,
+    );
+    let of_pool = spend_skipped(pool_parent.compute_txid());
+    for tx in [&of_confirmed, &of_pool] {
+        hub.admit_from(tx, TxOrigin::Relay(Some(session)))
+            .expect("script fault from the trusted session is applied");
+        assert!(hub.lock_read().trust_kept.contains(&tx.compute_txid()));
+    }
+    let mut both = vec![
+        of_confirmed.compute_txid().to_byte_array(),
+        of_pool.compute_txid().to_byte_array(),
+    ];
+    both.sort_unstable();
+    let check = |hub: &MempoolHub, beat: &str| {
+        let rows = |s: &ScriptBuf| -> Vec<[u8; 32]> {
+            let mut v: Vec<[u8; 32]> = hub
+                .scripthash_mempool(&script_hash(s.as_bytes()))
+                .iter()
+                .map(|r| r.txid)
+                .collect();
+            v.sort_unstable();
+            v
+        };
+        assert_eq!(rows(&to), both, "{beat}: the spends keep their output");
+        assert!(
+            rows(&spk).contains(&of_confirmed.compute_txid().to_byte_array()),
+            "{beat}: the ordinary confirmed prevout stays indexed"
+        );
+        assert_eq!(
+            rows(&skipped),
+            Vec::<[u8; 32]>::new(),
+            "{beat}: no row for the skipped script"
+        );
+    };
+    check(&hub, "admit");
+    hub.reindex_live_scripthashes();
+    check(&hub, "rebuild from the live pool");
+    hub.flush().expect("shutdown flush");
+    drop(hub);
+    let hub = MempoolHub::open(&mp, Arc::clone(&q)).unwrap();
+    assert!(hub.try_contains(&of_confirmed.compute_txid()));
+    let stored: Vec<Option<[u8; 32]>> = hub
+        .lock_read()
+        .vin_aux(&of_confirmed.compute_txid())
+        .iter()
+        .map(|a| a.script_hash)
+        .collect();
+    assert_eq!(
+        stored,
+        vec![
+            Some(script_hash(skipped.as_bytes())),
+            Some(script_hash(spk.as_bytes())),
+        ],
+        "the saved record carries the skipped prevout's scripthash"
+    );
+    assert!(hub.try_contains(&of_pool.compute_txid()));
+    check(&hub, "open over the saved pool");
+    // The store writes its snapshot on drop, so it closes before its
+    // directory goes.
+    drop(hub);
+    drop(q);
+    let _ = std::fs::remove_dir_all(&mp);
+    let _ = std::fs::remove_dir_all(&store);
+}
+
+/// A trust-marked tx's confirmed prevouts are read from the store at open
+/// (`collect_tx_scripthashes`). After a power loss drops the head's unsynced
+/// slot pages, the head lookup misses a parent that `txid.body` still holds
+/// on the connected chain. The rebuild finds it there, so the marked tx's
+/// ordinary spend stays in its scripthash view.
+#[test]
+fn open_indexes_a_marked_spend_whose_confirmed_parent_the_head_lost() {
+    use rbitcoin_consensus::{ChainParams, Milestone};
+    use rbitcoin_query::accept_and_connect_block;
+    use rbitcoin_store::script_hash;
+
+    let (store, q, cbs) = copy_maturity_pad(3);
+    let tip_h = q.tip_height().expect("tip").0;
+    let rec = q
+        .get_header(q.tip_header_fk().unwrap().expect("tip header"))
+        .unwrap();
+    let spk = ScriptBuf::from_bytes(vec![0x51]);
+    // `OP_RESERVED` fails the spend's script check, so only the trusted
+    // session admits it, and that sets the trust mark.
+    let faulting = ScriptBuf::from_bytes(vec![0x50]);
+    let mut parent = spend_true(cbs[0], 1_000, spk.clone());
+    let total = parent.output[0].value.to_sat();
+    parent.output = vec![
+        TxOut {
+            value: Amount::from_sat(total - 5_000),
+            script_pubkey: spk.clone(),
+        },
+        TxOut {
+            value: Amount::from_sat(5_000),
+            script_pubkey: faulting,
+        },
+    ];
+    let block = rbitcoin_consensus::mine_regtest_paying(
+        bitcoin::BlockHash::from_byte_array(rec.hash),
+        rec.timestamp + 600,
+        tip_h + 1,
+        spk.clone(),
+        vec![parent.clone()],
+    );
+    accept_and_connect_block(
+        &q,
+        &ChainParams::regtest(),
+        Height(tip_h + 1),
+        &block,
+        Milestone::NONE,
+    )
+    .expect("confirm the parent");
+
+    let to = ScriptBuf::from_bytes(vec![0x52]);
+    let mut spend = spend_vout(
+        OutPoint {
+            txid: parent.compute_txid(),
+            vout: 1,
+        },
+        0,
+    );
+    let mut ordinary = spend.input[0].clone();
+    ordinary.previous_output.vout = 0;
+    spend.input.push(ordinary);
+    spend.output[0] = TxOut {
+        value: Amount::from_sat(total - 2_000),
+        script_pubkey: to.clone(),
+    };
+    let txid = spend.compute_txid();
+    let mp = tmp();
+    {
+        let hub = MempoolHub::open(&mp, Arc::clone(&q)).unwrap();
+        hub.set_relay_enabled(true);
+        q.set_trust_peer(true);
+        let session = 13u64;
+        hub.set_trusted_session(Some(session));
+        hub.admit_from(&spend, TxOrigin::Relay(Some(session)))
+            .expect("script fault from the trusted session is applied");
+        assert!(hub.lock_read().trust_kept.contains(&txid));
+        hub.flush().expect("shutdown flush");
+    }
+    q.flush().unwrap();
+    drop(Arc::into_inner(q).expect("the test holds the only query"));
+    rbitcoin_store::testutil::drop_unsynced_tx_head_pages(&store);
+    let q = Arc::new(Query::open_or_create_tiny(&store).expect("reopen after the power loss"));
+    assert!(
+        q.store()
+            .get_fk_by_txid_batch(&[parent.compute_txid().to_byte_array()])
+            .unwrap()[0]
+            .1
+            .is_none(),
+        "the head lost the confirmed parent"
+    );
+
+    // A flag-off open discards the marked txs.
+    q.set_trust_peer(true);
+    let hub = MempoolHub::open(&mp, Arc::clone(&q)).unwrap();
+    assert!(
+        hub.lock_read().trust_kept.contains(&txid),
+        "the mark is saved"
+    );
+    let rows = |s: &ScriptBuf| -> Vec<[u8; 32]> {
+        hub.scripthash_mempool(&script_hash(s.as_bytes()))
+            .iter()
+            .map(|r| r.txid)
+            .collect()
+    };
+    assert_eq!(
+        rows(&to),
+        vec![txid.to_byte_array()],
+        "the output stays indexed"
+    );
+    assert_eq!(
+        rows(&spk),
+        vec![txid.to_byte_array()],
+        "the ordinary spend of the parent the head lost stays indexed"
+    );
+    drop(hub);
+    drop(q);
+    let _ = std::fs::remove_dir_all(&mp);
+    let _ = std::fs::remove_dir_all(&store);
+}
