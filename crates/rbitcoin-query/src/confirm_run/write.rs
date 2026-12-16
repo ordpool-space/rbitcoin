@@ -327,7 +327,12 @@ pub fn write_phase(
         .map(|p| (p.height.0, p.hash))
         .collect();
     let scope = super::TrustScope::enter(query);
+    let t_write = Instant::now();
     let result = write_phase_inner(query, params, milestone, batch);
+    crate::note_confirm(
+        &query.confirm_stats().write_wall_ns,
+        t_write.elapsed().as_nanos() as u64,
+    );
     // Script warns stay quiet until this batch connects. A failed write logs
     // only its own hard reason.
     if result.is_ok() {

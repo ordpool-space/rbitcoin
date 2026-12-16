@@ -5504,7 +5504,15 @@ impl ChainHub {
         // Tip-follow / wire accept: one info line per height. IBD bulk confirm
         // uses note_confirmed_tip without this line; IBD retains periodic status.
         info!("{}", log_update_tip_line(height, &hash, &header, tx_count));
-        log_tip_accept_sh(&self.query, height, tx_count, wall_ns, mp_strip_ns, pres_ns);
+        log_tip_accept_and_slow(
+            &self.query,
+            &hash,
+            height,
+            tx_count,
+            wall_ns,
+            mp_strip_ns,
+            pres_ns,
+        );
         // Record the stripped tip before the announcement, so a builder that
         // wakes on this event already sees the new mark. Maintenance starts
         // here, after that hold, so a template built on the event is not
@@ -6452,6 +6460,57 @@ pub fn format_tip_accept_sh_line(i: &TipAcceptShInput) -> String {
     .to_string()
 }
 
+/// A tip-follow connect that takes at least this long logs its phases at
+/// info ([`slow_connect_line`]). Shorter connects log nothing extra.
+pub const SLOW_CONNECT_LOG: std::time::Duration = std::time::Duration::from_secs(3);
+
+/// One tip-follow connect's wall times, for [`slow_connect_line`].
+#[derive(Clone, Debug)]
+#[doc(hidden)]
+pub struct SlowConnect {
+    pub height: u32,
+    pub hash: BlockHash,
+    /// From the hold to the end of the pool strip.
+    pub total_ns: u64,
+    /// Script verification of the block's transactions not checked at
+    /// mempool accept.
+    pub script_ns: u64,
+    /// The store write, without its scripthash collect.
+    pub write_ns: u64,
+    /// Scripthash records collected inside the write.
+    pub sh_collect_ns: u64,
+    /// The pool strip.
+    pub strip_ns: u64,
+}
+
+/// The info line for a connect of at least [`SLOW_CONNECT_LOG`], `None`
+/// below it. One line per block, no per-transaction fields. Fields are
+/// milliseconds; `other_ms` is the rest of `total_ms` (lookup, load, the
+/// mempool intersect, waits).
+pub fn slow_connect_line(c: &SlowConnect) -> Option<String> {
+    if c.total_ns < SLOW_CONNECT_LOG.as_nanos() as u64 {
+        return None;
+    }
+    let ms = |ns: u64| ns / 1_000_000;
+    let named = c
+        .script_ns
+        .saturating_add(c.write_ns)
+        .saturating_add(c.sh_collect_ns)
+        .saturating_add(c.strip_ns);
+    Some(format!(
+        "tip: slow connect height={} hash={} total_ms={} script_ms={} write_ms={} \
+         sh_collect_ms={} strip_ms={} other_ms={}",
+        c.height,
+        c.hash,
+        ms(c.total_ns),
+        ms(c.script_ns),
+        ms(c.write_ns),
+        ms(c.sh_collect_ns),
+        ms(c.strip_ns),
+        ms(c.total_ns.saturating_sub(named)),
+    ))
+}
+
 /// Sample meters after tip accept and emit DEBUG `tip: accept {json}`.
 #[doc(hidden)]
 pub fn log_tip_accept_sh(
@@ -6463,6 +6522,47 @@ pub fn log_tip_accept_sh(
     pres_ns: u64,
 ) -> String {
     let w = query.confirm_stats().take_window();
+    log_tip_accept_sh_window(query, &w, height, tx_count, wall_ns, mp_strip_ns, pres_ns)
+}
+
+/// [`log_tip_accept_sh`] on a window already taken. Also logs
+/// [`slow_connect_line`] at info when the connect was slow.
+#[allow(clippy::too_many_arguments)] // call-site args stay unbundled
+fn log_tip_accept_and_slow(
+    query: &Query,
+    hash: &BlockHash,
+    height: u32,
+    tx_count: usize,
+    wall_ns: u64,
+    mp_strip_ns: u64,
+    pres_ns: u64,
+) {
+    let w = query.confirm_stats().take_window();
+    log_tip_accept_sh_window(query, &w, height, tx_count, wall_ns, mp_strip_ns, pres_ns);
+    let slow = SlowConnect {
+        height,
+        hash: *hash,
+        total_ns: wall_ns,
+        script_ns: w.script_ns,
+        write_ns: w.write_wall_ns.saturating_sub(w.sh_collect_ns),
+        sh_collect_ns: w.sh_collect_ns,
+        strip_ns: mp_strip_ns,
+    };
+    if let Some(line) = slow_connect_line(&slow) {
+        info!("{line}");
+    }
+}
+
+#[allow(clippy::too_many_arguments)] // call-site args stay unbundled
+fn log_tip_accept_sh_window(
+    query: &Query,
+    w: &rbitcoin_query::confirm_stats::ConfirmWindow,
+    height: u32,
+    tx_count: usize,
+    wall_ns: u64,
+    mp_strip_ns: u64,
+    pres_ns: u64,
+) -> String {
     let connect_ns = w.connect_ns;
     let script_ns = w.script_ns;
     let strong_ns = w.strong_ns;
