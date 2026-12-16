@@ -322,6 +322,27 @@ impl<const CAP: usize> SeedQueue<CAP> {
         true
     }
 
+    /// Queue `sh` ahead of every queued script, or move it there when it
+    /// is queued. `false` when the queue is full; a script being worked on
+    /// stays as it is.
+    pub fn queue_first(&self, sh: &[u8; 32]) -> bool {
+        let mut q = self.lock();
+        if q.members.contains(sh) {
+            if let Some(at) = q.order.iter().position(|o| o == sh) {
+                q.order.remove(at);
+                q.order.push_front(*sh);
+            }
+            return true;
+        }
+        if q.members.len() >= CAP {
+            return false;
+        }
+        q.members.insert(*sh);
+        q.order.push_front(*sh);
+        self.ready.notify_all();
+        true
+    }
+
     /// Scripts queued or being worked on.
     pub fn pending(&self) -> usize {
         self.lock().members.len()

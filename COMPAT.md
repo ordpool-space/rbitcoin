@@ -147,23 +147,32 @@ as of the block 6 and the block 144 below the scripthash view (files
 `store/scripthash.unspent/<scripthash>` and `<scripthash>.deep`). A read starts from the 6-deep
 set, or from the 144-deep one when a reorg took the 6-deep set's block out of the best chain or the
 view (`?asof=`) is below it, adds the creates and spending transactions above that block under the
-same 8-block gap, and lays the mempool over it as above. When neither set's block is on the best
-chain at or below the view, the read folds the script's whole history. One background thread
+same 8-block gap, and lays the mempool over it as above. One background thread
 seeds both sets of every tracked script at the spend-index backfill's read budget, and moves a set
-forward once its anchor is more than 144 blocks behind; `unspent_sets` in `/internal/sh-spend-index`
+forward once its anchor is more than 144 blocks behind; it also seeds at once, without a read
+asking, a set kept as a marker it cannot start a read from (no coins, or a count other than the
+limit and one, as a set kept under another `--utxos-limit` has); `unspent_sets` in `/internal/sh-spend-index`
 and the health `/progress` counts the tracked scripts with both sets (`seeded`, `tracked`) and the
-bytes they take. Only a script without either set, before its first seed, is **503** `scripthash
-totals not yet kept, seeding` with `Retry-After: 60`, and is queued first. A read that folds the
-whole history, adds blocks that read more than a reader page's budget of `--max-sh-creates × 3`
-store pages, or starts from a set of more than `--heavy-sh-creates` outputs waits for the node's
-heavy turn and holds it until its answer is written. `--utxos-limit` judges the unspent outputs at
+bytes they take. A read never folds the script's whole history where the seed keeps a set it can
+start from: a script without either set (before its first seed), one where neither set's block is
+on the best chain at or below the view (a reorg below both), and one whose set is a marker that
+cannot answer (see below) is **503** `scripthash totals not yet kept, seeding` with
+`Retry-After: 60`, at once and holding no heavy turn, and is queued ahead of every other script.
+Only a view more than 144 blocks below the scripthash view (`?asof=`), below both sets the seed
+keeps, folds the whole history. That fold, a read that adds blocks that read more than a reader
+page's budget of `--max-sh-creates × 3` store pages, or one that starts from a set of more than
+`--heavy-sh-creates` outputs waits for the node's heavy turn and holds it until its answer is
+written. `--utxos-limit` judges the unspent outputs at
 the block a set or a read is folded to, not the most the script held at any earlier block: a fold
 adds a create's outputs only when they are still unspent at that block (their spent slots, read
 as of its height), so it holds at most the limit and one coin. A set with more than the limit is
-kept as a marker holding the limit and one of its coins and is seeded again 144 blocks later. A
-read from a marker answers the **400** below while more than the limit of those coins and of the
-outputs paid since are unspent at the view; once not, it folds the script's whole history under
-the heavy turn and queues the script. This deviates on purpose from electrs, whose cache refuses
+kept as a marker holding the limit and one of its coins and is seeded again once its anchor is
+144 blocks behind its depth. A read from a marker answers the **400** below while more than the
+limit of those coins and of the outputs paid since are unspent at the view; once not, the marker
+says nothing of the rest of the set: the read is the **503** seeding above, and the seed folds the
+marker anew as soon as its target block is above the marker's, so a script whose unspent outputs
+fell to the limit within the last 6 blocks answers 503 until the 6-deep set's block is past that
+fall. This deviates on purpose from electrs, whose cache refuses
 once the running set exceeds the limit at any point of the history
 (`ordpool-space/ordpool-electrs@9267405`, `src/new_index/schema.rs:977-1022`, `utxo_delta`), so a
 script that once held more than the limit and holds fewer today is 400 there for good: `/utxo`
