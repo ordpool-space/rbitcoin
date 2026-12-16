@@ -589,7 +589,7 @@ paths:
   /address/{address}/txs:
     get:
       tags: [addresses]
-      summary: Mempool txs (up to 50) then the first 25 confirmed, newest first
+      summary: Up to 50 txs in all, mempool first, then confirmed newest first
       description: With `?asof=`, only the confirmed page as of that block (no mempool rows).
       parameters:
         - { $ref: "#/components/parameters/Address" }
@@ -603,7 +603,7 @@ paths:
   /scripthash/{scripthash}/txs:
     get:
       tags: [addresses]
-      summary: Mempool txs (up to 50) then the first 25 confirmed, newest first
+      summary: Up to 50 txs in all, mempool first, then confirmed newest first
       description: With `?asof=`, only the confirmed page as of that block (no mempool rows).
       parameters:
         - { $ref: "#/components/parameters/Scripthash" }
@@ -754,8 +754,9 @@ paths:
       tags: [addresses]
       summary: Merged tx page for several addresses
       description: |
-        Mempool rows first (up to 50 per page merged from each script's first
-        50), then one merged page of 25 confirmed rows, newest first. Continuing
+        At most 50 rows in all, as electrs' `max_txs` default: mempool rows
+        first (up to 50, merged from each script's first 50), then merged
+        confirmed rows newest first up to 50 in all. Continuing
         through mempool rows beyond 50 requires passing the 50th mempool txid as
         `?after_txid=` (a confirmed cursor skips mempool rows). Does **not**
         accept `?asof=` (404).
@@ -784,8 +785,9 @@ paths:
       tags: [addresses]
       summary: Merged tx page for several scripthashes
       description: |
-        Mempool rows first (up to 50 per page merged from each script's first
-        50), then one merged page of 25 confirmed rows, newest first. Continuing
+        At most 50 rows in all, as electrs' `max_txs` default: mempool rows
+        first (up to 50, merged from each script's first 50), then merged
+        confirmed rows newest first up to 50 in all. Continuing
         through mempool rows beyond 50 requires passing the 50th mempool txid as
         `?after_txid=` (a confirmed cursor skips mempool rows). Does **not**
         accept `?asof=` (404).

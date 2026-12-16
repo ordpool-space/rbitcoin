@@ -41,6 +41,11 @@ pub const MULTI_ADDRESS_LIMIT: usize = 300;
 /// Esplora mempool history on `/txs` and `/txs/mempool`.
 #[doc(hidden)]
 pub const MEMPOOL_TX_PAGE: usize = 50;
+/// Rows of one `/txs` page in all, mempool first and confirmed after, as
+/// electrs' `max_txs` default (`--rest-default-max-mempool-txs`, 50;
+/// ordpool-electrs 9267405 `src/rest.rs:938-1006`, `src/config.rs:248-251`).
+#[doc(hidden)]
+pub const TXS_PAGE: usize = 50;
 
 #[doc(hidden)]
 pub type JoinBag = HashMap<[u8; 32], Arc<ShJoinSlot>>;
@@ -2323,6 +2328,14 @@ pub fn combined_txs(
         },
         MempoolPage::Absent => after,
     };
+    let mut spec = spec;
+    if spec.limit.is_none() {
+        let rest = TXS_PAGE.saturating_sub(out.len());
+        if rest == 0 {
+            return json_reply_here(out);
+        }
+        spec.limit = Some(rest);
+    }
     let filter = spec.filter(chain_after);
     let (page, view) = match sh_at_view(
         st,
@@ -2685,7 +2698,13 @@ pub fn multi_txs(
                 (None, Some(id)) if tx_confirmed_at_view(&st.query, &id, view)? => Some(id),
                 _ => None,
             };
-            let filter = multi_page_filter(chain_after, scripts.len());
+            let mut filter = multi_page_filter(chain_after, scripts.len());
+            let mempool_rows = if chain_after.is_none() {
+                mempool.entries.len()
+            } else {
+                0
+            };
+            filter.limit = Some(TXS_PAGE.saturating_sub(mempool_rows));
             let chain_items = match collect_bulk_pages(
                 &st.query,
                 &scripts,

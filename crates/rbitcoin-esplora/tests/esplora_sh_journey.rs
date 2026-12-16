@@ -188,9 +188,10 @@ fn row_txids(rows: &[Value]) -> Vec<&str> {
     rows.iter().filter_map(|v| v["txid"].as_str()).collect()
 }
 
-/// Script A has 30 creates, all newer than script B's 30. The merged page is
-/// 25. The second page is A's remainder plus the front of B, and the third
-/// page is the rest of B. One script over the create cap still returns 200
+/// Script A has 30 creates, all newer than script B's 30. The merged
+/// `/txs/summary` page is 25: the second page is A's remainder plus the
+/// front of B, and the third page is the rest of B. The merged `/txs` page
+/// is 50: all of A and the front of B, then the rest of B. One script over the create cap still returns 200
 /// and leaves the wallet join slot empty.
 #[tokio::test]
 async fn multi_page_is_one_newest_window_per_script() {
@@ -232,32 +233,29 @@ async fn multi_page_is_one_newest_window_per_script() {
 
     #[cfg(debug_assertions)]
     let _ = q.store().txs.sample_reset_body_decodes();
+    // `/txs` pages are 50 rows in all (no mempool here): A's 30 and the
+    // front of B, then the rest of B.
+    let mut txs1: Vec<&str> = a_new.clone();
+    txs1.extend_from_slice(&b_new[..20]);
+    let txs2: Vec<&str> = b_new[20..].to_vec();
     let rows = post_wallet_rows(&app, "/scripthashes/txs", &body, None).await;
-    assert_eq!(row_txids(&rows), page1);
+    assert_eq!(row_txids(&rows), txs1);
     #[cfg(debug_assertions)]
     assert_eq!(
         q.store().txs.sample_reset_body_decodes(),
-        25,
-        "page 1 must reconstruct only the 25 surviving confirmed txs"
+        50,
+        "page 1 must reconstruct only the 50 surviving confirmed txs"
     );
     assert_eq!(cache.lock().unwrap().bulk_len("wallet"), 0);
-    let rows = post_wallet_rows(&app, "/scripthashes/txs", &body, Some(page1[24])).await;
-    assert_eq!(row_txids(&rows), page2);
-    #[cfg(debug_assertions)]
-    assert_eq!(
-        q.store().txs.sample_reset_body_decodes(),
-        25,
-        "page 2 must reconstruct only the 25 surviving confirmed txs"
-    );
-    assert_eq!(cache.lock().unwrap().bulk_len("wallet"), 0);
-    let rows = post_wallet_rows(&app, "/scripthashes/txs", &body, Some(page2[24])).await;
-    assert_eq!(row_txids(&rows), page3);
+    let rows = post_wallet_rows(&app, "/scripthashes/txs", &body, Some(txs1[49])).await;
+    assert_eq!(row_txids(&rows), txs2);
     #[cfg(debug_assertions)]
     assert_eq!(
         q.store().txs.sample_reset_body_decodes(),
         10,
-        "page 3 must reconstruct only the 10 surviving confirmed txs"
+        "page 2 must reconstruct only the 10 surviving confirmed txs"
     );
+    assert_eq!(cache.lock().unwrap().bulk_len("wallet"), 0);
 
     let rows = post_wallet_rows(&app, "/scripthashes/txs/summary", &body, None).await;
     assert_eq!(row_txids(&rows), page1);
@@ -925,7 +923,9 @@ async fn paged_routes_above_the_cap_answer_from_the_spend_index() {
             assert_eq!(*jst, 200, "{p}: {jbody}");
             assert_eq!(body, jbody, "{p}");
         }
-        let rows: Vec<Value> = serde_json::from_str(&read[0].2).unwrap();
+        // The cursor walks `/txs/chain`: 25 rows a page (`/txs` is 50).
+        let chain = if last.is_none() { 1 } else { 0 };
+        let rows: Vec<Value> = serde_json::from_str(&read[chain].2).unwrap();
         pages += 1;
         let Some(tail) = rows.last() else {
             break;
@@ -936,7 +936,7 @@ async fn paged_routes_above_the_cap_answer_from_the_spend_index() {
 
     q.set_max_sh_creates(14);
     q.set_sh_spend_index(false).unwrap();
-    let (st, body) = http_get(handle.local_addr, &format!("/address/{addr}/txs")).await;
+    let (st, body) = http_get(handle.local_addr, &format!("/address/{addr}/txs?limit=25")).await;
     assert_eq!(st, 503, "{body}");
     assert!(body.contains("scripthash join exceeds --max-sh-creates"), "{body}");
     handle.shutdown().await;
@@ -1024,8 +1024,8 @@ fn page_txids(body: &str) -> Vec<String> {
 
 /// `limit` out of range, not a decimal integer, or an `order` other than
 /// `asc` and `desc` is 400 with the reason, on every paged route. Without
-/// the parameters, and with `order=desc` or `limit=25`, the body is the
-/// Esplora page.
+/// the parameters, and with `order=desc` or `limit` at the default page
+/// (50 on `/txs`, 25 on the others), the body is the Esplora page.
 #[tokio::test]
 async fn limit_and_order_are_validated_and_default_to_the_esplora_page() {
     let (addr, spk) = regtest_p2wpkh();
@@ -1066,7 +1066,11 @@ async fn limit_and_order_are_validated_and_default_to_the_esplora_page() {
             }
             let (st, plain) = http_get(handle.local_addr, r).await;
             assert_eq!(st, 200, "{r}: {plain}");
-            for same in ["order=desc", "limit=25", "limit=25&order=desc"] {
+            // `/txs` is 50 rows in all (no mempool here), the others 25.
+            let page = if r.ends_with("/txs") { 50 } else { 25 };
+            let limit = format!("limit={page}");
+            let both = format!("limit={page}&order=desc");
+            for same in ["order=desc", limit.as_str(), both.as_str()] {
                 let (st, body) = http_get(handle.local_addr, &format!("{r}?{same}")).await;
                 assert_eq!(st, 200, "{r}?{same}: {body}");
                 assert_eq!(body, plain, "{r}?{same}");
@@ -1679,15 +1683,17 @@ async fn reads_above_the_cap_while_the_index_builds_are_503_building() {
     let q = Arc::new(q);
     let cfg = EsploraConfig::with_network("127.0.0.1:0".parse().unwrap(), Network::Regtest);
     let handle = run_esplora(cfg, Arc::clone(&q), None).await.expect("listen");
+    // `/txs` at its default 50 rows covers the whole history, which a
+    // page serves above the cap; 25 rows do not.
     let reads = [
-        format!("/address/{addr}/txs"),
+        format!("/address/{addr}/txs?limit=25"),
         format!("/address/{addr}/txs?order=asc"),
         format!("/address/{addr}/txs/chain"),
         format!("/address/{addr}/txs/chain/{own}"),
         format!("/address/{addr}/txs/chain/{own}?order=asc"),
         format!("/address/{addr}/txs/summary"),
         format!("/scripthash/{sh}/txs/summary?order=asc"),
-        format!("/scripthash/{sh}/txs?after_txid={own}"),
+        format!("/scripthash/{sh}/txs?after_txid={own}&limit=25"),
         format!("/address/{addr}/utxo"),
         format!("/address/{addr}"),
     ];
@@ -1965,8 +1971,10 @@ async fn reads_above_the_entry_bound_are_503_page_read_budget_exceeded() {
     q.set_max_sh_creates(0);
     let (st, body) = http_get(handle.local_addr, &utxo).await;
     assert_eq!(st, 200, "{utxo} uncapped: {body}");
+    // `/txs` at its default 50 rows covers all 31 creates, which a page
+    // serves above the cap; 25 rows do not.
     let pages = [
-        format!("/address/{addr}/txs"),
+        format!("/address/{addr}/txs?limit=25"),
         format!("/address/{addr}/txs/chain?order=asc"),
     ];
     for r in &pages {
