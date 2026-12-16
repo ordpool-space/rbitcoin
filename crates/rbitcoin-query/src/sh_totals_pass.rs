@@ -240,6 +240,11 @@ impl ShTotalsPassCtl {
 pub struct ShTotalsProgress {
     /// Scripts the kept totals hold.
     pub kept: u64,
+    /// Tracked scripts a seed found electrs does not index
+    /// ([`crate::scripthash::electrs_skips_script`]): they get no kept
+    /// totals, as their stats are zero. Each pass over the tracked scripts
+    /// checks every tracked script with a complete spend history.
+    pub skipped: u64,
     /// The shared pass under way in this run; `None` without one.
     pub pass: Option<ShTotalsPassProgress>,
 }
@@ -877,8 +882,15 @@ impl Query {
             eta: live_eta(&l, now),
             merging: l.merging,
         });
+        let skipped = self.sh_spend.snapshot().map_or(0, |keys| {
+            keys.keys
+                .keys()
+                .filter(|sh| self.sh_seed_skip_known(sh))
+                .count() as u64
+        });
         Some(ShTotalsProgress {
             kept: self.sh_totals.kept_len() as u64,
+            skipped,
             pass,
         })
     }

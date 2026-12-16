@@ -403,3 +403,32 @@ fn the_shared_pass_leaves_out_a_script_electrs_skips() {
     assert_eq!(kept.records.get(&a), Some(&c.lifted(&a)));
     assert!(!kept.records.contains_key(&r));
 }
+
+/// After a shared pass kept the tracked scripts, a script that crosses the
+/// cap is seeded on its own as soon as its history is there, without
+/// another pass and without waiting for the next one to be due.
+#[test]
+fn a_script_crossing_the_cap_after_the_shared_pass_is_seeded() {
+    let (mut c, a, d) = one_tracked_one_at_the_cap("sh-totals-cross-after-shared");
+    c.q.force_sh_totals_path(Some(ShSpendHistoryPath::Sequential));
+    seed_all(&c);
+    assert!(
+        c.q.sh_totals.snapshot().records.contains_key(&a),
+        "kept by the pass"
+    );
+    assert!(!c.q.sh_totals_pass_pending());
+    c.q.force_sh_totals_path(Some(ShSpendHistoryPath::PerScript));
+    d_crosses_the_cap(&mut c, &d);
+    assert!(c.q.sh_totals_wait(std::time::Duration::ZERO), "D is due");
+    assert_eq!(
+        c.q.sh_totals_seed_next(Default::default(), &mut Free(false))
+            .unwrap(),
+        Some(d),
+        "seeded on its own"
+    );
+    assert!(!c.q.sh_totals_pass_pending(), "no second shared pass");
+    assert_eq!(
+        c.q.sh_totals.snapshot().records.get(&d),
+        Some(&c.lifted(&d))
+    );
+}

@@ -1150,3 +1150,88 @@ fn the_tracked_pass_removes_kept_totals_of_a_script_electrs_skips() {
     );
     assert_eq!(c.joined(&r), ScriptHashChainStats::default());
 }
+
+/// A chain with A above the cap of 2 (three creates) and D at it (two
+/// creates), A tracked with a complete spend history and kept totals on.
+/// Returns the chain and the scripthashes of A and D.
+fn one_tracked_one_at_the_cap(label: &str) -> (Chain, [u8; 32], [u8; 32]) {
+    let mut c = Chain::new(label);
+    let g = c.coinbase(&[(50, B)]);
+    c.q.set_genesis_coinbase_txid(g.tx.txid);
+    c.block(&[g], 0);
+    for v in 1..=3 {
+        let cb = if v < 3 {
+            c.coinbase(&[(10 * v, A), (7 * v, D)])
+        } else {
+            c.coinbase(&[(10 * v, A)])
+        };
+        c.block(&[cb], 0);
+    }
+    track(&c, 2);
+    c.q.set_sh_totals(true);
+    let (a, d) = (script_hash(A), script_hash(D));
+    assert_eq!(
+        c.q.sh_spend.history_complete(&d),
+        Some(false),
+        "D untracked"
+    );
+    (c, a, d)
+}
+
+/// D crosses the cap in a block after the pass over the tracked scripts
+/// kept A; the backfill completes its history.
+fn d_crosses_the_cap(c: &mut Chain, d: &[u8; 32]) {
+    let cb = c.coinbase(&[(21, D)]);
+    c.block(&[cb], 0);
+    fill(c);
+    assert_eq!(c.q.sh_spend.history_complete(d), Some(true), "D tracked");
+}
+
+/// A script that crosses the cap after the pass over the tracked scripts
+/// ended is seeded as soon as the spend index has its history, without a
+/// read and without waiting [`SH_TOTALS_PASS_EVERY`] for the next pass.
+/// Without a new history the seeder keeps waiting.
+#[test]
+fn a_script_crossing_the_cap_after_the_pass_is_seeded_at_once() {
+    let (mut c, a, d) = one_tracked_one_at_the_cap("sh-totals-cross-after-pass");
+    c.q.force_sh_totals_path(Some(PerScript));
+    seed_queue(&c);
+    assert!(c.q.sh_totals.snapshot().records.contains_key(&a));
+    assert!(
+        !c.q.sh_totals_wait(std::time::Duration::ZERO),
+        "A kept, not due"
+    );
+    let cb = c.coinbase(&[(1, C)]);
+    c.block(&[cb], 0);
+    assert!(
+        !c.q.sh_totals_wait(std::time::Duration::ZERO),
+        "a block without a new tracked script: still not due"
+    );
+    d_crosses_the_cap(&mut c, &d);
+    assert!(c.q.sh_totals_wait(std::time::Duration::ZERO), "D is due");
+    assert_eq!(
+        c.q.sh_totals_seed_next(Default::default(), &mut Free(false))
+            .unwrap(),
+        Some(d)
+    );
+    assert_eq!(
+        c.q.sh_totals.snapshot().records.get(&d),
+        Some(&c.lifted(&d))
+    );
+    assert!(!c.q.sh_totals_wait(std::time::Duration::ZERO), "done");
+}
+
+/// `/progress` counts the tracked scripts electrs does not index, which
+/// get no kept totals: with A kept and R left out, kept and skipped
+/// together are the tracked scripts.
+#[test]
+fn the_progress_counts_the_scripts_electrs_skips() {
+    let (c, _genesis, a, _r) = skipped_tracked("sh-totals-skip-progress");
+    c.q.set_sh_totals(true);
+    c.q.force_sh_totals_path(Some(PerScript));
+    seed_queue(&c);
+    let p = c.q.sh_totals_progress().expect("totals on");
+    assert_eq!((p.kept, p.skipped), (1, 1));
+    assert!(c.q.sh_totals.snapshot().records.contains_key(&a));
+    assert_eq!(c.q.sh_spend.tracked_len() as u64, p.kept + p.skipped);
+}

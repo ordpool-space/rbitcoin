@@ -806,7 +806,8 @@ fn outspends_pinned(query: &rbitcoin_query::Query) {
 /// `history_pending`, `done`, `total`, `percent`, `eta_secs`,
 /// `disabled_reason`, `unspent_sets` (`seeded`, `tracked` and `bytes` of
 /// the kept unspent sets, `null` without `--sh-unspent`) and `totals`
-/// (`kept`, the scripts the kept totals hold, and `pass`, the shared seed
+/// (`kept`, the scripts the kept totals hold, `skipped`, the tracked
+/// scripts left out as electrs does not index them, and `pass`, the shared seed
 /// pass under way with `scripts`, `done`, `total`, `percent`, `eta_secs`
 /// and `merging`, or `null`; `totals` is `null` without `--sh-totals`). The
 /// health `/progress` route carries the same object.
@@ -839,6 +840,7 @@ pub fn sh_spend_status_json(
         })),
         "totals": s.totals.map(|t| serde_json::json!({
             "kept": t.kept,
+            "skipped": t.skipped,
             "pass": t.pass.map(|p| serde_json::json!({
                 "scripts": p.scripts,
                 "done": p.done,

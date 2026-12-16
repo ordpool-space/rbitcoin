@@ -303,7 +303,7 @@ fn progress_body_carries_the_spend_index_state() {
 }
 
 /// `/progress` carries the kept totals under `sh_spend_index.totals`: the
-/// scripts kept and the shared seed pass's position, end, percent,
+/// scripts kept, the tracked scripts electrs does not index, and the shared seed pass's position, end, percent,
 /// remaining time and phase.
 #[test]
 fn progress_body_carries_the_totals_pass() {
@@ -325,6 +325,7 @@ fn progress_body_carries_the_totals_pass() {
             unspent_sets: None,
             totals: Some(ShTotalsProgress {
                 kept: 1,
+                skipped: 2,
                 pass: Some(ShTotalsPassProgress {
                     scripts: 3,
                     done: 1,
@@ -339,6 +340,7 @@ fn progress_body_carries_the_totals_pass() {
         on["sh_spend_index"]["totals"],
         serde_json::json!({
             "kept": 1,
+            "skipped": 2,
             "pass": {
                 "scripts": 3,
                 "done": 1,

@@ -819,6 +819,15 @@ impl ShSpendIndex {
         self.keys_read().as_ref().map_or(0, |k| k.keys.len())
     }
 
+    /// The number of scripts with a complete history, read under the lock
+    /// without a copy of the keys; 0 with the index off. It grows when the
+    /// backfill completes a newly tracked script.
+    pub fn history_done_len(&self) -> usize {
+        self.keys_read()
+            .as_ref()
+            .map_or(0, |k| k.history_done.len())
+    }
+
     /// See the `applied` field: the height through which the lists are
     /// complete.
     pub fn applied_height(&self) -> Option<u32> {
