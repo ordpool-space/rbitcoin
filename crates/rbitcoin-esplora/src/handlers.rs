@@ -1,12 +1,13 @@
 //! Esplora route handlers beyond tip/header/basic tx.
 
 use crate::server::{
-    attach_chain_view, bad_request, block_not_found, block_store_err, hash_or_400,
-    scripthash_or_400, tx_not_found, tx_store_err, tx_unconfirmed_not_found, tx_unconfirmed_store_err, block_hash_hex, json_bytes_reply, json_reply_here, maybe_attach_view,
-    not_found, parse_hash32, parse_scripthash, pin_or_reject, plain_ok, shared_json_response,
-    store_err, stored_tx_listing, tx_body_source, AppState, AsOf, GbtCache, GbtFlightGuard,
-    GbtFlightOutcome, GbtFlightSlot, JoinClient, SharedReply, TxBody, TxidsBuildResult,
-    TxidsFlight, TxidsFlightGuard,
+    attach_chain_view, bad_request, block_hash_hex, block_not_found, block_store_err, hash_or_400,
+    json_bytes_reply, json_reply_here, maybe_attach_view, not_found, parse_hash32,
+    parse_scripthash, pin_or_reject, plain_ok, scripthash_or_400, shared_json_response, store_err,
+    stored_tx_listing, tx_body_source, tx_not_found, tx_store_err, tx_unconfirmed_not_found,
+    tx_unconfirmed_store_err, AppState, AsOf, GbtCache, GbtFlightGuard, GbtFlightOutcome,
+    GbtFlightSlot, JoinClient, SharedReply, TxBody, TxidsBuildResult, TxidsFlight,
+    TxidsFlightGuard,
 };
 use crate::tx_json::{
     build_tx_json, build_tx_json_from_tx, confirmed_status_json_in, history_items_to_tx_json,

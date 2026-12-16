@@ -944,7 +944,11 @@ fn tx_json_reads_each_parent_body_once() {
             let alone = prevout_json(&q, inputs, i, tin, Network::Regtest, None).unwrap();
             assert_eq!(
                 vin[i].get("prevout"),
-                Some(alone.as_ref().map_or(&serde_json::Value::Null, |(prev, _, _)| prev)),
+                Some(
+                    alone
+                        .as_ref()
+                        .map_or(&serde_json::Value::Null, |(prev, _, _)| prev)
+                ),
                 "input {i} by {path}"
             );
         }
@@ -1076,7 +1080,11 @@ fn json_and_reads(
         let alone = prevout_json(q, stored, i, tin, Network::Regtest, None).unwrap();
         assert_eq!(
             vin[i].get("prevout"),
-            Some(alone.as_ref().map_or(&serde_json::Value::Null, |(prev, _, _)| prev)),
+            Some(
+                alone
+                    .as_ref()
+                    .map_or(&serde_json::Value::Null, |(prev, _, _)| prev)
+            ),
             "input {i}"
         );
     }
