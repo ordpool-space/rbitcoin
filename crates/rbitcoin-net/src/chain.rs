@@ -938,6 +938,104 @@ impl Drop for IbdTipReaders {
 #[cfg(debug_assertions)]
 pub(crate) type TestHook = Box<dyn FnOnce() + Send>;
 
+/// A step a block connect or disconnect can park at ([`ParkLatch`]).
+#[cfg(debug_assertions)]
+#[doc(hidden)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ParkAt {
+    /// `connect_at` after its hold is taken, before script checks and the
+    /// store write.
+    ConnectBeforeWrite,
+    /// `connect_at` after the store write moved the tip, before the pool
+    /// strip.
+    ConnectBeforeStrip,
+    /// `disconnect_to` after the store dropped the blocks, before their
+    /// transactions are offered back to the pool.
+    DisconnectBeforeReaccept,
+}
+
+/// Test latch on [`ChainHub::test_park`]. Armed for one [`ParkAt`], the
+/// next connect or disconnect that reaches that step parks there until
+/// [`Self::release`]. Production never arms it.
+#[cfg(debug_assertions)]
+#[doc(hidden)]
+#[derive(Default)]
+pub struct ParkLatch {
+    state: std::sync::Mutex<ParkState>,
+    moved: std::sync::Condvar,
+}
+
+/// Each arm has its own number. A parked thread waits only while its own
+/// arm is out, so arming the same step again right after a release parks
+/// the next thread, never the one just released.
+#[cfg(debug_assertions)]
+#[derive(Default)]
+struct ParkState {
+    armed: Option<(ParkAt, u64)>,
+    /// The arm a thread is parked on.
+    parked: Option<u64>,
+    arms: u64,
+}
+
+#[cfg(debug_assertions)]
+impl ParkState {
+    fn parked_on_armed(&self) -> bool {
+        self.parked.is_some() && self.parked == self.armed.map(|(_, arm)| arm)
+    }
+}
+
+#[cfg(debug_assertions)]
+impl ParkLatch {
+    /// Park the next thread that reaches `at`. A thread parked on an
+    /// earlier arm goes on in the same step, and finds the new arm already
+    /// out when it wakes.
+    pub fn arm(&self, at: ParkAt) {
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        state.arms += 1;
+        state.armed = Some((at, state.arms));
+        state.parked = None;
+        drop(state);
+        self.moved.notify_all();
+    }
+
+    /// Wait until a thread is parked on the current arm, up to `max`.
+    /// False on timeout.
+    pub fn wait_parked(&self, max: std::time::Duration) -> bool {
+        let state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let (state, _) = self
+            .moved
+            .wait_timeout_while(state, max, |s| !s.parked_on_armed())
+            .unwrap_or_else(|e| e.into_inner());
+        state.parked_on_armed()
+    }
+
+    /// Let the parked thread go on and disarm.
+    pub fn release(&self) {
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        state.armed = None;
+        state.parked = None;
+        drop(state);
+        self.moved.notify_all();
+    }
+
+    /// Park here if `at` is armed and no thread holds that arm yet, until
+    /// the arm is released. A second thread at the same step goes on.
+    #[doc(hidden)]
+    pub fn at(&self, at: ParkAt) {
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let arm = match state.armed {
+            Some((armed, arm)) if armed == at && state.parked != Some(arm) => arm,
+            _ => return,
+        };
+        state.parked = Some(arm);
+        self.moved.notify_all();
+        let _state = self
+            .moved
+            .wait_while(state, |s| s.armed.map(|(_, a)| a) == Some(arm))
+            .unwrap_or_else(|e| e.into_inner());
+    }
+}
+
 /// Catch-up holds the chain while this lives ([`ChainHub::begin_catch_up`]).
 /// Dropping it hands block connects to tip-follow.
 #[must_use = "catch-up owns the chain only while the lease lives"]
@@ -993,6 +1091,11 @@ pub struct ChainHub {
     /// ([`Self::set_after_inv_gate`]). Production leaves it empty.
     #[cfg(debug_assertions)]
     after_inv_gate: std::sync::Mutex<Option<TestHook>>,
+    /// Test latch for a connect or disconnect step. Production leaves it
+    /// disarmed.
+    #[cfg(debug_assertions)]
+    #[doc(hidden)]
+    pub test_park: ParkLatch,
     /// Optional cluster mempool (tip-mode tx relay + confirm remove).
     ///
     /// Attached once via [`Self::attach_mempool`] after the hub is in an `Arc`.
@@ -1236,6 +1339,8 @@ impl ChainHub {
             generate_commit_parked: AtomicBool::new(false),
             #[cfg(debug_assertions)]
             after_inv_gate: std::sync::Mutex::new(None),
+            #[cfg(debug_assertions)]
+            test_park: ParkLatch::default(),
             mempool: std::sync::OnceLock::new(),
             self_weak: std::sync::OnceLock::new(),
             clock: rbitcoin_consensus::NodeClock::new(),
@@ -5239,6 +5344,8 @@ impl ChainHub {
             Some(_) => None,
             None => mp_hold.as_ref().map(|mp| mp.template_hold()),
         };
+        #[cfg(debug_assertions)]
+        self.test_park.at(ParkAt::ConnectBeforeWrite);
         // Sampled before the new tip. A later connect uses this only to
         // skip starting maintenance.
         let was_ibd = self.in_ibd();
@@ -5359,6 +5466,8 @@ impl ChainHub {
             return Err(NetError::store("pair write returned no fk"));
         }
         self.forget_reported_header_tip(&hash);
+        #[cfg(debug_assertions)]
+        self.test_park.at(ParkAt::ConnectBeforeStrip);
         let t_mp = std::time::Instant::now();
         if let Some(mp) = self.mempool() {
             mp.clear_recent_rejects();
@@ -5441,6 +5550,8 @@ impl ChainHub {
     #[doc(hidden)]
     pub fn disconnect_to_in_commit(&self, keep_height: u32) -> Result<(), NetError> {
         let gone = self.disconnect_harvest_in_commit(keep_height)?;
+        #[cfg(debug_assertions)]
+        self.test_park.at(ParkAt::DisconnectBeforeReaccept);
         // Back in the pool before the RAM SH head drops them.
         self.reaccept_disconnected(&gone);
         self.drop_above(keep_height);

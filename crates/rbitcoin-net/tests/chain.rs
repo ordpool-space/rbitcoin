@@ -8102,3 +8102,91 @@ fn flush_for_shutdown_waits_for_connect_lock() {
         Err(NetError::Cancelled)
     ));
 }
+
+/// Test latch semantics: an arm parks one thread, and a second thread that
+/// reaches the same step while the first is parked goes on. Arming again
+/// lets the parked thread go in the same step: it wakes to find the new arm
+/// already out and leaves, whether the new arm is for its own step or
+/// another one, and the next thread at the armed step parks.
+#[cfg(debug_assertions)]
+#[test]
+fn park_latch_parks_one_thread_per_arm_and_lets_a_released_one_leave() {
+    use std::time::Duration;
+    // Releases the latch when the test ends or unwinds, so a failed
+    // assertion or a failed spawn leaves no thread parked.
+    struct Unpark<'a>(&'a ParkLatch);
+    impl Drop for Unpark<'_> {
+        fn drop(&mut self) {
+            self.0.release();
+        }
+    }
+    let latch = Arc::new(ParkLatch::default());
+    let _unpark = Unpark(&latch);
+    let spawn = |at: ParkAt| {
+        let latch = Arc::clone(&latch);
+        std::thread::spawn(move || latch.at(at))
+    };
+    let parks = || latch.wait_parked(Duration::from_secs(10));
+    // Polls up to 5 s for `worker` to return.
+    let leaves = |worker: &std::thread::JoinHandle<()>| {
+        let t0 = std::time::Instant::now();
+        while !worker.is_finished() && t0.elapsed() < Duration::from_secs(5) {
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        worker.is_finished()
+    };
+    let write = ParkAt::ConnectBeforeWrite;
+
+    // 1. One arm, two threads: the first parks, the second goes on.
+    latch.arm(write);
+    let first = spawn(write);
+    assert!(parks(), "the first thread did not park");
+    let second = spawn(write);
+    assert!(
+        leaves(&second),
+        "the second thread parked on an arm the first one holds"
+    );
+    assert!(
+        !first.is_finished(),
+        "the first thread left before the release"
+    );
+    latch.release();
+    first.join().unwrap();
+    second.join().unwrap();
+
+    // 2. Arming the same step again lets the parked thread go, and the next
+    // thread at that step parks on the new arm.
+    for round in 0..50 {
+        latch.arm(write);
+        let worker = spawn(write);
+        assert!(parks(), "round {round}: the worker did not park");
+        latch.arm(write);
+        assert!(
+            leaves(&worker),
+            "round {round}: the released worker parked again on the new arm"
+        );
+        worker.join().unwrap();
+        let next = spawn(write);
+        assert!(
+            parks(),
+            "round {round}: the next thread did not park on the new arm"
+        );
+        latch.release();
+        next.join().unwrap();
+        assert!(
+            !latch.wait_parked(Duration::ZERO),
+            "round {round}: no thread is parked after the release"
+        );
+    }
+
+    // 3. Arming another step lets a thread parked on the old arm go.
+    latch.arm(write);
+    let worker = spawn(write);
+    assert!(parks(), "the worker did not park");
+    latch.arm(ParkAt::ConnectBeforeStrip);
+    assert!(
+        leaves(&worker),
+        "a thread parked on a replaced arm stayed parked"
+    );
+    worker.join().unwrap();
+}
