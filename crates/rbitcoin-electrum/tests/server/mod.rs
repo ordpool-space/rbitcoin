@@ -2359,10 +2359,14 @@ async fn coin_reads_at_a_named_block_do_not_wait_out_a_hold() {
     let _ = std::fs::remove_dir_all(&pad.dir);
 }
 
-/// While a connect, disconnect or reorg holds the pool, a coin whose spend
-/// is re-entering it would read unspent. A hold that outlasts the wait bound
-/// (zero here) refuses listunspent, balance and outpoint status until the
-/// pool settles, then they answer.
+/// While a disconnect or reorg holds the pool (`template_hold`, the full
+/// hold), a coin whose spend is re-entering it would read unspent. A hold
+/// that outlasts the wait bound (zero here) refuses listunspent, balance and
+/// outpoint status until the pool settles, then they answer. A block connect
+/// holds reads only from its tip move to its strip
+/// (`no_false_unspent_between_the_tip_move_and_the_strip`,
+/// `coin_reads_refuse_until_a_disconnect_reaccepts` in the Esplora suite run
+/// the real connect and disconnect).
 #[tokio::test]
 async fn coin_reads_refuse_while_the_pool_is_held() {
     let mut pad = pool_pad().await;

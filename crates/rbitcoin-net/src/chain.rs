@@ -3087,12 +3087,20 @@ impl ChainHub {
             .map(|(h, raw)| (h, BlockHash::from_byte_array(raw)))
             .collect();
         // Held across the write so the chain tip cannot move while the
-        // relay-on purge is deciding which tip it stripped.
+        // relay-on purge is deciding which tip it stripped. API reads are
+        // held only from the tip move to the end of the strip.
         let mp_hold = self.mempool().cloned();
-        let mut template_hold = mp_hold.as_ref().map(|mp| mp.template_hold());
-        confirm_write_phase(&self.query, &self.params, self.milestone, batch)
-            .map_err(NetError::from_confirm)?;
+        let mut template_hold = mp_hold.as_ref().map(|mp| mp.connect_hold());
+        let settle_window = mp_hold.as_ref().map(|mp| mp.settle_window());
+        crate::tx_relay::open_at_tip_move(settle_window.as_ref(), || {
+            confirm_write_phase(&self.query, &self.params, self.milestone, batch)
+        })
+        .map_err(NetError::from_confirm)?;
+        if let Some(window) = &settle_window {
+            window.open();
+        }
         self.note_confirmed_tip_while(&meta, &headers, template_hold.as_mut())?;
+        drop(settle_window);
         Ok(meta
             .iter()
             .map(|&(height, _)| AcceptOutcome::Accepted { height })
@@ -5306,8 +5314,11 @@ impl ChainHub {
         let mp_hold = self.mempool().cloned();
         let mut own_hold = match reorg {
             Some(_) => None,
-            None => mp_hold.as_ref().map(|mp| mp.template_hold()),
+            None => mp_hold.as_ref().map(|mp| mp.connect_hold()),
         };
+        // API reads are held only from the tip move to the end of the strip.
+        // Inside a reorg the reorg's own hold already covers them.
+        let settle_window = mp_hold.as_ref().map(|mp| mp.settle_window());
         #[cfg(debug_assertions)]
         self.test_park.at(ParkAt::ConnectBeforeWrite);
         // Sampled before the new tip. A later connect uses this only to
@@ -5339,53 +5350,57 @@ impl ChainHub {
             self.script_phase.store(true, Ordering::Release);
             ScriptPhaseGuard(&self.script_phase)
         });
-        let run = self.clock.with_frozen(|| loop {
-            match rbitcoin_query::confirm_run::waive_batch(waive, || {
-                match (&pair, &pair_pres, &pair_pre) {
-                    (Some(p), Some(pp), Some(pre)) => accept_and_connect_block_pair_preverified(
-                        &self.query,
-                        &self.params,
-                        self.milestone,
-                        Height(height),
-                        Arc::clone(&block),
-                        &preverified,
-                        std::sync::Arc::clone(&pres),
-                        Arc::clone(p),
-                        pre,
-                        std::sync::Arc::clone(pp),
-                        Some(&self.script_phase),
-                    ),
-                    _ => accept_and_connect_block_preverified(
-                        &self.query,
-                        &self.params,
-                        Height(height),
-                        Arc::clone(&block),
-                        self.milestone,
-                        &preverified,
-                        Some(std::sync::Arc::clone(&pres)),
-                    )
-                    .map(|fk| rbitcoin_query::confirm_run::PairRun {
-                        winner: 0,
-                        fks: vec![fk],
-                        loser: [0; 32],
-                        loser_error: None,
-                    })
-                    .map_err(|e| {
-                        Box::new(rbitcoin_query::confirm_run::PairFailure {
-                            error: e,
-                            hash: block.block_hash().to_byte_array(),
-                            other: None,
+        let run = crate::tx_relay::open_at_tip_move(settle_window.as_ref(), || {
+            self.clock.with_frozen(|| loop {
+                match rbitcoin_query::confirm_run::waive_batch(waive, || {
+                    match (&pair, &pair_pres, &pair_pre) {
+                        (Some(p), Some(pp), Some(pre)) => {
+                            accept_and_connect_block_pair_preverified(
+                                &self.query,
+                                &self.params,
+                                self.milestone,
+                                Height(height),
+                                Arc::clone(&block),
+                                &preverified,
+                                std::sync::Arc::clone(&pres),
+                                Arc::clone(p),
+                                pre,
+                                std::sync::Arc::clone(pp),
+                                Some(&self.script_phase),
+                            )
+                        }
+                        _ => accept_and_connect_block_preverified(
+                            &self.query,
+                            &self.params,
+                            Height(height),
+                            Arc::clone(&block),
+                            self.milestone,
+                            &preverified,
+                            Some(std::sync::Arc::clone(&pres)),
+                        )
+                        .map(|fk| rbitcoin_query::confirm_run::PairRun {
+                            winner: 0,
+                            fks: vec![fk],
+                            loser: [0; 32],
+                            loser_error: None,
                         })
-                    }),
+                        .map_err(|e| {
+                            Box::new(rbitcoin_query::confirm_run::PairFailure {
+                                error: e,
+                                hash: block.block_hash().to_byte_array(),
+                                other: None,
+                            })
+                        }),
+                    }
+                }) {
+                    Ok(v) => return Ok(v),
+                    Err(f) if f.error.is_uring_session_fault() => {
+                        self.query.uring_recover_or_abort("tip-connect");
+                        continue;
+                    }
+                    Err(f) => return Err(f),
                 }
-            }) {
-                Ok(v) => return Ok(v),
-                Err(f) if f.error.is_uring_session_fault() => {
-                    self.query.uring_recover_or_abort("tip-connect");
-                    continue;
-                }
-                Err(f) => return Err(f),
-            }
+            })
         });
         let run = match run {
             Ok(run) => run,
@@ -5430,6 +5445,11 @@ impl ChainHub {
             return Err(NetError::store("pair write returned no fk"));
         }
         self.forget_reported_header_tip(&hash);
+        // The strip is always inside the window, also for a retry whose
+        // tip move ran in an earlier attempt.
+        if let Some(window) = &settle_window {
+            window.open();
+        }
         #[cfg(debug_assertions)]
         self.test_park.at(ParkAt::ConnectBeforeStrip);
         let t_mp = std::time::Instant::now();
@@ -5456,6 +5476,8 @@ impl ChainHub {
                 mp.note_block_fee_history(Height(height));
             }
         }
+        // The pool matches the new tip: API reads go on.
+        drop(settle_window);
         let mp_strip_ns = t_mp.elapsed().as_nanos() as u64;
         let wall_ns = t_wall.elapsed().as_nanos() as u64;
         let tx_count = block.txdata.len();

@@ -3534,6 +3534,49 @@ fn dropped_hold_publishes_an_update_that_landed_without_a_commit() {
     let _ = std::fs::remove_dir_all(&store_dir);
 }
 
+/// A connect holds templates for the whole connect, but API reads only for
+/// its settle window. A disconnect or reorg hold (`template_hold`) holds
+/// both. Windows nest inside a full hold without moving the generation, so a
+/// read that sampled during a reorg is still refused when a connect inside
+/// that reorg ends its window.
+#[test]
+fn a_connect_holds_reads_only_for_its_settle_window() {
+    let dir = tmp();
+    let store_dir = tmp();
+    let q = Query::open_or_create_tiny(&store_dir).unwrap();
+    let mp = MempoolHub::open(&dir, Arc::new(q)).unwrap();
+    let even = mp.pool_settle_gen();
+    assert_eq!(even % 2, 0);
+    {
+        let _hold = mp.connect_hold();
+        assert_eq!(mp.template_mark_gen() % 2, 1, "templates wait");
+        assert_eq!(mp.pool_settle_gen(), even, "reads go on");
+        let window = mp.settle_window();
+        assert_eq!(mp.pool_settle_gen(), even, "not open until the tip moves");
+        window.open();
+        window.open();
+        assert_eq!(mp.pool_settle_gen(), even + 1, "open once");
+        drop(window);
+        assert_eq!(mp.pool_settle_gen(), even + 2, "closed after the strip");
+        assert_eq!(mp.template_mark_gen() % 2, 1, "templates still wait");
+    }
+    assert_eq!(mp.template_mark_gen() % 2, 0);
+    let even = mp.pool_settle_gen();
+    {
+        let _reorg = mp.template_hold();
+        let held = mp.pool_settle_gen();
+        assert_eq!(held, even + 1, "a reorg holds reads");
+        let _nested = mp.connect_hold();
+        let window = mp.settle_window();
+        window.open();
+        drop(window);
+        assert_eq!(mp.pool_settle_gen(), held, "a nested window moves nothing");
+    }
+    assert_eq!(mp.pool_settle_gen(), even + 2);
+    let _ = std::fs::remove_dir_all(&dir);
+    let _ = std::fs::remove_dir_all(&store_dir);
+}
+
 /// Every block connect holds the pool. An API read that starts in that window
 /// waits for the hold to end and then reads a settled pool. It no longer
 /// answers "chain view moved" about once per block (#2139). The wait is
