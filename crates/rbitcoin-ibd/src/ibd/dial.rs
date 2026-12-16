@@ -18,14 +18,14 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 /// How long to avoid redialing an address after a stall disconnect.
-pub const STALL_ADDR_COOLDOWN: Duration = Duration::from_secs(10 * 60);
+pub const STALL_ADDR_COOLDOWN: Duration = Duration::from_mins(10);
 /// Second stall/relative-slow kick of the same addr this process.
-pub const STALL_ADDR_COOLDOWN_2: Duration = Duration::from_secs(30 * 60);
+pub const STALL_ADDR_COOLDOWN_2: Duration = Duration::from_mins(30);
 /// Third and later kicks this process.
-pub const STALL_ADDR_COOLDOWN_3: Duration = Duration::from_secs(2 * 60 * 60);
+pub const STALL_ADDR_COOLDOWN_3: Duration = Duration::from_hours(2);
 /// Core `MANUAL_PEER_BLOCK_DOWNLOAD_COOLDOWN`: a manual peer that stalls block
 /// download is sent no block getdata for this long on the node clock.
-pub const MANUAL_PEER_BLOCK_DOWNLOAD_COOLDOWN: Duration = Duration::from_secs(2 * 60);
+pub const MANUAL_PEER_BLOCK_DOWNLOAD_COOLDOWN: Duration = Duration::from_mins(2);
 
 /// Bulk cluster: `median <= min * this` → tight pack, never relative-disconnect.
 /// Uses median/min (not max/min) so one fast peer does not open the gate.

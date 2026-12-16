@@ -2196,7 +2196,7 @@ async fn version_user_agent_cap_journey() {
 
     for (len, nonce) in [(MAX_SUBVERSION_LENGTH + 1, 101u64), (1_000_000, 102)] {
         let stream = TcpStream::connect(node.local_addr).await.unwrap();
-        let (mut r, mut w, _, _) = open_v2(stream, Magic::REGTEST, false).await.unwrap();
+        let (mut r, mut w, _, _) = open_v2(stream, Magic::REGTEST, false, rbitcoin_net::CountersHandle::detached()).await.unwrap();
         let ver = make_ver(node.local_addr, ua_of(len, 'a'), nonce);
         write_v2_contents(&mut w, raw_v2_version(&ver))
             .await
@@ -2216,7 +2216,7 @@ async fn version_user_agent_cap_journey() {
 
     let ua_cap = ua_of(MAX_SUBVERSION_LENGTH, 'b');
     let stream = TcpStream::connect(node.local_addr).await.unwrap();
-    let (mut r, mut w, _, _) = open_v2(stream, Magic::REGTEST, false).await.unwrap();
+    let (mut r, mut w, _, _) = open_v2(stream, Magic::REGTEST, false, rbitcoin_net::CountersHandle::detached()).await.unwrap();
     let ver_cap = make_ver(node.local_addr, ua_cap.clone(), 103);
     write_v2_contents(&mut w, raw_v2_version(&ver_cap))
         .await
@@ -2311,7 +2311,7 @@ async fn version_user_agent_cap_journey() {
     ));
     let fake_peer = tokio::spawn(async move {
         let (srv, _) = fake_listener.accept().await.unwrap();
-        let (mut r, mut w, _, _) = open_v2(srv, Magic::REGTEST, true).await.unwrap();
+        let (mut r, mut w, _, _) = open_v2(srv, Magic::REGTEST, true, rbitcoin_net::CountersHandle::detached()).await.unwrap();
         let _ = read_v2_frame(&mut r, Magic::REGTEST).await.unwrap();
         write_v2_contents(&mut w, fake_payload).await.unwrap();
         let _ = read_v2_frame(&mut r, Magic::REGTEST).await;
@@ -2339,7 +2339,7 @@ async fn version_user_agent_cap_journey() {
             peers: Some(out_peers.as_ref()),
             session: Some(prov.as_ref()),
             conn_type: rbitcoin_net::peers::PeerConnType::OutboundFullRelay,
-        },
+        }, prov.open_socket(),
     )
     .await;
     fake_peer.await.unwrap();

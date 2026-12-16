@@ -264,17 +264,13 @@ impl TxStat {
     pub fn create(dir: &Path) -> Result<Self, StoreError> {
         let body = TableFile::create(Self::body_path(dir), TableKind::TxStat)?;
         let pad = vec![0u8; (TXSTAT_BODY_HEADER as usize).saturating_sub(FILE_HEADER_LEN)];
-        if !pad.is_empty() {
-            body.write_at_pwrite(FILE_HEADER_LEN as u64, &pad)?;
-        }
+        body.write_at_pwrite(FILE_HEADER_LEN as u64, &pad)?;
         let ovf = TableFile::create(Self::ovf_path(dir), TableKind::TxStatOvf)?;
         ovf.set_grow_policy(GrowPolicy::Tight1MiB);
         let blk = TableFile::create(Self::blk_path(dir), TableKind::TxStatBlk)?;
         blk.set_grow_policy(GrowPolicy::Tight1MiB);
         let bpad = vec![0u8; (BLK_HEADER as usize).saturating_sub(FILE_HEADER_LEN)];
-        if !bpad.is_empty() {
-            blk.write_at_pwrite(FILE_HEADER_LEN as u64, &bpad)?;
-        }
+        blk.write_at_pwrite(FILE_HEADER_LEN as u64, &bpad)?;
         Ok(Self {
             body,
             ovf,
@@ -305,9 +301,7 @@ impl TxStat {
         } else {
             let b = TableFile::create(&body_path, TableKind::TxStat)?;
             let pad = vec![0u8; (TXSTAT_BODY_HEADER as usize).saturating_sub(FILE_HEADER_LEN)];
-            if !pad.is_empty() {
-                b.write_at_pwrite(FILE_HEADER_LEN as u64, &pad)?;
-            }
+            b.write_at_pwrite(FILE_HEADER_LEN as u64, &pad)?;
             b
         };
         let len = body.logical_len();
@@ -335,9 +329,7 @@ impl TxStat {
             let f = TableFile::create(&blk_path, TableKind::TxStatBlk)?;
             f.set_grow_policy(GrowPolicy::Tight1MiB);
             let bpad = vec![0u8; (BLK_HEADER as usize).saturating_sub(FILE_HEADER_LEN)];
-            if !bpad.is_empty() {
-                f.write_at_pwrite(FILE_HEADER_LEN as u64, &bpad)?;
-            }
+            f.write_at_pwrite(FILE_HEADER_LEN as u64, &bpad)?;
             f
         };
         Ok(Self {

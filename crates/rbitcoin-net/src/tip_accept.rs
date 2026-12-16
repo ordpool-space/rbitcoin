@@ -106,6 +106,15 @@ pub fn wait_idle() {
     }
 }
 
+/// Wait until every job already queued or running on `tip-accept` finishes.
+/// No-op on the lane itself (nested callers must not deadlock).
+pub(crate) fn drain_queued() {
+    if on_tip_accept_thread() {
+        return;
+    }
+    run_on_tip_accept(|| ());
+}
+
 /// Sample a published value while the lane is idle. A job still running
 /// after the sample changes the count. A job that has already finished
 /// changes the completion counter before it can make the lane idle again.

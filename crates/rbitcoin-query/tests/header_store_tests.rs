@@ -5,7 +5,8 @@ use bitcoin::CompactTarget;
 use rbitcoin_primitives::{Fk, Height};
 use rbitcoin_query::confirm_error::ConfirmError;
 use rbitcoin_query::header_read::{
-    expected_next_bits, median_time_past, median_time_past_store, validate_header,
+    expected_next_bits, median_time_past, median_time_past_store, next_block_mintime,
+    validate_header,
 };
 use rbitcoin_store::{HeaderRecord, InputRecord, OutputRecord, TxRecord};
 
@@ -240,5 +241,20 @@ fn testnet_min_difficulty_after_20_minute_gap() {
     let walked = expected_next_bits(&q, &params, Height(2), h1.timestamp + 100).unwrap();
     assert_eq!(walked.to_consensus(), h0.bits);
 
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A one-block period is not a "last block of the period". The floor that
+/// reads the period's first header stays off, so the next height need not exist.
+#[test]
+fn next_block_mintime_skips_period_last_floor_when_period_is_one() {
+    let (dir, q) = temp_q();
+    let (h0, ta0) = coinbase(0, Fk::NULL, None);
+    q.connect_block(Height(0), &h0, &[ta0]).unwrap();
+    let span = 14 * 24 * 60 * 60;
+    let params = ChainParams::custom_signet(bitcoin::ScriptBuf::new(), span).unwrap();
+    assert_eq!(params.difficulty_adjustment_interval(), 1);
+    let mint = next_block_mintime(&q, &params, Height(0)).unwrap();
+    assert!(mint >= h0.timestamp);
     let _ = std::fs::remove_dir_all(&dir);
 }

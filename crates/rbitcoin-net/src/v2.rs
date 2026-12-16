@@ -13,6 +13,7 @@ use crate::codec::{
     MAX_LOCATOR_SZ, MAX_PROTOCOL_MESSAGE_LENGTH, MAX_SUBVERSION_LENGTH,
 };
 use crate::error::NetError;
+use crate::net_totals::{CountRead, CountWrite, CountersHandle, SocketCounters};
 use bip324::futures::{Protocol, ProtocolReader, ProtocolSessionReader, ProtocolWriter};
 use bip324::io::{Payload, ProtocolError, ProtocolFailureSuggestion};
 use bip324::{Error as Bip324Error, InboundCipher, PacketType, Role};
@@ -77,137 +78,18 @@ pub fn v2_packet_decryption_failure_log() -> &'static str {
     "p2p: v2 packet did not decrypt"
 }
 
-/// Unix seconds for [`WireBytes`] stamps.
-pub type WireClock = Arc<dyn Fn() -> u64 + Send + Sync>;
-
-pub(crate) fn system_secs() -> u64 {
+fn system_secs() -> u64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_secs())
         .unwrap_or(0)
 }
 
-/// Raw TCP bytes observed after connect, and the unix seconds they last
-/// moved (`0` = never, Core `m_last_recv` / `m_last_send`).
-#[derive(Clone)]
-pub struct WireBytes {
-    pub recv: Arc<AtomicU64>,
-    pub sent: Arc<AtomicU64>,
-    pub last_recv: Arc<AtomicU64>,
-    pub last_sent: Arc<AtomicU64>,
-    clock: WireClock,
-}
-
-impl std::fmt::Debug for WireBytes {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("WireBytes")
-            .field("recv", &self.recv)
-            .field("sent", &self.sent)
-            .field("last_recv", &self.last_recv)
-            .field("last_sent", &self.last_sent)
-            .finish_non_exhaustive()
-    }
-}
-
-impl Default for WireBytes {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
-impl WireBytes {
-    pub fn new() -> Self {
-        Self::with_clock(Arc::new(system_secs))
-    }
-
-    pub fn with_clock(clock: WireClock) -> Self {
-        Self {
-            recv: Arc::new(AtomicU64::new(0)),
-            sent: Arc::new(AtomicU64::new(0)),
-            last_recv: Arc::new(AtomicU64::new(0)),
-            last_sent: Arc::new(AtomicU64::new(0)),
-            clock,
-        }
-    }
-
-    pub fn count_read<R>(&self, inner: R) -> CountRead<R> {
-        CountRead {
-            inner,
-            n: Arc::clone(&self.recv),
-            at: Arc::clone(&self.last_recv),
-            clock: Arc::clone(&self.clock),
-        }
-    }
-
-    pub fn count_write<W>(&self, inner: W) -> CountWrite<W> {
-        CountWrite {
-            inner,
-            n: Arc::clone(&self.sent),
-            at: Arc::clone(&self.last_sent),
-            clock: Arc::clone(&self.clock),
-        }
-    }
-}
-
-pub struct CountRead<R> {
-    inner: R,
-    n: Arc<AtomicU64>,
-    at: Arc<AtomicU64>,
-    clock: WireClock,
-}
-
-impl<R: AsyncRead + Unpin> AsyncRead for CountRead<R> {
-    fn poll_read(
-        mut self: Pin<&mut Self>,
-        cx: &mut Context<'_>,
-        buf: &mut ReadBuf<'_>,
-    ) -> Poll<std::io::Result<()>> {
-        let before = buf.filled().len();
-        match Pin::new(&mut self.inner).poll_read(cx, buf) {
-            Poll::Ready(Ok(())) => {
-                let added = buf.filled().len().saturating_sub(before);
-                if added > 0 {
-                    self.n.fetch_add(added as u64, Ordering::Relaxed);
-                    self.at.store((self.clock)(), Ordering::Relaxed);
-                }
-                Poll::Ready(Ok(()))
-            }
-            other => other,
-        }
-    }
-}
-
-pub struct CountWrite<W> {
-    inner: W,
-    n: Arc<AtomicU64>,
-    at: Arc<AtomicU64>,
-    clock: WireClock,
-}
-
-impl<W: AsyncWrite + Unpin> AsyncWrite for CountWrite<W> {
-    fn poll_write(
-        mut self: Pin<&mut Self>,
-        cx: &mut Context<'_>,
-        buf: &[u8],
-    ) -> Poll<std::io::Result<usize>> {
-        match Pin::new(&mut self.inner).poll_write(cx, buf) {
-            Poll::Ready(Ok(n)) => {
-                if n > 0 {
-                    self.n.fetch_add(n as u64, Ordering::Relaxed);
-                    self.at.store((self.clock)(), Ordering::Relaxed);
-                }
-                Poll::Ready(Ok(n))
-            }
-            other => other,
-        }
-    }
-
-    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
-        Pin::new(&mut self.inner).poll_flush(cx)
-    }
-
-    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
-        Pin::new(&mut self.inner).poll_shutdown(cx)
+/// Returns `mock` if it is nonzero, else the system time in unix seconds.
+pub(crate) fn node_secs(mock: &AtomicU64) -> u64 {
+    match mock.load(Ordering::Relaxed) {
+        0 => system_secs(),
+        t => t,
     }
 }
 
@@ -789,24 +671,17 @@ pub async fn open_v2(
     stream: TcpStream,
     magic: Magic,
     inbound: bool,
-) -> Result<(V2Reader, V2Writer, WireBytes, std::net::TcpStream), NetError> {
-    open_v2_with_wire(stream, magic, inbound, WireBytes::new()).await
-}
-
-pub async fn open_v2_with_wire(
-    stream: TcpStream,
-    magic: Magic,
-    inbound: bool,
-    wire: WireBytes,
-) -> Result<(V2Reader, V2Writer, WireBytes, std::net::TcpStream), NetError> {
-    let (mut reader, writer, tcp_shutdown) = counted_halves(stream, &wire)?;
+    counters_handle: CountersHandle,
+) -> Result<(V2Reader, V2Writer, Arc<SocketCounters>, std::net::TcpStream), NetError> {
+    let counters = counters_handle.counters();
+    let (mut reader, writer, tcp_shutdown) = counted_halves(stream, counters_handle)?;
     let prefix = if inbound {
         wait_v1_prefix_mismatch(&mut reader, magic.to_bytes()).await?
     } else {
         Vec::new()
     };
     let (r, w) = bip324_halves(reader, writer, prefix, magic, inbound).await?;
-    Ok((r, w, wire, tcp_shutdown))
+    Ok((r, w, counters, tcp_shutdown))
 }
 
 /// Buffered read half, write half, and a std handle for `shutdown`.
@@ -820,7 +695,7 @@ pub(crate) type CountedHalves = (
 /// reads; BufReader is required for performance.
 pub(crate) fn counted_halves(
     stream: TcpStream,
-    wire: &WireBytes,
+    counters: CountersHandle,
 ) -> Result<CountedHalves, NetError> {
     let _ = stream.set_nodelay(true);
     let std = stream.into_std().map_err(NetError::Io)?;
@@ -828,11 +703,8 @@ pub(crate) fn counted_halves(
     let tcp_shutdown = std.try_clone().map_err(NetError::Io)?;
     let stream = TcpStream::from_std(std).map_err(NetError::Io)?;
     let (rh, wh) = stream.into_split();
-    Ok((
-        BufReader::new(wire.count_read(rh)),
-        wire.count_write(wh),
-        tcp_shutdown,
-    ))
+    let (rh, wh) = counters.wrap(rh, wh);
+    Ok((BufReader::new(rh), wh, tcp_shutdown))
 }
 
 /// BIP324 handshake on counted halves. `prefix` replays bytes an inbound

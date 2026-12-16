@@ -510,9 +510,9 @@ dependencies = [
 
 [[package]]
 name = "getrandom"
-version = "0.4.3"
+version = "0.4.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "300e883d756b2e4ec94e02791f39b04b522276138852cfc41d9fb7e904106099"
+checksum = "5f75376cdd048a779756122d303fbc591883b726d51683b0d6f681990d188f3f"
 dependencies = [
  "cfg-if",
  "libc",
@@ -611,9 +611,9 @@ checksum = "df3b46402a9d5adb4c86a0cf463f42e19994e3ee891101b1841f30a545cb49a9"
 
 [[package]]
 name = "hyper"
-version = "1.13.0"
+version = "1.13.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "229c6ff5584df4c6becbfe00567128bac768c8cd32ebc8a8366bd81ed072e8f3"
+checksum = "0b4103e2402359816f712c8d94e2258d6a1af36030e67bdec27448b22526eb0c"
 dependencies = [
  "atomic-waker",
  "bytes",
@@ -630,9 +630,9 @@ dependencies = [
 
 [[package]]
 name = "hyper-util"
-version = "0.1.21"
+version = "0.1.22"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "ddc03d96684f9226b8a787cdb71488417b53ab5ea8fdb1dac946cb9431cc8bff"
+checksum = "94af64f0498600fb68aac31ebe9a148489f3f12b989fc22072be2b82368e268a"
 dependencies = [
  "bytes",
  "http",
@@ -855,9 +855,9 @@ dependencies = [
 
 [[package]]
 name = "r-efi"
-version = "6.0.0"
+version = "7.2.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "f8dcc9c7d52a811697d2151c701e0d08956f92b0e24136cf4cf27b57a6a0d9bf"
+checksum = "985ede7b27e96936c369ba18787c9178af0ef38d130792fc88e936242a7071c4"
 
 [[package]]
 name = "radium"
@@ -1022,7 +1022,7 @@ dependencies = [
  "arc-swap",
  "bip324",
  "bitcoin",
- "getrandom 0.4.3",
+ "getrandom 0.4.4",
  "libc",
  "rbitcoin-consensus",
  "rbitcoin-log",
@@ -1044,7 +1044,7 @@ dependencies = [
  "base64",
  "bitcoin",
  "bitcoin_hashes 0.14.101",
- "getrandom 0.4.3",
+ "getrandom 0.4.4",
  "hyper",
  "hyper-util",
  "libc",
@@ -1095,7 +1095,7 @@ dependencies = [
  "axum",
  "base64",
  "bitcoin",
- "getrandom 0.4.3",
+ "getrandom 0.4.4",
  "hyper",
  "hyper-util",
  "rbitcoin-consensus",
@@ -1114,7 +1114,7 @@ name = "rbitcoin-store"
 version = "0.10.99"
 dependencies = [
  "bitcoin_hashes 0.14.101",
- "getrandom 0.4.3",
+ "getrandom 0.4.4",
  "io-uring",
  "libc",
  "loom",
@@ -1431,9 +1431,9 @@ checksum = "3244542535d5de959d90ec55d1b5ff0fd2bb7b1310223907d5f11932847f7b59"
 
 [[package]]
 name = "socket2"
-version = "0.6.5"
+version = "0.6.6"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "c3d1e2c7f27f8d4cb10542a02c49005dbd6e93095799d6f3be745fae9f8fedd4"
+checksum = "72eb374a00caee87801f0a1743c2bd95da0118975f115310ed9a40e5c269f589"
 dependencies = [
  "libc",
  "windows-sys 0.61.2",

@@ -19,6 +19,80 @@ fn txstat_blob_longer_than_the_file_is_corrupt() {
         other => panic!("{other:?}"),
     }
     assert_eq!(checked_blob_len(4, 32).unwrap(), 4);
+    assert_eq!(checked_blob_len(4, 4).unwrap(), 4);
+}
+
+/// The ceiling is 16 MiB. A two-megabyte blob fits, the ceiling itself fits
+/// when the file holds it, and one byte more is corrupt even in a longer file.
+#[test]
+fn txstat_blob_stops_at_the_sixteen_mib_ceiling() {
+    let ceiling = 16 * 1024 * 1024;
+    assert_eq!(TXSTAT_BLOB_CEILING, ceiling);
+    assert_eq!(checked_blob_len(2_000_000, u64::MAX).unwrap(), 2_000_000);
+    assert_eq!(checked_blob_len(ceiling, ceiling as u64).unwrap(), ceiling);
+    assert!(checked_blob_len(ceiling + 1, u64::MAX).is_err());
+}
+
+#[test]
+fn has_witness_only_when_wit_extra_is_set() {
+    assert!(!tiny(1, 100, 0).has_witness());
+    assert!(tiny(1, 100, 1).has_witness());
+}
+
+/// Reopen counts the eight-byte cells past the 32-byte header. Truncate may
+/// stay at the current count, and refuses to grow.
+#[test]
+fn reopen_counts_cells_and_truncate_never_grows() {
+    let dir = TempDir::labeled("txstat-reopen").unwrap();
+    {
+        let t = TxStat::create(&dir).unwrap();
+        assert_eq!(t.body.logical_len(), TXSTAT_BODY_HEADER);
+        t.extend_or_truncate_to(4).unwrap();
+    }
+    let t = TxStat::open(&dir).unwrap();
+    assert_eq!(t.count(), 4);
+    t.extend_or_truncate_to(2).unwrap();
+    drop(t);
+    let t = TxStat::open(&dir).unwrap();
+    assert_eq!(t.count(), 2);
+    t.truncate_to_count(2).unwrap();
+    assert_eq!(t.count(), 2);
+    assert!(matches!(
+        t.truncate_to_count(3),
+        Err(StoreError::Corrupt(m)) if m.contains("truncate")
+    ));
+    assert_eq!(t.count(), 2);
+}
+
+/// An appended row that needs a tail is keyed by its fk, `base + 1 + i`.
+#[test]
+fn append_batch_keys_each_tail_by_its_fk() {
+    let dir = TempDir::labeled("txstat-tails").unwrap();
+    let t = TxStat::create(&dir).unwrap();
+    t.extend_or_truncate_to(1).unwrap();
+    let wide = tiny(u64::MAX, 1, 1);
+    let tails = t.append_batch(1, &[wide, wide]).unwrap();
+    assert_eq!(
+        tails.iter().map(|(fk, _)| *fk).collect::<Vec<_>>(),
+        vec![2, 3]
+    );
+}
+
+/// The header-blob file and the body each count as pending on their own.
+/// Those two are enough to tell either `||` from `&&`.
+#[cfg(debug_assertions)]
+#[test]
+fn pending_sync_sees_each_file() {
+    let dir = TempDir::labeled("txstat-pending").unwrap();
+    let t = TxStat::create(&dir).unwrap();
+    t.flush().unwrap();
+    assert!(!t.pending_sync());
+    t.put_header_blob(Fk(1), &[]).unwrap();
+    assert!(t.pending_sync(), "a header blob slot");
+    t.flush().unwrap();
+    assert!(!t.pending_sync());
+    t.extend_or_truncate_to(4).unwrap();
+    assert!(t.pending_sync(), "a body extend");
 }
 
 #[test]
@@ -79,6 +153,40 @@ fn header_blob_roundtrip() {
     assert_eq!(got[0], Some(small));
     assert_eq!(got[1], Some(fat));
     assert_eq!(t.get_row_merged(Fk(2), 1, &blob).unwrap(), Some(fat));
+}
+
+/// Each index comes back with its tail. Fewer than three bytes after a tail
+/// is a short record. Three bytes that name a longer tail are refused.
+#[test]
+fn decode_ovf_blob_returns_each_tail_and_refuses_a_short_remainder() {
+    let mut two = encode_ovf_blob(&[(1, vec![0x11]), (2, vec![0x22])]).unwrap();
+    assert_eq!(
+        decode_ovf_blob(&two).unwrap(),
+        vec![(1, vec![0x11]), (2, vec![0x22])]
+    );
+
+    two.extend_from_slice(&[0x00, 0x00]);
+    let err = decode_ovf_blob(&two).unwrap_err();
+    assert!(format!("{err}").contains("short"), "{err}");
+
+    let mut three = encode_ovf_blob(&[(1, vec![0x11])]).unwrap();
+    three.extend_from_slice(&[0x00, 0x00, 0x01]);
+    let err = decode_ovf_blob(&three).unwrap_err();
+    assert!(format!("{err}").contains("overflow tail"), "{err}");
+    assert!(!format!("{err}").contains("short"), "{err}");
+
+    let err = decode_ovf_blob(&[0, 0, 2, 0xaa]).unwrap_err();
+    assert!(format!("{err}").contains("overflow tail"), "{err}");
+
+    // A tail is one length byte: 255 round-trips, 256 does not encode, and a
+    // zero length is not a tail.
+    let tail = vec![0xab; 255];
+    let raw = encode_ovf_blob(&[(7, tail.clone())]).unwrap();
+    assert_eq!(decode_ovf_blob(&raw).unwrap(), vec![(7, tail)]);
+    let err = encode_ovf_blob(&[(7, vec![0xab; 256])]).unwrap_err();
+    assert!(format!("{err}").contains("overflow tail"), "{err}");
+    let err = decode_ovf_blob(&[1, 0, 0]).unwrap_err();
+    assert!(format!("{err}").contains("overflow tail"), "{err}");
 }
 
 #[test]

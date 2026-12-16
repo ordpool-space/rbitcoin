@@ -78,9 +78,13 @@ pub fn unpack_value(v: u64) -> (bool, Fk) {
         (false, Fk(v))
     }
 }
-/// Max chunks held in the insert cache (~1.25 MiB).
+/// Max chunks held in the insert cache (~6 MiB). A full cache flushes, and
+/// a flush is one mark and its syncs. The header table inserts up to 2,000
+/// rows at once, each in its own chunk in a large head, so the cache holds
+/// one such batch. A batch whose probes cross into more chunks than this
+/// still flushes more than once.
 #[doc(hidden)]
-pub const CHUNK_CACHE_MAX: usize = 256;
+pub const CHUNK_CACHE_MAX: usize = 2_048;
 
 pub const HASH_HEAD_FULL: &str = "invariant: hash head full";
 

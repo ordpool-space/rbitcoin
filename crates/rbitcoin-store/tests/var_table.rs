@@ -18,6 +18,17 @@ fn class_a_body_waves_serial_is_one_stem_each() {
     assert_eq!(class_a_body_waves(true, 2), vec![0..1, 1..2]);
     assert_eq!(class_a_body_waves(true, 3), vec![0..1, 1..2, 2..3]);
 }
+
+/// Sixty-four mebibytes is still a legal body read.
+#[test]
+fn body_read_cap_accepts_sixty_four_mib() {
+    let cap = 64 * 1024 * 1024;
+    assert_eq!(
+        VarTable::checked_body_read(cap, 0, cap).unwrap() as u64,
+        cap
+    );
+}
+
 use std::sync::atomic::Ordering as AtomicOrdering;
 use std::sync::{Arc, Barrier};
 use std::thread;

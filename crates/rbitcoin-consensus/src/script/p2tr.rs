@@ -5,14 +5,15 @@
 //! `TapTweakHash::to_scalar` panics on those bytes, and so does
 //! `ControlBlock::verify_taproot_commitment`.
 
-use bitcoin::consensus::Encodable;
 use bitcoin::hashes::Hash;
 use bitcoin::key::XOnlyPublicKey;
 use bitcoin::script::Script;
 use bitcoin::secp256k1::{Message, Parity};
 use bitcoin::sighash::TapSighashType;
-use bitcoin::taproot::{TapLeafHash, TapNodeHash, TapTweakHash};
+use bitcoin::taproot::{TapLeafHash, TapNodeHash};
 use bitcoin::{Amount, Transaction, Witness};
+use rbitcoin_primitives::sha256::Sha256Engine;
+use std::sync::OnceLock;
 
 use super::crypto;
 use super::interpreter::{self, EvalContext, SigVersion};
@@ -151,27 +152,49 @@ pub fn verify_control_commitment(
     let output_key = XOnlyPublicKey::from_slice(output_key_bytes)
         .map_err(|_| ConsensusError::Script("WITNESS_PROGRAM_MISMATCH".into()))?;
 
-    let mut eng = TapLeafHash::engine();
-    leaf.consensus_encode(&mut eng)
-        .expect("hash engines do not error");
-    script
-        .consensus_encode(&mut eng)
-        .expect("hash engines do not error");
-    let tapleaf_hash = TapLeafHash::from_engine(eng);
-    let mut curr = TapNodeHash::from_byte_array(tapleaf_hash.to_byte_array());
-    for i in 0..nodes {
-        let start = CONTROL_BASE + i * CONTROL_NODE;
-        let mut raw = [0u8; CONTROL_NODE];
-        raw.copy_from_slice(&control[start..start + CONTROL_NODE]);
-        let node = TapNodeHash::from_byte_array(raw);
-        curr = TapNodeHash::from_node_hashes(curr, node);
-    }
-    let tweak = TapTweakHash::from_key_and_tweak(internal, Some(curr));
-    let ok = output_key_matches_tweak(&internal, &output_key, parity, &tweak.to_byte_array());
+    let tapleaf_hash = tapleaf_hash(leaf, script);
+    let root = merkle_root(tapleaf_hash, &control[CONTROL_BASE..]);
+    static TAP_TWEAK: OnceLock<Sha256Engine> = OnceLock::new();
+    let mut eng = crypto::tagged_engine(&TAP_TWEAK, b"TapTweak");
+    eng.input(&internal.serialize());
+    eng.input(root.as_byte_array());
+    let tweak = eng.finish();
+    let ok = output_key_matches_tweak(&internal, &output_key, parity, &tweak);
     if !ok {
         return Err(ConsensusError::Script("WITNESS_PROGRAM_MISMATCH".into()));
     }
     Ok((leaf, tapleaf_hash))
+}
+
+/// BIP341 tapleaf hash of `script` under the even leaf version `leaf`.
+#[doc(hidden)]
+pub fn tapleaf_hash(leaf: u8, script: &Script) -> TapLeafHash {
+    static TAP_LEAF: OnceLock<Sha256Engine> = OnceLock::new();
+    let mut eng = crypto::tagged_engine(&TAP_LEAF, b"TapLeaf");
+    crate::tx_precompute::enc(&mut eng, &leaf);
+    crate::tx_precompute::enc(&mut eng, script);
+    TapLeafHash::from_byte_array(eng.finish())
+}
+
+/// BIP341 Merkle root: `path` is the control block's 32-byte nodes, from
+/// the leaf up. The caller has checked that its length is a multiple of 32.
+#[doc(hidden)]
+pub fn merkle_root(leaf: TapLeafHash, path: &[u8]) -> TapNodeHash {
+    static TAP_BRANCH: OnceLock<Sha256Engine> = OnceLock::new();
+    let mut curr = leaf.to_byte_array();
+    for node in path.as_chunks::<CONTROL_NODE>().0 {
+        // BIP341: a branch hashes its two children in byte order.
+        let (low, high) = if curr <= *node {
+            (&curr, node)
+        } else {
+            (node, &curr)
+        };
+        let mut branch = crypto::tagged_engine(&TAP_BRANCH, b"TapBranch");
+        branch.input(low);
+        branch.input(high);
+        curr = branch.finish();
+    }
+    TapNodeHash::from_byte_array(curr)
 }
 
 /// BIP341 output-key check for one 32-byte tweak.
@@ -215,7 +238,7 @@ pub fn verify_script_path(
     let (Some(control_bytes), Some(script_bytes)) = (items.pop(), items.pop()) else {
         return Err(ConsensusError::Script("p2tr script path short".into()));
     };
-    let mut stack = items;
+    let stack = items;
 
     let script = Script::from_bytes(&script_bytes);
     // Leaf byte is raw consensus (`c[0] & 0xfe`). `LeafVersion::from_consensus`
@@ -227,7 +250,36 @@ pub fn verify_script_path(
     if leaf != TAPSCRIPT_LEAF {
         return Ok(());
     }
+    run_tapscript(
+        job,
+        input_index,
+        tx,
+        tap_spent,
+        amount,
+        spent_script,
+        script,
+        stack,
+        tapleaf_hash,
+        annex,
+    )
+}
 
+/// BIP342: run the tapscript `script` of a leaf on `stack`, the witness
+/// without the script, the control block and the annex.
+#[doc(hidden)]
+#[allow(clippy::too_many_arguments)] // spent output is passed in; verify does not resolve it again
+pub fn run_tapscript(
+    job: &ScriptCheckJob,
+    input_index: crate::block::InputIndex,
+    tx: &Transaction,
+    tap_spent: &crypto::TapSpentHashes,
+    amount: Amount,
+    spent_script: &[u8],
+    script: &Script,
+    mut stack: Vec<Vec<u8>>,
+    tapleaf_hash: TapLeafHash,
+    annex: Option<&[u8]>,
+) -> Result<(), ConsensusError> {
     let exec = crypto::TapscriptExecData::new(
         job,
         input_index,

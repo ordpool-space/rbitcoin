@@ -787,41 +787,94 @@ fn into_arc_shares_one_hub() {
 }
 
 #[test]
-fn wait_tip_accept_idle_blocks_until_the_job_finishes() {
+fn drain_tip_accept_for_shutdown_drains_running_and_queued_jobs_and_rejects_late_connects() {
+    use std::sync::atomic::{AtomicBool, Ordering};
     use std::sync::mpsc;
     use std::thread;
     use std::time::Duration;
 
+    let _lane = rbitcoin_net::tip_accept::LanePermit::take();
     let (_dir, hub) = tmp_hub();
-    let (started_tx, started_rx) = mpsc::sync_channel(1);
-    let (release_tx, release_rx) = mpsc::sync_channel(1);
-    let worker = thread::spawn(move || {
+    hub.ensure_genesis().unwrap();
+    let hub = Arc::new(hub);
+    let (j1_started_tx, j1_started_rx) = mpsc::sync_channel(1);
+    let (j1_release_tx, j1_release_rx) = mpsc::sync_channel(1);
+    let (j2_started_tx, j2_started_rx) = mpsc::sync_channel(1);
+    let (j2_release_tx, j2_release_rx) = mpsc::sync_channel(1);
+    let j2_done = Arc::new(AtomicBool::new(false));
+    let j2_done_bg = Arc::clone(&j2_done);
+
+    let w1 = thread::spawn(move || {
+        rbitcoin_net::tip_accept::arm_lane_oneshot();
         rbitcoin_net::tip_accept::run_on_tip_accept(move || {
-            started_tx.send(()).unwrap();
-            release_rx.recv().unwrap();
+            j1_started_tx.send(()).unwrap();
+            j1_release_rx.recv().unwrap();
         });
     });
-    started_rx.recv().unwrap();
+    j1_started_rx.recv().unwrap();
+
+    // Enqueue a second job synchronously into the FIFO queue behind job 1 before
+    // shutdown drains the lane. It does not call `begin_job`, so `wait_idle`
+    // alone would miss it; only the FIFO barrier waits for it to finish.
+    rbitcoin_net::tip_accept::try_enqueue(Box::new(move || {
+        j2_started_tx.send(()).unwrap();
+        j2_release_rx.recv().unwrap();
+        j2_done_bg.store(true, Ordering::Release);
+    }))
+    .expect("enqueue job 2 behind job 1");
     let seen = rbitcoin_net::tip_accept::subscribe_wait_seen();
     let (id_tx, id_rx) = mpsc::channel();
+    let hub_drain = Arc::clone(&hub);
     let waiter = thread::spawn(move || {
         id_tx.send(thread::current().id()).unwrap();
-        hub.wait_tip_accept_idle();
+        rbitcoin_net::tip_accept::arm_lane_oneshot();
+        hub_drain.drain_tip_accept_for_shutdown();
     });
     let id = id_rx
         .recv_timeout(Duration::from_secs(2))
         .expect("waiter started");
     assert!(
         rbitcoin_net::tip_accept::wait_seen_from(&seen, id, Duration::from_secs(2)),
-        "wait_tip_accept_idle did not observe the running job"
+        "drain_tip_accept_for_shutdown did not observe the running job"
     );
     assert!(
         !waiter.is_finished(),
-        "wait_tip_accept_idle returned while a tip-accept job was running"
+        "drain_tip_accept_for_shutdown returned while job 1 was running"
     );
-    release_tx.send(()).unwrap();
-    waiter.join().expect("wait");
-    worker.join().expect("job");
+
+    // Release job 1; job 2 starts and must still block the FIFO drain barrier.
+    j1_release_tx.send(()).unwrap();
+    j2_started_rx
+        .recv_timeout(Duration::from_secs(2))
+        .expect("queued job 2 started");
+    assert!(
+        !waiter.is_finished(),
+        "drain_tip_accept_for_shutdown returned before queued job 2 finished"
+    );
+
+    j2_release_tx.send(()).unwrap();
+    waiter.join().expect("drain");
+    assert!(
+        j2_done.load(Ordering::Acquire),
+        "drain_tip_accept_for_shutdown returned before job 2 completed"
+    );
+    w1.join().expect("job 1");
+    drop(_lane);
+
+    // Subsequent connects and rewinds are rejected once shutdown closes the chain.
+    let prev = hub.tip_hash().unwrap();
+    let time = hub.tip_header().unwrap().time.saturating_add(1);
+    let next = mine_regtest_paying(prev, time, 1, ScriptBuf::from_bytes(vec![0x51]), Vec::new());
+    assert!(matches!(hub.accept_block(next), Err(NetError::Cancelled)));
+    assert!(matches!(
+        hub.rewind_to_height_inner(0, false),
+        Err(NetError::Cancelled)
+    ));
+    assert!(matches!(
+        hub.ensure_genesis_inner(),
+        Err(NetError::Cancelled)
+    ));
+    assert_eq!(hub.tip_height(), Some(0));
 }
 
 fn attach_mp(dir: &std::path::Path, hub: &ChainHub) -> Arc<rbitcoin_net::tx_relay::MempoolHub> {
@@ -3079,6 +3132,84 @@ fn chain_work_sums_distinct_header_bits() {
     }
     hub.test_clear_chain_work_prefix();
     assert_eq!(hub.chain_work().unwrap(), sum);
+}
+
+/// Writes a header with `bits = 0` over confirmed slot `h`, as a corrupted
+/// store can hold. It carries all-ones work.
+fn plant_zero_target_header(hub: &ChainHub, h: u32) {
+    let (parent_fk, parent) = hub.query.header_at_height(Height(h - 1)).unwrap().unwrap();
+    let mut bad = rbitcoin_store::HeaderRecord {
+        prev_fk: parent_fk,
+        bits: 0,
+        ..parent.clone()
+    };
+    bad.hash = rbitcoin_store::block_header_hash(
+        bad.version,
+        &parent.hash,
+        &bad.merkle_root,
+        bad.timestamp,
+        bad.bits,
+        bad.nonce,
+    );
+    let bad_fk = hub.query.put_header(&bad).unwrap();
+    hub.query
+        .store()
+        .confirmed
+        .set(&rbitcoin_store::ClassCWrite::for_test(), Height(h), bad_fk)
+        .unwrap();
+}
+
+fn three_block_hub() -> (rbitcoin_query::testutil::TempDir, ChainHub) {
+    let (dir, hub) = tmp_hub();
+    hub.ensure_genesis().unwrap();
+    let mut prev = hub.tip_hash().unwrap();
+    for h in 1..=3 {
+        let b = mine(prev, 1_300_000_000 + 100 * h, h);
+        hub.accept_block(b.clone()).unwrap();
+        prev = b.block_hash();
+    }
+    assert!(hub.chain_work().is_ok());
+    (dir, hub)
+}
+
+/// A confirmed header whose `bits` decode to a zero target carries all-ones
+/// work. Both prefix builders saturate there: the append past a warm prefix
+/// and the cold fill from `header.body`. A sum on top of that prefix
+/// saturates too. A range above it is not the difference of two capped
+/// totals: that read is an error, not zero work for the tip side.
+#[test]
+fn chain_work_prefix_saturates_on_zero_target_bits() {
+    let (_dir, hub) = three_block_hub();
+    plant_zero_target_header(&hub, 2);
+    let saturated = Work::from_be_bytes([0xff; 32]);
+    hub.chain_work_prefix.write().unwrap().truncate(2);
+    assert_eq!(hub.chain_work().unwrap(), saturated, "append");
+    hub.test_clear_chain_work_prefix();
+    assert_eq!(hub.chain_work().unwrap(), saturated, "cold fill");
+    let child = mine(hub.tip_hash().unwrap(), 1_300_000_400, 4);
+    assert_eq!(
+        hub.branch_chain_work(&[Arc::new(child)]).unwrap(),
+        saturated
+    );
+    for fork in [0, 1, 2] {
+        let err = hub.work_from_fork_to_tip(Some(fork)).unwrap_err();
+        assert!(err.is_local_fault(), "fork {fork}: {err}");
+    }
+    assert_eq!(hub.work_from_fork_to_tip(None).unwrap(), saturated);
+}
+
+/// The anti-DoS window adds the tip header's work 144 times. A tip header
+/// with a zero target saturates the window instead of overflowing it.
+#[test]
+fn anti_dos_threshold_with_a_zero_target_tip_header() {
+    let (_dir, hub) = three_block_hub();
+    plant_zero_target_header(&hub, 3);
+    hub.test_clear_chain_work_prefix();
+    assert_eq!(hub.tip_header().unwrap().bits.to_consensus(), 0);
+    let floor = hub
+        .min_chain_work_floor()
+        .map_or(Work::from_be_bytes([0u8; 32]), Work::from_be_bytes);
+    assert_eq!(hub.anti_dos_work_threshold(), floor);
 }
 
 /// Multi-peer concurrent accept of the same tip block: exactly one Accepted,
@@ -8345,4 +8476,145 @@ fn held_body_has_a_header_row_and_a_held_orphan_does_not() {
         !header_announcement_connects(&hub, &pending, d.header.prev_blockhash),
         "a header on a held orphan is unconnecting"
     );
+}
+
+#[test]
+fn trim_prealloc_for_tip_waits_for_connect_lock_and_tightens_store() {
+    let (dir, hub) = tmp_hub();
+    let hub = std::sync::Arc::new(hub);
+    hub.ensure_genesis().unwrap();
+    let four = 4 * 1024 * 1024u64;
+    hub.query
+        .store()
+        .txs
+        .body
+        .body
+        .ensure_capacity_grow(four)
+        .unwrap();
+    hub.query
+        .store()
+        .headers
+        .body
+        .ensure_capacity_grow(four)
+        .unwrap();
+
+    let store_dir = dir.path().to_path_buf();
+    let done = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let done_bg = std::sync::Arc::clone(&done);
+    let hub_bg = std::sync::Arc::clone(&hub);
+    let guard = hub.connect_lock.lock().unwrap();
+    let worker = std::thread::spawn(move || {
+        let released = hub_bg.trim_prealloc_for_tip(true).unwrap();
+        done_bg.store(true, std::sync::atomic::Ordering::Release);
+        released
+    });
+    #[cfg(debug_assertions)]
+    {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        while hub.connect_lock_waiters_for_tests() == 0 {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "trim_prealloc_for_tip did not contend on connect_lock"
+            );
+            std::thread::yield_now();
+        }
+    }
+    assert!(
+        !done.load(std::sync::atomic::Ordering::Acquire),
+        "trim_prealloc_for_tip completed while connect_lock was held"
+    );
+    assert_eq!(
+        std::fs::metadata(store_dir.join("txout.body"))
+            .unwrap()
+            .len(),
+        four
+    );
+    drop(guard);
+
+    let released = worker.join().unwrap();
+    assert!(released > 7 * 1024 * 1024, "released={released}");
+    assert!(
+        std::fs::metadata(store_dir.join("txout.body"))
+            .unwrap()
+            .len()
+            < 64 * 1024
+    );
+    assert!(
+        std::fs::metadata(store_dir.join("header.body"))
+            .unwrap()
+            .len()
+            < 64 * 1024
+    );
+    hub.query
+        .store()
+        .txs
+        .body
+        .body
+        .ensure_capacity_grow(four)
+        .unwrap();
+    assert_eq!(
+        std::fs::metadata(store_dir.join("txout.body"))
+            .unwrap()
+            .len(),
+        four + (1 << 20)
+    );
+}
+
+#[test]
+fn flush_for_shutdown_waits_for_connect_lock() {
+    let (dir, hub) = tmp_hub();
+    let hub = std::sync::Arc::new(hub);
+    hub.ensure_genesis().unwrap();
+    let four = 4 * 1024 * 1024u64;
+    hub.query
+        .store()
+        .txs
+        .body
+        .body
+        .ensure_capacity_grow(four)
+        .unwrap();
+
+    let store_dir = dir.path().to_path_buf();
+    let done = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let done_bg = std::sync::Arc::clone(&done);
+    let hub_bg = std::sync::Arc::clone(&hub);
+    let guard = hub.connect_lock.lock().unwrap();
+    let worker = std::thread::spawn(move || {
+        hub_bg.flush_for_shutdown().unwrap();
+        done_bg.store(true, std::sync::atomic::Ordering::Release);
+    });
+    #[cfg(debug_assertions)]
+    {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        while hub.connect_lock_waiters_for_tests() == 0 {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "flush_for_shutdown did not contend on connect_lock"
+            );
+            std::thread::yield_now();
+        }
+    }
+    assert!(
+        !done.load(std::sync::atomic::Ordering::Acquire),
+        "flush_for_shutdown completed while connect_lock was held"
+    );
+    assert_eq!(
+        std::fs::metadata(store_dir.join("txout.body"))
+            .unwrap()
+            .len(),
+        four
+    );
+    drop(guard);
+
+    worker.join().unwrap();
+    assert!(
+        std::fs::metadata(store_dir.join("txout.body"))
+            .unwrap()
+            .len()
+            < 64 * 1024
+    );
+    assert!(matches!(
+        hub.ensure_genesis_inner(),
+        Err(NetError::Cancelled)
+    ));
 }

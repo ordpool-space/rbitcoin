@@ -362,7 +362,8 @@ fn ban_file_write_failure_rolls_back_and_retries() {
 }
 
 /// A ban that lands before publication refuses it: the published
-/// table never holds the banned session.
+/// table never holds the banned session. The refused handshake's bytes
+/// stay in the totals.
 #[test]
 fn publication_refuses_a_banned_endpoint() {
     let hub = rbitcoin_net::PeerHub::new();
@@ -370,6 +371,17 @@ fn publication_refuses_a_banned_endpoint() {
     let net = rbitcoin_net::NetAddr::Ip(addr);
     let provisional =
         hub.register_connecting_net(addr, net, addr, false, PeerConnType::OutboundFullRelay);
+    let counters_handle = provisional.open_socket();
+    let counters = counters_handle.counters();
+    let (mut read, mut write) = counters_handle.wrap(tokio::io::repeat(0), tokio::io::sink());
+    tokio::runtime::Builder::new_current_thread()
+        .build()
+        .unwrap()
+        .block_on(async {
+            use tokio::io::{AsyncReadExt, AsyncWriteExt};
+            read.read_exact(&mut [0u8; 90]).await.unwrap();
+            write.write_all(&[0u8; 60]).await.unwrap();
+        });
     let target = parse_ban_target("203.0.113.9").unwrap();
     hub.ban_add(target, hub.now_secs() + 600, false).unwrap();
     let published = hub.register_handshaken_net(
@@ -381,11 +393,16 @@ fn publication_refuses_a_banned_endpoint() {
         },
         &ver(),
         PeerConnType::OutboundFullRelay,
-        rbitcoin_net::v2::WireBytes::default(),
+        counters,
     );
     assert!(published.is_none(), "a banned endpoint is not published");
     hub.unregister(provisional.id);
     assert!(hub.snapshot().is_empty());
+    drop((provisional, read, write));
+    assert_eq!(
+        hub.byte_totals(),
+        rbitcoin_net::net_totals::NetBytes { recv: 90, sent: 60 }
+    );
 }
 
 /// The interleaving the ban lock closes: `ban_add` and publication
@@ -417,7 +434,7 @@ fn ban_and_publication_race_never_leaves_a_banned_session() {
             },
             &ver(),
             PeerConnType::OutboundFullRelay,
-            rbitcoin_net::v2::WireBytes::default(),
+            std::sync::Arc::default(),
         );
         banner.join().unwrap();
         match published {
@@ -555,7 +572,7 @@ fn publication_refuses_a_hostname_endpoint_at_a_banned_address() {
         },
         &ver(),
         PeerConnType::OutboundFullRelay,
-        rbitcoin_net::v2::WireBytes::default(),
+        std::sync::Arc::default(),
     );
     assert!(
         published.is_none(),
@@ -757,7 +774,7 @@ fn publication_reads_the_clock_under_the_ban_lock() {
             },
             &ver(),
             PeerConnType::OutboundFullRelay,
-            rbitcoin_net::v2::WireBytes::default(),
+            std::sync::Arc::default(),
         )
     });
     rx.recv().unwrap();

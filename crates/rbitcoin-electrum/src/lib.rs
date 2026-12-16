@@ -27,9 +27,9 @@ pub use json_cpu::{encode_json_body, json_is_cpu_heavy, JSON_CPU_MIN};
 pub use server::{
     batch_window, electrum_scripthash_hex, parse_electrum_request_line, perf_totals, run_electrum,
     sample_reset_perf, ElectrumConfig, ElectrumHandle, RequestLine, ServeLimits, TipNotify,
-    DEFAULT_ELECTRUM_IDLE_TIMEOUT_SECS, DEFAULT_MAX_CONNECTIONS, DEFAULT_MAX_SCRIPTHASH_SUBS,
-    DEFAULT_MAX_SP_SUBS, LISTEN_DOWN, LISTEN_OFF, LISTEN_UP, MAX_ELECTRUM_IDLE_TIMEOUT_SECS,
-    MIN_BLOCKING_POOL,
+    DEFAULT_ELECTRUM_IDLE_TIMEOUT_SECS, DEFAULT_MAX_CONNECTIONS,
+    DEFAULT_MAX_CONNECTIONS_PER_SOURCE, DEFAULT_MAX_SCRIPTHASH_SUBS, DEFAULT_MAX_SP_SUBS,
+    LISTEN_DOWN, LISTEN_OFF, LISTEN_UP, MAX_ELECTRUM_IDLE_TIMEOUT_SECS, MIN_BLOCKING_POOL,
 };
 pub use tweaks::DEFAULT_TWEAKS_MIN_DUST;
 pub use unspent::{

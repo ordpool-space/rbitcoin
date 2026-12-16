@@ -57,7 +57,7 @@ pub enum NetError {
     Protocol(&'static str),
     /// Peer does not speak BIP324 v2 (or closed during v2 handshake).
     /// Disconnect and do not fall back to v1, except on a `v1@` listener
-    /// ([`crate::v1::open_inbound_with_wire`]).
+    /// ([`crate::v1::open_inbound`]).
     V1Peer,
     /// BIP324 crypto / session error detail.
     Bip324(String),
@@ -81,6 +81,9 @@ pub enum NetError {
     IbdUndrained,
     /// IBD / tip-accept cooperative abort. Display matches confirm-engine logs.
     Cancelled,
+    /// Catch-up holds the chain ([`crate::chain::CatchUpLease`]). Only the IBD
+    /// engine connects blocks until it ends. Not a verdict on the block.
+    CatchUpOwnsChain,
     /// Compact/body does not match the header (`BLOCK_MUTATED`). Do not cache as failed.
     Mutated(String),
     /// Header prev is not the expected tip / batch parent.
@@ -126,6 +129,7 @@ impl fmt::Display for NetError {
                 f.write_str("IBD could not finish processing received blocks")
             }
             NetError::Cancelled => f.write_str("confirm cancelled"),
+            NetError::CatchUpOwnsChain => f.write_str("initial block download owns the chain"),
             NetError::Mutated(s) => write!(f, "consensus: {s}"),
             NetError::BadPrev => f.write_str("consensus: unexpected previous header"),
             NetError::SideBlock => f.write_str("protocol: side block; use accept_branch for reorg"),
@@ -207,9 +211,13 @@ impl NetError {
         NetError::Store(e.to_string())
     }
 
-    /// Local store fault or cooperative abort: not a verdict on the block.
+    /// Local store fault, cooperative abort, or catch-up holding the chain:
+    /// not a verdict on the block.
     pub fn is_local_fault(&self) -> bool {
-        matches!(self, NetError::Store(_) | NetError::Cancelled)
+        matches!(
+            self,
+            NetError::Store(_) | NetError::Cancelled | NetError::CatchUpOwnsChain
+        )
     }
 
     /// Hash of the block that failed connect, when known.

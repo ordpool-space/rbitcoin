@@ -1032,7 +1032,8 @@ fn pay_outputs(tag: u8, outputs: u32, script: &[u8]) -> TxApply {
 #[test]
 fn heavy_turn_counts_outputs_not_transactions() {
     let (_dir, q) = rbitcoin_query::testutil::tiny_query_labeled("sh-heavy-outputs");
-    let heavy = rbitcoin_query::DEFAULT_HEAVY_SH_CREATES;
+    let heavy = 8;
+    q.set_heavy_sh_creates(heavy);
     assert_eq!(q.heavy_sh_creates(), heavy);
     q.set_max_sh_creates(0);
     let half = heavy / 2;
@@ -1057,6 +1058,90 @@ fn heavy_turn_counts_outputs_not_transactions() {
     let stats = q.scripthash_chain_stats_in(&sh_over, &view).unwrap();
     assert_eq!(stats.funded_txo_count, heavy + 1);
     assert_eq!(q.heavy_sh_join.available_permits(), 1);
+}
+
+/// With `--max-sh-creates` at 4 the outputs bound is 9. A script paid by one
+/// transaction with four outputs answers, and one paid by one transaction
+/// with ten outputs is refused before that transaction is decoded: its
+/// output count is read from index metadata first, so no decode holds the
+/// ten outputs.
+#[cfg(debug_assertions)]
+#[test]
+fn one_create_past_the_cap_is_refused_before_its_decode() {
+    let (_dir, q) = rbitcoin_query::testutil::tiny_query_labeled("sh-one-create-cap");
+    q.set_max_sh_creates(4);
+    let (at, over): (&[u8], &[u8]) = (&[0x5e], &[0x5f]);
+    let tip = outputs_block(&q, None, &[pay_outputs(1, 1, &[0x53])]);
+    outputs_block(&q, tip, &[pay_outputs(2, 4, at), pay_outputs(3, 10, over)]);
+    let view = q.pin_sh_chain_view().unwrap().expect("sh view");
+    let _ = q.sample_reset_sh_decode_wave_peak();
+    let stats = q.scripthash_chain_stats_in(&script_hash(at), &view).unwrap();
+    assert_eq!(stats.funded_txo_count, 4);
+    assert_eq!(q.sample_reset_sh_decode_wave_peak(), 4);
+    let err = q
+        .scripthash_chain_stats_in(&script_hash(over), &view)
+        .unwrap_err();
+    assert!(
+        matches!(
+            err,
+            rbitcoin_store::StoreError::ShTxOutputsCap { outputs: 10, cap: 4 }
+        ),
+        "{err}"
+    );
+    assert_eq!(q.sample_reset_sh_decode_wave_peak(), 0);
+}
+
+/// A store with `--max-sh-creates` at 4, so one decode wave holds at most
+/// four outputs. Script `at` is paid by two transactions of two outputs
+/// each (four, one wave); script `over` by two and three (five, one output
+/// past the wave). Neither passes the cap in transactions.
+#[cfg(debug_assertions)]
+fn wave_budget_store(
+    label: &str,
+) -> (rbitcoin_query::testutil::TempDir, Query, [u8; 32], [u8; 32]) {
+    let (dir, q) = rbitcoin_query::testutil::tiny_query_labeled(label);
+    q.set_max_sh_creates(4);
+    let (at, over): (&[u8], &[u8]) = (&[0x5c], &[0x5d]);
+    let tip = outputs_block(&q, None, &[pay_outputs(1, 1, &[0x53])]);
+    let tip = outputs_block(&q, tip, &[pay_outputs(2, 2, at), pay_outputs(3, 2, at)]);
+    outputs_block(&q, tip, &[pay_outputs(4, 2, over), pay_outputs(5, 3, over)]);
+    let (sh_at, sh_over) = (script_hash(at), script_hash(over));
+    assert_eq!(q.scripthash_create_count(&sh_at).unwrap(), 2);
+    assert_eq!(q.scripthash_create_count(&sh_over).unwrap(), 2);
+    (dir, q, sh_at, sh_over)
+}
+
+/// The Esplora history walk is served whatever its outputs, and decodes
+/// each step in output-bounded waves: at the wave budget one decode holds
+/// all four outputs, one output past it no decode holds more than the
+/// budget.
+#[cfg(debug_assertions)]
+#[test]
+fn history_walk_decodes_in_output_bounded_waves() {
+    let (_dir, q, sh_at, sh_over) = wave_budget_store("sh-walk-waves");
+    let view = q.pin_sh_chain_view().unwrap().expect("sh view");
+    let wave = rbitcoin_query::scripthash::SH_JOIN_WAVE;
+    let _ = q.sample_reset_sh_decode_wave_peak();
+    assert_eq!(walk_all(&q, &sh_at, &view, wave).unwrap().len(), 2);
+    assert_eq!(q.sample_reset_sh_decode_wave_peak(), 4);
+    assert_eq!(walk_all(&q, &sh_over, &view, wave).unwrap().len(), 2);
+    assert_eq!(q.sample_reset_sh_decode_wave_peak(), 3);
+}
+
+/// A newest-first page no longer than its limit is served whatever its
+/// outputs, and its spend-index read decodes in output-bounded waves: at
+/// the wave budget one decode holds all four outputs, one output past it
+/// no decode holds more than the budget.
+#[cfg(debug_assertions)]
+#[test]
+fn short_newest_page_decodes_in_output_bounded_waves() {
+    let (_dir, q, sh_at, sh_over) = wave_budget_store("sh-page-waves");
+    assert!(q.spend_index_enabled());
+    let _ = q.sample_reset_sh_decode_wave_peak();
+    assert_eq!(short_newest_summary(&q, &sh_at, None).len(), 2);
+    assert_eq!(q.sample_reset_sh_decode_wave_peak(), 4);
+    assert_eq!(short_newest_summary(&q, &sh_over, None).len(), 2);
+    assert_eq!(q.sample_reset_sh_decode_wave_peak(), 3);
 }
 
 /// A newest-first page longer than its limit decodes the bodies of its

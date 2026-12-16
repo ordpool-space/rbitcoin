@@ -659,7 +659,7 @@ pub fn prevout_json(
 }
 
 /// One input's prevout: its JSON, its value in sats and its script.
-pub type PrevoutJson = (Value, u64, Vec<u8>);
+type PrevoutJson = (Value, u64, Vec<u8>);
 
 /// [`prevout_json`] for every input of `wire`, in input order (`None` for a
 /// coinbase input). Each parent body is read once for all the vouts the
@@ -667,8 +667,7 @@ pub type PrevoutJson = (Value, u64, Vec<u8>);
 /// input the stored fk does not answer. The lookups and their fallbacks are
 /// those of [`prevout_json`], input by input, so the results are the same.
 /// A `tx_fk_by_txid` error ends the call, as it ends [`prevout_json`].
-#[doc(hidden)]
-pub fn prevouts_json(
+fn prevouts_json(
     query: &Query,
     stored_inputs: &[InputParent],
     wire: &Transaction,

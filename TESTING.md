@@ -901,10 +901,11 @@ With no hub, `estimatefee` is `-1.0`, the histogram is empty, and Cake `tweaks.s
 
 Relay-off leftover is confirmed, not a second mempool UTXO.
 With hub attached, `transaction.broadcast` of non-hex and consensus-invalid rejects (not hang / not admit).
-Same pad: confirmed `outpoint.get_status` (tip height, no `spending_txid`).
+Same pad: confirmed `outpoint.get_status` (`funder_height`, `spender_txhash`, and the spending block as `spender_height`); a vout past the outputs is `{}`.
 
-`broadcast_package` invalid hex / reject / verbose success / non-verbose `"success"`.
-Mempool-spent outpoint is `height=0` with `spending_txid`.
+`broadcast_package` invalid hex / verbose reject / verbose success / non-verbose `{"success": true}`.
+A non-verbose refusal is `{"success": false, "errors": [...]}` naming the member that failed, and a refused package leaves no member in the pool.
+Mempool-spent outpoint is `spender_height` 0 with `spender_txhash`.
 Mempool verbose `transaction.get` is `confirmations=0` with no `time`/`blocktime`/`blockhash`.
 
 ### `electrum_and_esplora_asof_hides_later_spend`
@@ -1588,7 +1589,7 @@ The official tarball is glibc; GitHub Actions `ubuntu-latest` runs it. A NixOS
 host cannot exec it without a foreign-glibc loader — that is CI-only, not a
 default-suite concern.
 
-Inventory for Bitcoin Core functional tests (master `e211dd01`) lives in [`scripts/core-functional/`](scripts/core-functional/) ([`docs/core-functional.md`](docs/core-functional.md)).
+Inventory for Bitcoin Core functional tests (master `f9e4b897`) lives in [`scripts/core-functional/`](scripts/core-functional/) ([`docs/core-functional.md`](docs/core-functional.md)).
 `python3 scripts/core-functional/check_inventory.py` is the completeness gate.
 `run.sh` may only invoke inventory `run` names (see `./scripts/core-functional/run.sh --list`).
 

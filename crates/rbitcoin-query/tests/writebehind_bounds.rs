@@ -122,6 +122,21 @@ fn stage_stays_open_when_next_equals_the_target_and_a_wider_gap_begins() {
     rbitcoin_log::progress::capture_finished(false);
 }
 
+/// A zero `next` makes `target - next` and `target + next` the same gap.
+/// Ten into the window stays under it.
+#[test]
+fn track_index_gap_uses_target_minus_next() {
+    let mut slot = None;
+    track_index(
+        &mut slot,
+        "blockfilter build",
+        Some(10),
+        0,
+        Some(WINDOW_HEIGHTS),
+    );
+    assert!(slot.is_none(), "ten into one window does not begin");
+}
+
 fn header_rec(h: u32, prev_fk: Fk, prev_hash: Option<[u8; 32]>) -> rbitcoin_store::HeaderRecord {
     let mut merkle = [0u8; 32];
     merkle[0..4].copy_from_slice(&h.to_le_bytes());

@@ -114,7 +114,7 @@ async fn pin_outpoint_1_6(stream: &mut TcpStream) {
         json!([zero.clone(), 0]),
     )
     .await;
-    assert_eq!(st["result"]["spent"], false, "{st}");
+    assert_eq!(st["result"], json!({}), "{st}");
     let sub = rpc(
         stream,
         43,
@@ -122,7 +122,7 @@ async fn pin_outpoint_1_6(stream: &mut TcpStream) {
         json!([zero.clone(), 0]),
     )
     .await;
-    assert_eq!(sub["result"]["spent"], false, "{sub}");
+    assert_eq!(sub["result"], json!({}), "{sub}");
     let un = rpc(
         stream,
         44,
@@ -146,7 +146,7 @@ async fn pin_outpoint_1_6(stream: &mut TcpStream) {
         json!([format!("{:064}", 0), 0]),
     )
     .await;
-    assert_eq!(sub_again["result"]["spent"], false, "{sub_again}");
+    assert_eq!(sub_again["result"], json!({}), "{sub_again}");
     let bad_op = rpc(
         stream,
         56,
@@ -1276,7 +1276,7 @@ async fn electrum_mempool_notify_follows_funding_and_rbf_on() {
         json!([coin_txid.clone(), 0]),
     )
     .await;
-    assert_eq!(v["result"]["spent"], false, "{v}");
+    assert_eq!(v["result"], json!({"funder_height": 1}), "{v}");
 
     let spend = |outputs: Vec<TxOut>| Transaction {
         version: TxVersion::TWO,
@@ -1298,11 +1298,9 @@ async fn electrum_mempool_notify_follows_funding_and_rbf_on() {
             "jsonrpc": "2.0",
             "method": "blockchain.outpoint.subscribe",
             "params": [coin_txid.clone(), 0, {
-                "txid": coin_txid.clone(),
-                "vout": 0,
-                "spent": true,
-                "height": 0,
-                "spending_txid": spender.compute_txid().to_string(),
+                "funder_height": 1,
+                "spender_txhash": spender.compute_txid().to_string(),
+                "spender_height": 0,
             }],
         })
     };
@@ -1426,11 +1424,9 @@ fn assert_lag_op_and_sh(
             "jsonrpc": "2.0",
             "method": "blockchain.outpoint.subscribe",
             "params": [watched_txid, 0, {
-                "txid": watched_txid,
-                "vout": 0,
-                "spent": true,
-                "height": 0,
-                "spending_txid": spender.compute_txid().to_string(),
+                "funder_height": 1,
+                "spender_txhash": spender.compute_txid().to_string(),
+                "spender_height": 0,
             }],
         })
     );
@@ -1481,7 +1477,10 @@ async fn electrum_mempool_lag_reconciles_scripthash_and_outpoint_subs_on() {
         .await;
         assert_eq!(v["result"], Value::Null, "{v}");
     }
-    for (id, txid) in [(3, &watched_txid), (4, &untouched_txid)] {
+    for (id, txid, want) in [
+        (3, &watched_txid, json!({"funder_height": 1})),
+        (4, &untouched_txid, json!({})),
+    ] {
         let v = rpc(
             &mut stream,
             id,
@@ -1489,7 +1488,7 @@ async fn electrum_mempool_lag_reconciles_scripthash_and_outpoint_subs_on() {
             json!([txid, 0]),
         )
         .await;
-        assert_eq!(v["result"]["spent"], false, "{v}");
+        assert_eq!(v["result"], want, "{v}");
     }
 
     q.set_api_read_budget(1);
@@ -1581,11 +1580,7 @@ async fn electrum_mempool_lag_reconciles_scripthash_and_outpoint_subs_on() {
         vec![json!({
             "jsonrpc": "2.0",
             "method": "blockchain.outpoint.subscribe",
-            "params": [watched_txid, 0, {
-                "txid": watched_txid,
-                "vout": 0,
-                "spent": false,
-            }],
+            "params": [watched_txid, 0, {"funder_height": 1}],
         })],
         "expected unspent push with empty sh_subs"
     );
@@ -1689,13 +1684,13 @@ async fn electrum_tip_restatuses_spent_and_freed_outpoints_on() {
             subscribe(vout),
         )
         .await;
-        assert_eq!(v["result"]["spent"], false, "{v}");
+        assert_eq!(v["result"], json!({"funder_height": 102}), "{v}");
     }
     let spenders: Vec<Transaction> = [0, 2, 3].map(|v| spend(coin(v), 1)).into();
     mp.admit(&spenders[0]).expect("accept the coin 0 spender");
     let push = read_notify(&mut stream, "coin 0 mempool spend").await;
     assert_eq!(
-        push["params"][2]["spending_txid"],
+        push["params"][2]["spender_txhash"],
         spenders[0].compute_txid().to_string(),
         "{push}"
     );
@@ -1708,7 +1703,7 @@ async fn electrum_tip_restatuses_spent_and_freed_outpoints_on() {
             subscribe(vout),
         )
         .await;
-        assert_eq!(v["result"]["height"], 0, "{v}");
+        assert_eq!(v["result"]["spender_height"], 0, "{v}");
     }
     let v = rpc(
         &mut stream,
@@ -1730,7 +1725,9 @@ async fn electrum_tip_restatuses_spent_and_freed_outpoints_on() {
     }
     mp.restore_replaced(&silent);
 
-    let b103 = connect(b102.block_hash(), 103, vec![spend(coin(1), 1)]);
+    let confirmed = spend(coin(1), 1);
+    let confirmed_txid = confirmed.compute_txid().to_string();
+    let b103 = connect(b102.block_hash(), 103, vec![confirmed]);
     tip_tx
         .send(TipNotify {
             height: 103,
@@ -1742,18 +1739,17 @@ async fn electrum_tip_restatuses_spent_and_freed_outpoints_on() {
     for label in ["coin push 1", "coin push 2", "coin push 3", "coin push 4"] {
         let push = read_notify(&mut stream, label).await;
         assert_eq!(push["method"], "blockchain.outpoint.subscribe", "{push}");
-        pushes.push(push["params"][2].clone());
+        pushes.push((push["params"][1].as_u64(), push["params"][2].clone()));
     }
-    pushes.sort_by_key(|s| s["vout"].as_u64());
+    pushes.sort_by_key(|(vout, _)| *vout);
+    let spent_by = |txid: String, height: i64| json!({"funder_height": 102, "spender_txhash": txid, "spender_height": height});
     assert_eq!(
         pushes,
         vec![
-            json!({"txid": hex, "vout": 0, "spent": true, "height": 0,
-                "spending_txid": silent[0].compute_txid().to_string()}),
-            json!({"txid": hex, "vout": 1, "spent": true, "height": 103}),
-            json!({"txid": hex, "vout": 2, "spent": false}),
-            json!({"txid": hex, "vout": 4, "spent": true, "height": 0,
-                "spending_txid": silent[1].compute_txid().to_string()}),
+            (Some(0), spent_by(silent[0].compute_txid().to_string(), 0)),
+            (Some(1), spent_by(confirmed_txid.clone(), 103)),
+            (Some(2), json!({"funder_height": 102})),
+            (Some(4), spent_by(silent[1].compute_txid().to_string(), 0)),
         ]
     );
     let ping = rpc(&mut stream, 7, "server.ping", json!([])).await;
@@ -1761,7 +1757,15 @@ async fn electrum_tip_restatuses_spent_and_freed_outpoints_on() {
 
     // The next block touches nothing watched.
     let b104 = connect(b103.block_hash(), 104, vec![]);
-    untouched_block_keeps_spend_height(&mut stream, &q, &tip_tx, &b104.header, &hex).await;
+    untouched_block_keeps_spend_height(
+        &mut stream,
+        &q,
+        &tip_tx,
+        &b104.header,
+        &hex,
+        &confirmed_txid,
+    )
+    .await;
 
     handle.shutdown().await;
 }
@@ -1776,6 +1780,7 @@ async fn untouched_block_keeps_spend_height(
     tip_tx: &broadcast::Sender<TipNotify>,
     header: &bitcoin::block::Header,
     hex: &str,
+    spender: &str,
 ) {
     #[cfg(debug_assertions)]
     let _ = q.sample_reset_reconstruct_archived();
@@ -1793,7 +1798,7 @@ async fn untouched_block_keeps_spend_height(
     let v = rpc(stream, 9, "blockchain.outpoint.get_status", json!([hex, 1])).await;
     assert_eq!(
         v["result"],
-        json!({"txid": hex, "vout": 1, "spent": true, "height": 103}),
+        json!({"funder_height": 102, "spender_txhash": spender, "spender_height": 103}),
         "the spend's height, as pushed"
     );
     #[cfg(debug_assertions)]
@@ -2124,7 +2129,12 @@ async fn electrum_leftover_mempool_does_not_double_count() {
         json!([cb1, 0]),
     )
     .await;
-    assert_eq!(conf["result"]["spent"], true, "{conf}");
+    assert_eq!(
+        conf["result"],
+        json!({"funder_height": 1, "spender_txhash": parent.compute_txid().to_string(),
+               "spender_height": 102}),
+        "a confirmed spend names its spender at the spending block's height: {conf}"
+    );
     let past = rpc(
         &mut stream,
         90,
@@ -2132,19 +2142,7 @@ async fn electrum_leftover_mempool_does_not_double_count() {
         json!([cb1, u32::MAX]),
     )
     .await;
-    assert_eq!(
-        past["result"]["spent"], false,
-        "vout past the outputs: {past}"
-    );
-    assert_eq!(
-        conf["result"]["height"].as_u64(),
-        Some(102),
-        "confirmed spend uses tip height: {conf}"
-    );
-    assert!(
-        conf["result"].get("spending_txid").is_none(),
-        "confirmed spend omits spending_txid: {conf}"
-    );
+    assert_eq!(past["result"], json!({}), "vout past the outputs: {past}");
     let pkg_hex_err = rpc(
         &mut stream,
         11,
@@ -2164,7 +2162,14 @@ async fn electrum_leftover_mempool_does_not_double_count() {
     )
     .await;
     assert_eq!(
-        pkg_miss["error"]["message"], "bad-txns-inputs-missingorspent",
+        pkg_miss["result"],
+        json!({
+            "success": false,
+            "errors": [{
+                "txid": miss.compute_txid().to_string(),
+                "error": "bad-txns-inputs-missingorspent",
+            }],
+        }),
         "invalid package with hub: {pkg_miss}"
     );
 
@@ -2216,6 +2221,17 @@ async fn electrum_leftover_mempool_does_not_double_count() {
         pkg_bad_version["error"]["message"], "version",
         "{pkg_bad_version}"
     );
+    let quiet_bad_version = rpc(
+        &mut stream,
+        63,
+        "blockchain.transaction.broadcast_package",
+        json!([[bad_version_hex]]),
+    )
+    .await;
+    assert_eq!(
+        quiet_bad_version["result"]["errors"][0]["error"], "version",
+        "{quiet_bad_version}"
+    );
     let mut pkg_over_max = pkg.clone();
     pkg_over_max.output[0].value = Amount::from_sat(1);
     let over_max_hex = bitcoin::consensus::encode::serialize_hex(&pkg_over_max);
@@ -2240,7 +2256,8 @@ async fn electrum_leftover_mempool_does_not_double_count() {
     )
     .await;
     assert_eq!(
-        past["result"]["spent"], false,
+        past["result"],
+        json!({}),
         "mempool vout past the outputs: {past}"
     );
     let cb = cb2.to_string();
@@ -2251,15 +2268,11 @@ async fn electrum_leftover_mempool_does_not_double_count() {
         json!([cb, 0]),
     )
     .await;
-    assert_eq!(spent["result"]["spent"], true, "{spent}");
     assert_eq!(
-        spent["result"]["height"].as_u64(),
-        Some(0),
-        "mempool spend height: {spent}"
-    );
-    assert!(
-        spent["result"]["spending_txid"].as_str().is_some(),
-        "mempool spend spending_txid: {spent}"
+        spent["result"],
+        json!({"funder_height": 2, "spender_txhash": pkg.compute_txid().to_string(),
+               "spender_height": 0}),
+        "mempool spend of a confirmed coin: {spent}"
     );
 
     let cb3 = q_arc.reconstruct_block_at_height(Height(3)).unwrap().txdata[0].compute_txid();
@@ -2278,6 +2291,25 @@ async fn electrum_leftover_mempool_does_not_double_count() {
         }],
     };
     let pkg2_hex = bitcoin::consensus::encode::serialize_hex(&pkg2);
+    let child_refused = rpc(
+        &mut stream,
+        13,
+        "blockchain.transaction.broadcast_package",
+        json!([[pkg2_hex.clone(), miss_hex]]),
+    )
+    .await;
+    assert_eq!(
+        child_refused["result"],
+        json!({
+            "success": false,
+            "errors": [{
+                "txid": miss.compute_txid().to_string(),
+                "error": "bad-txns-inputs-missingorspent",
+            }],
+        }),
+        "the refusal names the member that failed: {child_refused}"
+    );
+    assert!(!mp.contains(&pkg2.compute_txid()), "{child_refused}");
     let packed2 = rpc(
         &mut stream,
         10,
@@ -2286,8 +2318,8 @@ async fn electrum_leftover_mempool_does_not_double_count() {
     )
     .await;
     assert_eq!(
-        packed2["result"].as_str(),
-        Some("success"),
+        packed2["result"],
+        json!({"success": true}),
         "non-verbose package: {packed2}"
     );
 

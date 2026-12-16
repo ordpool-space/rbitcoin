@@ -640,6 +640,40 @@ fn g_page_waves_reuse_the_page_pool() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// A directory pread completes with a negative cqe. The stored errno stays positive.
+#[test]
+fn stream_g_pages_directory_pread_is_io() {
+    if !rbitcoin_store::bulk_io::io_uring_enabled() {
+        return;
+    }
+    let dir = rbitcoin_store::testutil::TempDir::labeled("bdz-g-dir").unwrap();
+    let file = std::fs::File::open(&dir).unwrap();
+    let mut session = rbitcoin_store::uring_session::UringSession::new(
+        rbitcoin_store::uring_session::DEFAULT_ENTRIES,
+    )
+    .unwrap();
+    let pages = [0u32];
+    let err = stream_g_pages(
+        &mut session,
+        &file,
+        &dir,
+        0,
+        16,
+        &pages,
+        &mut |_page, _got: &[u8]| panic!("directory pread must not fill"),
+    );
+    match err {
+        Err(StoreError::Io { source, .. }) => {
+            let n = source.raw_os_error().expect("os errno");
+            assert!(
+                n > 0,
+                "negated cqe res must be a positive os error, got {n}"
+            );
+        }
+        other => panic!("directory g-page must be Io, got {other:?}"),
+    }
+}
+
 /// Mix, hash3 collision repair, resident sizes, one-key assigned index,
 /// compact vertex count, occupancy rank, and a directory pread. Construction
 /// already reaches these cells; the goldens distinguish the arithmetic.
@@ -707,6 +741,38 @@ fn bdz_mix_hash3_resident_and_rank_cells() {
                 );
             }
             other => panic!("pread of a directory must be Io, got {other:?}"),
+        }
+    }
+}
+
+#[test]
+fn peel_scratch_prepare_pre_sizes_queue_for_m() {
+    let mut scratch = PeelScratch::default();
+    scratch.prepare(1_234, 1_000);
+    assert_eq!(scratch.q.capacity(), 1_234);
+    assert_eq!(scratch.order.capacity(), 1_000);
+    scratch.prepare(1_234, 1_000);
+    assert_eq!(scratch.q.capacity(), 1_234);
+    assert_eq!(scratch.order.capacity(), 1_000);
+    scratch.prepare(1_235, 1_001);
+    assert_eq!(scratch.deg.capacity(), 1_235);
+    assert_eq!(scratch.xor_e.capacity(), 1_235);
+    assert_eq!(scratch.q.capacity(), 1_235);
+    assert_eq!(scratch.order.capacity(), 1_001);
+}
+
+#[test]
+fn build_assigned_detects_duplicates_across_word_boundary() {
+    let keys = [11u64, 22, 33, 44, 55, 66];
+    let values = [0u32, 63, 64, 65, 127, 128];
+    let f = BdzMphf::build_assigned(&keys, &values, 129).unwrap();
+    for (&k, &v) in keys.iter().zip(values.iter()) {
+        assert_eq!(f.index(k).unwrap(), v);
+    }
+    for dup in [0u32, 63, 64, 65, 128] {
+        match BdzMphf::build_assigned(&[1, 2], &[dup, dup], 129) {
+            Err(StoreError::Corrupt(m)) => assert!(m.contains("duplicate"), "{m}"),
+            other => panic!("duplicate {dup} must be Corrupt, got {other:?}"),
         }
     }
 }

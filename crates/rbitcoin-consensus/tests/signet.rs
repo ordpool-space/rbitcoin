@@ -393,14 +393,14 @@ fn modified_merkle_odd_leaf_count() {
     // Two non-coinbase leaves force at least one pairing; invent a second dummy tx leaf
     // by cloning block with an extra empty-ish tx for merkle shape.
     let cb = block.txdata[0].clone();
-    let root = modified_merkle_root(&cb, &block).unwrap();
+    let root = modified_merkle_root(&cb, &txids_of(&block)).unwrap();
     assert_eq!(Some(root), block.compute_merkle_root());
     // Odd: only coinbase
     let solo = Block {
         header: block.header,
         txdata: vec![cb.clone()],
     };
-    let r2 = modified_merkle_root(&cb, &solo).unwrap();
+    let r2 = modified_merkle_root(&cb, &txids_of(&solo)).unwrap();
     assert_eq!(r2.to_byte_array(), cb.compute_txid().to_byte_array());
     let _ = cb;
 }
@@ -543,7 +543,64 @@ fn modified_merkle_three_leaves() {
         header: block.header,
         txdata: vec![cb.clone(), dummy(1), dummy(2)],
     };
-    let root = modified_merkle_root(&cb, &multi).unwrap();
+    let root = modified_merkle_root(&cb, &txids_of(&multi)).unwrap();
     assert_eq!(Some(root), multi.compute_merkle_root());
     let _ = cb;
+}
+
+fn txids_of(block: &Block) -> Vec<[u8; 32]> {
+    block
+        .txdata
+        .iter()
+        .map(|tx| tx.compute_txid().to_byte_array())
+        .collect()
+}
+
+/// Block confirm hands the check the txids it already has. The check signs
+/// over those and does not hash the block's transactions again, so a wrong
+/// txid fails the solution. The coinbase slot is replaced, so its value is
+/// not read.
+#[test]
+fn solution_check_uses_the_txids_it_is_given() {
+    let raw = include_bytes!("../tests/fixtures/signet_block_200001.bin");
+    let block: Block = deserialize(raw).unwrap();
+    assert!(block.txdata.len() > 1);
+    let challenge = default_signet_challenge();
+    let mut txids = txids_of(&block);
+    validate_signet_block_solution_with_txids(&block, challenge.as_script(), &txids).unwrap();
+
+    txids[0] = [0xab; 32];
+    validate_signet_block_solution_with_txids(&block, challenge.as_script(), &txids).unwrap();
+
+    txids[1][0] ^= 1;
+    let err = validate_signet_block_solution_with_txids(&block, challenge.as_script(), &txids)
+        .unwrap_err();
+    assert!(
+        matches!(err, ConsensusError::BadBlock("signet solution invalid")),
+        "{err}"
+    );
+}
+
+/// A txid slice that is not one per transaction is the caller's fault, not
+/// the block's. It fails before anything is parsed, and the trust collector
+/// does not turn it into a warning.
+#[test]
+fn solution_check_rejects_a_txid_count_that_is_not_the_blocks() {
+    let raw = include_bytes!("../tests/fixtures/signet_block_200001.bin");
+    let block: Block = deserialize(raw).unwrap();
+    let challenge = default_signet_challenge();
+    let txids = txids_of(&block);
+    let guard = rbitcoin_consensus::TrustCollect::enter();
+    for wrong in [&txids[..0], &txids[..txids.len() - 1]] {
+        let got = validate_signet_block_solution_with_txids(&block, challenge.as_script(), wrong);
+        assert!(
+            matches!(
+                got,
+                Err(ConsensusError::Internal("invariant: signet txid count"))
+            ),
+            "{got:?}"
+        );
+    }
+    assert!(rbitcoin_consensus::drain_warnings().is_empty());
+    drop(guard);
 }

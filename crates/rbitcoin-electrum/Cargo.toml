@@ -48,5 +48,9 @@ path = "tests/suite.rs"
 name = "listener_limits"
 path = "tests/listener_limits.rs"
 
+[[test]]
+name = "source_cap"
+path = "tests/source_cap.rs"
+
 [lints]
 workspace = true

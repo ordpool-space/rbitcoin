@@ -652,6 +652,49 @@ fn block_headers_use_hex_until_protocol_1_6() {
     assert!(cur.get("hex").is_none(), "{cur}");
 }
 
+/// On a chain with headers, `cp_height` 0 answers exactly as an omitted
+/// `cp_height`, and a non-zero one is refused even though the header exists.
+#[test]
+fn block_header_cp_height_on_populated_chain() {
+    use rbitcoin_consensus::Milestone;
+    use rbitcoin_query::accept_and_connect_block;
+
+    let (_dir, q) = tmp_store();
+    let params = ChainParams::regtest();
+    let genesis = bitcoin::blockdata::constants::genesis_block(bitcoin::Network::Regtest);
+    accept_and_connect_block(&q, &params, Height::GENESIS, &genesis, Milestone::NONE).unwrap();
+    let _ = rbitcoin_query::pad_empty_from(
+        &q,
+        &params,
+        genesis.block_hash(),
+        genesis.header.time,
+        1,
+        3,
+        0,
+    );
+    let cfg = ElectrumConfig::for_params("127.0.0.1:0".parse().unwrap(), &params);
+    let mut conn = ElectrumConn::new();
+    let mut call = |method: &str, args: Value| {
+        dispatch_with_join(method, &args, &q, &cfg, &params, None, &mut conn)
+    };
+    let header = call("blockchain.block.header", json!([2])).unwrap();
+    assert_eq!(header.as_str().map(str::len), Some(160), "{header}");
+    assert_eq!(call("blockchain.block.header", json!([2, 0])), Ok(header));
+    let headers = call("blockchain.block.headers", json!([1, 3])).unwrap();
+    assert_eq!(headers["count"], 3, "{headers}");
+    assert_eq!(
+        call("blockchain.block.headers", json!([1, 3, 0])),
+        Ok(headers)
+    );
+    for (method, args) in [
+        ("blockchain.block.header", json!([2, 5])),
+        ("blockchain.block.headers", json!([1, 3, 5])),
+    ] {
+        let err = call(method, args).unwrap_err();
+        assert!(err.contains("cp_height"), "{method}: {err}");
+    }
+}
+
 /// One line, one byte at a time. A `BufReader` can pull the next server line
 /// into its buffer and drop it, so a later read sees the wrong message.
 async fn read_exact_line(stream: &mut TcpStream) -> String {
@@ -2340,7 +2383,7 @@ async fn coin_reads_refuse_while_the_pool_is_held() {
     let bal = pad.call(11, calls[1].0, calls[1].1.clone()).await;
     assert_eq!(bal["result"]["confirmed"], 1, "{bal}");
     let status = pad.call(12, calls[2].0, calls[2].1.clone()).await;
-    assert_eq!(status["result"]["spent"], false, "{status}");
+    assert_eq!(status["result"], json!({"funder_height": 0}), "{status}");
     let _ = std::fs::remove_dir_all(&pad.dir);
 }
 
@@ -2631,26 +2674,18 @@ async fn lagged_announce_resubscribes_before_reconciling() {
     let _ = std::fs::remove_dir_all(&pad.dir);
 }
 
-/// An outpoint-only lag recovery whose pool check overlaps a held pool or whose
-/// unspent status read fails `require_settled` retries on the session tick and
-/// pushes the freed status without waiting for a new block tip.
-#[cfg(debug_assertions)]
-#[tokio::test(start_paused = true)]
-async fn lagged_outpoint_rescan_retries_after_settle_refusal() {
-    use bitcoin::absolute::LockTime;
+/// A confirmed outpoint the pool can spend: one 99 000 sat `OP_TRUE`
+/// output, funded at height 2 from the height-1 coinbase.
+fn pad_funded_outpoint(q: &Query) -> bitcoin::OutPoint {
     use bitcoin::hashes::Hash;
-    use bitcoin::script::ScriptBuf;
-    use bitcoin::transaction::Version as TxVersion;
-    use bitcoin::{Amount, OutPoint, Sequence, Transaction, TxIn, TxOut, Witness};
     use rbitcoin_query::TxApply;
     use rbitcoin_store::{InputParent, InputRecord, OutputRecord, TxRecord};
 
-    let mut pad = pool_pad().await;
     let mut cb1 = pad_coinbase(1, 0);
     cb1.outputs = vec![OutputRecord::unspent(100_000, vec![0x51])];
     let cb1_txid = cb1.tx.txid;
-    pad_block(&pad.q, 1, 0, &[cb1]);
-    let cb1_fk = pad.q.block_tx_fks(Height(1)).unwrap()[0];
+    pad_block(q, 1, 0, &[cb1]);
+    let cb1_fk = q.block_tx_fks(Height(1)).unwrap()[0];
     let mut funding_txid = [0u8; 32];
     funding_txid[0] = 0x5f;
     let funding = TxApply {
@@ -2673,19 +2708,24 @@ async fn lagged_outpoint_rescan_retries_after_settle_refusal() {
         }],
         outputs: vec![OutputRecord::unspent(99_000, vec![0x51])],
     };
-    pad_block(&pad.q, 2, 0, &[pad_coinbase(2, 0), funding]);
-    pad.mp.set_relay_enabled(true);
-
-    let watched_op = OutPoint {
+    pad_block(q, 2, 0, &[pad_coinbase(2, 0), funding]);
+    bitcoin::OutPoint {
         txid: bitcoin::Txid::from_byte_array(funding_txid),
         vout: 0,
-    };
-    let watched_hex = watched_op.txid.to_string();
-    let spend = |sat: u64| Transaction {
+    }
+}
+
+/// A pool tx spending `op` into one `sat` output paying `OP_2`.
+fn pad_spend(op: bitcoin::OutPoint, sat: u64) -> bitcoin::Transaction {
+    use bitcoin::absolute::LockTime;
+    use bitcoin::script::ScriptBuf;
+    use bitcoin::transaction::Version as TxVersion;
+    use bitcoin::{Amount, Sequence, Transaction, TxIn, TxOut, Witness};
+    Transaction {
         version: TxVersion::TWO,
         lock_time: LockTime::ZERO,
         input: vec![TxIn {
-            previous_output: watched_op,
+            previous_output: op,
             script_sig: ScriptBuf::new(),
             sequence: Sequence::ENABLE_RBF_NO_LOCKTIME,
             witness: Witness::new(),
@@ -2694,7 +2734,174 @@ async fn lagged_outpoint_rescan_retries_after_settle_refusal() {
             value: Amount::from_sat(sat),
             script_pubkey: ScriptBuf::from_bytes(vec![0x52]),
         }],
+    }
+}
+
+/// `blockchain.outpoint.get_status` answers the Electrum 1.7 status. A pool
+/// tx's height is 0, or -1 when it spends a pool tx. An outpoint no tx
+/// creates is `{}`.
+#[tokio::test]
+async fn outpoint_status_is_the_1_7_shape() {
+    use bitcoin::hashes::Hash;
+    use bitcoin::OutPoint;
+
+    let mut pad = pool_pad().await;
+    let funded = pad_funded_outpoint(&pad.q);
+    pad.mp.set_relay_enabled(true);
+    let parent = pad_spend(funded, 90_000);
+    pad.mp.admit(&parent).expect("accept parent");
+    let parent_out = OutPoint::new(parent.compute_txid(), 0);
+    let child = pad_spend(parent_out, 80_000);
+    pad.mp.admit(&child).expect("accept child");
+    let child_out = OutPoint::new(child.compute_txid(), 0);
+    let cases = [
+        (
+            funded,
+            json!({"funder_height": 2, "spender_txhash": parent.compute_txid().to_string(),
+                   "spender_height": 0}),
+        ),
+        (
+            parent_out,
+            json!({"funder_height": 0, "spender_txhash": child.compute_txid().to_string(),
+                   "spender_height": -1}),
+        ),
+        (child_out, json!({"funder_height": -1})),
+        (OutPoint::new(funded.txid, 1), json!({})),
+        (OutPoint::new(child.compute_txid(), 1), json!({})),
+        (
+            OutPoint::new(bitcoin::Txid::from_byte_array([0x11; 32]), 0),
+            json!({}),
+        ),
+    ];
+    for (id, (op, want)) in cases.into_iter().enumerate() {
+        let got = pad
+            .call(
+                id as u32,
+                "blockchain.outpoint.get_status",
+                json!([op.txid.to_string(), op.vout]),
+            )
+            .await;
+        assert_eq!(got["result"], want, "{op}: {got}");
+    }
+    let _ = std::fs::remove_dir_all(&pad.dir);
+}
+
+/// A block that takes a pool parent out of the pool moves its pool child's
+/// height from -1 to 0, so the tip pushes the child's outpoint though the
+/// block does not touch it.
+#[tokio::test]
+async fn tip_pushes_a_pool_funder_whose_parent_left_the_pool() {
+    use bitcoin::OutPoint;
+
+    let mut pad = pool_pad().await;
+    let funded = pad_funded_outpoint(&pad.q);
+    pad.mp.set_relay_enabled(true);
+    let parent = pad_spend(funded, 90_000);
+    pad.mp.admit(&parent).expect("accept parent");
+    let child = pad_spend(OutPoint::new(parent.compute_txid(), 0), 80_000);
+    pad.mp.admit(&child).expect("accept child");
+    let hex = child.compute_txid().to_string();
+    let sub = pad
+        .call(1, "blockchain.outpoint.subscribe", json!([hex.clone(), 0]))
+        .await;
+    assert_eq!(sub["result"], json!({"funder_height": -1}), "{sub}");
+    assert_eq!(pad.mp.remove_for_block(&[parent.compute_txid()]), 1);
+    pad_block(&pad.q, 3, 0, &[pad_coinbase(3, 0)]);
+    pad_tip(&pad, 3, None);
+    let push = pad.read().await;
+    assert_eq!(
+        push,
+        json!({
+            "jsonrpc": "2.0",
+            "method": "blockchain.outpoint.subscribe",
+            "params": [hex, 0, {"funder_height": 0}],
+        })
+    );
+    let _ = std::fs::remove_dir_all(&pad.dir);
+}
+
+/// An accept that creates a subscribed outpoint pushes it at once, and so
+/// does the replacement that takes its funder out of the pool.
+#[tokio::test]
+async fn accept_pushes_a_subscribed_outpoint_it_creates_or_replaces() {
+    use bitcoin::OutPoint;
+
+    let mut pad = pool_pad().await;
+    let funded = pad_funded_outpoint(&pad.q);
+    pad.mp.set_relay_enabled(true);
+    let parent = pad_spend(funded, 90_000);
+    let hex = parent.compute_txid().to_string();
+    let sub = pad
+        .call(1, "blockchain.outpoint.subscribe", json!([hex.clone(), 0]))
+        .await;
+    assert_eq!(sub["result"], json!({}), "{sub}");
+    let push = |status: Value| {
+        json!({
+            "jsonrpc": "2.0",
+            "method": "blockchain.outpoint.subscribe",
+            "params": [hex.clone(), 0, status],
+        })
     };
+    pad.mp.admit(&parent).expect("accept parent");
+    assert_eq!(pad.read().await, push(json!({"funder_height": 0})));
+    let replacement = pad_spend(funded, 85_000);
+    pad.mp.admit(&replacement).expect("accept replacement");
+    assert_eq!(pad.read().await, push(json!({})));
+    let other = OutPoint::new(replacement.compute_txid(), 0);
+    let ping = pad.call(2, "server.ping", json!([])).await;
+    assert_eq!(
+        ping["id"], 2,
+        "pushed {other}, which nobody subscribed: {ping}"
+    );
+    let _ = std::fs::remove_dir_all(&pad.dir);
+}
+
+/// A disconnect that takes out an outpoint's funder while its pool spender
+/// stays is refused until the pool settles, whether it lands before the
+/// funder read or after it.
+#[cfg(debug_assertions)]
+#[tokio::test]
+async fn outpoint_whose_funder_a_disconnect_took_out_waits_for_the_pool() {
+    for step in [
+        OutpointReadStep::StatusStart,
+        OutpointReadStep::StatusSpender,
+    ] {
+        let pad = pool_pad().await;
+        let funded = pad_funded_outpoint(&pad.q);
+        pad.mp.set_relay_enabled(true);
+        pad.mp
+            .admit(&pad_spend(funded, 90_000))
+            .expect("accept spender");
+        let mp = Arc::clone(&pad.mp);
+        set_outpoint_read_hook_for_test(&pad.q, step, move |q| {
+            q.disconnect_tip().map_err(|e| e.to_string())?;
+            drop(mp.template_hold());
+            Ok(())
+        });
+        let status = outpoint_status(
+            &pad.q,
+            Some(pad.mp.as_ref()),
+            &json!([funded.txid.to_string(), 0]),
+        )
+        .map(|s| s.to_json());
+        assert_eq!(status, Err("chain view moved".into()), "{step:?}");
+        let _ = std::fs::remove_dir_all(&pad.dir);
+    }
+}
+
+/// An outpoint-only lag recovery whose pool check overlaps a held pool or whose
+/// unspent status read fails `require_settled` retries on the session tick and
+/// pushes the freed status without waiting for a new block tip.
+#[cfg(debug_assertions)]
+#[tokio::test(start_paused = true)]
+async fn lagged_outpoint_rescan_retries_after_settle_refusal() {
+    use bitcoin::hashes::Hash;
+
+    let mut pad = pool_pad().await;
+    let watched_op = pad_funded_outpoint(&pad.q);
+    pad.mp.set_relay_enabled(true);
+    let watched_hex = watched_op.txid.to_string();
+    let spend = |sat: u64| pad_spend(watched_op, sat);
     let overflow_announce = |mp: &MempoolHub| {
         for i in 0u32..260 {
             let mut txid = [0u8; 32];
@@ -2723,7 +2930,7 @@ async fn lagged_outpoint_rescan_retries_after_settle_refusal() {
         )
         .await;
     assert_eq!(
-        sub["result"]["spending_txid"],
+        sub["result"]["spender_txhash"],
         spender_a.compute_txid().to_string(),
         "{sub}"
     );
@@ -2741,11 +2948,7 @@ async fn lagged_outpoint_rescan_retries_after_settle_refusal() {
         json!({
             "jsonrpc": "2.0",
             "method": "blockchain.outpoint.subscribe",
-            "params": [watched_hex.clone(), 0, {
-                "txid": watched_hex.clone(),
-                "vout": 0,
-                "spent": false,
-            }],
+            "params": [watched_hex.clone(), 0, {"funder_height": 2}],
         })
     );
 
@@ -2756,7 +2959,7 @@ async fn lagged_outpoint_rescan_retries_after_settle_refusal() {
     pad.mp.admit(&spender_b).expect("accept spender_b");
     let push = pad.read().await;
     assert_eq!(
-        push["params"][2]["spending_txid"],
+        push["params"][2]["spender_txhash"],
         spender_b.compute_txid().to_string(),
         "{push}"
     );
@@ -2776,11 +2979,7 @@ async fn lagged_outpoint_rescan_retries_after_settle_refusal() {
         json!({
             "jsonrpc": "2.0",
             "method": "blockchain.outpoint.subscribe",
-            "params": [watched_hex.clone(), 0, {
-                "txid": watched_hex,
-                "vout": 0,
-                "spent": false,
-            }],
+            "params": [watched_hex, 0, {"funder_height": 2}],
         })
     );
 
@@ -2808,7 +3007,7 @@ async fn announce_pushes_only_subscribed_outpoints() {
     let sub = pad
         .call(1, "blockchain.outpoint.subscribe", json!([hex.clone(), 1]))
         .await;
-    assert_eq!(sub["result"]["spent"], false, "{sub}");
+    assert_eq!(sub["result"], json!({}), "{sub}");
     let announce = |outpoints: Vec<OutPoint>| rbitcoin_net::tx_relay::MempoolAnnounce {
         txid: Txid::from_byte_array([0x45; 32]),
         replaced: vec![Txid::from_byte_array([0x46; 32])],
@@ -2834,7 +3033,7 @@ async fn announce_pushes_only_subscribed_outpoints() {
         json!({
             "jsonrpc": "2.0",
             "method": "blockchain.outpoint.subscribe",
-            "params": [hex.clone(), 1, {"txid": hex, "vout": 1, "spent": false}],
+            "params": [hex, 1, {}],
         })
     );
     let ping = pad.call(3, "server.ping", json!([])).await;
@@ -2870,7 +3069,7 @@ async fn tip_pushes_only_outpoints_the_block_touches() {
                 json!([hex, vout]),
             )
             .await;
-        assert_eq!(sub["result"]["spent"], false, "{sub}");
+        assert_eq!(sub["result"], json!({}), "{sub}");
     }
     let (fk0, rec0) = pad.q.header_at_height(Height(0)).unwrap().unwrap();
     let merkle = rbitcoin_store::merkle_root_from_txids(&[cb1]);
@@ -2914,6 +3113,7 @@ async fn tip_pushes_only_outpoints_the_block_touches() {
     let push = pad.read().await;
     assert_eq!(push["method"], "blockchain.outpoint.subscribe", "{push}");
     assert_eq!(push["params"][0], created, "{push}");
+    assert_eq!(push["params"][2], json!({"funder_height": 1}), "{push}");
     let ping = pad.call(9, "server.ping", json!([])).await;
     assert_eq!(
         ping["id"], 9,
@@ -3027,7 +3227,7 @@ async fn tip_after_a_lag_restatuses_every_outpoint() {
     let sub = pad
         .call(1, "blockchain.outpoint.subscribe", json!([untouched, 1]))
         .await;
-    assert_eq!(sub["result"]["spent"], false, "{sub}");
+    assert_eq!(sub["result"], json!({}), "{sub}");
     pad.call(2, "blockchain.headers.subscribe", json!([])).await;
     for h in 1..=5 {
         pad_block(&pad.q, h, 0, &[pad_coinbase(h, 0)]);
@@ -3084,8 +3284,9 @@ async fn failed_outpoint_read_is_retried_at_the_next_tip() {
             json!([genesis.clone(), 0]),
         )
         .await;
-    assert_eq!(sub["result"]["spent"], false, "{sub}");
+    assert_eq!(sub["result"], json!({"funder_height": 0}), "{sub}");
     let spend = pad_genesis_spend(&pad.q);
+    let spender = rbitcoin_primitives::display_hash_hex(spend.tx.txid);
     pad_block(&pad.q, 1, 0, &[pad_coinbase(1, 0), spend]);
     set_outpoint_read_hook_for_test(&pad.q, OutpointReadStep::StatusStart, fail_read);
     pad_tip(&pad, 1, None);
@@ -3098,7 +3299,7 @@ async fn failed_outpoint_read_is_retried_at_the_next_tip() {
             json!(["11".repeat(32), 1]),
         )
         .await;
-    assert_eq!(other["result"]["spent"], false, "{other}");
+    assert_eq!(other["result"], json!({}), "{other}");
     pad_block(&pad.q, 2, 0, &[pad_coinbase(2, 0)]);
     pad_tip(&pad, 2, None);
     // Both subscriptions are restatused, in no fixed order.
@@ -3111,7 +3312,11 @@ async fn failed_outpoint_read_is_retried_at_the_next_tip() {
         .find(|l| l["params"][0] == genesis)
         .unwrap_or_else(|| panic!("no push for the failed read: {lines:?}"));
     assert_eq!(push["method"], "blockchain.outpoint.subscribe", "{push}");
-    assert_eq!(push["params"][2]["spent"], true, "{push}");
+    assert_eq!(
+        push["params"][2],
+        json!({"funder_height": 0, "spender_txhash": spender, "spender_height": 1}),
+        "{push}"
+    );
     let _ = std::fs::remove_dir_all(&pad.dir);
 }
 
@@ -3136,7 +3341,7 @@ async fn touch_set_is_the_block_whose_header_was_read() {
             json!([genesis.clone(), 0]),
         )
         .await;
-    assert_eq!(sub["result"]["spent"], false, "{sub}");
+    assert_eq!(sub["result"], json!({"funder_height": 0}), "{sub}");
     let spend = pad_genesis_spend(&pad.q);
     pad_block(&pad.q, 1, 0, &[pad_coinbase(1, 0), spend]);
     set_outpoint_read_hook_for_test(&pad.q, OutpointReadStep::TouchHeader, replace_block_1);
@@ -3165,10 +3370,12 @@ async fn spender_disconnected_mid_read_is_not_a_height_0_spend() {
     let spend = pad_genesis_spend(&pad.q);
     pad_block(&pad.q, 1, 0, &[pad_coinbase(1, 0), spend]);
     set_outpoint_read_hook_for_test(&pad.q, OutpointReadStep::StatusSpender, disconnect_spender);
-    let status = outpoint_status(&pad.q, None, &json!([genesis.clone(), 0])).unwrap();
+    let status = outpoint_status(&pad.q, None, &json!([genesis, 0]))
+        .unwrap()
+        .to_json();
     assert_eq!(
         status,
-        json!({"txid": genesis, "vout": 0, "spent": false}),
+        json!({"funder_height": 0}),
         "a spend the chain no longer has"
     );
     let _ = std::fs::remove_dir_all(&pad.dir);
@@ -3940,6 +4147,13 @@ async fn param_type_edges_and_subscribe_cap() {
         ("blockchain.block.header", json!([]), "expected number"),
         ("blockchain.block.header", json!([true]), "expected number"),
         ("blockchain.block.headers", json!([]), "expected number"),
+        ("blockchain.block.header", json!([0, 5]), "cp_height"),
+        ("blockchain.block.headers", json!([0, 1, 5]), "cp_height"),
+        (
+            "blockchain.block.header",
+            json!([0, true]),
+            "expected number",
+        ),
         (
             "blockchain.scripthash.get_history",
             json!([]),

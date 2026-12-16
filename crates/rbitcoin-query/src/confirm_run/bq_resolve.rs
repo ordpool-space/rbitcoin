@@ -67,13 +67,19 @@ fn slot_level(slot: u64) -> u32 {
 #[repr(align(64))]
 struct Bucket([u64; BUCKET_SLOTS]);
 
-/// Creates of blocks this lookup thread has decoded that the `tx.head`
-/// drain and the fence have not passed.
+/// Drain+fence snapshot lowered by `extra` retained blocks. `None` still keeps every pack.
+pub fn inflight_prune_height(drain_hi: Option<u32>, extra: u32) -> Option<u32> {
+    drain_hi.map(|h| h.saturating_sub(extra))
+}
+
+/// Creates of blocks this lookup thread has decoded that the load thread's
+/// in-flight prune floor has not passed.
 ///
 /// A prev txid the set holds is not TipOnly need. Load binds it from
-/// in-flight, which keeps every pack at or above a wave's drain+fence
-/// snapshot until that wave's last batch has read it. The set holds only
-/// heights above the same snapshot. Load clears in-flight when the re-arm
+/// in-flight, which keeps every pack at or above a wave's prune floor
+/// (drain+fence lowered by the published retain window and clamped
+/// monotonically) until that wave's last batch has read it. The set holds only
+/// heights above the same floor. Load clears in-flight when the re-arm
 /// generation changes, and the set empties on the same change. Holding a
 /// txid only removes a key from the store read. It binds nothing, and a
 /// txid the set does not hold is read as before.
@@ -84,7 +90,7 @@ struct Bucket([u64; BUCKET_SLOTS]);
 /// and the tag come from the whole txid hashed with SipHash-1-3 under a
 /// random key of this set's own, so a txid that shares a slot with another
 /// cannot be built offline. Nothing is removed by itself: a slot whose
-/// height the snapshot has reached is dead, and an insert takes a dead or
+/// height the floor has reached is dead, and an insert takes a dead or
 /// empty slot, or else overwrites the lowest height in the bucket. Heights
 /// die in the order they were inserted, so that is the oldest create, and
 /// spends of it are read from `tx.head` as before.
@@ -101,6 +107,10 @@ pub struct UndrainedCreates<S = RandomState> {
     table: Box<[Bucket]>,
     /// A level at or below it is dead.
     dead_through: u32,
+    /// Monotone prune floor handed to load in this re-arm generation.
+    prune_floor: Option<u32>,
+    /// Extra blocks below drain+fence that load's retain governor keeps.
+    retain_extra: u32,
     /// No live slot is above this level.
     top: u32,
 }
@@ -117,6 +127,8 @@ impl<S> std::fmt::Debug for UndrainedCreates<S> {
             .field("gen", &self.gen)
             .field("heap_bytes", &self.heap_bytes())
             .field("dead_through", &self.dead_through)
+            .field("prune_floor", &self.prune_floor)
+            .field("retain_extra", &self.retain_extra)
             .field("top", &self.top)
             .finish()
     }
@@ -131,8 +143,15 @@ impl<S> UndrainedCreates<S> {
             hasher,
             table: Box::default(),
             dead_through: 0,
+            prune_floor: None,
+            retain_extra: 0,
             top: 0,
         }
+    }
+
+    /// Set the extra blocks below `drain_and_fence_hi` that load retains.
+    pub fn set_retain_extra(&mut self, extra: u32) {
+        self.retain_extra = extra;
     }
 
     /// Heap the set holds: the table, once a block has been recorded.
@@ -194,7 +213,24 @@ impl<S: BuildHasher> UndrainedCreates<S> {
         self.gen = Some(gen);
         self.table.fill(Bucket::default());
         self.dead_through = 0;
+        self.prune_floor = None;
         self.top = 0;
+    }
+
+    /// Mark heights up to the monotone prune floor dead and return that floor.
+    ///
+    /// `candidate` is `drain_and_fence_hi` lowered by any retained band.
+    /// Clamping keeps the floor non-decreasing within a re-arm generation so
+    /// load and this set agree on every surviving height.
+    #[doc(hidden)]
+    pub fn advance_floor(&mut self, candidate: Option<u32>) -> Option<u32> {
+        let floor = match (self.prune_floor, candidate) {
+            (Some(prev), Some(cand)) => Some(prev.max(cand)),
+            (prev, cand) => prev.or(cand),
+        };
+        self.prune_floor = floor;
+        self.drop_through(floor);
+        floor
     }
 
     /// Mark the heights a drain+fence snapshot has reached dead. `None`
@@ -265,6 +301,37 @@ impl<S: BuildHasher> UndrainedCreates<S> {
             }
         }
         self.top = from - 1;
+    }
+
+    /// Forget every height in `heights` in one pass over the table.
+    ///
+    /// Already-archived blocks (`header_has_class_a_body`) enter load's
+    /// in-flight map as creates-only (no `CreatePin`), so a later wave spending
+    /// them must still read their `create.loc` range from `tx.head` even while
+    /// load retains those heights below `drain_and_fence_hi`.
+    #[doc(hidden)]
+    pub fn forget_heights(&mut self, heights: &[u32]) {
+        if heights.is_empty() || self.table.is_empty() {
+            return;
+        }
+        let mut levels: Vec<u32> = heights
+            .iter()
+            .filter_map(|&h| level(h))
+            .filter(|&lv| lv > self.dead_through && lv <= self.top)
+            .collect();
+        if levels.is_empty() {
+            return;
+        }
+        levels.sort_unstable();
+        levels.dedup();
+        for bucket in self.table.iter_mut() {
+            for slot in bucket.0.iter_mut() {
+                let lv = slot_level(*slot);
+                if lv > self.dead_through && levels.binary_search(&lv).is_ok() {
+                    *slot = 0;
+                }
+            }
+        }
     }
 }
 
@@ -379,6 +446,10 @@ pub struct BqResolveWave {
     pub items: Vec<(u32, [u8; 32], ResolvedWire)>,
     /// [`Query::drain_and_fence_hi`] immediately before this wave's TipOnly read.
     pub drain_fence_hi: Option<u32>,
+    /// Monotone prune floor for this wave (`drain_and_fence_hi` lowered by
+    /// `UndrainedCreates::retain_extra`, clamped non-decreasing within a
+    /// re-arm generation). Load never prunes above this height for this wave.
+    pub prune_floor: Option<u32>,
     /// TipOnly hits for this wave, shared by every load chunk.
     pub parent_ids: BatchParentIds,
     /// `(height, hash)` of a raw row that did not decode. The wave stops
@@ -468,25 +539,25 @@ pub fn push_resolve_keys<S: BuildHasher>(
 /// [`BqResolveWave::undecodable`]. Marks each
 /// processed height resolve-complete even when some keys miss (same-batch /
 /// in-flight remainder is load's job). Connected-only (fence) resolve.
-/// `max_blocks` / `max_inputs` cap emit (remaining loadq). `undrained` is
-/// the calling lookup thread's set, carried from wave to wave.
+/// `max_blocks` / `max_inputs` cap emit (remaining loadq). `gen` is
+/// [`Query::lookup_taken_gen`] read before `heights` were selected. `undrained`
+/// is the calling lookup thread's set, carried from wave to wave.
+#[allow(clippy::too_many_arguments)] // call-site args stay unbundled
 pub fn confirm_bq_resolve_wave_capped<S: BuildHasher>(
     query: &Query,
     params: &ChainParams,
     milestone: Milestone,
     heights: &[u32],
+    gen: u32,
     max_blocks: usize,
     max_inputs: u32,
     undrained: &mut UndrainedCreates<S>,
 ) -> Result<BqResolveWave, ConfirmError> {
     let t0 = Instant::now();
-    // The caller read the generation before it selected heights and takes
-    // this wave's rows under that value. A re-arm between its read and this
-    // one fills the set under the new generation from the old selection,
-    // and the take then fails. The next wave starts at or below those
-    // heights, and a height walked again replaces itself and every height
-    // above it.
-    undrained.rearm(query.lookup_taken_gen());
+    // A re-arm after the caller read `gen` makes this wave's take fail. The
+    // next wave starts at or below those heights under the new generation,
+    // which empties the set first.
+    undrained.rearm(gen);
     let mut stats = BqResolveWaveStats::default();
     let mut done: Vec<u32> = Vec::new();
     let mut keys = WaveKeys::default();
@@ -559,6 +630,7 @@ pub fn confirm_bq_resolve_wave_capped<S: BuildHasher>(
                 stats,
                 items: Vec::new(),
                 drain_fence_hi: None,
+                prune_floor: None,
                 parent_ids: BatchParentIds::default(),
                 undecodable: None,
             });
@@ -639,7 +711,8 @@ pub fn confirm_bq_resolve_wave_capped<S: BuildHasher>(
 
     let t_settle = Instant::now();
     let drain_fence_hi = query.drain_and_fence_hi();
-    undrained.drop_through(drain_fence_hi);
+    let candidate = inflight_prune_height(drain_fence_hi, undrained.retain_extra);
+    let prune_floor = undrained.advance_floor(candidate);
     stats.undrained_skip = keys.readmit(undrained);
     stats.collect_ns = stats
         .collect_ns
@@ -652,7 +725,7 @@ pub fn confirm_bq_resolve_wave_capped<S: BuildHasher>(
     let t_head = Instant::now();
 
     if let Some(&hi) = selected.last() {
-        query.note_lookup_tiponly_start(hi);
+        query.note_lookup_tiponly_start(gen, hi);
     }
 
     if !need.is_empty() {
@@ -695,6 +768,7 @@ pub fn confirm_bq_resolve_wave_capped<S: BuildHasher>(
         stats,
         items: wires,
         drain_fence_hi,
+        prune_floor,
         parent_ids,
         undecodable,
     })

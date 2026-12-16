@@ -60,8 +60,8 @@ pub mod scripts;
 pub mod write;
 
 pub use bq_resolve::{
-    confirm_bq_resolve_wave_capped, take_wave_items_for_load, BqResolveWave, UndrainedCreates,
-    BQ_RESOLVE_WAVE_MAX_BLOCKS, BQ_RESOLVE_WAVE_MAX_INPUTS,
+    confirm_bq_resolve_wave_capped, inflight_prune_height, take_wave_items_for_load, BqResolveWave,
+    UndrainedCreates, BQ_RESOLVE_WAVE_MAX_BLOCKS, BQ_RESOLVE_WAVE_MAX_INPUTS,
 };
 #[doc(hidden)]
 pub use head_drain::{submit_head_drain, submit_head_insert, HEAD_DRAIN_THREAD_NAME};
@@ -84,10 +84,7 @@ pub use pin::ensure_spend_abs_layouts;
 pub use pin::{collect_spend_abs_after_fill, pin_for_wire_batch};
 pub use scripts::{confirm_scripts_phase, drive_script_waves_with, Inflight};
 pub use write::finish_post_commit;
-pub use write::{
-    confirm_write_phase, confirm_write_phase_or_return, finish_post_commit_hashes,
-    replay_spend_annotations,
-};
+pub use write::{confirm_write_phase, finish_post_commit_hashes, replay_spend_annotations};
 #[doc(hidden)]
 pub use write::{
     fill_planned_create_layout_after_commit, write_batch_vs_tip, write_height_needed,
@@ -199,7 +196,7 @@ pub struct LoadedBatch {
     /// them to the write.
     pub trust_warns: Vec<(u32, rbitcoin_consensus::ConsensusError)>,
     /// The bodies' decoded-heap charges ([`crate::ResolvedWire::heap`]),
-    /// held until the write drops the batch so the script and write queues
+    /// held until the written batch is dropped so the script and write queues
     /// are metered.
     pub holds: Vec<Arc<crate::process_mem_stats::HeapCharge>>,
 }
@@ -221,7 +218,7 @@ pub struct ScriptOkBatch {
     pub index_seal: index::IndexSeal,
     /// Warns held until this batch connects. Logged only after the write succeeds.
     pub trust_script_warns: Vec<(u32, rbitcoin_consensus::ConsensusError)>,
-    /// [`LoadedBatch::holds`], given back when the write drops the batch.
+    /// [`LoadedBatch::holds`], given back when the written batch is dropped.
     pub holds: Vec<Arc<crate::process_mem_stats::HeapCharge>>,
 }
 

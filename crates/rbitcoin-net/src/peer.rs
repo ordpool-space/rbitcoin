@@ -11,14 +11,12 @@ use crate::codec::{
 };
 use crate::error::NetError;
 use crate::msg_decode::decode_framed_offload;
+use crate::net_totals::{CountersHandle, SocketCounters};
 use crate::peer_dos::{PeerRateLimiter, OVERSIZE_BAN_SCORE, RATE_LIMIT_BAN_SCORE};
 use crate::peers::{CappedSet, PeerOut};
 use crate::send_queue::{PeerOutRx, PeerOutTx, Queued};
-use crate::v1::{open_inbound_with_wire, FrameRead, FrameWrite, PeerReader, PeerWriter};
-use crate::v2::{
-    open_v2, open_v2_with_wire, read_v2_contents, write_v2_contents, write_v2_msg, V2Reader,
-    V2Writer,
-};
+use crate::v1::{open_inbound, FrameRead, FrameWrite, PeerReader, PeerWriter};
+use crate::v2::{open_v2, read_v2_contents, write_v2_contents, write_v2_msg, V2Reader, V2Writer};
 use bitcoin::bip152::{BlockTransactions, BlockTransactionsRequest, HeaderAndShortIds};
 use bitcoin::hashes::Hash;
 use bitcoin::p2p::address::{AddrV2Message, Address};
@@ -308,7 +306,7 @@ fn keep_staged_body_after_accept_err(hub: &ChainHub, e: &NetError) -> bool {
         return false;
     }
     net_error_needs_parent(e)
-        || matches!(e, NetError::Store(_) | NetError::Cancelled)
+        || e.is_local_fault()
         || net_error_is_store_not_found(e)
         || crate::chain::accept_err_is_temporary_time(e)
         || matches!(e, NetError::Consensus(m) if m == "bad-prevblk")
@@ -1300,7 +1298,8 @@ impl V2PlainSession {
     /// Dial-side BIP324 only (no VERSION). Caller sends the first application message.
     pub async fn outbound_bip324(stream: TcpStream) -> Result<Self, NetError> {
         let magic = Magic::REGTEST;
-        let (reader, writer, _wire, tcp_shutdown) = open_v2(stream, magic, false).await?;
+        let (reader, writer, _counters, tcp_shutdown) =
+            open_v2(stream, magic, false, CountersHandle::detached()).await?;
         Ok(Self {
             reader,
             writer,
@@ -1317,7 +1316,7 @@ impl V2PlainSession {
         let our_addr = stream.local_addr()?;
         let their_addr = stream.peer_addr()?;
         let magic = Magic::REGTEST;
-        let (_ver, reader, writer, _wire, tcp_shutdown) = connect_and_handshake_timed(
+        let (_ver, reader, writer, _counters, tcp_shutdown) = connect_and_handshake_timed(
             limit,
             stream,
             magic,
@@ -1327,6 +1326,7 @@ impl V2PlainSession {
             false,
             user_agent,
             HandshakePolicy::plain(),
+            CountersHandle::detached(),
         )
         .await?;
         Ok(Self {
@@ -1368,19 +1368,19 @@ pub async fn connect_and_handshake(
     inbound: bool,
     user_agent: &str,
     policy: HandshakePolicy<'_>,
+    counters_handle: CountersHandle,
 ) -> Result<
     (
         VersionMessage,
         V2Reader,
         V2Writer,
-        crate::v2::WireBytes,
+        Arc<SocketCounters>,
         std::net::TcpStream,
     ),
     NetError,
 > {
-    let wire = policy.session.map(|s| s.new_wire()).unwrap_or_default();
-    let (mut reader, mut writer, wire, tcp_shutdown) =
-        open_v2_with_wire(stream, magic, inbound, wire).await?;
+    let (mut reader, mut writer, counters, tcp_shutdown) =
+        open_v2(stream, magic, inbound, counters_handle).await?;
     let their_version = application_handshake(
         &mut reader,
         &mut writer,
@@ -1393,7 +1393,7 @@ pub async fn connect_and_handshake(
         policy,
     )
     .await?;
-    Ok((their_version, reader, writer, wire, tcp_shutdown))
+    Ok((their_version, reader, writer, counters, tcp_shutdown))
 }
 
 /// Core VERSION/VERACK bound: 60s from TCP connect/accept. Timeout drops the stream.
@@ -1438,15 +1438,15 @@ pub async fn inbound_connect_and_handshake(
         true,
         crate::peers::PeerConnType::Inbound,
     );
-    let wire = sess.new_wire();
+    let counters_handle = sess.open_socket();
     sess.attach_tcp_shutdown(tcp_pre);
     // One deadline from accept through key exchange and VERSION/VERACK.
     // A per-read deadline would reset on each drip byte.
     let limit = inbound_handshake_limit(peers.peer_timeout_secs());
     let opened = tokio::time::timeout(limit, async {
         let perms = sess.net_perm_flags();
-        let (mut reader, mut writer, wire, tcp_shutdown) =
-            match open_inbound_with_wire(stream, magic, wire, perms).await {
+        let (mut reader, mut writer, counters, tcp_shutdown) =
+            match open_inbound(stream, magic, counters_handle, perms).await {
                 Ok(x) => x,
                 Err(NetError::Protocol("magic-prefixed ellswift")) => {
                     while !sess.stop.load(Ordering::SeqCst) {
@@ -1481,10 +1481,10 @@ pub async fn inbound_connect_and_handshake(
             policy,
         )
         .await?;
-        Ok((their_version, reader, writer, wire, tcp_shutdown))
+        Ok((their_version, reader, writer, counters, tcp_shutdown))
     })
     .await;
-    let (their_version, reader, writer, wire, tcp_shutdown) = match opened {
+    let (their_version, reader, writer, counters, tcp_shutdown) = match opened {
         Ok(Ok(opened)) => opened,
         Ok(Err(e)) => {
             let _ = peers.disconnect_id(sess.id);
@@ -1507,7 +1507,7 @@ pub async fn inbound_connect_and_handshake(
         endpoint,
         &their_version,
         crate::peers::PeerConnType::Inbound,
-        wire,
+        counters,
     ) else {
         let _ = peers.disconnect_id(sess.id);
         return Err(NetError::Protocol("banned"));
@@ -1526,12 +1526,13 @@ pub async fn connect_and_handshake_timed(
     inbound: bool,
     user_agent: &str,
     policy: HandshakePolicy<'_>,
+    counters_handle: CountersHandle,
 ) -> Result<
     (
         VersionMessage,
         V2Reader,
         V2Writer,
-        crate::v2::WireBytes,
+        Arc<SocketCounters>,
         std::net::TcpStream,
     ),
     NetError,
@@ -1547,6 +1548,7 @@ pub async fn connect_and_handshake_timed(
             inbound,
             user_agent,
             policy,
+            counters_handle,
         ),
     )
     .await
@@ -1613,7 +1615,8 @@ pub async fn run_feeler_inner(
     user_agent: &str,
     peers: &crate::peers::PeerHub,
 ) -> Result<(), NetError> {
-    let (mut reader, mut writer, _wire, _tcp_shutdown) = open_v2(stream, magic, false).await?;
+    let (mut reader, mut writer, _counters, _tcp_shutdown) =
+        open_v2(stream, magic, false, peers.net_totals().open_socket()).await?;
     let services = local_service_flags(peers.is_pruned(), Some(peers));
     let now = SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -2591,7 +2594,16 @@ pub fn on_inv_flush(
 struct OpenedPeerWriter {
     peer_s: String,
     out_tx: PeerOutTx,
-    writer_task: tokio::task::JoinHandle<()>,
+    writer_task: AbortOnDrop,
+}
+
+/// Aborts the task when dropped. Dropping a `JoinHandle` only detaches the task.
+struct AbortOnDrop(tokio::task::JoinHandle<()>);
+
+impl Drop for AbortOnDrop {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
 }
 
 /// Handshake bytes and the writer task. The read loop starts only after this
@@ -2648,9 +2660,13 @@ async fn open_peer_writer(
     }
 
     let writer_session = meta.session.clone();
-    let writer_task = tokio::spawn(run_writer_task(writer, out_rx, writer_session));
+    let writer_task = AbortOnDrop(tokio::spawn(run_writer_task(
+        writer,
+        out_rx,
+        writer_session,
+    )));
     if let Some(s) = meta.session.as_ref() {
-        s.set_writer_abort(writer_task.abort_handle());
+        s.set_writer_abort(writer_task.0.abort_handle());
     }
 
     if let Some(s) = meta.session.as_ref() {
@@ -2818,7 +2834,7 @@ pub async fn peer_session_with(
                     )
                     .await?;
                 }
-                writer_done = &mut writer_task => {
+                writer_done = &mut writer_task.0 => {
                     let _ = writer_done;
                     apply_queued_decodes(
                         &mut decode_q,
@@ -3280,11 +3296,9 @@ pub async fn peer_session_with(
 
     drop(out_tx);
     // If select! already joined the writer, do not await again (would pend).
-    if writer_task.is_finished() {
-        drop(writer_task);
-    } else {
-        writer_task.abort();
-        let _ = writer_task.await;
+    if !writer_task.0.is_finished() {
+        writer_task.0.abort();
+        let _ = (&mut writer_task.0).await;
     }
     match &result {
         Ok(()) => rbitcoin_log::debug!(P2p, "session {peer_s} closed"),
@@ -3536,6 +3550,10 @@ pub fn maybe_expire_pending_cmpct(
     Ok(true)
 }
 
+/// Every tip-follow body `getdata` goes through here. While catch-up owns
+/// the chain the IBD engine fetches bodies, so this asks nothing and drops
+/// this session's asks for `want`: none is left in flight to time the peer
+/// out, and the bodies stay claimable.
 #[doc(hidden)]
 pub fn queue_block_getdata(
     hub: &ChainHub,
@@ -3545,6 +3563,12 @@ pub fn queue_block_getdata(
     want: &[BlockHash],
     compact: bool,
 ) -> Result<(), NetError> {
+    if hub.catch_up_owns_chain() {
+        for hash in want {
+            requested_blocks.remove(hash);
+        }
+        return Ok(());
+    }
     if want.is_empty() {
         return Ok(());
     }
@@ -4767,9 +4791,11 @@ fn learn_addrfetch_reply(
         // Node time, as the bucket's start (`connected_at`) is.
         let now = s.clock_now();
         let allow = s.take_addr_tokens(list.len(), now.saturating_mul(1000));
-        ph.learn_addrv2(s.net, &list[..allow], now);
-        if n > 1 {
-            ph.note_addrfetch_reply();
+        if ph.learn_addrv2(s.net, &list[..allow], now) > 0 {
+            ph.note_addrfetch_rows(s.net);
+            if n > 1 {
+                ph.note_addrfetch_reply();
+            }
         }
     }
     if n > 1 {
@@ -5721,10 +5747,99 @@ struct CollectedInv {
     tx_inv_hex: Option<String>,
 }
 
+/// The gate `collect_inv_items` applies to the tx items of one message:
+/// relay on (node-wide or the peer's `relay` permission) and not in IBD.
+/// Read once per message, so the choice of where the message is classified
+/// and the classification itself see the same answer.
+fn inv_tx_gate(hub: &ChainHub, session: Option<&crate::peers::LivePeer>) -> bool {
+    let relay_allowed = hub.mempool().is_some_and(|m| m.relay_enabled())
+        || session.is_some_and(|s| s.session_relay_perm());
+    relay_allowed && !hub.in_ibd()
+}
+
+/// A txid item is classified with Core `AlreadyHaveTx` by txid, which reads
+/// the store (Class A at tip) for a txid the mempool lacks. A `wtxidrelay`
+/// peer's txid items are skipped inside the job without a read.
+fn inv_reads_store(relay: bool, items: &[Inventory]) -> bool {
+    relay
+        && items.iter().any(|item| {
+            matches!(
+                item,
+                Inventory::Transaction(_) | Inventory::WitnessTransaction(_)
+            )
+        })
+}
+
+/// [`collect_inv_items`] with the tx gate read once. A message that can read
+/// the store is classified off the Tokio worker: on the blocking pool when
+/// the hub and the session are shared (a live node), else on a scoped thread
+/// the caller joins (a hub without [`ChainHub::into_arc`] is not a live
+/// node). A session no longer in its peer table is closing, and its txid
+/// items are not classified. The session applies the result in message
+/// order after the join. The job holds no decode permit: the session applies
+/// no later frame before it returns, so each session has at most one job in
+/// flight.
+async fn collect_inv_items_job(
+    hub: &ChainHub,
+    session: Option<&crate::peers::LivePeer>,
+    items: &[Inventory],
+) -> Result<CollectedInv, NetError> {
+    let relay = inv_tx_gate(hub, session);
+    hub.run_after_inv_gate();
+    let gate = InvTxGate {
+        relay,
+        classify_txids: true,
+    };
+    if !inv_reads_store(relay, items) {
+        return Ok(collect_inv_items(hub, session, items, gate));
+    }
+    let Some(owned_hub) = hub.shared_arc() else {
+        return std::thread::scope(|scope| {
+            scope
+                .spawn(|| {
+                    let _region = crate::reactor::BlockingRegion::enter();
+                    collect_inv_items(hub, session, items, gate)
+                })
+                .join()
+        })
+        .map_err(|_| NetError::Protocol("txid inv job join failed"));
+    };
+    let owned_session = match session {
+        None => None,
+        Some(s) => match s.peer_hub().and_then(|peers| peers.get(s.id)) {
+            Some(owned) => Some(owned),
+            None => {
+                let gate = InvTxGate {
+                    relay,
+                    classify_txids: false,
+                };
+                return Ok(collect_inv_items(hub, session, items, gate));
+            }
+        },
+    };
+    let items = items.to_vec();
+    tokio::task::spawn_blocking(move || {
+        let _region = crate::reactor::BlockingRegion::enter();
+        collect_inv_items(&owned_hub, owned_session.as_deref(), &items, gate)
+    })
+    .await
+    .map_err(|_| NetError::Protocol("txid inv job join failed"))
+}
+
+/// The tx gate of one `inv` message, read by [`inv_tx_gate`].
+#[derive(Clone, Copy)]
+struct InvTxGate {
+    relay: bool,
+    /// False only where the message runs on the caller and its txid items
+    /// would read the store there.
+    classify_txids: bool,
+}
+
 fn collect_inv_items(
     hub: &ChainHub,
     session: Option<&crate::peers::LivePeer>,
     items: &[Inventory],
+    gate: InvTxGate,
 ) -> CollectedInv {
     let mut blocks = Vec::new();
     let mut want = Vec::new();
@@ -5733,9 +5848,6 @@ fn collect_inv_items(
     let mut tx_inv_hex: Option<String> = None;
     let mut seen_txids: HashSet<bitcoin::Txid> = HashSet::new();
     let mut seen_wtxids: HashSet<bitcoin::Wtxid> = HashSet::new();
-    let relay_allowed = hub.mempool().is_some_and(|m| m.relay_enabled())
-        || session.is_some_and(|s| s.session_relay_perm());
-    let mut relay: Option<bool> = None;
     let wtxid_peer_scan = std::cell::OnceCell::new();
     let mut backlog = session
         .filter(|s| s.mempool_sync.sent())
@@ -5757,7 +5869,7 @@ fn collect_inv_items(
                 if !seen_txids.insert(*txid) {
                     continue;
                 }
-                let do_relay = *relay.get_or_insert_with(|| relay_allowed && !hub.in_ibd());
+                let do_relay = gate.relay && gate.classify_txids;
                 let ann = crate::mempool_sync::WaitingAnn {
                     hash: txid.to_byte_array(),
                     wtxid: false,
@@ -5781,7 +5893,7 @@ fn collect_inv_items(
                 if !seen_wtxids.insert(*wtxid) {
                     continue;
                 }
-                let do_relay = *relay.get_or_insert_with(|| relay_allowed && !hub.in_ibd());
+                let do_relay = gate.relay;
                 let ann = crate::mempool_sync::WaitingAnn {
                     hash: wtxid.to_byte_array(),
                     wtxid: true,
@@ -6079,7 +6191,7 @@ pub async fn on_inv(
     if let Some(s) = session {
         crate::mempool_sync::note_listed(hub, s, items);
     }
-    let collected = collect_inv_items(hub, session, items);
+    let collected = collect_inv_items_job(hub, session, items).await?;
     if let Some(mp) = hub.mempool() {
         mp.note_inv_tx(collected.inv_tx_n);
         let gd_tx = collected
@@ -6174,6 +6286,9 @@ pub fn on_inv_txid(
     if !relay {
         return None;
     }
+    // `try_contains` below reads the store for a txid the mempool lacks, so
+    // a live node calls this on the blocking pool (`collect_inv_items_job`).
+    crate::reactor::assert_not_reactor("txid inv store lookup");
     let mp = hub.mempool()?;
     // Core `AlreadyHaveTx` (without the reconsiderable set): a recent reject
     // is not asked for again, from this peer or another. The child of a
@@ -7237,7 +7352,7 @@ fn queue_claimed_block_getdata(
     if compact {
         for hash in &claimed {
             if compact_getdata_near_tip(hub, hash) {
-                ask_other_hb_for_block(session, *hash);
+                ask_other_hb_for_block(hub, session, *hash);
             }
         }
     }
@@ -7246,8 +7361,16 @@ fn queue_claimed_block_getdata(
 
 /// While one peer owes a body, ask other high-bandwidth compact peers too.
 /// At most two more, and an outbound when the announcer is inbound and one
-/// exists. The hub claim stays with the first ask.
-fn ask_other_hb_for_block(session: Option<&crate::peers::LivePeer>, hash: BlockHash) {
+/// exists. The hub claim stays with the first ask. Nothing while catch-up
+/// owns the chain, as in [`queue_block_getdata`].
+fn ask_other_hb_for_block(
+    hub: &ChainHub,
+    session: Option<&crate::peers::LivePeer>,
+    hash: BlockHash,
+) {
+    if hub.catch_up_owns_chain() {
+        return;
+    }
     let Some(announcer) = session else {
         return;
     };
@@ -7592,7 +7715,7 @@ async fn finish_block_accept(
             let compact = getdata_use_compact(hub, follow.cmpct_version);
             drain_pending(hub, out_tx, follow, compact, session).await
         }
-        Err(e @ NetError::Store(_)) => {
+        Err(e) if e.is_local_fault() => {
             note_store_fault_keep_session(hash, &e);
             Ok(())
         }
@@ -7745,6 +7868,13 @@ pub async fn on_cmpctblock(
     // The header job awaits. A body another session stored meanwhile took its
     // transactions out of the mempool, so a reconstruct would ask for them.
     if hub.has_block(&hash) {
+        follow.requested_blocks.remove(&hash);
+        return Ok(());
+    }
+    // The IBD engine fetches bodies while catch-up owns the chain. The
+    // header is kept; the body is not rebuilt, and no `getblocktxn` or
+    // `getdata` goes out for it.
+    if hub.catch_up_owns_chain() {
         follow.requested_blocks.remove(&hash);
         return Ok(());
     }
@@ -7961,7 +8091,7 @@ fn apply_cmpct_accept(
             maybe_select_hb_if_relay(hub, session);
         }
         Ok(_) => {}
-        Err(e @ NetError::Store(_)) if !net_error_is_store_not_found(&e) => {
+        Err(e) if e.is_local_fault() && !net_error_is_store_not_found(&e) => {
             note_store_fault_keep_session(hash, &e);
         }
         // Core `FillBlock` returns `READ_STATUS_FAILED` and asks the same
@@ -7985,7 +8115,7 @@ fn apply_cmpct_accept(
                 &[hash],
                 false,
             );
-            ask_other_hb_for_block(session, hash);
+            ask_other_hb_for_block(hub, session, hash);
         }
         Err(e) => {
             hub.settle_rejected_ask(ask, hash, &e);
@@ -8059,7 +8189,7 @@ pub fn on_cmpct_need_txn(
     out_tx.send(NetworkMessage::GetBlockTxn(GetBlockTxn {
         txs_request: crate::compact::missing_request(hash, &missing),
     }))?;
-    ask_other_hb_for_block(session, hash);
+    ask_other_hb_for_block(hub, session, hash);
     rbitcoin_log::debug!(
         P2p,
         "cmpct reconstruct {hash} missing={missing_n} awaiting blocktxn"
@@ -8137,17 +8267,38 @@ pub async fn on_blocktxn_got_block(
             let compact = getdata_use_compact(hub, follow.cmpct_version);
             drain_pending(hub, out_tx, follow, compact, session).await
         }
-        Err(e) => {
-            // Core asks no peer again for a body it holds invalid.
-            if hub.settle_rejected_ask(follow.requested_blocks.remove(&hash), hash, &e) {
-                if let Some(s) = session {
-                    s.release_cmpct_taken(hash);
-                }
-                return Ok(());
-            }
-            on_blocktxn_unconnectable(hub, out_tx, follow, session, hash)
-        }
+        Err(e) => on_blocktxn_rejected(hub, out_tx, follow, session, hash, &e),
     }
+}
+
+/// A filled compact block the hub refused for a reason other than a missing
+/// parent. A missing store row is matched first, as in
+/// `finish_block_accept`: [`ChainHub::settle_rejected_ask`] keeps that ask.
+#[doc(hidden)]
+pub fn on_blocktxn_rejected(
+    hub: &ChainHub,
+    out_tx: &PeerOutTx,
+    follow: &mut PeerFollowState,
+    session: Option<&crate::peers::LivePeer>,
+    hash: BlockHash,
+    e: &NetError,
+) -> Result<(), NetError> {
+    if e.is_local_fault() && !net_error_is_store_not_found(e) {
+        follow.requested_blocks.remove(&hash);
+        if let Some(s) = session {
+            s.release_cmpct_taken(hash);
+        }
+        note_store_fault_keep_session(hash, e);
+        return Ok(());
+    }
+    // Core asks no peer again for a body it holds invalid.
+    if hub.settle_rejected_ask(follow.requested_blocks.remove(&hash), hash, e) {
+        if let Some(s) = session {
+            s.release_cmpct_taken(hash);
+        }
+        return Ok(());
+    }
+    on_blocktxn_unconnectable(hub, out_tx, follow, session, hash)
 }
 
 #[doc(hidden)]
@@ -8166,7 +8317,7 @@ pub fn on_blocktxn_apply_fail(
         s.release_cmpct_taken(hash);
     }
     follow.ban_score = follow.ban_score.saturating_add(10);
-    ask_other_hb_for_block(session, hash);
+    ask_other_hb_for_block(hub, session, hash);
     queue_block_getdata(
         hub,
         out_tx,
@@ -8191,7 +8342,7 @@ pub fn on_blocktxn_unconnectable(
         s.release_cmpct_taken(hash);
     }
     follow.ban_score = follow.ban_score.saturating_add(10);
-    ask_other_hb_for_block(session, hash);
+    ask_other_hb_for_block(hub, session, hash);
     queue_block_getdata(
         hub,
         out_tx,
@@ -8342,14 +8493,19 @@ async fn fetch_parked_parents(
 /// Core `AlreadyHaveTx` for a received tx, which is dropped unvalidated: a
 /// recent reject, or a parked wtxid whose sender is no new announcer. Unlike
 /// Core, a mempool hit is not had here; it goes on to the duplicate handling
-/// in [`on_tx`].
+/// in [`on_tx`]. Returns why the tx is had, for the DEBUG line of the drop.
 fn already_had_unvalidated(
     mp: &crate::tx_relay::MempoolHub,
     txid: &bitcoin::Txid,
     wtxid: &bitcoin::Wtxid,
-) -> bool {
-    mp.try_recent_reject(wtxid)
-        || (mp.try_orphan_missing(wtxid).is_some() && !mp.try_contains(txid))
+) -> Option<&'static str> {
+    if mp.try_recent_reject(wtxid) {
+        return Some("recently rejected");
+    }
+    if mp.try_orphan_missing(wtxid).is_some() && !mp.try_contains(txid) {
+        return Some("already parked as an orphan");
+    }
+    None
 }
 
 pub async fn on_tx(
@@ -8383,7 +8539,12 @@ pub async fn on_tx(
             let trusted = session
                 .is_some_and(|s| s.peer_hub().is_some_and(|ph| ph.session_is_trusted_peer(s)));
             // The trusted peer already accepted the tx, so judge it again.
-            if !trusted && already_had_unvalidated(mp, &txid, &wtxid) {
+            if let Some(why) = (!trusted)
+                .then(|| already_had_unvalidated(mp, &txid, &wtxid))
+                .flatten()
+            {
+                let id = session.map(|s| s.id).unwrap_or(0);
+                rbitcoin_log::debug!(Txrelay, "skip {txid} (wtxid={wtxid}) from peer={id}: {why}");
                 mp.resolve_tx_request(&txid, &wtxid, false);
                 maybe_force_relay_recent_reject(hub, session, mp, txid, wtxid);
                 return Ok(());
@@ -10070,7 +10231,7 @@ pub async fn drain_pending_once(
                     );
                     hub.settle_rejected_ask(ask, h, &e);
                 }
-                Err(e @ NetError::Store(_)) => {
+                Err(e) if e.is_local_fault() => {
                     note_store_fault_keep_session(h, &e);
                 }
                 Err(e) => {

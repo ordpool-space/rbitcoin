@@ -2,7 +2,7 @@
 
 Pinned reference version: **Bitcoin Core v32.1** (the release nightly fuzz
 runs).
-Core's tests run from master `e211dd01`, after v32.1
+Core's tests run from master `f9e4b897`, after v32.1
 ([`docs/core-functional.md`](./docs/core-functional.md)).
 
 BIP324 v2 interop.
@@ -259,45 +259,32 @@ no funded count or sum, summary `value` 0. Consensus never lets it be
 spent (Core's `IsUnspendable`, `MAX_SCRIPT_SIZE`), so a balance for it
 would be value nobody can move.
 
-mempool/electrs answers such a script differently, and how depends on
-`--index-unspendables` (default off). It indexes an output only if
-`is_spendable` or that flag is set (`src/new_index/schema.rs`,
-`add_transaction`); `is_spendable` is false when the script's first opcode
-is of rust-bitcoin's legacy class `ReturnOp` or `IllegalOp`
-(`src/util/script.rs`), with no size rule. Its stats count `tx_count`,
-`funded_txo_count` and `funded_txo_sum` from those same rows
-(`stats_delta`). With the flag off, an `OP_RETURN` script has no rows:
-`tx_count` 0 and an empty history, where this node lists the paying
-transactions. With it on, every such output is a funded row:
-`funded_txo_count` is the number of outputs and `funded_txo_sum` their
-value, where this node answers 0 for both. So this node's `tx_count` above
-0 with `funded_txo_count` 0 matches neither mode.
-
 The genesis coinbase is in no scripthash view: no history row, balance, or
 UTXO. It cannot be spent, and Electrum height `0` means mempool.
 
 **Replaced blocks.** `chain_stats` count only the active chain. A disconnect
-removes the block's rows from the join and from the `--sh-totals` kept totals,
-so a transaction that the replacing block confirms again counts once, and an
-output only the replaced block paid counts never.
+removes the block's rows from the scripthash join and from the `--sh-totals`
+kept totals, so a transaction that the replacing block confirms again counts
+once, and an output only the replaced block paid counts never.
 
-ordpool-electrs (`ordpool-space/ordpool-electrs@9267405`; the same functions in
-`mempool/electrs@e55bd2a`) keeps a history row per indexed block, keyed by
-height and position in the block (`src/new_index/schema.rs:1947-1953`).
-`stats_delta` keeps a row when the block that confirms its txid on the best
-chain has the row's height, not when it is the row's own block
-(`src/new_index/schema.rs:1061-1076`). `reorg` deletes the rows of the blocks
-that the header list it holds rolls back (`src/new_index/schema.rs:288-351`).
-Until the first sync writes its tip (`:386`) that list starts empty on every
-start (`:66-78`), and once the rollback tip is written a failed deletion is not
-retried (`:336-351`). A row left from such a block, whose transaction the
+electrs (`mempool/electrs@e55bd2a`, `src/new_index/schema.rs`) keeps a
+history row per indexed block, keyed by height and position in the block
+(`:1916-1922`). `stats_delta` keeps a row when the block that confirms its
+txid on the best chain has the row's height, not when it is the row's own
+block (`:1062-1078`). `reorg` deletes the rows of the blocks that the header
+list it holds rolls back (`:288-320`, called from `update` at `:351`).
+Until the first sync writes its tip (`:387`) that list starts empty on every
+start (`:67-78`), and once the rollback tip is written a failed deletion is
+not retried (`:336-351`). A row left from such a block, whose transaction the
 active chain confirms at the same height, counts a second time in
 `funded_txo_count` and `funded_txo_sum` (and, for an input spending the
-script, in `spent_txo_count` and `spent_txo_sum`). Funded less spent stays
-above the script's unspent value by the duplicated outputs, unless the
-transaction spending them left a duplicate row as well. `tx_count` is
-unchanged, because rows of one block count each txid once (`:1080-1089`).
-Regtest: `a_replaced_block_leaves_no_output_in_the_chain_stats`
+script, in `spent_txo_count` and `spent_txo_sum`). Funded less spent then
+differs from the script's unspent value by the duplicated outputs that pay
+the script less the duplicated inputs that spend it: a duplicated spend
+offsets only the input it spends, not change the same transaction pays back
+to the script. `tx_count` is unchanged, because rows of one block count each
+txid once (`:1080-1090`). Regtest:
+`a_replaced_block_leaves_no_output_in_the_chain_stats`
 (`crates/rbitcoin-esplora/tests/esplora_sh_journey.rs`).
 
 `GET …/txs/summary` is a **dialect** route (not Blockstream Esplora `API.md`).
@@ -469,7 +456,7 @@ Electrum `testmempoolaccept` and Esplora `POST /txs/test` use the same walk.
 | server.ping / donation_address / peers.subscribe | done | `donation_address` is `""`; `peers.subscribe` is `[]`. |
 | JSON-RPC batch | done | A line holding a JSON array is a JSON-RPC 2.0 batch. Details follow. |
 | blockchain.tweaks.subscribe | done | `blockchain.tweaks.subscribe` streams tweak heights. Details follow. |
-| headers / block headers | done | Tip push on subscribe |
+| headers / block headers | done | Tip push on subscribe. `blockchain.block.header` and `blockchain.block.headers` refuse a non-zero `cp_height`: checkpoint proofs (`branch`, `root`) are not served. |
 | scripthash history / balance / listunspent | done | `blockchain.scripthash.get_history`, `blockchain.scripthash.get_balance` and `blockchain.scripthash.listunspent` serve scripthash rows. Details follow. |
 | scripthash.get_mempool / subscribe | done | `blockchain.scripthash.get_mempool`, `blockchain.scripthash.subscribe` and `blockchain.scripthash.unsubscribe` serve mempool rows and status. Details follow. |
 | transaction.get / get_merkle | done | `blockchain.transaction.get` and `blockchain.transaction.get_merkle` serve transaction rows. Details follow. |
@@ -623,6 +610,10 @@ A refused tx's error message carries the reason `sendrawtransaction` gives (`min
 A malformed request is still 1.
 The `-27` test needs the tx index, as RPC's does.
 `broadcast_package` wraps `accept_package` (Electrum **1.6**; P2P BIP331 still Q-48).
+Without `verbose`, it answers the 1.6 dictionary: `{"success": true}`, or `{"success": false, "errors": [{"txid", "error"}]}` for a refused package.
+A refusal names the member whose own admit failed, and every member when the package fails as a whole.
+A malformed request, an over-size package, and a node with no mempool are still JSON-RPC errors.
+With `verbose`, a refusal is still the daemon error, and the accepted result is keyed by txid with `allowed`, not Core's `submitpackage` object.
 
 ### transaction.testmempoolaccept
 
@@ -650,15 +641,17 @@ They are at least `mempoolminfee` like `estimatesmartfee`.
 
 These are Electrum **1.7** methods.
 `protocol_max` stays **1.6** until `scriptpubkey.*`.
+The status is the 1.7 dictionary: `{}` when no connected or mempool tx creates the outpoint, else `funder_height`, plus `spender_txhash` and `spender_height` once it is spent.
 Spent = confirmed-strong or mempool.
-A confirmed spend's `height` is the spending block's, so the status changes only when a block touches the outpoint.
-A mempool accept that spends a subscribed outpoint, or frees it by replacing its spender, pushes that outpoint at once.
-If the session's mempool announce channel lags past its buffer, it resubscribes at the current tail and pushes every subscribed outpoint whose pool spender changed.
-Each tip pushes the subscribed outpoints its block creates or spends, and those whose pool spender is no longer the one last pushed.
+A mempool tx's height is 0, or -1 when it spends another mempool tx.
+A confirmed spend's `spender_height` is the spending block's, not the tip's.
+A mempool accept that creates or spends a subscribed outpoint, or replaces its funder or spender, pushes that outpoint at once.
+If the session's mempool announce channel lags past its buffer, it resubscribes at the current tail and pushes every subscribed outpoint whose mempool funder or spender, or either one's height, changed.
+Each tip pushes the subscribed outpoints its block creates or spends, and those whose mempool funder or spender, or either one's height, is no longer the one last pushed.
 A spender that leaves the mempool any other way (eviction, expiry, a block conflict, a package that is rolled back) is reported at the next tip, and so is the spender a rollback puts back.
 That check reads the pool only.
 A reorg, a skipped or missed tip, or a block that cannot be read pushes every subscribed outpoint, and so does the tip after a status that could not be read.
-An unspent answer waits for the pool to settle the same way (`chain view moved`).
+Every answer waits for the pool to settle the same way (`chain view moved`).
 
 ### silentpayments.subscribe / unsubscribe
 

@@ -253,3 +253,23 @@ fn same_pack_height_replace_does_not_double_count_bytes() {
     assert!(m.get(Fk(11)).is_none());
     assert!(m.get(Fk(10)).is_some());
 }
+
+/// One past the last id is not in the pack.
+#[test]
+fn wloc_pin_one_past_the_last_id_has_no_cover() {
+    let mut m = WriteCreateLocRam::default();
+    m.note(4, 9, &fks(&[10, 11]), &loc(&[10, 11]));
+    assert_eq!(m.cover_height(Fk(11)), Some(4));
+    assert_eq!(m.cover_height(Fk(12)), None);
+}
+
+/// A wider lower pack that extends past the id still owns it when a higher
+/// pack also contains that id.
+#[test]
+fn wloc_pin_wider_lower_pack_owns_the_overlap() {
+    let mut m = WriteCreateLocRam::default();
+    m.note(1, 9, &fks(&[10, 11, 12, 13]), &loc(&[10, 11, 12, 13]));
+    m.note(2, 9, &fks(&[12]), &loc(&[12]));
+    assert_eq!(m.cover_height(Fk(12)), Some(1));
+    assert_eq!(m.get(Fk(12)).unwrap().txout, pair(12).txout);
+}

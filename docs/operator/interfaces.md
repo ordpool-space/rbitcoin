@@ -95,6 +95,7 @@ An Esplora request that finds the in-flight cap full waits. The wait counts agai
 | Limit | Default | Role |
 |-------|---------|------|
 | Max connections | 256 | Concurrent Electrum TCP clients. Esplora accepts up to 8× `--esplora-max-inflight` sockets; a further socket is closed. A socket that sends no headers is closed at the idle timeout |
+| Max connections per source | 16 (`--electrum-max-conn-per-source`, `--esplora-max-conn-per-source`) | Concurrent connections one source address may hold: IPv4 `/32`, IPv6 `/64` (IPv4-mapped IPv6 as its IPv4). `0` turns it off. Loopback peers and `--wallet-trusted-proxy` addresses are exempt; unix listeners are not capped. More than 16 wallets behind one NAT or CGNAT address share the cap; raise it for such a network. Refusals are logged at most once per second |
 | Max Esplora in flight | 256 (`--esplora-max-inflight`) | Esplora requests in flight across the listener, every route together. Further requests wait for a slot, within the request timeout (408). A request body is read before the request takes a slot, under its own permit (as many as slots) and a 30 s deadline (408), so a slow upload holds no slot |
 | Min Esplora drain rate | 16 KiB/s (`--esplora-min-drain-rate`) | A response write may stall for the request timeout; its total stalled time must stay under that plus bytes-written/rate. A reader that accepts a trickle is disconnected |
 | Max request line | 1 MiB | One JSON-RPC line including `\n` |
@@ -107,7 +108,14 @@ An Esplora request that finds the in-flight cap full waits. The wait counts agai
 | Heavy SH joins at once | 1 (`--heavy-sh-creates`, default 10000) | Node-wide: an unpaged Electrum/Esplora join above N creates waits for any other such join, from any connection or batch. Lighter joins stay parallel. **0** turns it off. Esplora outspends replies over 10,000 entries take the same turn regardless of N |
 
 Edge rate-limits, auth, and TLS cipher policy stay on the proxy. See
-[`SECURITY.md`](../../SECURITY.md).
+[`SECURITY.md`](../../SECURITY.md). The per-source cap exempts loopback and
+any address listed with repeatable `--wallet-trusted-proxy`. Tor `ADD_ONION`
+and I2P forward both deliver remote clients as 127.0.0.1, so those clients
+are on the exempt loopback path and never take a share: one of them can
+still hold every slot. When clients reach the node through a reverse proxy
+the node sees the proxy's address for everyone and cannot tell them apart:
+the proxy must enforce its own per-client limit (for nginx, `limit_conn`
+keyed on the client address, e.g. 16).
 
 ## Client benchmark (Electrum / Esplora)
 

@@ -90,11 +90,12 @@ pub struct Orphanage {
     peer_weight: HashMap<u64, u64>,
     max_weight: u64,
     max_count: usize,
-    /// Orphans `take_children_of` removed and that are not parked or admitted yet.
+    /// Orphans `take_children_of` removed and that are not parked or admitted
+    /// yet, one record per take, keyed by its generation.
     ///
     /// A disconnect in that gap cannot see `by_wtxid`. It edits this map, and
     /// the repark uses the result instead of the announcer list from the take.
-    taken: HashMap<Wtxid, TakenOrphan>,
+    taken: HashMap<u64, TakenOrphan>,
     /// Next generation for [`Self::taken`]. Zero is never assigned.
     next_taken_gen: u64,
     evicted: EvictionTally,
@@ -109,15 +110,6 @@ pub struct Orphanage {
 struct TakenOrphan {
     announcers: BTreeSet<u64>,
     drop: bool,
-    gen: u64,
-}
-
-/// What the repark should do with an orphan that was taken.
-pub(crate) enum TakenClaim {
-    /// Park under these peers. Empty means the orphan never had an announcer.
-    Keep(Vec<u64>),
-    /// The last announcer disconnected while the orphan was out. Do not park.
-    Drop,
 }
 
 impl Orphanage {
@@ -557,11 +549,10 @@ impl Orphanage {
                 let announcers = e.announcers;
                 let gen = self.alloc_taken_gen();
                 self.taken.insert(
-                    cid,
+                    gen,
                     TakenOrphan {
                         announcers: announcers.clone(),
                         drop: false,
-                        gen,
                     },
                 );
                 out.push(OrphanSnapshot {
@@ -610,27 +601,20 @@ impl Orphanage {
         self.next_taken_gen
     }
 
-    /// Consume the in-flight record. `None` when this tx was not taken.
-    pub(crate) fn claim_taken(&mut self, wtxid: &Wtxid) -> Option<TakenClaim> {
-        let taken = self.taken.remove(wtxid)?;
-        if taken.drop {
-            Some(TakenClaim::Drop)
-        } else {
-            Some(TakenClaim::Keep(taken.announcers.into_iter().collect()))
-        }
+    /// Consume take `gen`'s record and return the peers to park under.
+    /// Empty means the orphan never had an announcer.
+    ///
+    /// `None` when the last announcer disconnected while the orphan was out,
+    /// or when `gen` is not an open take.
+    pub(crate) fn claim_taken(&mut self, gen: u64) -> Option<Vec<u64>> {
+        let taken = self.taken.remove(&gen)?;
+        (!taken.drop).then(|| taken.announcers.into_iter().collect())
     }
 
-    /// Drop the in-flight record when it is still the one `gen` inserted.
-    ///
-    /// A newer take of the same wtxid must survive. The repark already consumed
-    /// its own record, so this only clears an admit or a reject that did not park.
-    pub fn forget_taken_gen(&mut self, wtxid: &Wtxid, gen: u64) {
-        if gen == 0 {
-            return;
-        }
-        if self.taken.get(wtxid).is_some_and(|t| t.gen == gen) {
-            self.taken.remove(wtxid);
-        }
+    /// Drop take `gen`'s record: its orphan was admitted, or rejected without
+    /// a repark. Another take of the same orphan keeps its own record.
+    pub fn forget_taken_gen(&mut self, gen: u64) {
+        self.taken.remove(&gen);
     }
 
     pub fn announcers_of(&self, wtxid: &Wtxid) -> Vec<u64> {

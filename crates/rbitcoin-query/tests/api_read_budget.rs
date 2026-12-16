@@ -246,3 +246,92 @@ async fn one_permit_goes_round_the_waiting_surfaces() {
         .expect("then RPC again")
         .unwrap();
 }
+
+/// Aborting the earlier waiter leaves the later one queued, and that later
+/// waiter receives the freed permit.
+#[tokio::test]
+async fn budget_pin_dropped_wait_leaves_the_later_waiter() {
+    use rbitcoin_query::ApiReadBudget;
+
+    let budget = ApiReadBudget::new(1, &[Rpc, Electrum]);
+    let held = budget.try_acquire(Rpc).expect("the one permit");
+    let first = {
+        let budget = Arc::clone(&budget);
+        tokio::spawn(async move { budget.acquire(Electrum).await })
+    };
+    queued(&budget, Electrum, 1).await;
+    let second = {
+        let budget = Arc::clone(&budget);
+        tokio::spawn(async move { budget.acquire(Electrum).await })
+    };
+    queued(&budget, Electrum, 2).await;
+    first.abort();
+    let _ = first.await;
+    assert_eq!(budget.waiting(Electrum), 1, "the later waiter stays queued");
+    drop(held);
+    tokio::time::timeout(Duration::from_secs(2), second)
+        .await
+        .expect("the later waiter receives the freed permit")
+        .unwrap();
+}
+
+/// A surface that holds exactly its minimum does not take a freed permit
+/// ahead of a surface that holds less, even when the minimum holder is
+/// earlier in the scan.
+#[tokio::test]
+async fn budget_pin_at_minimum_does_not_steal_from_below() {
+    use rbitcoin_query::ApiReadBudget;
+
+    let budget = ApiReadBudget::new(6, &[Rpc, Rest, Electrum]);
+    let mut electrum = Vec::new();
+    for _ in 0..4 {
+        electrum.push(budget.try_acquire(Electrum).expect("electrum"));
+    }
+    let _rpc = [
+        budget.try_acquire(Rpc).expect("rpc"),
+        budget.try_acquire(Rpc).expect("rpc"),
+    ];
+    assert_eq!(budget.available(), 0);
+    let rpc_wait = {
+        let budget = Arc::clone(&budget);
+        tokio::spawn(async move { budget.acquire(Rpc).await })
+    };
+    queued(&budget, Rpc, 1).await;
+    let rest_wait = {
+        let budget = Arc::clone(&budget);
+        tokio::spawn(async move { budget.acquire(Rest).await })
+    };
+    queued(&budget, Rest, 1).await;
+    drop(electrum.pop());
+    tokio::time::timeout(Duration::from_secs(2), rest_wait)
+        .await
+        .expect("REST, below its minimum, receives the permit")
+        .unwrap();
+    assert!(!rpc_wait.is_finished(), "RPC already holds its minimum");
+}
+
+/// A surface that already holds its ceiling does not take a freed permit.
+#[tokio::test]
+async fn budget_pin_ceiling_does_not_take_a_freed_permit() {
+    use rbitcoin_query::ApiReadBudget;
+
+    let budget = ApiReadBudget::new(4, &[Rpc, Electrum]);
+    let _rpc = [
+        budget.try_acquire(Rpc).expect("rpc"),
+        budget.try_acquire(Rpc).expect("rpc"),
+        budget.try_acquire(Rpc).expect("rpc"),
+    ];
+    let electrum = budget.try_acquire(Electrum).expect("electrum");
+    assert_eq!(budget.available(), 0);
+    let rpc_wait = {
+        let budget = Arc::clone(&budget);
+        tokio::spawn(async move { budget.acquire(Rpc).await })
+    };
+    queued(&budget, Rpc, 1).await;
+    drop(electrum);
+    assert_eq!(budget.waiting(Rpc), 1, "RPC is at its ceiling");
+    assert_eq!(budget.held(Rpc), 3);
+    assert_eq!(budget.available(), 1);
+    rpc_wait.abort();
+    let _ = rpc_wait.await;
+}

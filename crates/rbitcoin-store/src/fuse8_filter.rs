@@ -75,14 +75,20 @@ impl SealedFuse8 {
 
     /// Write current (v2) layout.
     pub fn write_to(&self, path: &Path) -> Result<(), StoreError> {
-        let body = encode_body(&self.filter);
+        // A mapped filter may be backed by `path`; File::create would truncate
+        // the fingerprints out from under the write.
+        let Fingerprints::Heap(fp) = &self.filter.fingerprints else {
+            return Err(StoreError::Rejected("fuse8 write needs heap fingerprints"));
+        };
+        let body_len = (28usize + fp.len()) as u64;
+        let mut hdr = [0u8; 44];
+        hdr[0..4].copy_from_slice(MAGIC);
+        hdr[4..8].copy_from_slice(&VERSION_V2.to_le_bytes());
+        hdr[8..16].copy_from_slice(&body_len.to_le_bytes());
+        hdr[16..44].copy_from_slice(&encode_v2_header(&self.filter));
         let mut f = File::create(path).map_err(|e| StoreError::io(path, e))?;
-        f.write_all(MAGIC).map_err(|e| StoreError::io(path, e))?;
-        f.write_all(&VERSION_V2.to_le_bytes())
-            .map_err(|e| StoreError::io(path, e))?;
-        f.write_all(&(body.len() as u64).to_le_bytes())
-            .map_err(|e| StoreError::io(path, e))?;
-        f.write_all(&body).map_err(|e| StoreError::io(path, e))?;
+        f.write_all(&hdr).map_err(|e| StoreError::io(path, e))?;
+        f.write_all(fp).map_err(|e| StoreError::io(path, e))?;
         f.durable_sync_all().map_err(|e| StoreError::io(path, e))?;
         Ok(())
     }
@@ -200,15 +206,21 @@ pub fn parse_v2_geometry(payload: &[u8]) -> Result<V2Geometry, StoreError> {
     })
 }
 
+fn encode_v2_header(filter: &BinaryFuse8) -> [u8; 28] {
+    let mut hdr = [0u8; 28];
+    hdr[0..8].copy_from_slice(&filter.seed.to_le_bytes());
+    hdr[8..12].copy_from_slice(&filter.segment_length.to_le_bytes());
+    hdr[12..16].copy_from_slice(&filter.segment_length_mask.to_le_bytes());
+    hdr[16..20].copy_from_slice(&filter.segment_count_length.to_le_bytes());
+    hdr[20..28].copy_from_slice(&(filter.fingerprints.len() as u64).to_le_bytes());
+    hdr
+}
+
 #[doc(hidden)]
 pub fn encode_body(filter: &BinaryFuse8) -> Vec<u8> {
     let fp = filter.fingerprints.as_slice();
-    let mut body = Vec::with_capacity(8 + 4 + 4 + 4 + 8 + fp.len());
-    body.extend_from_slice(&filter.seed.to_le_bytes());
-    body.extend_from_slice(&filter.segment_length.to_le_bytes());
-    body.extend_from_slice(&filter.segment_length_mask.to_le_bytes());
-    body.extend_from_slice(&filter.segment_count_length.to_le_bytes());
-    body.extend_from_slice(&(fp.len() as u64).to_le_bytes());
+    let mut body = Vec::with_capacity(28 + fp.len());
+    body.extend_from_slice(&encode_v2_header(filter));
     body.extend_from_slice(fp);
     body
 }

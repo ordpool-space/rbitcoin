@@ -48,6 +48,9 @@ pub const FILE_HEADER_LEN: usize = 16;
 /// Bytes [`TableFile::create`] leaves past the header. A longer file is payload.
 pub(crate) const CREATE_FILE_SLACK: u64 = 64;
 
+/// Block multiple used when releasing excess preallocated tail bytes.
+const PREALLOC_TRIM_BLOCK: u64 = 4096;
+
 /// Sibling `{filename}.tmp` next to `path` (keeps compound suffixes like `.idx`).
 pub fn tmp_sidecar_path(path: &Path) -> PathBuf {
     let mut name = path
@@ -961,6 +964,10 @@ impl TableFile {
     /// For files whose lengths a separate commit names: a header write would
     /// rewrite the first block, and a cut on a block boundary rewrites none.
     pub fn shrink_to(&self, len: u64) -> Result<(), StoreError> {
+        self.shrink_len(len).map(|_| ())
+    }
+
+    fn shrink_len(&self, len: u64) -> Result<u64, StoreError> {
         self.refuse_if_poisoned()?;
         crate::page_guard::refuse_if_latched(&self.path)?;
         let file = self.file.lock().unwrap_or_else(|e| e.into_inner());
@@ -969,12 +976,41 @@ impl TableFile {
             .map_err(|e| StoreError::io(&self.path, e))?
             .len();
         if len >= now {
-            return Ok(());
+            return Ok(0);
         }
         set_file_len(&file, &self.path, len)?;
-        drop(file);
         self.file_cap.store(len, Ordering::Release);
-        Ok(())
+        drop(file);
+        Ok(now - len)
+    }
+
+    /// Release excess preallocated tail past the published end on a 4 KiB
+    /// block boundary, without rewriting the header. Returns bytes released.
+    ///
+    /// Safe only when no concurrent append is active on this file.
+    #[doc(hidden)]
+    pub fn trim_prealloc(&self) -> Result<u64, StoreError> {
+        if self.trailing_header {
+            return Ok(0);
+        }
+        if self.grow_policy.load(Ordering::Acquire) == GrowPolicy::Sparse as u8 {
+            return Ok(0);
+        }
+        let keep = self
+            .published_len
+            .load(Ordering::Acquire)
+            .max(self.header_cap.load(Ordering::Acquire));
+        let target = keep
+            .div_ceil(PREALLOC_TRIM_BLOCK)
+            .saturating_mul(PREALLOC_TRIM_BLOCK);
+        self.shrink_len(target)
+    }
+
+    pub(crate) fn trim_prealloc_with_policy(&self, tighten_slab: bool) -> Result<u64, StoreError> {
+        if tighten_slab {
+            self.tighten_slab();
+        }
+        self.trim_prealloc()
     }
 
     /// Store `logical` as the prefixed-header length.
@@ -1474,6 +1510,15 @@ impl TableFile {
 
     pub fn set_grow_policy(&self, policy: GrowPolicy) {
         self.grow_policy.store(policy as u8, Ordering::Release);
+    }
+
+    pub(crate) fn tighten_slab(&self) {
+        let _ = self.grow_policy.compare_exchange(
+            GrowPolicy::Slab as u8,
+            GrowPolicy::Tight1MiB as u8,
+            Ordering::AcqRel,
+            Ordering::Acquire,
+        );
     }
 
     pub fn ensure_capacity(&self, need: u64) -> Result<(), StoreError> {

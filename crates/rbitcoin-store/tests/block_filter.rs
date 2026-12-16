@@ -1151,3 +1151,38 @@ fn a_filter_record_over_the_size_cap_fails_the_read() {
         Err(StoreError::Corrupt(_))
     ));
 }
+
+#[test]
+fn trim_prealloc_releases_body_headroom_and_tightens_future_growth() {
+    let dir = tmp_dir();
+    let t = BlockFilterTable::open_or_create(&dir).unwrap();
+    put_range(&t, 0, 3);
+    let body_path = BlockFilterTable::seg_dirs(&dir).body_path(0);
+    {
+        let inner = t.read();
+        inner.segs[0]
+            .body
+            .ensure_capacity_grow(8 * 1024 * 1024)
+            .unwrap();
+    }
+    assert_eq!(fs::metadata(&body_path).unwrap().len(), 8 * 1024 * 1024);
+
+    let released = t.trim_prealloc(true).unwrap();
+    let trimmed_len = fs::metadata(&body_path).unwrap().len();
+    assert!(released > 7 * 1024 * 1024, "released={released}");
+    assert_eq!(trimmed_len % 4096, 0);
+    assert!(trimmed_len <= 4096);
+
+    let four = 4 * 1024 * 1024u64;
+    {
+        let inner = t.read();
+        inner.segs[0].body.ensure_capacity_grow(four).unwrap();
+    }
+    assert_eq!(fs::metadata(&body_path).unwrap().len(), four + (1 << 20));
+    t.trim_prealloc(true).unwrap();
+    drop(t);
+
+    let reopened = BlockFilterTable::open(&dir).unwrap();
+    assert_eq!(reopened.next_height(), Height(4));
+    assert_eq!(reopened.filter(Height(2)).unwrap().unwrap().0, vec![2u8; 5]);
+}

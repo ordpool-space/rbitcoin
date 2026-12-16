@@ -3361,3 +3361,242 @@ fn store_fence_and_seqsigwit_cells() {
     let hits = s.connected_in_unsynced_head(1, &keys, || false).unwrap();
     assert_eq!(hits.len(), 2);
 }
+
+#[test]
+fn shutdown_flush_and_tip_trim_release_slab_prealloc() {
+    let dir = tmp();
+    let s = Store::open_or_create_tiny(&dir).unwrap();
+    let create = coinbase_item([0x33u8; 32], vec![OutputRecord::unspent(50, vec![0x51])]);
+    let fks = s.put_tx_full_batch_indexed(&[create], true).unwrap();
+    let hdr = HeaderRecord {
+        prev_fk: Fk::NULL,
+        version: 1,
+        timestamp: 1,
+        bits: 0x207fffff,
+        nonce: 0,
+        merkle_root: [0u8; 32],
+        hash: [0x44u8; 32],
+        size: 0,
+        weight: 0,
+    };
+    let hfk = s.put_header(&hdr).unwrap();
+    let w = rbitcoin_store::ClassCWrite::for_test();
+    s.header_txs.put_range(&w, hfk, fks[0], 1).unwrap();
+    s.confirmed.set(&w, Height(0), hfk).unwrap();
+    s.strong_tx.set_strong(&w, fks[0], hfk).unwrap();
+    s.flush_class_c_tip().unwrap();
+
+    // Pre-grow representative Slab files past their logical end.
+    let slab = 4 * 1024 * 1024u64;
+    for tf in [
+        &s.txs.body.body,
+        &s.txs.seqsigwit.body,
+        &s.txs.txids.file,
+        &s.txs.input.body,
+        &s.txs.txstat.body,
+        &s.headers.body,
+        &s.spenders.body,
+        &s.confirmed.arr.file,
+        &s.header_txs.first.file,
+        &s.header_txs.count.file,
+        &s.strong_tx.table.file,
+    ] {
+        tf.ensure_capacity_grow(slab).unwrap();
+    }
+    *s.datadir_bytes_cache.lock().unwrap() = Some((std::time::Instant::now(), 999));
+
+    // Unsealed shutdown does not trim preallocated tails.
+    s.flush_for_shutdown(false).unwrap();
+    assert_eq!(
+        std::fs::metadata(dir.path().join("txout.body"))
+            .unwrap()
+            .len(),
+        slab
+    );
+
+    // Sealed shutdown trims every Slab file and clears datadir_bytes_cache.
+    s.flush_for_shutdown(true).unwrap();
+    assert!(s.datadir_bytes_cache.lock().unwrap().is_none());
+    // A second shutdown flush with nothing left to trim is a clean no-op.
+    s.flush_for_shutdown(true).unwrap();
+    for name in [
+        "txout.body",
+        "seqsigwit.body",
+        "txid.body",
+        "input.body",
+        "txstat.body",
+        "header.body",
+        "spent.ovf",
+        "confirmed.body",
+        "header_txs_first.body",
+        "header_txs_count.body",
+        "strong_tx.body",
+    ] {
+        let len = std::fs::metadata(dir.path().join(name)).unwrap().len();
+        assert!(len < 64 * 1024, "{name} was not trimmed: {len}");
+        assert_eq!(len % 4096, 0, "{name} trim not 4 KiB aligned: {len}");
+    }
+
+    // Tip tightening keeps future growth on Slab files tight (+1 MiB, not doubling).
+    let four = 4 * 1024 * 1024u64;
+    s.txs.seqsigwit.body.ensure_capacity_grow(four).unwrap();
+    let released = s.trim_prealloc(true).unwrap();
+    assert!(released > 3 * 1024 * 1024, "released={released}");
+    s.txs.seqsigwit.body.ensure_capacity_grow(four).unwrap();
+    let tight_len = std::fs::metadata(dir.path().join("seqsigwit.body"))
+        .unwrap()
+        .len();
+    assert_eq!(tight_len, four + (1 << 20));
+    s.trim_prealloc(true).unwrap();
+    drop(s);
+
+    // Store reopens cleanly with every record intact.
+    let reopened = Store::open_tiny(&dir).unwrap();
+    assert_eq!(reopened.header_count(), 1);
+    assert_eq!(reopened.get_tx_full(fks[0]).unwrap().0.txid, [0x33u8; 32]);
+    assert!(reopened.is_confirmed_strong(fks[0]).unwrap());
+}
+
+#[test]
+fn trim_prealloc_partial_failure_still_tightens_and_invalidates_cache() {
+    let dir = tmp();
+    let s = Store::open_or_create_tiny(&dir).unwrap();
+    let slab = 4 * 1024 * 1024u64;
+    s.txs.body.body.ensure_capacity_grow(slab).unwrap();
+    s.confirmed.arr.file.ensure_capacity_grow(slab).unwrap();
+    *s.datadir_bytes_cache.lock().unwrap() = Some((std::time::Instant::now(), 999));
+
+    // Poison a file mid-way through Class A so trim hits an error after
+    // trimming `txout.body` and before reaching `confirmed.body`.
+    s.txs.txids.file.poison();
+    assert!(s.trim_prealloc(true).is_err());
+
+    // Earlier and later unpoisoned files still trimmed, switched to Tight1MiB,
+    // and invalidated `datadir_bytes_cache`.
+    assert!(
+        std::fs::metadata(dir.path().join("txout.body"))
+            .unwrap()
+            .len()
+            < 64 * 1024
+    );
+    assert!(
+        std::fs::metadata(dir.path().join("confirmed.body"))
+            .unwrap()
+            .len()
+            < 64 * 1024
+    );
+    assert!(s.datadir_bytes_cache.lock().unwrap().is_none());
+
+    s.confirmed.arr.file.ensure_capacity_grow(slab).unwrap();
+    assert_eq!(
+        std::fs::metadata(dir.path().join("confirmed.body"))
+            .unwrap()
+            .len(),
+        slab + (1 << 20)
+    );
+}
+
+#[test]
+fn trim_prealloc_serializes_with_concurrent_txstat_overflow_stamps() {
+    let dir = tmp();
+    let s = std::sync::Arc::new(Store::open_or_create_tiny(&dir).unwrap());
+    let wide = rbitcoin_store::TxStatRow {
+        fee_sat: u64::MAX / 4,
+        base: 2_000_000,
+        wit_extra: 3_000_000,
+    };
+    assert!(rbitcoin_store::txstat::pack_cell(&wide)
+        .unwrap()
+        .1
+        .is_some());
+    // Keep the block stamp inside sector 0 (`32..432` = 400 B for 50 rows) so
+    // the write-probe sector rule stays `ONE_SECTOR`, while 80 repeated stamps
+    // append ~40 KiB of overflow blobs across ~10 4 KiB boundaries in `txstat.ovf`.
+    let n_tx = 50usize;
+    let items: Vec<_> = (0..n_tx)
+        .map(|i| {
+            let mut txid = [0x44u8; 32];
+            txid[0] = (i & 0xff) as u8;
+            txid[1] = ((i >> 8) & 0xff) as u8;
+            coinbase_item(txid, vec![OutputRecord::unspent(50, vec![0x51])])
+        })
+        .collect();
+    let fks = s.put_tx_full_batch_indexed(&items, true).unwrap();
+    let hdr = HeaderRecord {
+        prev_fk: Fk::NULL,
+        version: 1,
+        timestamp: 1,
+        bits: 0x207fffff,
+        nonce: 0,
+        merkle_root: [0u8; 32],
+        hash: [0x55u8; 32],
+        size: 0,
+        weight: 0,
+    };
+    let hfk = s.put_header(&hdr).unwrap();
+    let w = rbitcoin_store::ClassCWrite::for_test();
+    s.header_txs
+        .put_range(&w, hfk, fks[0], n_tx as u32)
+        .unwrap();
+    s.confirmed.set(&w, Height(0), hfk).unwrap();
+    s.flush_class_c_tip().unwrap();
+
+    let rows = vec![wide; n_tx];
+    let s_bg = std::sync::Arc::clone(&s);
+    let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let stop_bg = std::sync::Arc::clone(&stop);
+    let started = std::sync::Arc::new(std::sync::Barrier::new(2));
+    let started_bg = std::sync::Arc::clone(&started);
+    let trims = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let trims_bg = std::sync::Arc::clone(&trims);
+    let trimmer = std::thread::spawn(move || {
+        started_bg.wait();
+        while !stop_bg.load(std::sync::atomic::Ordering::Acquire) {
+            s_bg.trim_prealloc(false).unwrap();
+            trims_bg.fetch_add(1, std::sync::atomic::Ordering::Release);
+        }
+    });
+    started.wait();
+    for _ in 0..80 {
+        s.write_txstat_block(hfk, fks[0].0, &rows).unwrap();
+    }
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+    while trims.load(std::sync::atomic::Ordering::Acquire) == 0 {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "trimmer thread never ran during concurrent stamps"
+        );
+        s.write_txstat_block(hfk, fks[0].0, &rows).unwrap();
+    }
+    stop.store(true, std::sync::atomic::Ordering::Release);
+    trimmer.join().unwrap();
+    assert!(trims.load(std::sync::atomic::Ordering::Acquire) > 0);
+
+    s.flush_for_shutdown(true).unwrap();
+    drop(s);
+    let reopened = Store::open_tiny(&dir).unwrap();
+    let got = reopened
+        .txstat_range(hfk, fks[0].0, fks[n_tx - 1].0)
+        .unwrap();
+    assert_eq!(got.len(), n_tx);
+    assert!(got.iter().all(|r| *r == Some(wide)));
+}
+
+#[test]
+fn publish_dir_bytes_for_gen_discards_stale_walk_after_invalidation() {
+    let t0 = std::time::Instant::now();
+    let mut slot = None;
+    assert_eq!(
+        rbitcoin_store::store::publish_dir_bytes_for_gen(&mut slot, 0, 1, t0, 100),
+        100
+    );
+    assert!(
+        slot.is_none(),
+        "sample from an earlier generation must not populate the cache"
+    );
+    assert_eq!(
+        rbitcoin_store::store::publish_dir_bytes_for_gen(&mut slot, 1, 1, t0, 42),
+        42
+    );
+    assert_eq!(slot, Some((t0, 42)));
+}

@@ -323,6 +323,38 @@ impl UringSession {
         self.entries
     }
 
+    /// Raise the in-flight queue cap without reopening the backend when the
+    /// backend has no fixed-size kernel ring (Windows IOCP and the worker pool).
+    ///
+    /// Closing a Windows IOCP completion port leaves previously associated file
+    /// handles permanently bound to that closed port, so recreating the port on
+    /// a larger `min_entries` request (`bulk_io` 128 followed by
+    /// `index_build_uring` 256 on the same thread) would make later
+    /// `CreateIoCompletionPort` calls fail with `ERROR_INVALID_PARAMETER`.
+    #[doc(hidden)]
+    pub fn grow_entries_in_place(&mut self, min_entries: u32) -> bool {
+        if self.is_poisoned() {
+            return false;
+        }
+        let target = min_entries.clamp(32, 4096);
+        if self.entries >= target {
+            return true;
+        }
+        match self.backend {
+            #[cfg(target_os = "linux")]
+            SessionBackend::Uring(_) => false,
+            SessionBackend::Pool(_) => {
+                self.entries = target;
+                true
+            }
+            #[cfg(windows)]
+            SessionBackend::Iocp(_) => {
+                self.entries = target;
+                true
+            }
+        }
+    }
+
     pub fn free_sq(&self) -> usize {
         (self.entries as usize).saturating_sub(self.pending.len())
     }
@@ -1136,9 +1168,9 @@ pub fn with_thread_local<R>(
             let _guard = DepthGuard;
             let out = SESSION.with(|cell| -> Result<R, StoreError> {
                 let mut slot = cell.borrow_mut();
-                let need_open = match slot.as_ref() {
+                let need_open = match slot.as_mut() {
                     None => true,
-                    Some(s) => s.entries() < min_entries,
+                    Some(s) => !s.grow_entries_in_place(min_entries),
                 };
                 if need_open {
                     if let Some(mut old) = slot.take() {
@@ -1149,11 +1181,6 @@ pub fn with_thread_local<R>(
                     }
                     let open_n = min_entries.max(DEFAULT_ENTRIES);
                     *slot = Some(UringSession::try_open(open_n)?);
-                }
-                let session = slot.as_mut().expect("session just ensured");
-                if session.is_poisoned() {
-                    let _ = slot.take();
-                    *slot = Some(UringSession::try_open(min_entries.max(DEFAULT_ENTRIES))?);
                 }
                 let session = slot.as_mut().expect("session just ensured");
                 if session.in_flight() != 0 {

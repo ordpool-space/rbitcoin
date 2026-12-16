@@ -788,6 +788,10 @@ async fn p2p_timeout_getaddr_and_keepalive_ping() {
         seed.peers.set_addrman(Arc::new(Mutex::new(many)));
         let t = seed.peers.now_secs();
         seed.peers.set_mock_now(t + 24 * 60 * 60 + 1);
+        // A reply counts once the fetching node's book holds one of its
+        // rows, so the fetching node needs a book, as a running node has.
+        let learned = Arc::new(Mutex::new(AddrMan::new()));
+        peer.peers.set_addrman(Arc::clone(&learned));
         // The counter moves in the same turn that asks the session to
         // disconnect. The live row can be gone before the next snapshot.
         let replies = peer.peers.addrfetch_replies();
@@ -805,6 +809,7 @@ async fn p2p_timeout_getaddr_and_keepalive_ping() {
             },
         )
         .await;
+        assert!(!learned.lock().unwrap().is_empty(), "the reply is learned");
 
         seed.shutdown().await;
         peer.shutdown().await;
@@ -1654,7 +1659,14 @@ impl RawInbound {
 
         let stream = tokio::net::TcpStream::connect(node).await.ok()?;
         let addr = stream.local_addr().ok()?;
-        let (mut reader, mut writer, _, _) = open_v2(stream, Magic::REGTEST, false).await.ok()?;
+        let (mut reader, mut writer, _, _) = open_v2(
+            stream,
+            Magic::REGTEST,
+            false,
+            rbitcoin_net::CountersHandle::detached(),
+        )
+        .await
+        .ok()?;
         let version = VersionMessage {
             version: 70016,
             services: ServiceFlags::NETWORK | ServiceFlags::WITNESS,

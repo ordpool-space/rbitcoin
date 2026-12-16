@@ -656,6 +656,12 @@ fn dial_blocked_and_cooldown_expiry() {
     assert!(blocked.contains(&rbitcoin_net::NetAddr::Ip(addr(1))));
     assert!(blocked.contains(&rbitcoin_net::NetAddr::Ip(addr(2))));
     assert!(!blocked.contains(&rbitcoin_net::NetAddr::Ip(addr(3))));
+    let ended = rbitcoin_net::NetAddr::from_socket(addr(4));
+    cooldown.insert(ended, now);
+    assert!(
+        !dial_blocked_addrs(&[], &cooldown, now).contains(&ended),
+        "a cooldown that ends now is open"
+    );
 
     expire_addr_cooldown(&mut cooldown, &mut HashMap::new(), &AddrMan::new(), now);
     assert!(cooldown.contains_key(&rbitcoin_net::NetAddr::from_socket(addr(2))));
@@ -1347,6 +1353,76 @@ async fn ibd_dial_refuses_a_banned_net() {
     );
 }
 
+/// IBD over IP has no peer row, but its bytes must still count in the
+/// totals.
+#[tokio::test]
+async fn ibd_dial_over_ip_counts_bytes_in_net_totals() {
+    use rbitcoin_net::peer::{connect_and_handshake_timed, HandshakePolicy};
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let peer_addr = listener.local_addr().unwrap();
+    let peer_counters_handle = rbitcoin_net::CountersHandle::detached();
+    let peer_counters = peer_counters_handle.counters();
+    let responder = tokio::spawn(async move {
+        let (stream, from) = listener.accept().await.unwrap();
+        let (_ver, mut reader, _writer, _counters, _tcp) = connect_and_handshake_timed(
+            Duration::from_secs(5),
+            stream,
+            Magic::REGTEST,
+            peer_addr,
+            from,
+            0,
+            true,
+            "/rbitcoin:test/",
+            HandshakePolicy::plain(),
+            peer_counters_handle,
+        )
+        .await
+        .unwrap();
+        while rbitcoin_net::v2::read_v2_frame(&mut reader, Magic::REGTEST)
+            .await
+            .is_ok()
+        {}
+    });
+
+    let peers = PeerHub::new();
+    let (body_tx, _body_rx) = tokio::sync::mpsc::unbounded_channel();
+    let (ctrl_tx, _ctrl_rx) = tokio::sync::mpsc::unbounded_channel();
+    let sinks = PeerEventSinks {
+        rpc_id: None,
+        body: body_tx,
+        ctrl: ctrl_tx,
+    };
+    let slot = rbitcoin_ibd::ibd::peer_io::spawn_peer(
+        1,
+        rbitcoin_net::NetAddr::Ip(peer_addr),
+        Magic::REGTEST,
+        addr(1),
+        Some(0),
+        sinks,
+        rbitcoin_net::socks::Dialer::Direct,
+        Some(Arc::clone(&peers)),
+        PeerConnType::OutboundFullRelay,
+    )
+    .await
+    .expect("IBD handshake");
+    slot.task.abort();
+    drop(slot);
+    tokio::time::timeout(Duration::from_secs(5), responder)
+        .await
+        .expect("IBD hangs up")
+        .unwrap();
+
+    assert!(peer_counters.recv() > 0 && peer_counters.sent() > 0);
+    assert_eq!(
+        peers.byte_totals(),
+        rbitcoin_net::net_totals::NetBytes {
+            recv: peer_counters.sent(),
+            sent: peer_counters.recv(),
+        }
+    );
+}
+
 #[test]
 fn alive_dial_addrs_skips_dead() {
     let a = addr(1);
@@ -1508,6 +1584,35 @@ fn disconnect_stalled_after_30s_without_rx() {
     );
     assert!(cooldown.contains_key(&rbitcoin_net::NetAddr::from_socket(a)));
     assert!(inflight.is_empty());
+}
+
+/// A dead slot can still hold block hashes. It is not stalled again.
+#[test]
+fn disconnect_stalled_leaves_a_dead_peer() {
+    let a = addr(11);
+    let mut slot = dummy_slot(5, a, false);
+    let h = BlockHash::from_byte_array([0xee; 32]);
+    slot.in_flight.insert(h);
+    slot.rate.note_work_started(0);
+    let mut inflight = HashMap::new();
+    inflight.insert(h, rbitcoin_ibd::ibd::state::InflightReq::new(5));
+    let mut cooldown = HashMap::new();
+    let mut strikes = HashMap::new();
+    let freed = disconnect_stalled_block_peers_at(
+        std::slice::from_mut(&mut slot),
+        &mut inflight,
+        &mut rbitcoin_ibd::ibd::body::BodyPresence::new(),
+        &mut cooldown,
+        &mut strikes,
+        Instant::now(),
+        Duration::from_secs(30),
+        30_001,
+        0,
+        &Default::default(),
+    );
+    assert!(freed.is_empty());
+    assert!(cooldown.is_empty());
+    assert!(inflight.contains_key(&h));
 }
 
 #[test]
@@ -2544,4 +2649,168 @@ fn dial_result_banned_follows_the_ban_list() {
         !dial_result_banned(Some(&hub), net),
         "an expired ban lets the result in"
     );
+}
+
+/// A peer at a quarter of the median is the outlier. Between two outliers
+/// the slower one is kicked, including when a faster outlier has a lower id.
+#[test]
+fn relative_slow_pick_keeps_the_quarter_median_boundary() {
+    let boundary = [
+        samp(0, 200, true),
+        samp(1, 700, true),
+        samp(2, 800, true),
+        samp(3, 800, true),
+        samp(4, 800, true),
+        samp(5, 800, true),
+        samp(6, 900, true),
+        samp(7, 1_000, true),
+    ];
+    assert_eq!(relative_slow_pick(&boundary, 8), Some(0));
+
+    let slower = [
+        samp(3, 200, true),
+        samp(4, 100, true),
+        samp(0, 1_000, true),
+        samp(1, 1_000, true),
+        samp(2, 1_000, true),
+        samp(5, 1_000, true),
+        samp(6, 1_000, true),
+        samp(7, 1_000, true),
+    ];
+    assert_eq!(relative_slow_pick(&slower, 8), Some(4));
+
+    let faster_lower_id = [
+        samp(5, 100, true),
+        samp(1, 200, true),
+        samp(0, 1_000, true),
+        samp(2, 1_000, true),
+        samp(3, 1_000, true),
+        samp(4, 1_000, true),
+        samp(6, 1_000, true),
+        samp(7, 1_000, true),
+    ];
+    assert_eq!(relative_slow_pick(&faster_lower_id, 8), Some(5));
+
+    // Equal bps: the higher id arrives second. `<=` would replace the lower id.
+    let tie_later_higher_id = [
+        samp(1, 100, true),
+        samp(5, 100, true),
+        samp(0, 1_000, true),
+        samp(2, 1_000, true),
+        samp(3, 1_000, true),
+        samp(4, 1_000, true),
+        samp(6, 1_000, true),
+        samp(7, 1_000, true),
+    ];
+    assert_eq!(relative_slow_pick(&tie_later_higher_id, 8), Some(1));
+}
+
+fn mature_with_cmd(
+    id: usize,
+    octet: u8,
+    bytes: u64,
+    block: BlockHash,
+) -> (PeerSlot, tokio::sync::mpsc::UnboundedReceiver<PeerCmd>) {
+    let (cmd_tx, rx) = tokio::sync::mpsc::unbounded_channel();
+    let task = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap()
+        .spawn(async {});
+    let mut slot = PeerSlot {
+        rpc_id: None,
+        id,
+        addr: addr(octet),
+        net: rbitcoin_net::NetAddr::from_socket(addr(octet)),
+        cmd_tx,
+        in_flight: Default::default(),
+        requested: solicit_track().0,
+        headers_asks: Default::default(),
+        solicited_bytes: solicit_track().1,
+        solicited_ms: solicit_track().2,
+        open_block_bytes: Arc::new(AtomicU64::new(0)),
+        any_rx_ms: Arc::new(AtomicU64::new(0)),
+        getdata_wire: rbitcoin_ibd::ibd::peer_io::GetdataWire::new(),
+        peer_height: 0,
+        connected_ms: 0,
+        first_data_ms: 1_000,
+        bytes_rx_total: Arc::new(AtomicU64::new(0)),
+        rate: Default::default(),
+        chain: Default::default(),
+        conn_type: rbitcoin_net::peers::PeerConnType::OutboundFullRelay,
+        block_download_paused_until: None,
+        late_answers: Default::default(),
+        alive: true,
+        task,
+    };
+    slot.rate.sample(0, 0, true);
+    slot.rate.sample(RELSLOW_ACTIVE_MS, bytes, true);
+    slot.in_flight.insert(block);
+    (slot, rx)
+}
+
+/// Six mature peers is the sample floor. The kick cools and shuts down
+/// the slow peer, and the third strike on an address waits two hours.
+#[test]
+fn relative_slow_disconnect_uses_the_sample_floor_and_the_slow_peer() {
+    assert_eq!(kick_cooldown_for(3), Duration::from_secs(7_200));
+
+    let block = BlockHash::from_byte_array([0x51; 32]);
+    let mut fast = Vec::new();
+    let mut fast_rx = Vec::new();
+    for id in 1..=5 {
+        let (slot, rx) = mature_with_cmd(id, 60 + id as u8, 45_000_000, block);
+        fast.push(slot);
+        fast_rx.push(rx);
+    }
+    let (slow, mut slow_rx) = mature_with_cmd(0, 60, 4_500_000, block);
+    let mut slots: Vec<PeerSlot> = fast;
+    slots.push(slow);
+
+    let mut book = AddrMan::new();
+    book.add(addr(80));
+    book.note_connect_failed_addr(rbitcoin_net::NetAddr::from_socket(addr(80)), false);
+    book.add(addr(81));
+    let now = Instant::now();
+    let t0 = 1_000 + RELATIVE_SLOW_GLOBAL_WARMUP_MS;
+    let mut inflight = HashMap::new();
+    let mut cooldown = HashMap::new();
+    let mut strikes = HashMap::new();
+    let mut suspect = None;
+    let mut last_kick_ms = 0u64;
+    let mut body = rbitcoin_ibd::ibd::body::BodyPresence::new();
+    disconnect_relative_slow_block_peers_at(
+        &mut slots,
+        &mut inflight,
+        &mut body,
+        &mut cooldown,
+        &mut strikes,
+        now,
+        &book,
+        None,
+        &mut suspect,
+        &mut last_kick_ms,
+        t0,
+    );
+    assert_eq!(suspect.map(|s| s.0), Some(0));
+    assert!(cooldown.is_empty());
+
+    disconnect_relative_slow_block_peers_at(
+        &mut slots,
+        &mut inflight,
+        &mut body,
+        &mut cooldown,
+        &mut strikes,
+        now,
+        &book,
+        None,
+        &mut suspect,
+        &mut last_kick_ms,
+        t0 + RELATIVE_SLOW_HYSTERESIS_MS,
+    );
+    let slow_net = rbitcoin_net::NetAddr::from_socket(addr(60));
+    assert!(cooldown.contains_key(&slow_net));
+    assert!(!cooldown.contains_key(&rbitcoin_net::NetAddr::from_socket(addr(61))));
+    assert!(matches!(slow_rx.try_recv(), Ok(PeerCmd::Shutdown)));
+    assert!(fast_rx[0].try_recv().is_err());
 }

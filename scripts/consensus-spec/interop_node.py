@@ -30,6 +30,19 @@ import time
 NODE = os.environ["RBTC_NODE"]
 STALL = float(os.environ.get("RBTC_STALL_SECS", "120"))
 
+# Our regtest enforces the P2MR and OP_CHECKSHRINCS drafts from height 1
+# (one deployment, p2mr). The spec's bitcoind is a release without them, where
+# a witness v2 program and 0xd2..=0xd4 in a tapscript are unencumbered, so the
+# node runs with p2mr out of reach. A scenario that names p2mr keeps its height.
+P2MR_OFF = 4294967295
+
+
+def activation_heights(network, options):
+    heights = dict(options.get("testactivationheight", {}))
+    if network == "regtest":
+        heights.setdefault("p2mr", P2MR_OFF)
+    return heights
+
 
 def emit(obj):
     sys.stdout.write(json.dumps(obj, separators=(",", ":")) + "\n")
@@ -123,7 +136,7 @@ def main():
     port = free_port()
     args = [NODE, "--network", a.network, "--datadir", a.datadir, "--connect", a.peer,
             "--no-listen", "--no-seeds", "--no-discover", "--rpc-listen", "127.0.0.1:%d" % port]
-    for name, h in sorted(options.get("testactivationheight", {}).items()):
+    for name, h in sorted(activation_heights(a.network, options).items()):
         args += ["--test-activation-height", "%s@%d" % (name, h)]
     for t in options.get("test", []):
         args += ["--test", t]

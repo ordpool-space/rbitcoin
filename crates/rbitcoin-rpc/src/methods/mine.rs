@@ -1045,6 +1045,8 @@ pub fn gbt_template(ctx: &RpcContext) -> Result<Value, Value> {
     gbt_render(ctx, sketch)
 }
 
+/// A per-template position index trades one hash table entry per selected
+/// transaction for a single lookup per input when rendering `depends`.
 fn gbt_render(ctx: &RpcContext, sketch: GbtSketch) -> Result<Value, Value> {
     let GbtSketch {
         prev_hex,
@@ -1062,13 +1064,16 @@ fn gbt_render(ctx: &RpcContext, sketch: GbtSketch) -> Result<Value, Value> {
     let selected = mempool_block_txs(ctx);
     let mut fees = 0u64;
     let mut tx_json = Vec::with_capacity(selected.len());
-    let ids: Vec<Txid> = selected.iter().map(|(_, s)| s.txid).collect();
+    let mut positions = std::collections::HashMap::with_capacity(selected.len());
+    for (i, (_, sel)) in selected.iter().enumerate() {
+        positions.entry(sel.txid).or_insert(i as u64 + 1);
+    }
     for (tx, sel) in &selected {
         fees = fees.saturating_add(sel.fee_sat);
         let mut depends = Vec::new();
         for inp in &tx.input {
-            if let Some(pos) = ids.iter().position(|t| *t == inp.previous_output.txid) {
-                depends.push(pos as u64 + 1);
+            if let Some(&pos) = positions.get(&inp.previous_output.txid) {
+                depends.push(pos);
             }
         }
         tx_json.push(json!({
@@ -1315,11 +1320,7 @@ pub fn getmininginfo(ctx: &RpcContext) -> Result<Value, Value> {
         // idle lane means nothing is reorging, and the next sample can start.
         wait_chain_tip(ctx);
     };
-    let pooledtx = ctx
-        .mempool
-        .as_ref()
-        .map(|m| m.list_live_meta().len())
-        .unwrap_or(0);
+    let pooledtx = ctx.mempool.as_ref().map_or(0, |m| m.live_count());
     let work = |bits: u32| {
         let target = bitcoin::Target::from_compact(bitcoin::CompactTarget::from_consensus(bits));
         (
@@ -1579,6 +1580,7 @@ pub fn finish_submit(
         Ok(AcceptOutcome::IgnoredWeaker) if already_held => SubmitBlockOutcome::Duplicate,
         Ok(AcceptOutcome::IgnoredWeaker) => SubmitBlockOutcome::IgnoredWeaker,
         Err(rbitcoin_net::NetError::Cancelled) => SubmitBlockOutcome::IgnoredWeaker,
+        Err(rbitcoin_net::NetError::CatchUpOwnsChain) => SubmitBlockOutcome::Warmup,
         Err(e) if e.is_local_fault() => SubmitBlockOutcome::Error(e.to_string()),
         Err(e) => {
             let reason = submit_reject_reason(&e);
@@ -1606,6 +1608,10 @@ fn submit_outcome_json(outcome: SubmitBlockOutcome) -> Result<Value, Value> {
         SubmitBlockOutcome::IgnoredWeaker => Ok(json!("inconclusive")),
         SubmitBlockOutcome::Rejected(reason) => Ok(json!(reason)),
         SubmitBlockOutcome::Error(msg) => Err(rpc_error(ERR_VERIFY_ERROR, msg)),
+        SubmitBlockOutcome::Warmup => Err(rpc_error(
+            ERR_IN_WARMUP,
+            rbitcoin_net::NetError::CatchUpOwnsChain.to_string(),
+        )),
     }
 }
 
@@ -2020,25 +2026,34 @@ pub fn decode_package_tx_hex(hex: &str) -> Result<Transaction, Value> {
     })
 }
 
+/// Core `TxToUniv` `include_hex`: `decoderawtransaction` omits the top-level
+/// `hex`, the other verbose tx objects print it.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum TxHex {
+    Print,
+    Omit,
+}
+
 pub fn tx_to_json(
     tx: &Transaction,
     txid: Option<&[u8; 32]>,
     extra: Option<Value>,
     network: BtcNetwork,
+    hex: TxHex,
 ) -> Value {
-    let raw = bitcoin::consensus::encode::serialize(tx);
+    let raw = rbitcoin_consensus::wire::encode_tx(tx);
+    let weight = tx.base_size() * (bitcoin::constants::WITNESS_SCALE_FACTOR - 1) + raw.len();
     let txid_bytes = match txid {
         Some(id) => *id,
         None => tx.compute_txid().to_byte_array(),
     };
     let txid_hex = hash_hex_display(&txid_bytes);
     let mut vin = Vec::new();
-    for (i, inp) in tx.input.iter().enumerate() {
+    for inp in &tx.input {
         let mut row = if tx.is_coinbase() {
             json!({
                 "coinbase": rbitcoin_primitives::hex_encode(inp.script_sig.as_bytes() ),
                 "sequence": inp.sequence.to_consensus_u32(),
-                "n": i,
             })
         } else {
             json!({
@@ -2049,7 +2064,6 @@ pub fn tx_to_json(
                     "hex": rbitcoin_primitives::hex_encode(inp.script_sig.as_bytes() ),
                 },
                 "sequence": inp.sequence.to_consensus_u32(),
-                "n": i,
             })
         };
         // Core keeps a segwit coinbase's witness reserved value here too.
@@ -2080,13 +2094,15 @@ pub fn tx_to_json(
         "hash": hash_hex_display(bitcoin::hashes::sha256d::Hash::hash(&raw).as_byte_array()),
         "version": tx.version.0 as u32,
         "size": raw.len(),
-        "vsize": tx.vsize(),
-        "weight": tx.weight().to_wu(),
+        "vsize": rbitcoin_consensus::policy::vbytes_ceil(weight as u64),
+        "weight": weight,
         "locktime": tx.lock_time.to_consensus_u32(),
         "vin": vin,
         "vout": vout,
-        "hex": rbitcoin_primitives::hex_encode(&raw),
     });
+    if hex == TxHex::Print {
+        obj["hex"] = json!(rbitcoin_primitives::hex_encode(&raw));
+    }
     if let Some(Value::Object(m)) = extra {
         if let Some(o) = obj.as_object_mut() {
             for (k, v) in m {

@@ -967,3 +967,49 @@ fn a_range_read_past_the_body_is_corrupt() {
         Err(StoreError::Corrupt("sp_tweaks off past body"))
     ));
 }
+
+#[test]
+fn trim_prealloc_releases_body_headroom_and_tightens_future_growth() {
+    let dir = tmp_dir();
+    let t = SpTweaksTable::create(&dir, Height(0)).unwrap();
+    put_heights(&t, 3);
+    {
+        let inner = t.inner.lock().unwrap();
+        inner.segs[0]
+            .body
+            .ensure_capacity_grow(8 * 1024 * 1024)
+            .unwrap();
+    }
+    assert_eq!(body_file_len(&dir), 8 * 1024 * 1024);
+
+    let released = t.trim_prealloc(true).unwrap();
+    let trimmed_len = body_file_len(&dir);
+    assert!(released > 7 * 1024 * 1024, "released={released}");
+    assert_eq!(trimmed_len % 4096, 0);
+    assert!(trimmed_len <= 4096);
+
+    // Growth after tightening uses Tight1MiB (+1 MiB), not Slab doubling.
+    let four = 4 * 1024 * 1024u64;
+    {
+        let inner = t.inner.lock().unwrap();
+        inner.segs[0].body.ensure_capacity_grow(four).unwrap();
+    }
+    assert_eq!(body_file_len(&dir), four + (1 << 20));
+    // A newly rolled segment created after tightening also starts tight.
+    {
+        let mut inner = t.inner.lock().unwrap();
+        t.dirs.roll(&mut inner.segs).unwrap();
+        inner.segs[1].body.ensure_capacity_grow(four).unwrap();
+    }
+    assert_eq!(
+        std::fs::metadata(t.dirs.body_path(1)).unwrap().len(),
+        four + (1 << 20)
+    );
+    t.trim_prealloc(true).unwrap();
+    drop(t);
+
+    let reopened = SpTweaksTable::open(&dir).unwrap();
+    for h in 0..3 {
+        assert!(reopened.get_block(Height(h), 2).unwrap().is_some());
+    }
+}

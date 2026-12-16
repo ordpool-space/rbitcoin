@@ -359,7 +359,7 @@ fn encode_rest_headers_json(
     let mut items = Vec::with_capacity(headers.len());
     for (idx, item) in headers.iter().enumerate() {
         if idx > 0 {
-            work = work + item.hdr.work();
+            work = sum_header_work([work, item.hdr.work()]);
         }
         let chainwork = rbitcoin_primitives::hex_encode(work.to_be_bytes());
         let prev = (!item.rec.prev_fk.is_null())

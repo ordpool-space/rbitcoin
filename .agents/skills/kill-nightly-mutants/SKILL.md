@@ -19,9 +19,9 @@ Worktree, push, and poll:
 `rearden-grok[bot]` on the operator VM also follows
 `~/.config/rbitcoin-grok/HOST.md` (not in this repo).
 
-One gap. Several pulls, each from current `origin/master`. Do not stack
-them. Do not merge unless asked. How those pulls split is
-[Ship](#ship).
+One gap. Several pulls from current `origin/master`, until the
+invocation budget in [Ship](#ship). Do not stack them. Do not merge
+unless asked.
 
 ## Which lines
 
@@ -78,10 +78,11 @@ Read the lines against current `origin/master`.
 
 ## Cursor health
 
-Print this before editing. Put the same report on the neighborhood-test
-pull. When the batch has no neighborhood-test pull, put the report on
-the through pull. The command owns the catch rate, the net, the backlog
-pace, and the days left. Field names live in `TESTING.md`.
+Print this before editing. Put the same report on the first
+neighborhood-test pull of the invocation. When the batch has no
+neighborhood-test pull, put the report on the through pull. The
+command owns the catch rate, the net, the backlog pace, and the days
+left. Field names live in `TESTING.md`.
 
 ```bash
 git fetch https://github.com/rbitcoin-org/rbitcoin.git mutants-state
@@ -110,17 +111,70 @@ Group operators one test kills into one slice. Prove each operator.
 
 ## Ship
 
+An invocation keeps opening pulls until it has killed about 60
+operators, changed about 600 lines (production and tests together),
+or spent about two hours since the cursor report, whichever comes
+first. Waiting on a review or a check watch does not count toward
+the two hours, and it does not delay the next piece. Finish the piece
+already started, then stop. An operator the suite cannot tell from
+the original stays open and does not count toward the 60. When no
+killable line remains, stop below the budget.
+
 Each piece is its own branch, its own `changelog.d/` fragment, and its
 own pull. Base is `master`. Do not edit `CHANGELOG.md`. Do not label
-`core-functional`.
+`core-functional`. Commit the piece on its branch. Then start its
+review-fix loop in the background and, when the budget is not met,
+start the next piece in the session worktree. Do not wait for that
+review. Do not wait for checks.
+
+The review-fix loop is Tokens for Friends DeepSeek 4.1 Flash, model
+`deepseek-v4.1-flash-1017`. The reviewer is read-only. It reads
+`git show <sha>` of the commit, not the session checkout, so the
+next piece can change branches underneath it. It names bugs,
+suggestions, and nits on the diff against `origin/master`. Fix each
+bug. Fix a suggestion or a nit, or reject it in one sentence. Commit
+that and start the next review of the new sha in the background,
+then go back to the piece you were building. Several reviews run at
+once. Do not push a sha while its review is still running, while a
+bug on it is open, or while a suggestion or nit is neither fixed nor
+rejected. A gateway failure is not a reason to push. Do not post
+that review as an approval.
+
+When the loop accepts the sha, push that sha to its branch without
+checking it out over the piece in progress, open the pull, and start
+its check watch. Keep building the piece already in progress. Several
+check watches run at once. The session worktree builds one piece at
+a time. Commit it before switching away to apply a review fix, clear
+`target/dev/debug/incremental` on that switch, and return to the
+piece you left. A later pull that edits a file an open pull already
+edits still starts from master; rebase it when the earlier pull
+merges.
+
+A piece is one pull of that file. Fill it toward about 20
+missed operators. Stop around 200 changed lines, production and tests
+together, when that limit comes first. Keep every operator one test
+kills in that same pull even past 20, until the line limit. Keep every
+operator in a function in that same pull. Take the next functions in
+the file until the piece reaches that size. When the file runs out
+first, the piece ships at that size. The next piece takes the file
+that then has the most lines still open.
 
 1. **Deletions.** Expressions whose removal does not change a session
-   result. No new tests. One pull.
+   result. No new tests. Group functions from the file until the piece
+   is full.
 2. **Neighborhood tests.** The asserts and units from the kill order.
-   Production stays as it is on master. No skip attributes. One pull.
-3. **One pull per type or shape change** from step 4 of that order.
-   A private helper that only moves the same operator is not this
-   piece. Do not open those extracts.
+   Production stays as it is on master. No skip attributes. Operators
+   a journey already reaches in one function, or in the helpers that
+   function calls, stay together. A piece holds the next such
+   functions from the file until it is full. Do not open a pull for a
+   single operator while its function still has open lines those tests
+   can pin.
+3. **One type or shape change** from step 4 of that order, applied at
+   every site of that same shape in the file. Those sites count
+   toward the 20. A private helper that only moves the same operator
+   is not this piece. Do not open those extracts.
+
+Do not mix deletions, new tests, and a type change in one pull.
 
 Do not add `#[mutants::skip]`. A miss that no merged pull has recorded
 as deleted, already gone, or pinned stays in the next kill, including
@@ -143,11 +197,11 @@ that puts the text back, or drops the test, opens the line again. The
 next kill rechecks every line that the through pull recorded, not
 only its still-open list.
 
-The test pull names the lines it pins and the count of lines still
-open. The deletion pull names the lines it deletes. Each type pull
-names the operator it makes unwritable. Still-open lines are not a
-diff. Two pieces that edit the same test file stay independent; the
-second merge rebases.
+The test pull names the lines it pins. The deletion pull names the
+lines it deletes. Each type pull names the operator it makes
+unwritable. Each of those pulls also states how many batch lines
+remain open. Still-open lines are not a diff. Two pieces that edit
+the same test file stay independent; the second merge rebases.
 
 Follow ship-pr for the worktree, the push, and
 `./scripts/pr-checks-watch.sh`.

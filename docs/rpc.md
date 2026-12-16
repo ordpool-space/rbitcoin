@@ -283,7 +283,7 @@ External onion rows appear regardless of discovery. An advertised onion does not
 
 ### `getnettotals`
 
-All networks. Raw TCP `totalbytesrecv` / `totalbytessent` on live sessions. `uploadtarget` is a Core-shaped stub (`target` 0).
+All networks. `totalbytesrecv` / `totalbytessent` count raw TCP bytes on every P2P socket since start, including closed ones. SOCKS5 and I2P SAM negotiation are not counted. `uploadtarget` is a Core-shaped stub (`target` 0).
 
 ### `getnodeaddresses`
 
@@ -353,7 +353,9 @@ When both decode, the witness form wins unless only the legacy form's scripts pa
 
 Every `asm` field in RPC JSON (`decodescript`, `decoderawtransaction`, verbose `getrawtransaction`, `getblock` verbosity 2 and 3, `gettxout`) is Core `ScriptToAsmStr`: a push of 4 bytes or fewer prints as a script number, a longer push as hex, a truncated push as `[error]`, and opcodes use Core `GetOpName` (`0`, `-1`, `1`..`16`, `OP_CHECKLOCKTIMEVERIFY`, `OP_UNKNOWN`). Only an input's `scriptSig.asm` names the sighash: a push that passes Core's STRICTENC signature check prints `[ALL]`, `[NONE|ANYONECANPAY]`, and so on in place of its last byte, unless the scriptSig is unspendable (a leading `OP_RETURN` or more than 10,000 bytes).
 
-Coinbase vin is Core-shaped `{coinbase, sequence}` (plus rbitcoin's `n`), with no `txid`/`vout`.
+Coinbase vin is Core-shaped `{coinbase, sequence}`, with no `txid`/`vout`. No input prints `n`.
+
+There is no top-level `hex`, as Core. `hash`, `size`, `vsize`, and `weight` come from Core's serialization, which writes the marker and flags only when some input has a witness, so a null tx is 10 bytes and its `hash` is its `txid`.
 
 ### `decodescript`
 
@@ -365,7 +367,7 @@ All networks. Core's object: `asm`, `desc`, Core-style `type`, and `address` whe
 
 ### `validateaddress`
 
-All networks. Valid: `isvalid`, `address`, `scriptPubKey`, `isscript`, `iswitness`, plus `witness_version` / `witness_program` when segwit except pay-to-anchor. P2TR and P2A set `isscript` true.
+All networks. Valid: `isvalid`, `address`, `scriptPubKey`, `isscript`, `iswitness`, plus `witness_version` / `witness_program` when segwit except pay-to-anchor. P2TR and P2A set `isscript` true. An unknown witness version (v2..v16 other than P2A) has no `isscript`, as Core.
 
 A base58 address may carry leading and trailing whitespace (Core `DecodeBase58`). Bech32 may not. Invalid (parse fail or wrong chain): `{isvalid: false}` only — no `error` / `error_locations`.
 
@@ -473,7 +475,7 @@ All networks. Exclusive walks of the live cluster graph. `verbose` reuses `getme
 
 ### `getmempoolfeeratediagram`
 
-All networks. Mining chunks as `{weight, fee}` points (decreasing modified feerate). A deprioritised child is its own point and is omitted while its fee is negative.
+All networks. Core's cumulative diagram: `{weight: 0, fee: 0}`, then one point per mining chunk, each holding the running sum of sigop-adjusted weight and modified fee, so the last point is the whole pool. Chunks follow Core's chunk order: higher exact modified feerate first, then the smaller equal-feerate prefix in the cluster's linearization, then the smaller maximum txid. A chunk with a zero or negative modified fee (a deprioritised child) is included, after every chunk that pays.
 
 ### `submitpackage`
 
@@ -577,7 +579,7 @@ A tip at or above an invalidated block or a kept connect failure is `invalid`, a
 
 ### `getdeploymentinfo`
 
-All networks. Buried deployments from `ChainParams` including `--test-activation-height`. `active` follows Core `DeploymentActiveAfter` (true for the *next* block).
+All networks. Buried deployments from `ChainParams` including `--test-activation-height`. `active` follows Core `DeploymentActiveAfter` (true for the *next* block). `p2mr` (the P2MR and OP_CHECKSHRINCS drafts) has a row only where it has a height: regtest (1) or a `p2mr@H` overlay. Core leaves out a deployment that is not enabled.
 
 A BIP9 deployment that can activate gets Core's `bip9` row: `status` and `status_next`, `since`, and, while it is started or locked in, `statistics` and the `signalling` string. A never-active deployment has no row, as in Core, so with default parameters only regtest lists `testdummy`. `blockhash` may name a stored block off the active chain, and its row is that block's own chain's state. A block more than 10,000 blocks above its fork point is `side header walk exceeded`, where Core answers.
 

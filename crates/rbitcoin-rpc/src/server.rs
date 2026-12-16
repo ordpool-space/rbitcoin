@@ -1237,18 +1237,26 @@ fn http_body_has_scan(parsed: &serde_json::Value) -> bool {
     http_call_is_scan(parsed)
 }
 
-fn scan_busy_one(req: &serde_json::Value) -> OneOut {
-    let env = match parse_envelope(req) {
-        Ok(env) => env,
-        Err(out) => return out,
-    };
-    error_reply(
-        &env,
-        serde_json::json!({
-            "code": -32603,
-            "message": "gettxoutsetinfo already running",
-        }),
-    )
+/// Admits one `gettxoutsetinfo` at a time. Core rejects bad `params` at
+/// parse time in every version, so only a call that parsed gets the busy
+/// reply.
+fn admit_scan(
+    req: &serde_json::Value,
+    scan_gate: &Arc<tokio::sync::Semaphore>,
+) -> Result<tokio::sync::OwnedSemaphorePermit, OneOut> {
+    let env = parse_envelope(req)?;
+    if let Err(err) = parse_params(req) {
+        return Err(invalid_request_reply(&env, err));
+    }
+    scan_gate.clone().try_acquire_owned().map_err(|_| {
+        error_reply(
+            &env,
+            serde_json::json!({
+                "code": -32603,
+                "message": "gettxoutsetinfo already running",
+            }),
+        )
+    })
 }
 
 /// Set when the HTTP future is dropped, including a client disconnect.
@@ -1387,7 +1395,11 @@ async fn park_received_tip(
         Ok(env) => env,
         Err(out) => return Ok(HttpWaitPrep::Reply(out)),
     };
-    if let Err(err) = parse_params(req).and_then(|params| params.reject_unknown(&[])) {
+    let params = match parse_params(req) {
+        Ok(p) => p,
+        Err(err) => return Ok(HttpWaitPrep::Reply(invalid_request_reply(&env, err))),
+    };
+    if let Err(err) = params.reject_unknown(&[]) {
         return Ok(HttpWaitPrep::Reply(error_reply(&env, err)));
     }
     let ctx = &state.ctx;
@@ -1583,9 +1595,9 @@ async fn exec_blocking_method(
     // permit moves into the blocking closure so a dropped request cannot
     // release it while the scan still runs.
     let scan_permit = if method == "gettxoutsetinfo" {
-        match scan_gate.clone().try_acquire_owned() {
+        match admit_scan(&req, scan_gate) {
             Ok(permit) => Some(permit),
-            Err(_) => return scan_busy_one(&req),
+            Err(out) => return out,
         }
     } else {
         None
@@ -1668,13 +1680,23 @@ fn parse_envelope(req: &serde_json::Value) -> Result<Envelope, OneOut> {
     })
 }
 
+/// Core `JSONRPCRequest::parse`: an absent or null method is missing, any
+/// other non-string method is the wrong type.
+fn parse_method(req: &serde_json::Value) -> Result<&str, &'static str> {
+    match req.get("method") {
+        None | Some(serde_json::Value::Null) => Err("Missing method"),
+        Some(serde_json::Value::String(m)) => Ok(m),
+        Some(_) => Err("Method must be a string"),
+    }
+}
+
 fn parse_params(req: &serde_json::Value) -> Result<crate::methods::RpcParams, serde_json::Value> {
     match req.get("params") {
         None | Some(serde_json::Value::Null) => Ok(crate::methods::RpcParams::empty()),
         Some(v) => crate::methods::RpcParams::from_json(v).ok_or_else(|| {
             serde_json::json!({
-                "code": -32602,
-                "message": "params must be array or object",
+                "code": -32600,
+                "message": "Params must be an array or object",
             })
         }),
     }
@@ -1685,6 +1707,13 @@ fn error_reply(env: &Envelope, error: serde_json::Value) -> OneOut {
     if env.notification {
         return OneOut::Notification;
     }
+    invalid_request_reply(env, error)
+}
+
+/// Error reply for a request whose `method` or `params` failed to parse.
+/// Only a valid 2.0 request without an id is a notification, so a malformed
+/// one is still answered, with `id: null` when it has none (as in Core).
+fn invalid_request_reply(env: &Envelope, error: serde_json::Value) -> OneOut {
     let id = env.id.clone();
     OneOut::Reply(match env.ver {
         JsonRpcVer::V2 => reply_v2(id.unwrap_or(serde_json::Value::Null), None, Some(error)),
@@ -1724,7 +1753,7 @@ async fn exec_one_async(
     };
     let params = match parse_params(req) {
         Ok(p) => p,
-        Err(err) => return error_reply(&env, err),
+        Err(err) => return invalid_request_reply(&env, err),
     };
     let params_s = req
         .get("params")
@@ -1834,18 +1863,18 @@ pub fn exec_one(ctx: &RpcContext, req: &serde_json::Value) -> OneOut {
         Ok(env) => env,
         Err(out) => return out,
     };
-    let method = match req.get("method").and_then(|m| m.as_str()) {
-        Some(m) => m,
-        None => {
-            return error_reply(
+    let method = match parse_method(req) {
+        Ok(m) => m,
+        Err(message) => {
+            return invalid_request_reply(
                 &env,
-                serde_json::json!({ "code": -32600, "message": "Missing method" }),
+                serde_json::json!({ "code": -32600, "message": message }),
             );
         }
     };
     let params = match parse_params(req) {
         Ok(p) => p,
-        Err(err) => return error_reply(&env, err),
+        Err(err) => return invalid_request_reply(&env, err),
     };
     if method == "getblocktemplate" && !crate::methods::http_wait_satisfied() {
         rbitcoin_log::info!("ThreadRPCServer method=getblocktemplate");

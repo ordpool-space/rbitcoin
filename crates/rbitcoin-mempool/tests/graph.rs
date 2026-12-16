@@ -42,6 +42,7 @@ fn entry_for(tx: &Transaction, fee: u64, slot: u32) -> TxEntry {
         sigop_cost: 0,
         slot,
         seq: 0,
+        height: 0,
         parents: BTreeSet::new(),
         children: BTreeSet::new(),
     }
@@ -137,16 +138,19 @@ fn stock_above_matches_weight_above_on_best_first_chunks() {
             txids: vec![],
             fee_sat: 5_000,
             weight: 4_000,
+            equal_feerate_prefix_weight: 4_000,
         },
         Chunk {
             txids: vec![],
             fee_sat: 1_000,
             weight: 8_000,
+            equal_feerate_prefix_weight: 8_000,
         },
         Chunk {
             txids: vec![],
             fee_sat: 100,
             weight: 12_000,
+            equal_feerate_prefix_weight: 12_000,
         },
     ];
     let stock = StockAbove::from_best_first(&chunks);

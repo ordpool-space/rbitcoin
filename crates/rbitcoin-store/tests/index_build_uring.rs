@@ -242,3 +242,48 @@ fn libc_complete_fills_a_short_job() {
     assert_eq!(job.buf, [1, 2, 3, 4]);
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// A pread that fails before any byte is copied reports that errno, not its
+/// negation.
+#[cfg(debug_assertions)]
+#[test]
+fn libc_pin_pread_fault_reports_enospc() {
+    use rbitcoin_store::io_handle::{arm_fail_preads, IoHandle};
+    let dir = tmp("libc-enospc");
+    let path = dir.join("body");
+    std::fs::write(&path, [1u8, 2, 3, 4]).unwrap();
+    let file = std::fs::File::open(&path).unwrap();
+    let handle = IoHandle::from_file(&file);
+    arm_fail_preads(handle, 1);
+    let mut job = ReadJob {
+        fd: handle,
+        path: path.as_path(),
+        off: 0,
+        buf: vec![0, 0, 0, 0],
+    };
+    let err = libc_complete(&mut job, 0).unwrap_err();
+    // ENOSPC is 28 on Unix. Windows ERROR_DISK_FULL is 112.
+    let expect = if cfg!(windows) { 112 } else { 28 };
+    assert_eq!(err.into_io().raw_os_error(), Some(expect));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Filling from the first byte still returns those bytes. `done * rc` stays
+/// at zero when `done` starts at zero.
+#[test]
+fn libc_pin_complete_from_the_start() {
+    use rbitcoin_store::io_handle::IoHandle;
+    let dir = tmp("libc-start");
+    let path = dir.join("body");
+    std::fs::write(&path, [1u8, 2, 3, 4]).unwrap();
+    let file = std::fs::File::open(&path).unwrap();
+    let mut job = ReadJob {
+        fd: IoHandle::from_file(&file),
+        path: path.as_path(),
+        off: 0,
+        buf: vec![0, 0, 0, 0],
+    };
+    libc_complete(&mut job, 0).unwrap();
+    assert_eq!(job.buf, [1, 2, 3, 4]);
+    let _ = std::fs::remove_dir_all(&dir);
+}

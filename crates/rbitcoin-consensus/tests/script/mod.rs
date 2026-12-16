@@ -7,6 +7,8 @@ pub(super) fn standard_flags() -> rbitcoin_consensus::block::ScriptVerifyFlags {
         bip66_active: true,
         bip16_active: true,
         taproot_active: true,
+        p2mr_active: false,
+        checkshrincs_active: false,
         minimal_if: false,
         nullfail: false,
         low_s: false,
@@ -38,6 +40,7 @@ mod p2pkh;
 mod p2tr;
 mod p2wpkh;
 mod p2wsh;
+mod pq_script_assets;
 mod tests_flag_parity;
 mod tests_verify;
 mod verify_routing_tests;

@@ -305,25 +305,38 @@ async fn a_second_txoutsetinfo_is_rejected_while_one_runs() {
         .expect("a fresh scan gate");
     let app = rpc_app(state);
     let (_stop_tx, stop_rx) = tokio::sync::watch::channel(());
-    let (server, mut client) = tokio::io::duplex(4096);
-    tokio::spawn(serve_rpc_connection(
-        server,
-        app,
-        RPC_WRITE_TIMEOUT,
-        RPC_MIN_DRAIN_RATE,
-        stop_rx,
-    ));
-    let body = br#"{"jsonrpc":"1.0","id":1,"method":"gettxoutsetinfo","params":[]}"#;
-    let head = format!(
-        "POST / HTTP/1.1\r\nHost: x\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
-        body.len()
-    );
-    client.write_all(head.as_bytes()).await.unwrap();
-    client.write_all(body).await.unwrap();
-    let mut answer = Vec::new();
-    client.read_to_end(&mut answer).await.unwrap();
-    let text = String::from_utf8_lossy(&answer);
-    assert!(text.contains("already running"), "{text}");
+    for (body, status, error) in [
+        (
+            &br#"{"jsonrpc":"1.0","id":1,"method":"gettxoutsetinfo","params":[]}"#[..],
+            "500 Internal Server Error",
+            r#""error":{"code":-32603,"message":"gettxoutsetinfo already running"}"#,
+        ),
+        (
+            br#"{"jsonrpc":"2.0","method":"gettxoutsetinfo","params":1}"#,
+            "200 OK",
+            r#""error":{"code":-32600,"message":"Params must be an array or object"},"id":null"#,
+        ),
+    ] {
+        let (server, mut client) = tokio::io::duplex(4096);
+        tokio::spawn(serve_rpc_connection(
+            server,
+            app.clone(),
+            RPC_WRITE_TIMEOUT,
+            RPC_MIN_DRAIN_RATE,
+            stop_rx.clone(),
+        ));
+        let head = format!(
+            "POST / HTTP/1.1\r\nHost: x\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+            body.len()
+        );
+        client.write_all(head.as_bytes()).await.unwrap();
+        client.write_all(body).await.unwrap();
+        let mut answer = Vec::new();
+        client.read_to_end(&mut answer).await.unwrap();
+        let text = String::from_utf8_lossy(&answer);
+        assert!(text.starts_with(&format!("HTTP/1.1 {status}")), "{text}");
+        assert!(text.contains(error), "{text}");
+    }
 }
 
 /// A busy scan must be refused before it parks on the only store permit.
@@ -339,6 +352,42 @@ async fn a_busy_scan_is_rejected_before_the_store_budget() {
         .clone()
         .try_acquire_owned()
         .expect("a fresh scan gate");
+    let malformed = br#"{"jsonrpc":"2.0","method":"gettxoutsetinfo","params":1}"#;
+    let response = rpc_post(
+        State(state.clone()),
+        axum::extract::Request::new(Body::from(malformed.as_slice())),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let bytes = axum::body::to_bytes(response.into_body(), 4096)
+        .await
+        .expect("malformed body");
+    assert_eq!(
+        serde_json::from_slice::<serde_json::Value>(&bytes).expect("json"),
+        serde_json::json!({
+            "jsonrpc": "2.0",
+            "error": {"code": -32600, "message": "Params must be an array or object"},
+            "id": null,
+        })
+    );
+    let legacy = br#"{"jsonrpc":"1.0","id":1,"method":"gettxoutsetinfo","params":1}"#;
+    let response = rpc_post(
+        State(state.clone()),
+        axum::extract::Request::new(Body::from(legacy.as_slice())),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+    let bytes = axum::body::to_bytes(response.into_body(), 4096)
+        .await
+        .expect("legacy body");
+    assert_eq!(
+        serde_json::from_slice::<serde_json::Value>(&bytes).expect("json"),
+        serde_json::json!({
+            "result": null,
+            "error": {"code": -32600, "message": "Params must be an array or object"},
+            "id": 1,
+        })
+    );
     let body = br#"{"jsonrpc":"1.0","id":1,"method":"gettxoutsetinfo","params":[]}"#;
     let response = tokio::time::timeout(
         std::time::Duration::from_secs(2),
@@ -527,6 +576,31 @@ async fn jsonrpc_http_body_matches_core_line() {
         exchange_rpc(addr, auth, br#"{"jsonrpc":"2.0","method":"getblockcount"}"#).await;
     assert_eq!(st, 204);
     assert!(raw.is_empty(), "{}", String::from_utf8_lossy(&raw));
+
+    // A malformed 2.0 request without an id is not a notification.
+    let missing = "{\"jsonrpc\":\"2.0\",\"error\":{\"code\":-32600,\"message\":\"Missing method\"},\"id\":null}";
+    let not_string = "{\"jsonrpc\":\"2.0\",\"error\":{\"code\":-32600,\"message\":\"Method must be a string\"},\"id\":null}";
+    let params = "{\"jsonrpc\":\"2.0\",\"error\":{\"code\":-32600,\"message\":\"Params must be an array or object\"},\"id\":null}";
+    for (body, expect) in [
+        (&br#"{"jsonrpc":"2.0","params":[]}"#[..], missing),
+        (br#"{"jsonrpc":"2.0","method":1}"#, not_string),
+        (
+            br#"{"jsonrpc":"2.0","method":"getblockcount","params":1}"#,
+            params,
+        ),
+    ] {
+        let (st, _, raw) = exchange_rpc(addr, auth, body).await;
+        assert_eq!(st, 200, "{}", String::from_utf8_lossy(&raw));
+        assert_json_line(&raw, &format!("{expect}\n"));
+    }
+    let (st, _, raw) = exchange_rpc(
+        addr,
+        auth,
+        br#"[{"jsonrpc":"2.0","method":"getblockcount"},{"jsonrpc":"2.0","params":[]}]"#,
+    )
+    .await;
+    assert_eq!(st, 200);
+    assert_json_line(&raw, &format!("[{missing}]\n"));
 
     handle.shutdown().await;
 }
@@ -2485,6 +2559,7 @@ async fn received_tip_wait_preserves_batch_errors_and_notifications() {
         {"jsonrpc":"2.0", "method":"getblockcount", "params":{"unknown":true}, "id":1},
         {"jsonrpc":"2.0", "method":"getbestblockhash", "id":2},
         {"jsonrpc":"2.0", "method":"getblockcount"},
+        {"jsonrpc":"2.0", "method":"getblockcount", "params":1},
         {"jsonrpc":"2.0", "method":"uptime", "id":3}
     ]);
     let read = tokio::spawn(rpc_post(
@@ -2500,12 +2575,14 @@ async fn received_tip_wait_preserves_batch_errors_and_notifications() {
         .await
         .unwrap();
     let reply: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
-    assert_eq!(reply.as_array().unwrap().len(), 3);
+    assert_eq!(reply.as_array().unwrap().len(), 4);
     assert_eq!(reply[0]["error"]["code"], -8);
     assert_eq!(reply[1]["id"], 2);
     assert_eq!(reply[1]["error"]["code"], -1);
-    assert_eq!(reply[2]["id"], 3);
-    assert!(reply[2]["result"].is_number());
+    assert_eq!(reply[2]["id"], serde_json::Value::Null);
+    assert_eq!(reply[2]["error"]["code"], -32600);
+    assert_eq!(reply[3]["id"], 3);
+    assert!(reply[3]["result"].is_number());
 }
 
 #[tokio::test]
@@ -2543,29 +2620,9 @@ async fn long_poll_does_not_hold_the_work_queue() {
         "POST / HTTP/1.1\r\nHost: rpc\r\nAuthorization: {}\r\nContent-Type: application/json\r\nContent-Length: 100\r\n\r\n{{",
         auth_header(&handle.auth)
     ).as_bytes()).await.unwrap();
-    tokio::time::timeout(std::time::Duration::from_secs(2), async {
-        loop {
-            let info = post_rpc(
-                tcp_addr(&handle),
-                &handle.auth,
-                "getrpcinfo",
-                serde_json::json!([]),
-            )
-            .await
-            .unwrap();
-            if info["result"]["active_commands"]
-                .as_array()
-                .unwrap()
-                .iter()
-                .any(|cmd| cmd["method"] == "waitfornewblock")
-            {
-                break;
-            }
-            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
-        }
-    })
-    .await
-    .expect("waitfornewblock parks");
+    // Not a getrpcinfo probe: it would take the one work-queue slot and
+    // could turn the waiter away with a 503.
+    wait_for_active_call(&handle.active, "waitfornewblock", true).await;
     let (st, body) = tokio::time::timeout(
         std::time::Duration::from_secs(2),
         post_raw(
@@ -3855,10 +3912,10 @@ async fn jsonrpc_envelope_junk_and_auth() {
         br#"{"jsonrpc":"1.0","id":1,"method":"getblockcount","params":5}"#,
     )
     .await;
-    assert_eq!(st, 500);
+    assert_eq!(st, 400);
     assert_eq!(
         body.unwrap()["error"]["message"],
-        "params must be array or object"
+        "Params must be an array or object"
     );
 
     let (st, body) = post_raw(
@@ -3868,7 +3925,7 @@ async fn jsonrpc_envelope_junk_and_auth() {
     )
     .await;
     assert_eq!(st, 400);
-    assert_eq!(body.unwrap()["error"]["message"], "Missing method");
+    assert_eq!(body.unwrap()["error"]["message"], "Method must be a string");
 
     let (st, body) = post_raw(
         addr,

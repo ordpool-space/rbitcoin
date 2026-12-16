@@ -84,6 +84,9 @@ pub struct TxEntry {
     /// The `mempool_sequence` this entry's insert took. 0 for a record
     /// loaded at open.
     pub seq: u64,
+    /// Core entry `height`: the tip height the admit's commit checked
+    /// against. A record loaded at open takes the tip at open.
+    pub height: u32,
     /// In-mempool parents (txids this tx spends).
     pub parents: BTreeSet<Txid>,
     /// In-mempool children.
@@ -105,6 +108,10 @@ pub struct Chunk {
     pub fee_sat: u64,
     /// Sum of members' sigop-adjusted weight (Core txgraph chunk size).
     pub weight: u64,
+    /// Weight of this chunk plus the chunks just before it in its cluster's
+    /// linearization at the same modified feerate (Core
+    /// `m_main_equal_feerate_chunk_prefix_size`). Orders equal-feerate chunks.
+    pub equal_feerate_prefix_weight: u64,
 }
 
 impl Chunk {
@@ -985,6 +992,7 @@ impl TxGraph {
             .collect();
         let mut chunks = Vec::new();
         let mut start = 0;
+        let mut equal = FeeFrac::default();
         for len in chunk_lengths(&feerates) {
             let txids = lin[start..start + len].to_vec();
             start += len;
@@ -994,10 +1002,17 @@ impl TxGraph {
                     w.saturating_add(self.adjusted_weight_of(t)),
                 )
             });
+            let this = FeeFrac { fee, size: weight };
+            if equal.higher_rate(&this) {
+                equal = FeeFrac::default();
+            }
+            equal.size = equal.size.saturating_add(weight);
+            equal.fee = equal.fee.saturating_add(fee);
             chunks.push(Chunk {
                 txids,
                 fee_sat: fee.clamp(0, i128::from(u64::MAX)) as u64,
                 weight,
+                equal_feerate_prefix_weight: equal.size,
             });
         }
         chunks

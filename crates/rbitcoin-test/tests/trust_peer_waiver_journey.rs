@@ -125,7 +125,7 @@ async fn serve(
     mut announced: broadcast::Receiver<Header>,
 ) -> Result<(), rbitcoin_net::NetError> {
     let start_height = i32::try_from(chain.lock().unwrap().len() - 1).unwrap();
-    let (_ver, mut reader, mut writer, _wire, _tcp) = connect_and_handshake(
+    let (_ver, mut reader, mut writer, _counters, _tcp) = connect_and_handshake(
         stream,
         Magic::REGTEST,
         addr,
@@ -134,6 +134,7 @@ async fn serve(
         true,
         "/trusted-peer/",
         HandshakePolicy::plain(),
+        rbitcoin_net::CountersHandle::detached(),
     )
     .await?;
     loop {
@@ -199,6 +200,20 @@ fn applied_line(hash: BlockHash, height: u32) -> String {
     format!("trust-peer: applied block {hash} height {height}:")
 }
 
+/// The tip can reach the peer's before IBD returns. Until it returns,
+/// catch-up owns the chain and `submitblock` answers `RPC_IN_WARMUP`.
+async fn catch_up_returned(node: &JourneyNode) {
+    let deadline = Instant::now() + llvm_cov_wall(10, 40);
+    while !node.log().contains("ibd: catch-up accepted") {
+        assert!(
+            Instant::now() < deadline,
+            "catch-up did not return:\n{}",
+            node.log()
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+}
+
 /// The applied line can trail the tip on the stderr pipe.
 async fn assert_applied(node: &JourneyNode, block: &Block, height: u32, reason: &str) {
     let needle = applied_line(block.block_hash(), height);
@@ -244,6 +259,7 @@ async fn trust_peer_story() {
     // Catch-up from the trusted peer applies the BIP34 fault and warns once.
     wait_tip(rpc, tip.block_hash(), &node, "catch-up").await;
     assert_applied(&node, &chain[1], 1, "bad-cb-height").await;
+    catch_up_returned(&node).await;
 
     // A local submit of an excess-subsidy block stays strict.
     let excess = excess_subsidy(&tip, 4, now - 30);

@@ -142,6 +142,67 @@ fn diagnose_txid_probe_rel_and_body_match() {
     assert!(miss.cands.iter().all(|c| !c.body_match));
 }
 
+/// A head narrower than one page masks with `(1 << bits) - 1`, and each fk
+/// is listed once. Tiny tables are 16 bits, so they take the page-slot mask.
+/// Keep inserting until a probe sum needs the narrow mask.
+#[test]
+fn diagnose_narrow_mask_lists_each_fk_once() {
+    use rbitcoin_store::address_head::{h1_in_page, h2_in_page, HeadLayout, MIN_BITS};
+    let dir = rbitcoin_store::testutil::TempDir::labeled("head-res-narrow").unwrap();
+    let t =
+        TxTable::create_with_head_layout(dir.path(), HeadLayout::new(MIN_BITS).unwrap()).unwrap();
+    let mut saw_wide = false;
+    for i in 0..400u32 {
+        let mut tid = [0u8; 32];
+        tid[0] = i as u8;
+        tid[1] = (i >> 8) as u8;
+        tid[2] = 0xa5;
+        tid[3] = 0x5a;
+        let tx = TxRecord {
+            txid: tid,
+            version: 1,
+            locktime: 0,
+            input_count: 1,
+            output_count: 1,
+        };
+        t.put_full_batch_indexed(
+            &[(
+                tx,
+                vec![InputRecord::coinbase(u32::MAX, vec![], vec![])],
+                vec![OutputRecord::unspent(1000 + u64::from(i), vec![i as u8])],
+            )],
+            true,
+        )
+        .unwrap();
+        let d = diagnose_txid_probe(&t, &tid).unwrap();
+        assert_eq!(d.bits, MIN_BITS);
+        let mut seen = Vec::new();
+        for c in &d.cands {
+            assert!(!seen.contains(&c.abs_fk), "fk {} listed twice", c.abs_fk);
+            seen.push(c.abs_fk);
+        }
+        assert_eq!(d.cands.iter().filter(|c| c.body_match).count(), 1);
+        let mixed = t.secret.mix_txid(&tid);
+        let h1 = h1_in_page(&mixed, d.bits);
+        let h2 = h2_in_page(&mixed, d.bits);
+        let mask = (1u64 << d.bits) - 1;
+        for c in &d.cands {
+            if c.depth == u32::MAX {
+                continue;
+            }
+            let sum = h1.wrapping_add(u64::from(c.depth).wrapping_mul(h2));
+            assert_eq!(c.local, sum & mask, "depth {}", c.depth);
+            if sum > mask {
+                saw_wide = true;
+            }
+        }
+        if saw_wide {
+            break;
+        }
+    }
+    assert!(saw_wide, "narrow head never reduced a probe sum");
+}
+
 /// Uring machine returns same (fk, body_range) as sequential pread path.
 #[test]
 fn uring_fk_and_range_matches_pread() {

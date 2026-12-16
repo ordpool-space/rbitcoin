@@ -487,6 +487,16 @@ fn omitting_sp_tweaks_reports_blocks_left_before_the_index_is_stranded() {
     assert_eq!(q.sp_tweaks_prune_omit_warning(), None);
 }
 
+/// Caught-up cases above always pass a tip. No tip and a recorded prune
+/// height counts `next - ph - 1`.
+#[test]
+fn omit_warning_counts_blocks_left_with_no_tip() {
+    assert_eq!(
+        sp_tweaks_omit_warning(10, None, Some(3), 288),
+        SpTweaksOmitWarning::BlocksLeft(6)
+    );
+}
+
 fn header(h: u32, prev_fk: Fk, prev_hash: Option<[u8; 32]>) -> HeaderRecord {
     rbitcoin_query::testutil::header_with_merkle_marker(h, prev_fk, prev_hash, 0xec)
 }

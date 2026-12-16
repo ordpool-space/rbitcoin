@@ -100,3 +100,22 @@ fn try_from_keys_keeps_duplicates_and_a_few_thousand() {
     }
     assert_eq!(f.len(), fuse8_geom(keys.len()).fp_array_len);
 }
+
+/// Two copies of one key stay members. Five distinct keys keep the first
+/// seed. Empty fingerprint storage is empty; a stored byte is not.
+#[test]
+fn repeated_key_stays_a_member_and_empty_fingerprints_are_empty() {
+    let two = BinaryFuse8::try_from_keys(&[1, 1]).unwrap();
+    assert!(two.contains(1), "both copies are the same member");
+
+    let keys = [1u64, 2, 3, 4, 5];
+    let five = BinaryFuse8::try_from_keys(&keys).unwrap();
+    let mut rng = 1u64;
+    assert_eq!(five.seed, splitmix64(&mut rng), "the first seed wins");
+    for k in keys {
+        assert!(five.contains(k), "FN on {k}");
+    }
+
+    assert!(Fingerprints::Heap(Vec::<u8>::new().into()).is_empty());
+    assert!(!Fingerprints::Heap(vec![0u8].into()).is_empty());
+}

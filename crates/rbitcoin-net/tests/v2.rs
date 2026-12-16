@@ -353,7 +353,13 @@ async fn inbound_holds_ellswift_until_v1_prefix_mismatch() {
     let addr = listener.local_addr().unwrap();
     let server = tokio::spawn(async move {
         let (stream, _) = listener.accept().await.unwrap();
-        open_v2(stream, magic, true).await
+        open_v2(
+            stream,
+            magic,
+            true,
+            rbitcoin_net::CountersHandle::detached(),
+        )
+        .await
     });
 
     let mut client = TcpStream::connect(addr).await.unwrap();
@@ -465,7 +471,14 @@ async fn v2_peer_reads_random_length_garbage_from_us() {
         let addr = listener.local_addr().unwrap();
         let dial_out = tokio::spawn(async move {
             let stream = TcpStream::connect(addr).await.unwrap();
-            open_v2(stream, magic, false).await.map(|_| ())
+            open_v2(
+                stream,
+                magic,
+                false,
+                rbitcoin_net::CountersHandle::detached(),
+            )
+            .await
+            .map(|_| ())
         });
         let (mut peer, _) = listener.accept().await.unwrap();
         outbound.push(garbage_read_by_v2_peer(&mut peer, Role::Responder, magic).await);
@@ -475,7 +488,14 @@ async fn v2_peer_reads_random_length_garbage_from_us() {
         let addr = listener.local_addr().unwrap();
         let dial_in = tokio::spawn(async move {
             let (stream, _) = listener.accept().await.unwrap();
-            open_v2(stream, magic, true).await.map(|_| ())
+            open_v2(
+                stream,
+                magic,
+                true,
+                rbitcoin_net::CountersHandle::detached(),
+            )
+            .await
+            .map(|_| ())
         });
         let mut peer = TcpStream::connect(addr).await.unwrap();
         inbound.push(garbage_read_by_v2_peer(&mut peer, Role::Initiator, magic).await);
@@ -1077,7 +1097,14 @@ async fn inbound_handshake_eof_is_not_parked_as_magic_prefixed() {
     let addr = listener.local_addr().unwrap();
     let server = tokio::spawn(async move {
         let (stream, _) = listener.accept().await.unwrap();
-        open_v2(stream, magic, true).await.map(|_| ())
+        open_v2(
+            stream,
+            magic,
+            true,
+            rbitcoin_net::CountersHandle::detached(),
+        )
+        .await
+        .map(|_| ())
     });
 
     let mut client = TcpStream::connect(addr).await.unwrap();

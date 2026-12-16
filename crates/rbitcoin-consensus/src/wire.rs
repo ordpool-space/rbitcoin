@@ -4,7 +4,7 @@
 //! Core does, so they accept and refuse the same inputs.
 
 use crate::script::interpreter::{MAX_SCRIPT_ELEMENT_SIZE, MAX_SCRIPT_SIZE_LEGACY};
-use bitcoin::consensus::encode::{Decodable, Error, VarInt};
+use bitcoin::consensus::encode::{serialize, Decodable, Error, VarInt};
 use bitcoin::opcodes::all::OP_NOP10;
 use bitcoin::script::Instruction;
 use bitcoin::{Block, Script, Transaction};
@@ -38,6 +38,23 @@ fn take_null_tx(d: &mut &[u8]) -> Option<Transaction> {
         input: Vec::new(),
         output: Vec::new(),
     })
+}
+
+/// Core `SerializeTransaction` with witness (`TX_WITH_WITNESS`): the marker
+/// and flags only when some input has a witness. rust-bitcoin agrees except
+/// for an empty vin, where it writes them too, so its null tx is 12 bytes
+/// where Core's is 10.
+pub fn encode_tx(tx: &Transaction) -> Vec<u8> {
+    if !tx.input.is_empty() {
+        return serialize(tx);
+    }
+    [
+        serialize(&tx.version),
+        serialize(&tx.input),
+        serialize(&tx.output),
+        serialize(&tx.lock_time),
+    ]
+    .concat()
 }
 
 /// Core `TX_NO_WITNESS`: vin, vout, and locktime, with no marker or flags.

@@ -132,9 +132,10 @@ async fn tip_reads_follow_the_live_coordinator_at_genesis() {
     peer.shutdown().await;
 }
 
-/// A nonzero tip cannot make a failed writer safe for tip-follow.
+/// A failed writer is not safe for tip-follow, and no other source connects
+/// a block while catch-up winds down: catch-up still owns the chain.
 #[tokio::test(flavor = "current_thread")]
-async fn received_drain_failure_blocks_catch_up_at_a_nonzero_tip() {
+async fn received_drain_failure_blocks_catch_up_and_other_writers() {
     let seed_dir = tmp_dir("drain-seed");
     let peer_dir = tmp_dir("drain-peer");
     let seed = start_node(&seed_dir).await;
@@ -151,17 +152,20 @@ async fn received_drain_failure_blocks_catch_up_at_a_nonzero_tip() {
         while peer.hub.query.confirm_write_attached() {
             tokio::task::yield_now().await;
         }
-        // Another source advances the tip past the seed while IBD winds down.
+        // Another source offers the next block while IBD winds down.
         let genesis = bitcoin::blockdata::constants::genesis_block(bitcoin::Network::Regtest);
-        peer.ingest_block(mine(genesis.block_hash(), genesis.header.time + 600, 1))
-            .unwrap();
+        let offered = peer.ingest_block(mine(genesis.block_hash(), genesis.header.time + 600, 1));
+        assert!(
+            matches!(offered, Err(rbitcoin_net::NetError::CatchUpOwnsChain)),
+            "catch-up still owns the chain: {offered:?}"
+        );
     };
     let (result, ()) = tokio::time::timeout(Duration::from_secs(20), async {
         tokio::join!(sync, fail_writer)
     })
     .await
     .expect("writer failure during sync");
-    assert_eq!(peer.tip_height(), Some(1));
+    assert_eq!(peer.tip_height(), Some(0));
     assert!(matches!(
         peer.hub.wait_received_tip_for_rpc(Duration::ZERO),
         Err(rbitcoin_net::NetError::Cancelled)

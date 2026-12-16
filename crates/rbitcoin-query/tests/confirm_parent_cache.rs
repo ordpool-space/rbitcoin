@@ -142,3 +142,18 @@ fn header_plan_bytes_follow_put_replace_and_tip_gc() {
         + rbitcoin_primitives::heap_bytes::hash_table_bytes::<[u8; 32], u32>(100);
     assert!(gc >= maps, "{gc} < {maps}");
 }
+
+/// One plan's spare tx-fk slots add their own bytes. The plan struct is in
+/// both totals, so it cancels. Multiplying the struct by the slot count does not.
+#[test]
+fn header_plan_bytes_add_the_plan_and_its_fk_slots() {
+    let mut wide = Vec::with_capacity(8);
+    wide.push(Fk(1));
+    assert_eq!(wide.capacity(), 8);
+    let full = ConfirmParentCache::new();
+    full.put_header_plan(1, Fk(1), header_rec([1u8; 32]), wide, [0u8; 32]);
+    let bare = ConfirmParentCache::new();
+    bare.put_header_plan(1, Fk(1), header_rec([1u8; 32]), Vec::new(), [0u8; 32]);
+    let fk = std::mem::size_of::<Fk>() as u64;
+    assert_eq!(full.header_plan_bytes() - bare.header_plan_bytes(), 8 * fk);
+}

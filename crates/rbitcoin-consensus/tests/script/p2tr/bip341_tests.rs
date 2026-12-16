@@ -189,7 +189,7 @@ fn tapscript_sighash_single_without_output_fails() {
             TapSighashType::Single,
             &spent,
             None,
-            Some((leaf, 0xffff_ffff)),
+            Some((leaf, 0xffff_ffff, 0)),
             &single,
             spent_value,
             spent_script,

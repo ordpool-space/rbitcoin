@@ -158,6 +158,49 @@ fn seqsigwit_pin_bad_n_tx_does_not_allocate_the_locator() {
     let _ = std::fs::remove_dir_all(dir);
 }
 
+/// A zero-transaction image has no locator checkpoint. `n_tx == 0` must not
+/// read checkpoint index `u32::MAX`.
+#[test]
+fn read_slots_empty_image_skips_checkpoint_zero() {
+    let hash = [0x71u8; 32];
+    let image = rbitcoin_query::build_image(&hash, &[]).unwrap();
+    let dir = rbitcoin_query::testutil::TempDir::labeled("ssw-empty-pin").unwrap();
+    let path = dir.path().join("empty.ssw");
+    std::fs::write(&path, &image).unwrap();
+    let got = rbitcoin_query::read_slots(&path, &hash, 0, &[], None).unwrap();
+    assert_eq!(got, Some(Vec::new()));
+}
+
+/// Slots 0 and 2 leave a body gap. The second slot must not use the first span.
+#[test]
+fn read_slots_gapped_slots_do_not_take_the_earlier_span() {
+    let hash = [0x72u8; 32];
+    let payloads: Vec<Vec<u8>> = [b"gap-a".as_slice(), b"gap-b".as_slice(), b"gap-c".as_slice()]
+        .into_iter()
+        .map(|witness| {
+            let ins = [InputRecord {
+                prev_txid: [0u8; 32],
+                parent: rbitcoin_store::InputParent::Coinbase,
+                sequence: u32::MAX,
+                script_sig: vec![],
+                witness: vec![witness.to_vec()],
+            }];
+            let mut enc = Vec::new();
+            rbitcoin_store::encode_seqsigwit_with_secret(&ins, &mut enc, None);
+            enc
+        })
+        .collect();
+    let image = rbitcoin_query::build_image(&hash, &payloads).unwrap();
+    let dir = rbitcoin_query::testutil::TempDir::labeled("ssw-gap-pin").unwrap();
+    let path = dir.path().join("gap.ssw");
+    std::fs::write(&path, &image).unwrap();
+    let got = rbitcoin_query::read_slots(&path, &hash, 3, &[(0, 1), (2, 1)], None)
+        .unwrap()
+        .unwrap();
+    assert_eq!(got[0][0].witness, vec![b"gap-a".to_vec()]);
+    assert_eq!(got[1][0].witness, vec![b"gap-c".to_vec()]);
+}
+
 fn legacy_bin(q: &Query, height: u32) -> Vec<u8> {
     let mut raw = Vec::new();
     for fk in q.block_tx_fks(Height(height)).unwrap() {
@@ -307,6 +350,66 @@ fn seqsigwit_pin_migrates_a_secret_window_with_an_empty_input() {
     .unwrap();
     assert_eq!(got[0][0].witness, vec![b"marked-witness".to_vec()]);
     assert_eq!(got[0][0].script_sig, b"marked-script");
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// Two secret rows agree. An empty input does not vote, so this test is
+/// the one that compares the two votes.
+#[test]
+fn seqsigwit_pin_migrates_two_secret_rows_that_agree() {
+    let (dir, q) = temp_query("pin-migrate-two-secret");
+    let mut hashes = Vec::new();
+    let prev = connect_range(&q, Fk::NULL, None, 7, b"pad", &mut hashes);
+    let parent = hashes[6];
+    let create_fk = Fk(q.store().txs.count() + 1);
+    let (mut header, mut coinbase) = coinbase_block(7, prev, Some(parent));
+    coinbase.inputs[0].script_sig = b"row-a-script".to_vec();
+    coinbase.inputs[0].witness = vec![b"row-a-witness".to_vec()];
+    bind_fixture_txid(&mut coinbase);
+    let mut spend = coinbase.clone();
+    spend.inputs = vec![InputRecord {
+        prev_txid: coinbase.tx.txid,
+        parent: rbitcoin_store::InputParent::Prevout {
+            create_fk,
+            vout: 0,
+        },
+        sequence: u32::MAX,
+        script_sig: b"row-b-script".to_vec(),
+        witness: vec![b"row-b-witness".to_vec()],
+    }];
+    spend.outputs = vec![OutputRecord::unspent(49_0000_0000, vec![0x00])];
+    bind_fixture_txid(&mut spend);
+    header.merkle_root =
+        rbitcoin_store::merkle_root_from_txids(&[coinbase.tx.txid, spend.tx.txid]);
+    header.hash = rbitcoin_store::block_header_hash(
+        header.version,
+        &parent,
+        &header.merkle_root,
+        header.timestamp,
+        header.bits,
+        header.nonce,
+    );
+    q.connect_block(Height(7), &header, &[coinbase, spend])
+        .unwrap();
+    hashes.push(header.hash);
+    let path = q.store().path().join("seqsigwit.window/7.bin");
+    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+    std::fs::write(&path, legacy_bin(&q, 7)).unwrap();
+    q.store().sync_spend_durable(7).unwrap();
+    q.flush_for_shutdown().unwrap();
+    drop(q);
+    let q = Query::open_or_create_tiny(dir.path()).unwrap();
+    let got = rbitcoin_query::read_slots(
+        &q.store().path().join("seqsigwit.keep/7.ssw"),
+        &hashes[7],
+        2,
+        &[(1, 1)],
+        Some(q.store().txs.store_secret()),
+    )
+    .unwrap()
+    .unwrap();
+    assert_eq!(got[0][0].script_sig, b"row-b-script");
+    assert_eq!(got[0][0].witness, vec![b"row-b-witness".to_vec()]);
     let _ = std::fs::remove_dir_all(dir);
 }
 
@@ -554,6 +657,91 @@ fn seqsigwit_pin_migrates_past_a_legacy_directory() {
     let q = Query::open_or_create_tiny(dir.path()).unwrap();
     assert!(!legacy.exists());
     drop(q);
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+fn plant_garbage_bin(q: &Query, height: u32) {
+    let path = q
+        .store()
+        .path()
+        .join(format!("seqsigwit.window/{height}.bin"));
+    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+    std::fs::write(&path, b"not-a-legacy-window").unwrap();
+}
+
+fn reopen_after_flush(
+    dir: &rbitcoin_query::testutil::TempDir,
+    q: Query,
+) -> Result<Query, QueryError> {
+    let tip = q.tip_height().unwrap().0;
+    q.store().sync_spend_durable(tip).unwrap();
+    q.flush_for_shutdown().unwrap();
+    drop(q);
+    Query::open_or_create_tiny(dir.path())
+}
+
+/// Height 4 is the prune fence, not above it. The revalidate window stays
+/// above genesis. Copying that garbage file would fail open.
+#[test]
+fn legacy_window_skips_a_file_at_the_prune_height() {
+    let (dir, q) = temp_query("legacy-at-prune");
+    let mut hashes = Vec::new();
+    connect_range(&q, Fk::NULL, None, 9, b"legacy-fence", &mut hashes);
+    assert_eq!(q.tip_height(), Some(Height(8)));
+    q.persist_pruneheight(4).unwrap();
+    plant_garbage_bin(&q, 4);
+    let q = reopen_after_flush(&dir, q).expect("a file at the fence is not copied");
+    assert_eq!(q.tip_height(), Some(Height(8)));
+    assert_eq!(q.pruneheight(), Some(Height(4)));
+    assert!(!q.store().path().join("seqsigwit.window").exists());
+    assert!(!q.store().path().join("seqsigwit.keep/4.ssw").exists());
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// The fence sits above the tip. Height 9 is above the tip and not above
+/// the fence. Height 10 is the fence. Neither is a disconnected copy.
+/// Garbage would fail that copy.
+#[test]
+fn legacy_window_skips_files_at_and_under_a_fence_above_the_tip() {
+    let (dir, q) = temp_query("legacy-under-fence");
+    let mut hashes = Vec::new();
+    connect_range(&q, Fk::NULL, None, 9, b"legacy-under", &mut hashes);
+    assert_eq!(q.tip_height(), Some(Height(8)));
+    q.persist_pruneheight(10).unwrap();
+    plant_garbage_bin(&q, 9);
+    plant_garbage_bin(&q, 10);
+    let q = reopen_after_flush(&dir, q).expect("a fenced height above the tip is not copied");
+    assert_eq!(q.tip_height(), Some(Height(8)));
+    assert_eq!(q.pruneheight(), Some(Height(10)));
+    assert!(!q.store().path().join("seqsigwit.window").exists());
+    assert!(!q.store().path().join("seqsigwit.keep/9.ssw").exists());
+    assert!(!q.store().path().join("seqsigwit.keep/10.ssw").exists());
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// A disconnected file strictly above the prune fence is copied. The chain
+/// is tall enough that open revalidates above genesis.
+#[test]
+fn legacy_window_copies_a_file_above_the_tip_and_the_fence() {
+    let (dir, q) = temp_query("legacy-above-fence");
+    let witness: &[u8] = b"above-fence";
+    let mut hashes = Vec::new();
+    connect_range(&q, Fk::NULL, None, 9, witness, &mut hashes);
+    assert_eq!(q.tip_height(), Some(Height(8)));
+    let bin = q.store().path().join("seqsigwit.window/8.bin");
+    std::fs::create_dir_all(bin.parent().unwrap()).unwrap();
+    std::fs::write(&bin, legacy_bin(&q, 8)).unwrap();
+    q.set_prune_seqsigwit(true).unwrap();
+    std::fs::remove_file(q.store().path().join("seqsigwit.keep/8.ssw")).unwrap();
+    q.disconnect_tip().unwrap();
+    assert_eq!(q.tip_height(), Some(Height(7)));
+    // The in-memory fence is unset. The sidecar is what open reads.
+    q.persist_pruneheight(1).unwrap();
+    let q = reopen_after_flush(&dir, q).expect("open copies a file above the fence");
+    assert_eq!(q.tip_height(), Some(Height(7)));
+    assert_eq!(q.pruneheight(), Some(Height(1)));
+    assert!(q.store().path().join("seqsigwit.keep/8.ssw").is_file());
+    assert!(!q.store().path().join("seqsigwit.window").exists());
     let _ = std::fs::remove_dir_all(dir);
 }
 

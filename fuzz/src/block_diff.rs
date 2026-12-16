@@ -161,11 +161,21 @@ pub enum CompareOne {
     Harness(&'static str),
 }
 
+/// Turn the P2MR and OP_CHECKSHRINCS drafts off on regtest. The oracle is a
+/// released bitcoind, where a witness v2 program and 0xd2..=0xd4 in a
+/// tapscript are still unencumbered; our regtest enforces both from height 1.
+pub(crate) fn p2mr_off(params: &mut ChainParams) {
+    params
+        .apply_test_activation_height("p2mr", u32::MAX)
+        .expect("regtest overlay");
+}
+
 pub fn diff_regtest_params() -> ChainParams {
     let mut params = ChainParams::regtest();
     params
         .apply_test_activation_height("bip34", 1)
         .expect("regtest overlay");
+    p2mr_off(&mut params);
     params
 }
 
@@ -307,6 +317,11 @@ pub fn reopen_store_hub(hub: ChainHub, store_path: &Path) -> Result<ChainHub, St
     drop(hub);
     let q = rbitcoin_query::Query::open_or_create_tiny(store_path)
         .map_err(|e| format!("reopen: {e}"))?;
+    // As run_node: spends above the durable marker live only in the spend
+    // delta until a checkpoint, and open replays them before any connect.
+    // Without this the reopened store has forgotten them.
+    rbitcoin_query::replay_spend_annotations(&q)
+        .map_err(|e| format!("spend annotation replay: {e}"))?;
     let next = ChainHub::new(
         q,
         diff_regtest_params(),

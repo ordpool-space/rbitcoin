@@ -3,6 +3,7 @@ use rbitcoin_store::error::StoreError;
 use rbitcoin_store::file::{TableFile, FILE_HEADER_LEN};
 use rbitcoin_store::fuse8_filter::SealedFuse8;
 use rbitcoin_store::hashhead::HeadScale;
+use rbitcoin_store::scripthash::unlink::new_extent_n;
 use rbitcoin_store::scripthash::*;
 use rbitcoin_store::scripthash_head::prefix_shard_of;
 use rbitcoin_store::scripthash_layout::{
@@ -6064,4 +6065,17 @@ fn another_table_leaves_the_create_index_guard_marks() {
     drop(ScriptHashTable::open_with_scale(&dir, ShFiles::CREATES, HeadScale::Tiny).unwrap());
     assert!(!mark.exists(), "the create index drops its own marks");
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// The count is the boundary's page index plus one when that page still
+/// sits inside the extent. A zero base keeps the old count. A boundary
+/// past the last page keeps the old count.
+#[test]
+fn new_extent_n_counts_pages_through_a_boundary_inside_the_extent() {
+    let page = SH_PAGE_SIZE as u64;
+    assert_eq!(new_extent_n(page, 4, page * 2), 2);
+    assert_eq!(new_extent_n(0, 4, page), 4);
+    // Base 1 keeps the page distance on the grid and takes the sum off it.
+    assert_eq!(new_extent_n(1, 4, 1 + page), 2);
+    assert_eq!(new_extent_n(page, 1, page * 2), 1);
 }

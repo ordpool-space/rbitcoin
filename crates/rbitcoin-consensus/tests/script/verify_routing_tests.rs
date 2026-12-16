@@ -292,6 +292,8 @@ fn taproot_inactive_is_anyone_can_spend() {
         };
         let flags = rbitcoin_consensus::block::ScriptVerifyFlags {
             taproot_active: false,
+            p2mr_active: false,
+            checkshrincs_active: false,
             ..super::standard_flags()
         };
         ScriptCheckJob::with_txid(txid, prevouts, tx, flags)
@@ -563,7 +565,7 @@ fn tapscript_sighash_matches_rust_bitcoin_on_every_hash_type() {
                     ),
                 }
                 for codesep in [0xFFFF_FFFF, 0, 7] {
-                    let ours = exec.signature_hash(ty, codesep);
+                    let ours = exec.signature_hash(ty, codesep, 0);
                     let oracle = SighashCache::new(&tx).taproot_signature_hash(
                         vin,
                         &Prevouts::All(&prevouts),
@@ -626,6 +628,8 @@ fn bip16_inactive_treats_p2sh_as_bare() {
             bip66_active: false,
             bip16_active: false,
             taproot_active: false,
+            p2mr_active: false,
+            checkshrincs_active: false,
             ..super::standard_flags()
         };
         ScriptCheckJob::with_txid(txid, prevouts, tx, flags)

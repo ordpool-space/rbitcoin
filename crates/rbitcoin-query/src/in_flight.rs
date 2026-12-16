@@ -8,11 +8,13 @@
 //! side map; prune is the current path when that map is empty.
 //!
 //! **Prune:** lookup snapshots [`rbitcoin_store::HeightFence::drain_and_fence_hi`]
-//! before a wave's TipOnly read and passes it on the last load batch. After
-//! that batch finishes its in-flight read, [`InFlight::prune_below_height`]
-//! drops tagged packs with pack height **below** that snapshot (equality
-//! keeps). Class C tip and `class_a_hi` are not drop gates. Disconnect still
-//! [`InFlight::drop_from_height`] on pack height.
+//! before a wave's TipOnly read and passes both that snapshot and the wave's
+//! monotone prune floor (lowered by load's published retain window) on the last
+//! load batch. After that batch finishes its in-flight read,
+//! [`InFlight::prune_below_height`] drops tagged packs with pack height
+//! **below** `min(floor, drain - extra)` (equality keeps) and shrinks oversized
+//! backing allocations. Class C tip and `class_a_hi` are not drop gates.
+//! Disconnect still [`InFlight::drop_from_height`] on pack height.
 
 use crate::archive::CreatePin;
 use crate::TxidHasher;
@@ -25,6 +27,10 @@ use std::sync::Arc;
 pub type TxidFkMap = HashMap<[u8; 32], Fk, BuildHasherDefault<TxidHasher>>;
 #[doc(hidden)]
 pub type TxidEvictMap = HashMap<[u8; 32], u32, BuildHasherDefault<TxidHasher>>;
+
+/// Floor kept when shrinking `creates` and `OutWindow::slots` after a prune or
+/// disconnect so steady-state windows do not reallocate on every drop.
+const SHRINK_MIN_CAP: usize = 4096;
 
 #[derive(Debug, Default)]
 #[doc(hidden)]
@@ -53,21 +59,19 @@ impl HeightKeys {
 
     fn push_out(&mut self, id: u64) {
         self.out_ids.push(id);
-        self.lowest_out = Some(match self.lowest_out {
-            Some(cur) if cur < id => cur,
-            _ => id,
-        });
+        self.lowest_out = Some(lower_id(self.lowest_out, id));
     }
 
     fn absorb_lowest(&mut self, low: Option<u64>) {
         let Some(id) = low else {
             return;
         };
-        self.lowest_out = Some(match self.lowest_out {
-            Some(cur) if cur < id => cur,
-            _ => id,
-        });
+        self.lowest_out = Some(lower_id(self.lowest_out, id));
     }
+}
+
+fn lower_id(current: Option<u64>, id: u64) -> u64 {
+    current.map_or(id, |held| held.min(id))
 }
 
 /// Create pins from the lowest live id. A middle id with no pin stays `None`.
@@ -160,7 +164,7 @@ impl OutWindow {
             self.slots.pop();
         }
         let live = self.slots.len() - self.start;
-        if self.start > 0 && self.start >= live {
+        if self.start >= live {
             self.compact();
         }
         Some(pin)
@@ -172,6 +176,15 @@ impl OutWindow {
         }
         self.slots.drain(..self.start);
         self.start = 0;
+    }
+
+    fn shrink_if_oversized(&mut self) {
+        let live = self.slots.len().saturating_sub(self.start);
+        let target = live.saturating_mul(2).max(SHRINK_MIN_CAP);
+        if self.slots.capacity() > target.saturating_mul(2) {
+            self.compact();
+            self.slots.shrink_to(target);
+        }
     }
 }
 
@@ -188,9 +201,9 @@ pub struct InFlight {
     pub approx_bytes: u64,
     /// Lowest create id still in `outs`. Pin does not call [`Self::get_out`] below it.
     min_out: Option<u64>,
-    /// Highest `creates.capacity()` seen after an insert. The table never
-    /// shrinks, but a removed entry leaves a tombstone that `capacity()` stops
-    /// counting, so after a prune this, not `capacity()`, names its buckets.
+    /// Highest `creates.capacity()` seen since the last shrink. A removed entry
+    /// leaves a tombstone that `capacity()` stops counting until reallocation,
+    /// so between shrinks this names its buckets.
     creates_cap_hwm: usize,
 }
 
@@ -228,10 +241,7 @@ impl InFlight {
             self.note_create_fk(pin.tx().txid, fk);
             self.outs.insert(id, Arc::clone(pin));
             keys.push_out(id);
-            self.min_out = Some(match self.min_out {
-                Some(min) if min < id => min,
-                _ => id,
-            });
+            self.min_out = Some(lower_id(self.min_out, id));
             let pin_bytes =
                 40u64.saturating_add(crate::archive::create_pin_approx_bytes(pin) as u64);
             keys.approx_bytes = keys.approx_bytes.saturating_add(pin_bytes);
@@ -352,12 +362,29 @@ impl InFlight {
         self.min_out = min;
     }
 
+    /// Reclaim oversized backing storage once live entries fall well below the
+    /// high-water allocation. `creates_cap_hwm > target * 2` guarantees the new
+    /// hash table has strictly fewer buckets (zero tombstones), so `capacity()`
+    /// matches its exact bucket count after the shrink.
+    fn shrink_if_oversized(&mut self) {
+        let target = self.creates.len().saturating_mul(2).max(SHRINK_MIN_CAP);
+        if self.creates_cap_hwm > target.saturating_mul(2) {
+            self.creates.shrink_to(target);
+            self.creates_cap_hwm = self.creates.capacity();
+        }
+        self.outs.shrink_if_oversized();
+    }
+
     /// Drop tagged packs at or above a disconnected height. Untagged stay.
     pub fn drop_from_height(&mut self, height: u32) {
         let drop = self.by_height.split_off(&height);
+        if drop.is_empty() {
+            return;
+        }
         for keys in drop.into_values() {
             self.remove_keys(keys);
         }
+        self.shrink_if_oversized();
     }
 
     /// True when a [`Self::prune_below_height`] at `hi` would drop a tagged pack.
@@ -374,17 +401,20 @@ impl InFlight {
     ///
     /// `None` hi keeps every pack. Untagged stay. Equality keeps
     /// (`hi == pack height`). Load calls this after the last batch of a lookup
-    /// wave finishes its in-flight read, with the drain+fence height
-    /// snapshotted before that wave's TipOnly.
+    /// wave finishes its in-flight read, with the prune floor from that wave.
     pub fn prune_below_height(&mut self, hi: Option<u32>) {
         let Some(h) = hi else {
             return;
         };
         let keep = self.by_height.split_off(&h);
         let drop = std::mem::replace(&mut self.by_height, keep);
+        if drop.is_empty() {
+            return;
+        }
         for keys in drop.into_values() {
             self.remove_keys(keys);
         }
+        self.shrink_if_oversized();
     }
 
     pub fn clear(&mut self) {
@@ -409,9 +439,9 @@ impl InFlight {
     }
 
     /// Heap the maps hold at their capacity: the txid map, the eviction map,
-    /// the out window's slots and each pack's key lists. A prune leaves the
-    /// capacity they grew to. The pins' own bytes are the `approx_bytes`
-    /// estimate.
+    /// the out window's slots and each pack's key lists. Prune and disconnect
+    /// shrink oversized tables back toward live entries. The pins' own bytes
+    /// are the `approx_bytes` estimate.
     pub fn map_bytes(&self) -> u64 {
         use rbitcoin_primitives::heap_bytes::{hash_table_bytes, vec_bytes};
         let keys: u64 = self

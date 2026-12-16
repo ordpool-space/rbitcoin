@@ -1010,8 +1010,8 @@ fn dns_seed_query_host_matches_core_x_filter() {
     assert!(bits.has(ServiceFlags::P2P_V2));
     assert_eq!(bits.to_u64(), 0x809);
     assert_eq!(
-        dns_seed_query_host("seed.mainnet.achownodes.xyz.", bits),
-        "x809.seed.mainnet.achownodes.xyz."
+        dns_seed_query_host("seed.mainnet.achownodes.org.", bits),
+        "x809.seed.mainnet.achownodes.org."
     );
     assert_eq!(
         dns_seed_query_host("seed.signet.bitcoin.sprovoost.nl", bits),
@@ -1507,7 +1507,7 @@ fn one_peer_batch_skips_a_recently_attempted_overlay() {
 }
 
 #[test]
-fn dns_seeds_match_core_v32() {
+fn dns_seeds_match_core() {
     assert_eq!(
         dns_seeds(Network::Mainnet),
         [
@@ -1517,7 +1517,7 @@ fn dns_seeds_match_core_v32() {
             "seed.bitcoin.sprovoost.nl.",
             "dnsseed.emzy.de.",
             "seed.bitcoin.wiz.biz.",
-            "seed.mainnet.achownodes.xyz.",
+            "seed.mainnet.achownodes.org.",
         ]
     );
     assert_eq!(
@@ -1526,14 +1526,14 @@ fn dns_seeds_match_core_v32() {
             "testnet-seed.bitcoin.jonasschnelli.ch.",
             "seed.tbtc.petertodd.net.",
             "testnet-seed.bluematt.me.",
-            "seed.testnet.achownodes.xyz.",
+            "seed.testnet.achownodes.org.",
         ]
     );
     assert_eq!(
         dns_seeds(Network::Signet),
         [
             "seed.signet.bitcoin.sprovoost.nl.",
-            "seed.signet.achownodes.xyz.",
+            "seed.signet.achownodes.org.",
         ]
     );
     assert_eq!(
@@ -1997,4 +1997,34 @@ fn pick_dial_candidates_max_zero_is_not_paced() {
     assert!(got.is_empty());
     assert!(!paced);
     assert!(empty.take_outbound_offset_occupied(3, 0, &[]).is_empty());
+}
+
+/// Offset 1 of a three-address book is the second address, then the third.
+#[test]
+fn outbound_offset_walks_forward_from_the_offset() {
+    let mut am = AddrMan::new();
+    am.add(addr(1));
+    am.add(addr(2));
+    am.add(addr(3));
+    let ranked = am.take_dial_candidates(3, &HashSet::new(), &[]);
+    assert_eq!(ranked.len(), 3);
+    let got = am.take_outbound_offset_occupied(2, 1, &[]);
+    assert_eq!(got, vec![ranked[1], ranked[2]]);
+}
+
+/// One preferred address and three slow ones: a max of two stops after the
+/// preferred address and one slow address.
+#[test]
+fn pick_dial_candidates_stops_at_max_across_tiers() {
+    let mut am = AddrMan::new();
+    am.add(addr(1));
+    let mut slow = PeerFlags::empty();
+    slow.insert(PeerFlags::SLOW);
+    am.add_with_flags(addr(2), slow);
+    am.add_with_flags(addr(3), slow);
+    am.add_with_flags(addr(4), slow);
+    let (got, paced) = am.pick_dial_candidates(2, &HashSet::new(), &[]);
+    assert!(!paced);
+    assert_eq!(got.len(), 2);
+    assert_eq!(got[0], addr(1));
 }

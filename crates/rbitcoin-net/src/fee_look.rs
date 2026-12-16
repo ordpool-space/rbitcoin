@@ -7,7 +7,7 @@ use bitcoin::{OutPoint, Transaction, TxOut};
 use rbitcoin_consensus::policy::{
     fee_exceeds_max, feerate_exceeds_max, is_unspendable, modified_fee_sat,
 };
-use rbitcoin_mempool::UtxoProvider;
+use rbitcoin_mempool::{check_transaction, UtxoProvider};
 
 use crate::MempoolHub;
 
@@ -70,12 +70,17 @@ fn tx_fee_sat_from_prevouts(hub: &MempoolHub, tx: &Transaction) -> TxFeeLook {
     )
 }
 
+/// Core `BroadcastTransaction` compares only a valid tx with `max_tx_fee`.
+/// A tx that fails `CheckTransaction` or spends more than it has is left to
+/// admission, which names its real reason.
 #[doc(hidden)]
 pub fn tx_fee_exceeds_max(hub: &MempoolHub, tx: &Transaction, max_sat_kvb: u64) -> bool {
+    if check_transaction(tx, false).is_err() {
+        return false;
+    }
     match tx_fee_sat_from_prevouts(hub, tx) {
         TxFeeLook::Fee(fee) => fee_exceeds_max(fee, tx.weight().to_wu(), max_sat_kvb),
-        TxFeeLook::Overflow => max_sat_kvb != 0,
-        TxFeeLook::MissingPrevout => false,
+        TxFeeLook::Overflow | TxFeeLook::MissingPrevout => false,
     }
 }
 

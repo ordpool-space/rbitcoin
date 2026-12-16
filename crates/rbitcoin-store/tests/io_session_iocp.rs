@@ -163,3 +163,58 @@ fn two_threads_bulk_pread_same_handle_completes() {
     drop(f);
     let _ = std::fs::remove_file(&path);
 }
+
+/// Growing `with_thread_local` `min_entries` (for example `bulk_io` 128 then
+/// `index_build_uring` 256 on the same thread) must keep the same IOCP port.
+/// Reopening the port leaves previously associated handles bound to the closed
+/// port (`ERROR_INVALID_PARAMETER`).
+#[test]
+fn with_thread_local_growing_entries_keeps_iocp_port_and_handle() {
+    use rbitcoin_store::bulk_io::{io_uring_enabled, resolved_session_kind};
+    use rbitcoin_store::uring_session::{pack_ud, with_thread_local, SessionKind, KIND_BULK_PREAD};
+
+    if !io_uring_enabled() {
+        return;
+    }
+    if resolved_session_kind() != SessionKind::Iocp {
+        return;
+    }
+
+    let path = tmp("grow-entries-iocp");
+    let f = open_overlapped(&path);
+    assert!(IoHandle::from_file(&f).pwrite(0, b"hello") > 0);
+    std::thread::spawn(move || {
+        let h = IoHandle::from_file(&f);
+        let mut buf1 = [0u8; 5];
+        with_thread_local(128, |s| {
+            assert_eq!(s.kind(), SessionKind::Iocp);
+            assert_eq!(s.entries(), 128);
+            s.begin_batch().expect("begin 128");
+            let ud = pack_ud(KIND_BULK_PREAD, s.epoch(), 0);
+            // SAFETY: `buf1` lives through `drain_all` below.
+            unsafe { s.push_pread(h, 0, &mut buf1, ud) }.expect("pread 128");
+            s.submit().expect("submit 128");
+            s.drain_all().expect("drain 128");
+        })
+        .expect("tls 128");
+        assert_eq!(&buf1, b"hello");
+
+        let mut buf2 = [0u8; 5];
+        with_thread_local(256, |s| {
+            assert_eq!(s.kind(), SessionKind::Iocp);
+            assert_eq!(s.entries(), 256);
+            s.begin_batch().expect("begin 256");
+            let ud = pack_ud(KIND_BULK_PREAD, s.epoch(), 0);
+            // SAFETY: `buf2` lives through `drain_all` below.
+            unsafe { s.push_pread(h, 0, &mut buf2, ud) }.expect("pread 256 on same handle");
+            s.submit().expect("submit 256");
+            s.drain_all().expect("drain 256");
+        })
+        .expect("tls 256");
+        assert_eq!(&buf2, b"hello");
+        drop(f);
+        let _ = std::fs::remove_file(&path);
+    })
+    .join()
+    .expect("iocp grow-entries worker panicked");
+}

@@ -92,9 +92,15 @@ fn global_env_io_uring_off_and_aliases() {
     );
 }
 
+/// Uring stays uring only while `bulk_io` reports it enabled. Pread stays
+/// pread either way.
 #[test]
 fn effective_backends_demote_when_uring_disabled() {
-    // effective_* only demotes when bulk_io reports uring off; still exercises match arms.
-    let _ = effective_read(ReadIoBackend::Pread);
-    let _ = effective_read(ReadIoBackend::Uring);
+    let want = if rbitcoin_store::bulk_io::io_uring_enabled() {
+        ReadIoBackend::Uring
+    } else {
+        ReadIoBackend::Pread
+    };
+    assert_eq!(effective_read(ReadIoBackend::Uring), want);
+    assert_eq!(effective_read(ReadIoBackend::Pread), ReadIoBackend::Pread);
 }

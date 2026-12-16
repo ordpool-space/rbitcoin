@@ -985,3 +985,31 @@ fn set_layout_rewrites_when_the_range_moves() {
     bp.set_layout_sparse(Fk(1), (400, 40), vec![(0, 0)], &[]);
     assert_eq!(bp.get_body_range(Fk(1)), Some((400, 40)));
 }
+
+/// Empty extra need leaves a primed sticky snap. A nonempty extra need adds
+/// that vout and does not invent `0..dense_rels.len()`.
+#[test]
+fn set_layout_for_need_splits_grow_and_widen() {
+    let mut bp = BatchParents::new();
+    bp.insert_owned(
+        Fk(1),
+        tx(1),
+        vec![(0, out(1))],
+        vec![3],
+        None,
+        None,
+        Vec::new(),
+    );
+    bp.load_parent_outs(Fk(1), 0).expect("prime sticky");
+    bp.set_layout_for_need(Fk(1), (100, 40), &[10, 20], &[]);
+    assert!(
+        bp.sticky_outs.borrow().is_some(),
+        "empty extra need does not drop the sticky snap"
+    );
+
+    let mut wide = BatchParents::new();
+    wide.insert_owned(Fk(1), tx(1), Vec::new(), Vec::new(), None, None, Vec::new());
+    wide.set_layout_for_need(Fk(1), (100, 40), &[10, 20], &[4]);
+    assert!(wide.pin_covered(Fk(1), &[4]));
+    assert!(!wide.pin_covered(Fk(1), &[0]));
+}

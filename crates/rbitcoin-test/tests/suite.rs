@@ -1,6 +1,7 @@
 rbitcoin_store::skip_flushes_before_main!();
 
 mod asmap_journey;
+mod bcs_harness;
 mod consensus_rules;
 mod core_analogs;
 mod cross_surface;
@@ -34,7 +35,7 @@ impl Admit for rbitcoin_net::MempoolHub {
             &self.utxo_provider(),
             rbitcoin_net::TxOrigin::Relay(None),
             rbitcoin_net::tx_relay::AcceptPath::Relay,
-            &[],
+            0,
         )
     }
 }

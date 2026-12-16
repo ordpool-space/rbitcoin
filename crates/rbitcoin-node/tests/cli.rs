@@ -970,6 +970,91 @@ fn sh_unspent_cli_flags() {
 }
 
 #[test]
+fn max_conn_per_source_cli_conf_and_bounds() {
+    let cfg = ready_config(["rbitcoin-node"]);
+    assert_eq!(
+        cfg.electrum_max_conn_per_source,
+        rbitcoin_electrum::DEFAULT_MAX_CONNECTIONS_PER_SOURCE
+    );
+    assert_eq!(
+        cfg.esplora_max_conn_per_source,
+        rbitcoin_electrum::DEFAULT_MAX_CONNECTIONS_PER_SOURCE
+    );
+    assert_eq!(
+        ready_config(["rbitcoin-node", "--electrum-max-conn-per-source", "4"])
+            .electrum_max_conn_per_source,
+        4
+    );
+    assert_eq!(
+        ready_config(["rbitcoin-node", "--esplora-max-conn-per-source=8"])
+            .esplora_max_conn_per_source,
+        8
+    );
+    assert_eq!(
+        ready_config(["rbitcoin-node", "--electrum-max-conn-per-source=0"])
+            .electrum_max_conn_per_source,
+        0
+    );
+    let mut c = NodeConfig::default();
+    let bad = c
+        .apply_kv("electrum_max_conn_per_source", "nope")
+        .unwrap_err();
+    assert!(
+        format!("{bad}").contains("electrum_max_conn_per_source"),
+        "{bad}"
+    );
+    let bad = c
+        .apply_kv("esplora_max_conn_per_source", "nope")
+        .unwrap_err();
+    assert!(
+        format!("{bad}").contains("esplora_max_conn_per_source"),
+        "{bad}"
+    );
+    let neg = c
+        .apply_kv("electrum_max_conn_per_source", "-1")
+        .unwrap_err();
+    assert!(
+        format!("{neg}").contains("electrum_max_conn_per_source"),
+        "{neg}"
+    );
+    assert!(c.apply_kv("electrum_max_conn_per_source", "0").is_ok());
+    assert!(c.apply_kv("esplora_max_conn_per_source", "0").is_ok());
+    assert_eq!(c.electrum_max_conn_per_source, 0);
+    assert_eq!(c.esplora_max_conn_per_source, 0);
+}
+
+#[test]
+fn wallet_trusted_proxy_cli_conf_and_bounds() {
+    assert!(ready_config(["rbitcoin-node"])
+        .wallet_trusted_proxies
+        .is_empty());
+    assert_eq!(
+        ready_config([
+            "rbitcoin-node",
+            "--wallet-trusted-proxy",
+            "203.0.113.7",
+            "--wallet-trusted-proxy=2001:db8::1",
+        ])
+        .wallet_trusted_proxies,
+        vec![
+            "203.0.113.7".parse::<std::net::IpAddr>().unwrap(),
+            "2001:db8::1".parse::<std::net::IpAddr>().unwrap(),
+        ]
+    );
+    let mut c = NodeConfig::default();
+    let bad = c.apply_kv("wallet_trusted_proxy", "nope").unwrap_err();
+    assert!(format!("{bad}").contains("wallet_trusted_proxy"), "{bad}");
+    let host = c
+        .apply_kv("wallet_trusted_proxy", "proxy.example")
+        .unwrap_err();
+    assert!(format!("{host}").contains("wallet_trusted_proxy"), "{host}");
+    assert!(c.wallet_trusted_proxies.is_empty());
+    assert!(c.apply_kv("wallet_trusted_proxy", "198.51.100.2").is_ok());
+    assert!(c.apply_kv("wallet_trusted_proxy", "2001:db8::2").is_ok());
+    assert_eq!(c.wallet_trusted_proxies.len(), 2);
+}
+
+#[test]
 fn max_sh_creates_and_esplora_block_template_cli_hyphens() {
     let omitted = ready_config(["rbitcoin-node"]);
     assert_eq!(

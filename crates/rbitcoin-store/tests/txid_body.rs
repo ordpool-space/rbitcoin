@@ -164,3 +164,32 @@ fn get_range_typed_rows_and_past_count() {
     assert!(matches!(t.get_range(0, 1), Err(StoreError::NotFound)));
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// The last published id is a hit. `id >= count` and `id == count` are not.
+#[test]
+fn txid_pin_read_at_last_id() {
+    let dir = tmp("txid-last");
+    let t = TxidBody::create(&dir).unwrap();
+    let a = [9u8; 32];
+    t.append_batch(0, &[a]).unwrap();
+    assert_eq!(t.get_read_at(Fk(1)).unwrap(), a);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A short `get` is unexpected EOF from the fallback read, not a zero id
+/// and not `from_raw_os_error(0)`.
+#[test]
+fn txid_pin_short_pread_is_unexpected_eof() {
+    let dir = tmp("txid-short");
+    let t = TxidBody::create(&dir).unwrap();
+    let a = [4u8; 32];
+    t.append_batch(0, &[a]).unwrap();
+    let file = std::fs::OpenOptions::new()
+        .write(true)
+        .open(t.file.path())
+        .unwrap();
+    file.set_len(32).unwrap();
+    let err = t.get(Fk(1)).unwrap_err();
+    assert_eq!(err.into_io().kind(), std::io::ErrorKind::UnexpectedEof);
+    let _ = std::fs::remove_dir_all(&dir);
+}

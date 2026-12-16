@@ -96,16 +96,16 @@ pub fn render(status: &NodeStatus) -> String {
             let n = rows.iter().filter(|p| p.network == network).count();
             out.sample("rbitcoin_peers", &format!("{{network=\"{network}\"}}"), n);
         }
-        let (recv, sent) = peers.byte_totals();
+        let bytes = peers.byte_totals();
         out.counter(
             "rbitcoin_network_receive_bytes_total",
             "P2P bytes received (getnettotals.totalbytesrecv).",
-            recv,
+            bytes.recv,
         );
         out.counter(
             "rbitcoin_network_transmit_bytes_total",
             "P2P bytes sent (getnettotals.totalbytessent).",
-            sent,
+            bytes.sent,
         );
     }
     if let Some(mempool) = status.mempool.get() {

@@ -21,6 +21,8 @@ pub mod script;
 pub use script::core_script;
 pub mod script_pool;
 #[doc(hidden)]
+pub mod shrincs;
+#[doc(hidden)]
 pub mod signet;
 pub mod silent_payments;
 #[doc(hidden)]

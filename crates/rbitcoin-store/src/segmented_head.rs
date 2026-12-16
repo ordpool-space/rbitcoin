@@ -1434,18 +1434,37 @@ pub fn build_seal_publish(
     mut pairs: Vec<(u64, u32)>,
 ) -> Result<SealPublish, StoreError> {
     let raw_n = pairs.len();
-    let grouped = crate::tx_head_mphf::group_assigned_pairs(&mut pairs)?;
+    let crate::tx_head_mphf::AssignedKeys {
+        keys,
+        values,
+        mlt,
+        modulus,
+    } = crate::tx_head_mphf::group_assigned_pairs(&mut pairs)?;
     drop(pairs);
-    let unique_n = grouped.keys.len();
+    let unique_n = keys.len();
     rbitcoin_log::info!(
         "store: tx.head seal begin file_id={file_id} first_fk={first_fk} count={count} \
          fuse_keys_raw={raw_n} fuse_keys_unique={unique_n}"
     );
     let t0 = Instant::now();
-    let fuse = SealedFuse8::build(&grouped.keys)?;
+    let pack = TxHeadMphf::write_parts(
+        &segment_head_path(dir, file_id),
+        &keys,
+        &values,
+        &mlt,
+        modulus,
+    )?;
+    drop(values);
+    drop(mlt);
+    let fuse = SealedFuse8::build(&keys)?;
+    drop(keys);
     let fuse_bytes = fuse.fingerprint_bytes();
     fuse.write_to(&segment_fuse_path(dir, file_id))?;
-    let pack = TxHeadMphf::write_grouped(segment_head_path(dir, file_id), grouped)?;
+    drop(fuse);
+    // The sidecar syncs ran before `.fuse8` existed. Sealed meta must not
+    // outlive the filter name.
+    let root = head_root(dir);
+    crate::file::fsync_parent_dir(&root).map_err(|e| StoreError::io(&root, e))?;
     rbitcoin_log::info!(
         "store: tx.head seal done file_id={file_id} count={count} fuse_keys_unique={unique_n} \
          fuse_bytes={fuse_bytes} duration_ms={}",

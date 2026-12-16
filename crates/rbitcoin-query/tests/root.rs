@@ -175,6 +175,22 @@ fn milestone_path_compact_skips_a_short_prefix() {
     assert_eq!(p.hash_at(2), Some([3; 32]));
 }
 
+/// A dropped prefix as long as the live tail is copied to the front.
+#[test]
+fn milestone_path_copies_an_equal_prefix() {
+    let mut p = rbitcoin_query::MilestonePath::default();
+    p.note(0, [1; 32]);
+    p.note(1, [2; 32]);
+    p.note(2, [3; 32]);
+    p.note(3, [4; 32]);
+    p.drop_through(1);
+    assert_eq!(p.live_start(), 0, "an equal prefix is copied");
+    assert_eq!(p.hash_at(2), Some([3; 32]));
+    assert_eq!(p.hash_at(3), Some([4; 32]));
+    assert_eq!(p.hash_at(0), None);
+    assert_eq!(p.hash_at(1), None);
+}
+
 /// Empty wants do not read a missing height. An unretained height does not
 /// open the keep file.
 #[test]
@@ -367,22 +383,34 @@ fn lookup_started_hi_none_until_set() {
     let (_dir, q) = temp_query("started-hi");
     assert!(q.lookup_started_hi().is_none());
     assert!(q.class_a_hi().is_none());
-    q.set_lookup_started_hi(Some(4));
+    q.set_lookup_started_hi(q.lookup_taken_gen(), Some(4));
     q.set_class_a_hi(Some(2));
     assert_eq!(q.lookup_started_hi(), Some(4));
     assert_eq!(q.class_a_hi(), Some(2));
-    q.set_lookup_started_hi(None);
+    q.set_lookup_started_hi(q.lookup_taken_gen(), None);
     assert!(q.lookup_started_hi().is_none());
-    q.note_lookup_tiponly_start(12);
+    q.note_lookup_tiponly_start(q.lookup_taken_gen(), 12);
     assert_eq!(q.lookup_started_hi(), Some(12));
-    q.note_lookup_tiponly_start(7);
+    q.note_lookup_tiponly_start(q.lookup_taken_gen(), 7);
     assert_eq!(
         q.lookup_started_hi(),
         Some(12),
         "TipOnly start must never rewind"
     );
-    q.note_lookup_tiponly_start(40);
+    q.note_lookup_tiponly_start(q.lookup_taken_gen(), 40);
     assert_eq!(q.lookup_started_hi(), Some(40));
+}
+
+#[test]
+fn an_older_rearm_does_not_replace_a_newer_started_rewind() {
+    let (_dir, q) = temp_query("started-rearm-order");
+    let older = q.set_lookup_taken_hi(Some(8));
+    let newer = q.set_lookup_taken_hi(Some(3));
+    q.set_lookup_started_hi(newer, Some(3));
+    q.set_lookup_started_hi(older, Some(8));
+    assert_eq!(q.lookup_started_hi(), Some(3));
+    q.note_lookup_tiponly_start(older, 9);
+    assert_eq!(q.lookup_started_hi(), Some(3));
 }
 
 #[test]

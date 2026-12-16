@@ -32,6 +32,10 @@ const REDIAL: Duration = Duration::from_millis(50);
 /// One seed plus enough other listeners that a `getaddr` reply (23% of the
 /// book, at least one) is more than 3 addresses.
 const LEARNED_PEERS: usize = 18;
+const _: () = assert!(
+    LEARNED_PEERS * rbitcoin_net::peer::MAX_PCT_ADDR_TO_SEND / 100 > 3,
+    "seed book must make getaddr return more than 3 addresses"
+);
 
 fn ip_output(args: &[String]) -> Output {
     let direct = Command::new("ip").args(args).output();
@@ -192,21 +196,25 @@ async fn published_listener(
     dir: &Path,
     name: &str,
     wait: Duration,
-    join: &mut JoinHandle<Result<(), NodeError>>,
+    join: &mut RunJoin,
 ) -> SocketAddr {
     let path = published(dir, name);
     tokio::select! {
         biased;
         addr = rbitcoin_node::run::wait_published_listener(dir, name, wait) => addr,
         result = &mut *join => match result {
-            Ok(Ok(())) => panic!("{name} exited before publishing {}", path.display()),
-            Ok(Err(e)) => panic!("{name} exited before publishing {}: {e}", path.display()),
+            Ok((Ok(()), _)) => panic!("{name} exited before publishing {}", path.display()),
+            Ok((Err(e), _)) => panic!("{name} exited before publishing {}: {e}", path.display()),
             Err(e) => panic!("{name} task ended before publishing {}: {e}", path.display()),
         },
     }
 }
 
-fn spawn_run(cfg: NodeConfig) -> JoinHandle<Result<(), NodeError>> {
+type RunLogs = Vec<(rbitcoin_log::Level, String)>;
+type RunJoin = JoinHandle<(Result<(), NodeError>, RunLogs)>;
+
+/// `run_p2p` on its own thread, with that thread's log lines captured.
+fn spawn_run(cfg: NodeConfig) -> RunJoin {
     match std::fs::remove_dir_all(cfg.datadir.path().join("run")) {
         Ok(()) => {}
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
@@ -214,7 +222,11 @@ fn spawn_run(cfg: NodeConfig) -> JoinHandle<Result<(), NodeError>> {
     }
     tokio::task::spawn_blocking(move || {
         let _block = rbitcoin_net::BlockingRegion::enter();
-        tokio::runtime::Handle::current().block_on(run_p2p(cfg))
+        rbitcoin_log::capture_logs(true);
+        let result = tokio::runtime::Handle::current().block_on(run_p2p(cfg));
+        let logs = rbitcoin_log::take_logs();
+        rbitcoin_log::capture_logs(false);
+        (result, logs)
     })
 }
 
@@ -283,12 +295,12 @@ async fn wait_full_relay(rpc: SocketAddr, want: usize, max_out: usize) -> Vec<Va
     }
 }
 
-async fn stop_node(rpc: SocketAddr, join: JoinHandle<Result<(), NodeError>>) {
+async fn stop_node(rpc: SocketAddr, join: RunJoin) -> RunLogs {
     let _ = rbitcoin_test::jsonrpc::try_jsonrpc(rpc, "stop", json!([])).await;
     let joined = tokio::time::timeout(Duration::from_secs(30), join).await;
     match joined {
-        Ok(Ok(Ok(()))) => {}
-        Ok(Ok(Err(e))) => panic!("run_p2p: {e}"),
+        Ok(Ok((Ok(()), logs))) => logs,
+        Ok(Ok((Err(e), _))) => panic!("run_p2p: {e}"),
         Ok(Err(e)) => panic!("run_p2p join: {e}"),
         Err(_) => panic!("run_p2p did not stop"),
     }
@@ -337,16 +349,22 @@ async fn book_refill(root: &Path, addrs: &[SocketAddr]) {
     stop_node(rpc, join).await;
 }
 
-async fn learned_book(root: &Path, seed: &P2PNode, seed_addr: SocketAddr, others: &[SocketAddr]) {
+/// A fresh node with only `--seed-node` learns the seed's `getaddr` answer
+/// before catch-up picks its peers, and dials every returned row as
+/// outbound-full-relay. A one-row answer counts too: a seed of a small
+/// network has nothing more to give.
+async fn learned_book(
+    root: &Path,
+    name: &str,
+    seed: &P2PNode,
+    seed_addr: SocketAddr,
+    others: &[SocketAddr],
+) {
     let mut book = AddrMan::new();
     for addr in others {
         book.add(*addr);
     }
     let expect = (others.len() * rbitcoin_net::peer::MAX_PCT_ADDR_TO_SEND / 100).max(1);
-    assert!(
-        expect > 3,
-        "seed book must make getaddr return more than 3 addresses"
-    );
     assert_eq!(
         book.len(),
         others.len(),
@@ -354,7 +372,7 @@ async fn learned_book(root: &Path, seed: &P2PNode, seed_addr: SocketAddr, others
     );
     seed.peers
         .set_addrman(std::sync::Arc::new(std::sync::Mutex::new(book)));
-    let dir = root.join("fetch");
+    let dir = root.join(name);
     let mut cfg = base_cfg(&dir);
     cfg.listen.seednodes = vec![seed_addr.to_string()];
     let mut join = spawn_run(cfg);
@@ -374,7 +392,21 @@ async fn learned_book(root: &Path, seed: &P2PNode, seed_addr: SocketAddr, others
         "addresses learned into an empty book were not dialed as outbound-full-relay: {}",
         type_list(&rows)
     );
-    stop_node(rpc, join).await;
+    let logs = stop_node(rpc, join).await;
+    let caught_up = format!(
+        "catch-up complete tip=Some({})",
+        seed.tip_height().expect("seed tip")
+    );
+    assert!(
+        logs.iter().any(|(_, line)| line.contains(&caught_up)),
+        "a seed node's answer must feed catch-up, not only tip follow; want {caught_up:?} in {:?}",
+        logs.iter()
+            .map(|(_, line)| line.as_str())
+            .filter(|line| line.contains("catch-up")
+                || line.contains("seednode")
+                || line.contains("ibd:"))
+            .collect::<Vec<_>>()
+    );
 }
 
 async fn wait_learned_relay(
@@ -596,7 +628,7 @@ async fn genesis_book_peer(root: &Path, ip: Ipv4Addr) {
 }
 
 async fn journey() {
-    let (ips, _lo) = routable_locals((LEARNED_PEERS + 2) as u8);
+    let (ips, _lo) = routable_locals((LEARNED_PEERS + 5) as u8);
     let home = TestDatadir::new().expect("temp");
     let root = home.path();
     let blocks = two_blocks();
@@ -604,7 +636,7 @@ async fn journey() {
     book_refill(&root, &addrs[..MAX_OUT as usize]).await;
     let others = &addrs[1..];
     assert_eq!(others.len(), LEARNED_PEERS);
-    learned_book(&root, &listener, addrs[0], others).await;
+    learned_book(&root, "fetch", &listener, addrs[0], others).await;
     let pinned = addrs[0];
     let book = &addrs[1..5];
     pinned_connect(&root, pinned, book).await;
@@ -613,6 +645,20 @@ async fn journey() {
     stale_rotation(&root, &addrs[..6], false).await;
     listener.shutdown().await;
     genesis_book_peer(&root, ips[LEARNED_PEERS + 1]).await;
+    // A seed caches its `getaddr` answer, so the one-row answer needs a
+    // seed of its own.
+    let small_root = root.join("small-network");
+    std::fs::create_dir_all(&small_root).expect("small network dir");
+    let (small, small_addrs) = listen_shared(&small_root, &ips[LEARNED_PEERS + 2..], &blocks).await;
+    learned_book(
+        &root,
+        "fetch-one-row",
+        &small,
+        small_addrs[0],
+        &small_addrs[1..],
+    )
+    .await;
+    small.shutdown().await;
 }
 
 fn spawn_journey(netns: bool) -> Output {

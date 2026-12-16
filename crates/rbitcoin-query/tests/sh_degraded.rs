@@ -1250,3 +1250,18 @@ fn a_refused_tip_seal_still_syncs_the_scripthash_index_at_shutdown() {
     let q = Query::open_or_create_tiny(dir.path()).unwrap();
     assert_eq!(q.sh_dirty_refusal(true), None);
 }
+
+/// A clear stop flag still waits out `d`. The deadline is now plus `d`.
+#[test]
+fn sh_wait_holds_until_the_deadline_when_not_stopped() {
+    let (_dir, q) = tiny_query_labeled("sh-wait-deadline");
+    let stop = std::sync::atomic::AtomicBool::new(false);
+    let d = std::time::Duration::from_millis(80);
+    let started = std::time::Instant::now();
+    q.sh_wait_unless_stopped(d, &stop);
+    let elapsed = started.elapsed();
+    assert!(
+        elapsed >= std::time::Duration::from_millis(50),
+        "the wait returned in {elapsed:?}"
+    );
+}

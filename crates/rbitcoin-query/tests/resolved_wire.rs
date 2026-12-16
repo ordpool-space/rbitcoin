@@ -36,20 +36,51 @@ fn resolved_wire_stamps_n_inputs() {
 
 /// A decoded block holds at least its serialized bytes on the heap: every
 /// script and witness is its own allocation, beside a struct per
-/// transaction, input and output, and a precompute row per transaction.
+/// transaction, input and output, a precompute row per transaction, and a
+/// boxed script precompute per non-coinbase segwit transaction.
 #[test]
 fn decoded_heap_bytes_cover_the_block_and_its_rows() {
-    let block = bitcoin::blockdata::constants::genesis_block(bitcoin::Network::Bitcoin);
+    use bitcoin::hashes::Hash;
+    use bitcoin::{OutPoint, Transaction, TxIn, TxOut, Txid, Witness};
+    use rbitcoin_query::TxScriptPrecompute;
+    use std::mem::size_of;
+    // Genesis plus one segwit spend, so `pres` holds a `Connect` row (the
+    // coinbase) and a boxed `Script` row (the spend).
+    let mut block = bitcoin::blockdata::constants::genesis_block(bitcoin::Network::Bitcoin);
+    let mut spend = block.txdata[0].clone();
+    spend.input[0] = TxIn {
+        previous_output: OutPoint::new(Txid::from_byte_array([7; 32]), 0),
+        witness: Witness::from_slice(&[[1u8; 33]]),
+        ..TxIn::default()
+    };
+    block.txdata.push(spend);
     let pres: Arc<[TxPrecompute]> = block
         .txdata
         .iter()
         .map(TxPrecompute::from_tx)
         .collect::<Vec<_>>()
         .into();
+    assert!(matches!(pres[0], TxPrecompute::Connect(_)));
+    assert!(matches!(pres[1], TxPrecompute::Script(_)));
     let wire = bitcoin::consensus::serialize(&block).len() as u64;
-    let rows = (pres.len() * std::mem::size_of::<TxPrecompute>()) as u64;
+    let rows = (pres.len() * size_of::<TxPrecompute>()) as u64;
     let bytes = decoded_heap_bytes(&block, &pres);
     assert!(bytes >= wire + rows, "{bytes} < {wire} + {rows}");
+    // Each term is its own allocation. An empty witness still holds its
+    // count byte.
+    let per_tx = |tx: &Transaction| {
+        tx.input.capacity() * size_of::<TxIn>()
+            + tx.output.capacity() * size_of::<TxOut>()
+            + tx.input[0].script_sig.len()
+            + tx.input[0].witness.size()
+            + tx.output[0].script_pubkey.len()
+    };
+    let want = block.txdata.capacity() * size_of::<Transaction>()
+        + per_tx(&block.txdata[0])
+        + per_tx(&block.txdata[1])
+        + pres.len() * size_of::<TxPrecompute>()
+        + size_of::<TxScriptPrecompute>();
+    assert_eq!(bytes, want as u64);
 }
 
 /// A charge counts while the value carrying it lives, and dropping it gives

@@ -701,6 +701,7 @@ async fn outbound_row_keeps_conntime_through_handshake() {
         true,
         "/rbitcoin:test/",
         HandshakePolicy::plain(),
+        rbitcoin_net::CountersHandle::detached(),
     )
     .await
     .unwrap();
@@ -769,6 +770,7 @@ async fn listen_onion_loopback_inbound_handshake() {
         false,
         "/rbitcoin:test/",
         HandshakePolicy::plain(),
+        rbitcoin_net::CountersHandle::detached(),
     )
     .await
     .unwrap();
@@ -836,6 +838,7 @@ async fn onion_bind_admission_skips_group_cooldown() {
         false,
         "/rbitcoin:test/",
         HandshakePolicy::plain(),
+        rbitcoin_net::CountersHandle::detached(),
     )
     .await
     .expect("the marked listener should admit the forwarder during the group cooldown");
@@ -1514,6 +1517,7 @@ async fn dual_stack_session(
         false,
         "/rbitcoin:test/",
         HandshakePolicy::plain(),
+        rbitcoin_net::CountersHandle::detached(),
     )
     .await
     .unwrap();
@@ -1687,6 +1691,7 @@ async fn handshakes_refresh_only_outbound_rows() {
         false,
         "/rbitcoin:inbound/",
         rbitcoin_net::peer::HandshakePolicy::plain(),
+        rbitcoin_net::CountersHandle::detached(),
     )
     .await
     .expect("inbound handshake");
@@ -1819,6 +1824,7 @@ async fn normal_i2p_outbound_keeps_logical_local_endpoint() {
         true,
         "/rbitcoin:i2p-peer/",
         HandshakePolicy::plain(),
+        rbitcoin_net::CountersHandle::detached(),
     )
     .await
     .unwrap();
@@ -1942,6 +1948,7 @@ async fn normal_i2p_outbound_owns_transient_control_through_session_exit() {
         true,
         "/rbitcoin:i2p-transient-peer/",
         HandshakePolicy::plain(),
+        rbitcoin_net::CountersHandle::detached(),
     )
     .await
     .unwrap();
@@ -2128,7 +2135,9 @@ async fn cancelled_outbound_preparation_releases_its_row_and_socket() {
     assert!(!node.peers.is_target_live(&target));
     assert!(node.peers.in_flight_nets().is_empty());
 
-    assert!(node.peers.dial_outbound_full_relay(target.net_addr()));
+    assert!(node
+        .peers
+        .dial_once(target.net_addr(), PeerConnType::OutboundFullRelay));
     let (retry, _) = local_io(remote.accept()).await.unwrap();
     let remote_handshake = local_io(connect_and_handshake_timed(
         Duration::from_secs(5),
@@ -2140,6 +2149,7 @@ async fn cancelled_outbound_preparation_releases_its_row_and_socket() {
         true,
         "/rbitcoin:retry/",
         HandshakePolicy::plain(),
+        rbitcoin_net::CountersHandle::detached(),
     ))
     .await
     .unwrap();
@@ -2253,6 +2263,7 @@ async fn ban_added_during_dial_blocks_session_publication() {
             true,
             "/rbitcoin:test/",
             HandshakePolicy::plain(),
+            rbitcoin_net::CountersHandle::detached(),
         )
         .await;
     });
@@ -2289,6 +2300,7 @@ async fn fake_accept(
         true,
         "/Satoshi:30.2.0/",
         rbitcoin_net::peer::HandshakePolicy::plain(),
+        rbitcoin_net::CountersHandle::detached(),
     )
     .await
     .expect("fake peer handshake");

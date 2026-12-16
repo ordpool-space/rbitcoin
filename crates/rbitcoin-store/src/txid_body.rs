@@ -38,10 +38,7 @@ impl TxidBody {
         let file = TableFile::create(path, TableKind::TxidBody)?;
         // Pad header region to 32 so entries start page-friendly / plan layout.
         let pad = vec![0u8; (TXID_BODY_HEADER as usize).saturating_sub(FILE_HEADER_LEN)];
-        if !pad.is_empty() {
-            file.write_at_pwrite(FILE_HEADER_LEN as u64, &pad)?;
-            // Logical end already advanced by write_at_pwrite HWM.
-        }
+        file.write_at_pwrite(FILE_HEADER_LEN as u64, &pad)?;
         Ok(Self {
             file,
             count: std::sync::atomic::AtomicU64::new(0),

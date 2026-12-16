@@ -558,3 +558,34 @@ fn truncate_drops_checkpoints_past_the_new_count() {
         vec![edge(5, 1099), edge(6, 1099)]
     );
 }
+
+#[test]
+fn input_loc_and_off_use_tight_grow_policy() {
+    let dir = TempDir::labeled("input-tight-loc").unwrap();
+    let t = Input::create(dir.path()).unwrap();
+    let four = 4 * 1024 * 1024u64;
+    t.loc.ensure_capacity_grow(four).unwrap();
+    t.off.ensure_capacity_grow(four).unwrap();
+    let loc_len = std::fs::metadata(dir.path().join("input.loc"))
+        .unwrap()
+        .len();
+    let off_len = std::fs::metadata(dir.path().join("input.off"))
+        .unwrap()
+        .len();
+    assert_eq!(loc_len, four + (1 << 20));
+    assert_eq!(off_len, four + (1 << 20));
+    drop(t);
+
+    let reopened = Input::open(dir.path()).unwrap();
+    let need2 = loc_len + 1;
+    reopened.loc.ensure_capacity_grow(need2).unwrap();
+    reopened.off.ensure_capacity_grow(need2).unwrap();
+    let loc_len2 = std::fs::metadata(dir.path().join("input.loc"))
+        .unwrap()
+        .len();
+    let off_len2 = std::fs::metadata(dir.path().join("input.off"))
+        .unwrap()
+        .len();
+    assert_eq!(loc_len2, need2 + (1 << 20));
+    assert_eq!(off_len2, need2 + (1 << 20));
+}

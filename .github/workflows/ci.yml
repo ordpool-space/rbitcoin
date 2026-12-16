@@ -71,7 +71,7 @@ jobs:
         run: cargo metadata --locked --format-version 1 > /dev/null
       # Not in taiki-e TOOLS.md; install-action falls back to cargo-binstall
       # (GitHub Release prebuilt). Do not cargo install.
-      - uses: taiki-e/install-action@b581dad4aab2de49d9f6c9a8dfadeeef765c8960 # v2.90.13
+      - uses: taiki-e/install-action@6b1983e84476c97f6b18dcdbcd440e2c7b9cb579 # v2.91.0
         with:
           tool: ast-grep@0.45.1
       - name: ast-grep fixture self-test
@@ -109,7 +109,7 @@ jobs:
         run: ./scripts/unused-pub.sh
       # Prebuilt cargo-deny — do not cargo install. Pin the action commit.
       # 0.18.x cannot parse rustsec CVSS 4.0 advisories (2026).
-      - uses: taiki-e/install-action@b581dad4aab2de49d9f6c9a8dfadeeef765c8960 # v2.90.13
+      - uses: taiki-e/install-action@6b1983e84476c97f6b18dcdbcd440e2c7b9cb579 # v2.91.0
         with:
           tool: cargo-deny@0.20.2
       - name: cargo deny check
@@ -236,7 +236,7 @@ jobs:
       # 0.7.0 and later instrument only workspace crates. 0.6.x also
       # instrumented every dependency, and tests that hash (regtest mining)
       # ran several times slower. The nix dev shell also carries 0.9.2.
-      - uses: taiki-e/install-action@b581dad4aab2de49d9f6c9a8dfadeeef765c8960 # v2.90.13
+      - uses: taiki-e/install-action@6b1983e84476c97f6b18dcdbcd440e2c7b9cb579 # v2.91.0
         with:
           tool: ${{ env.LLVM_COV_TOOL }}
       # One workspace run. coverage.sh writes lcov and stops before the
@@ -522,7 +522,7 @@ jobs:
       # Prebuilt binary — do not `cargo install` (compiles llvm-cov from crates.io).
       # The gate script still checks that cargo-llvm-cov exists. It does not
       # run the suite: COVERAGE_SKIP_TESTS reads the lcov from the test job.
-      - uses: taiki-e/install-action@b581dad4aab2de49d9f6c9a8dfadeeef765c8960 # v2.90.13
+      - uses: taiki-e/install-action@6b1983e84476c97f6b18dcdbcd440e2c7b9cb579 # v2.91.0
         with:
           tool: ${{ env.LLVM_COV_TOOL }},cargo-crap@0.4.3
       - name: coverage (line gate)

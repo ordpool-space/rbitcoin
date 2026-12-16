@@ -53,16 +53,53 @@ fn resolve_wave_with(
     heights: &[u32],
     undrained: &mut UndrainedCreates,
 ) -> BqResolveWave {
+    resolve_wave_selected_at(
+        q,
+        params,
+        milestone,
+        heights,
+        q.lookup_taken_gen(),
+        undrained,
+    )
+}
+
+/// One wave whose heights were selected under re-arm generation `gen`.
+fn resolve_wave_selected_at(
+    q: &Query,
+    params: &ChainParams,
+    milestone: Milestone,
+    heights: &[u32],
+    gen: u32,
+    undrained: &mut UndrainedCreates,
+) -> BqResolveWave {
     confirm_bq_resolve_wave_capped(
         q,
         params,
         milestone,
         heights,
+        gen,
         BQ_RESOLVE_WAVE_MAX_BLOCKS,
         BQ_RESOLVE_WAVE_MAX_INPUTS,
         undrained,
     )
     .unwrap()
+}
+
+/// Genesis connected, then `n` empty blocks on the body queue. Returns their
+/// heights.
+fn queue_empty_chain(q: &Query, params: &ChainParams, n: u32) -> Vec<u32> {
+    let genesis = bitcoin::blockdata::constants::genesis_block(bitcoin::Network::Regtest);
+    accept_and_connect_block(q, params, Height::GENESIS, &genesis, Milestone::NONE).unwrap();
+    let mut prev = genesis.block_hash();
+    let mut time = genesis.header.time;
+    for h in 1..=n {
+        time += 600;
+        let b = mine_empty_regtest(prev, time, h);
+        prev = b.block_hash();
+        q.block_queue_enqueue(h, prev.to_byte_array(), 1, &serialize(&b))
+            .unwrap();
+    }
+    (1..=n).collect()
 }
 
 /// Genesis connected, then block 1 and a block 2 that spends block 1's
@@ -430,6 +467,102 @@ fn a_height_the_snapshot_has_reached_is_not_held() {
     );
 }
 
+/// The prune floor passed from lookup to load never moves backward within a
+/// re-arm generation, and resets when the generation changes.
+#[test]
+fn advance_floor_is_monotone_and_resets_on_rearm() {
+    let mut undrained = UndrainedCreates::default();
+    undrained.rearm(1);
+    assert_eq!(undrained.advance_floor(Some(100)), Some(100));
+    assert_eq!(undrained.advance_floor(Some(60)), Some(100));
+    assert_eq!(undrained.advance_floor(None), Some(100));
+    assert_eq!(undrained.advance_floor(Some(120)), Some(120));
+
+    undrained.rearm(2);
+    assert_eq!(undrained.advance_floor(Some(60)), Some(60));
+}
+
+/// When load keeps a retained band below drain+fence, lookup keeps those
+/// heights live in `UndrainedCreates` and emits the lowered floor. Dropping
+/// `retain_extra` advances the floor and re-admits them to TipOnly; growing
+/// `retain_extra` again clamps monotonically and does not move the floor back.
+#[test]
+fn retained_band_below_drain_fence_stays_undrained_and_floor_is_monotone() {
+    let (_path, q) = tmp_query();
+    let params = ChainParams::regtest();
+    let (b1, parent) = queue_parent_and_child(&q, &params);
+    let mut undrained = UndrainedCreates::default();
+    undrained.set_retain_extra(64);
+
+    let first = resolve_wave_with(&q, &params, Milestone::NONE, &[1], &mut undrained);
+    take_emitted(&q, &first);
+    accept_and_connect_block(&q, &params, Height(1), &b1, Milestone::NONE).unwrap();
+    assert_eq!(q.drain_and_fence_hi(), Some(1));
+
+    let second = resolve_wave_with(&q, &params, Milestone::NONE, &[2], &mut undrained);
+    assert_eq!(second.drain_fence_hi, Some(1));
+    assert_eq!(second.prune_floor, Some(0));
+    assert_eq!(second.stats.keys, 0, "block 1 is inside the retained band");
+    assert_eq!(second.stats.undrained_skip, 1);
+    assert!(second.parent_ids.get(&parent).is_none());
+
+    undrained.set_retain_extra(0);
+    let third = resolve_wave_with(&q, &params, Milestone::NONE, &[2], &mut undrained);
+    assert_eq!(third.drain_fence_hi, Some(1));
+    assert_eq!(third.prune_floor, Some(1));
+    assert_eq!(third.stats.keys, 1);
+    assert_eq!(third.stats.hits, 1);
+    assert_eq!(third.stats.undrained_skip, 0);
+    assert!(third.parent_ids.get(&parent).is_some());
+
+    undrained.set_retain_extra(64);
+    let fourth = resolve_wave_with(&q, &params, Milestone::NONE, &[2], &mut undrained);
+    assert_eq!(fourth.drain_fence_hi, Some(1));
+    assert_eq!(
+        fourth.prune_floor,
+        Some(1),
+        "floor must not retreat below a height already handed to load"
+    );
+    assert_eq!(fourth.stats.keys, 1);
+    assert_eq!(fourth.stats.undrained_skip, 0);
+}
+
+/// Already-archived heights enter load's in-flight map as creates-only (no
+/// `CreatePin`). Forgetting those heights keeps surrounding heights intact
+/// while ensuring later waves spending them still probe `tx.head` for their
+/// `create.loc` range even inside the retained band.
+#[test]
+fn forget_heights_drops_only_archived_heights_so_retained_spends_probe_head() {
+    let mut set = UndrainedCreates::default();
+    set.note_block(10, std::iter::once(numbered_txid(10)));
+    set.note_block(11, std::iter::once(numbered_txid(11)));
+    set.note_block(12, std::iter::once(numbered_txid(12)));
+    set.forget_heights(&[11]);
+    assert!(set.holds(&numbered_txid(10)));
+    assert!(!set.holds(&numbered_txid(11)));
+    assert!(set.holds(&numbered_txid(12)));
+
+    let (_path, q) = tmp_query();
+    let params = ChainParams::regtest();
+    let (b1, parent) = queue_parent_and_child(&q, &params);
+    let mut undrained = UndrainedCreates::default();
+    undrained.set_retain_extra(64);
+
+    let first = resolve_wave_with(&q, &params, Milestone::NONE, &[1], &mut undrained);
+    undrained.forget_heights(&[1]);
+    take_emitted(&q, &first);
+    accept_and_connect_block(&q, &params, Height(1), &b1, Milestone::NONE).unwrap();
+    assert_eq!(q.drain_and_fence_hi(), Some(1));
+
+    let second = resolve_wave_with(&q, &params, Milestone::NONE, &[2], &mut undrained);
+    assert_eq!(second.drain_fence_hi, Some(1));
+    assert_eq!(second.prune_floor, Some(0));
+    assert_eq!(second.stats.keys, 1);
+    assert_eq!(second.stats.hits, 1);
+    assert_eq!(second.stats.undrained_skip, 0);
+    assert!(second.parent_ids.get(&parent).is_some());
+}
+
 /// The skip and the load bind together. Wave 1 decodes block 1 and load
 /// plans it, which puts its create in in-flight. Wave 2 decodes block 2,
 /// which spends that create, and leaves the parent out of its read. Load
@@ -575,6 +708,7 @@ fn a_forced_tag_collision_reads_the_parent_from_tx_head_and_warns() {
         &params,
         Milestone::NONE,
         &[2],
+        q.lookup_taken_gen(),
         BQ_RESOLVE_WAVE_MAX_BLOCKS,
         BQ_RESOLVE_WAVE_MAX_INPUTS,
         &mut undrained,
@@ -872,19 +1006,7 @@ fn bq_resolve_wave_connect_precompute_omits_midstates() {
 fn resolve_wave_takes_nine_tiny_heights() {
     let (_path, q) = tmp_query();
     let params = ChainParams::regtest();
-    let genesis = bitcoin::blockdata::constants::genesis_block(bitcoin::Network::Regtest);
-    accept_and_connect_block(&q, &params, Height::GENESIS, &genesis, Milestone::NONE).unwrap();
-    let mut prev = genesis.block_hash();
-    let mut time = genesis.header.time;
-    let mut heights = Vec::new();
-    for h in 1..=9u32 {
-        time += 600;
-        let b = mine_empty_regtest(prev, time, h);
-        q.block_queue_enqueue(h, b.block_hash().to_byte_array(), 1, &serialize(&b))
-            .unwrap();
-        prev = b.block_hash();
-        heights.push(h);
-    }
+    let heights = queue_empty_chain(&q, &params, 9);
     let wave = resolve_wave(&q, &params, Milestone::NONE, &heights);
     assert_eq!(
         wave.stats.heights, 9,
@@ -1345,22 +1467,37 @@ fn stamp_uses_inflight_when_confirmed_tip_leads_fence() {
 }
 
 #[test]
+fn wave_selected_before_a_disconnect_keeps_the_started_rewind() {
+    let (_path, q) = tmp_query();
+    let params = ChainParams::regtest();
+    let heights = queue_empty_chain(&q, &params, 4);
+    let gen = q.lookup_taken_gen();
+    q.note_disconnect_height(2);
+    assert_eq!(q.lookup_started_hi(), Some(1));
+    let wave = resolve_wave_selected_at(
+        &q,
+        &params,
+        Milestone::NONE,
+        &heights,
+        gen,
+        &mut UndrainedCreates::default(),
+    );
+    assert!(!take_wave_items_for_load(&q, &wave.items, gen).unwrap());
+    assert_eq!(
+        q.lookup_started_hi(),
+        Some(1),
+        "a wave selected before the disconnect must not undo its rewind"
+    );
+    let wave = resolve_wave(&q, &params, Milestone::NONE, &heights);
+    assert_eq!(wave.items.len(), 4);
+    assert_eq!(q.lookup_started_hi(), Some(4));
+}
+
+#[test]
 fn taken_hi_tracks_sent_load_batches_not_unsent_wave() {
     let (_path, q) = tmp_query();
     let params = ChainParams::regtest();
-    let genesis = bitcoin::blockdata::constants::genesis_block(bitcoin::Network::Regtest);
-    accept_and_connect_block(&q, &params, Height::GENESIS, &genesis, Milestone::NONE).unwrap();
-    let mut prev = genesis.block_hash();
-    let mut time = genesis.header.time;
-    let mut heights = Vec::new();
-    for h in 1..=4u32 {
-        time += 600;
-        let b = mine_empty_regtest(prev, time, h);
-        prev = b.block_hash();
-        q.block_queue_enqueue(h, prev.to_byte_array(), 1, &serialize(&b))
-            .unwrap();
-        heights.push(h);
-    }
+    let heights = queue_empty_chain(&q, &params, 4);
     let df_before = q.drain_and_fence_hi();
     let wave = resolve_wave(&q, &params, Milestone::NONE, &heights);
     assert_eq!(wave.items.len(), 4);
@@ -1454,6 +1591,7 @@ fn wave_under_confirm_cancel_returns_cancelled_and_keeps_the_decode() {
         &params,
         Milestone::NONE,
         &[1],
+        q.lookup_taken_gen(),
         BQ_RESOLVE_WAVE_MAX_BLOCKS,
         BQ_RESOLVE_WAVE_MAX_INPUTS,
         &mut UndrainedCreates::default(),

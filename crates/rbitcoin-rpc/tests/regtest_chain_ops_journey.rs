@@ -1498,7 +1498,29 @@ fn chain_ops_at_genesis(
     assert_eq!(buried_deployments(&over, 100)["csv"]["height"], 102);
     assert_eq!(buried_deployments(&over, 100)["csv"]["active"], false);
     assert_eq!(buried_deployments(&over, 101)["csv"]["active"], true);
+    p2mr_deployment_rows(d);
     reported
+}
+
+/// P2MR (draft) is buried at regtest height 1; `p2mr@H` moves it, and where
+/// it has no height Core leaves the row out, as for any disabled deployment.
+fn p2mr_deployment_rows(d: &Value) {
+    assert_eq!(
+        d["p2mr"],
+        json!({"type": "buried", "height": 1, "active": true}),
+        "next block 1 enforces P2MR and OP_CHECKSHRINCS"
+    );
+    let mut over = rbitcoin_consensus::ChainParams::regtest();
+    over.apply_test_activation_height("p2mr", 200).unwrap();
+    assert_eq!(buried_deployments(&over, 198)["p2mr"]["height"], 200);
+    assert_eq!(buried_deployments(&over, 198)["p2mr"]["active"], false);
+    assert_eq!(buried_deployments(&over, 199)["p2mr"]["active"], true);
+    for p in [
+        rbitcoin_consensus::ChainParams::mainnet(),
+        rbitcoin_consensus::ChainParams::signet(),
+    ] {
+        assert!(buried_deployments(&p, 0).get("p2mr").is_none());
+    }
 }
 
 /// `prioritisetransaction` and `getprioritisedtransactions` argument shapes
@@ -3211,6 +3233,7 @@ fn chain_ops_prioritise(ctx: &RpcContext, cbs: &mut TrueCoinbases) {
     let c = cbs.take();
     let (hex, spend) =
         spend_generated_coinbase(ctx, c, generated_coinbase_value(ctx, c) - 1_000, true_spk());
+    let accept_height = dispatch(ctx, "getblockcount", vec![]).unwrap();
     let tid = dispatch(ctx, "sendrawtransaction", vec![json!(hex)]).unwrap();
     let t = tid.as_str().unwrap();
     dispatch(ctx, "prioritisetransaction", vec![tid.clone(), json!(0), json!(-1_000)]).unwrap();
@@ -3225,6 +3248,7 @@ fn chain_ops_prioritise(ctx: &RpcContext, cbs: &mut TrueCoinbases) {
     );
 
     let entry = dispatch(ctx, "getmempoolentry", vec![tid.clone()]).unwrap();
+    assert_eq!(entry["height"], accept_height, "tip height at accept, not now");
     assert!(entry["fees"]["chunk"].is_number());
     assert_eq!(entry["chunkweight"], entry["weight"]);
     let cluster = dispatch(ctx, "getmempoolcluster", vec![tid.clone()]).unwrap();
@@ -3437,7 +3461,7 @@ fn chain_ops_template_orders_rate_then_fee(ctx: &RpcContext, cbs: &mut TrueCoinb
 
 /// A hotter child shares the parent's base-fee chunk. Deprioritising that
 /// child below zero splits the chunk: the template and `fees.chunk` keep
-/// the parent, and the diagram drops the negative child.
+/// the parent, and the diagram ends on the negative child.
 fn chain_ops_deprioritised_child_keeps_parent(ctx: &RpcContext, cbs: &mut TrueCoinbases) {
     assert_eq!(
         dispatch(ctx, "getrawmempool", vec![]).unwrap(),
@@ -3495,9 +3519,19 @@ fn chain_ops_deprioritised_child_keeps_parent(ctx: &RpcContext, cbs: &mut TrueCo
     assert!(chunks[1]["chunkfee"].as_f64().unwrap() < 0.0, "{cluster}");
     let diagram = dispatch(ctx, "getmempoolfeeratediagram", vec![]).unwrap();
     let points = diagram.as_array().unwrap();
-    assert_eq!(points.len(), 1, "{diagram}");
-    assert_eq!(points[0]["fee"], parent_entry["fees"]["base"]);
-    assert_eq!(points[0]["weight"], parent_entry["weight"]);
+    assert_eq!(points.len(), 3, "{diagram}");
+    assert_eq!(points[0]["weight"], 0, "{diagram}");
+    assert_eq!(points[0]["fee"], sat_btc_json(0), "{diagram}");
+    assert_eq!(points[1]["fee"], parent_entry["fees"]["base"]);
+    assert_eq!(points[1]["weight"], parent_entry["weight"]);
+    let pool_weight =
+        parent_entry["weight"].as_u64().unwrap() + child_entry["weight"].as_u64().unwrap();
+    assert_eq!(points[2]["weight"], pool_weight, "{diagram}");
+    assert_eq!(
+        points[2]["fee"],
+        sat_btc_json((parent_fee + child_fee) as i64 + delta),
+        "{diagram}"
+    );
     dispatch(
         ctx,
         "prioritisetransaction",

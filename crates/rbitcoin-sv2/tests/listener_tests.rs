@@ -1,9 +1,11 @@
 use crate::test_chain::{shared_regtest, test_tp_config};
+use binary_sv2::B064K;
 use common_messages_sv2::{
     SetupConnectionError, SetupConnectionSuccess, MESSAGE_TYPE_SETUP_CONNECTION_ERROR,
     MESSAGE_TYPE_SETUP_CONNECTION_SUCCESS,
 };
 use rbitcoin_sv2::testutil::TpClient;
+use rbitcoin_sv2::transport::MAX_CLIENT_PAYLOAD;
 use rbitcoin_sv2::{
     run_sv2_tp, MAX_IDLE_TIMEOUT, MAX_SESSIONS, MAX_SESSIONS_PER_NETGROUP, MAX_STALE_GRACE,
     MAX_TEMPLATE_INTERVAL, MIN_TEMPLATE_INTERVAL, TEMPLATE_INTERVAL,
@@ -14,7 +16,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use std::time::Instant;
-use template_distribution_sv2::MESSAGE_TYPE_REQUEST_TRANSACTION_DATA_ERROR;
+use template_distribution_sv2::{SubmitSolution, MESSAGE_TYPE_REQUEST_TRANSACTION_DATA_ERROR};
 
 const TDP: u8 = 2;
 
@@ -631,4 +633,60 @@ async fn rejects_past_the_share_log_fewer_lines_than_rejects() {
     );
     drop(opened);
     tp.shutdown().await;
+}
+
+/// Each timing cap itself starts. One second past it is the refusal in
+/// `out_of_range_timing_refuses_to_start`.
+#[tokio::test]
+async fn timing_at_each_cap_starts() {
+    let tc = shared_regtest(0);
+    for (stale_grace, template_interval) in [
+        (MAX_STALE_GRACE, TEMPLATE_INTERVAL),
+        (Duration::ZERO, MAX_TEMPLATE_INTERVAL),
+    ] {
+        let tp = run_sv2_tp({
+            let mut cfg = test_tp_config(Arc::clone(&tc.chain), [7; 32]);
+            cfg.stale_grace = stale_grace;
+            cfg.template_interval = template_interval;
+            cfg
+        })
+        .await
+        .expect("a timing at its cap starts");
+        tp.shutdown().await;
+    }
+}
+
+/// The frame cap is the largest client message: a `SubmitSolution` whose
+/// coinbase is a full `B064K`.
+#[test]
+fn max_client_payload_is_the_largest_submit_solution() {
+    let coinbase = vec![0u8; usize::from(u16::MAX)];
+    let largest = SubmitSolution {
+        template_id: u64::MAX,
+        version: u32::MAX,
+        ntime: u32::MAX,
+        nonce: u32::MAX,
+        coinbase_tx: B064K::try_from(coinbase.as_slice()).expect("u16::MAX fits B064K"),
+    };
+    let encoded = binary_sv2::to_bytes(largest).expect("encode");
+    assert_eq!(encoded.len(), MAX_CLIENT_PAYLOAD);
+}
+
+/// Shutdown aborts a session accepted before the latest one. Finished
+/// handles are the ones dropped from the list.
+#[tokio::test]
+async fn shutdown_aborts_the_earlier_live_session() {
+    let tc = shared_regtest(0);
+    let tp = run_sv2_tp(test_tp_config(Arc::clone(&tc.chain), [7; 32]))
+        .await
+        .expect("listen");
+    let (addr, pk) = (tp.local_addr, tp.authority_pubkey);
+    let mut first = setup_ok(addr, pk).await;
+    let _second = setup_ok(addr, pk).await;
+    tp.shutdown().await;
+    let closed = tokio::time::timeout(Duration::from_secs(3), first.recv()).await;
+    assert!(
+        matches!(closed, Ok(Err(_))),
+        "shutdown must close the earlier session"
+    );
 }

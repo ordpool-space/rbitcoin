@@ -190,7 +190,7 @@ pub fn mempool_graph_json(mp: &MempoolHub, txid: &Txid, fee: u64, weight: u64) -
         // ancestorfees/descendantfees). Real modified value is `fees.modified`.
         "modifiedfee": sat_btc_json(fee as i64),
         "time": mp.accept_time_txid(txid).unwrap_or(0),
-        "height": 0,
+        "height": mp.accept_height_txid(txid).unwrap_or(0),
         "descendantcount": dc,
         "descendantsize": dsz,
         "descendantfees": dfee,
@@ -538,12 +538,24 @@ fn finish_verbose_tx(
     if verbosity >= 2 {
         if let Some((fee, prevouts)) = raw_tx_prevouts(ctx, tx, fk, block, UndoRead::Prevouts)? {
             extra.insert("fee".into(), sat_btc_json(fee));
-            let mut obj = tx_to_json(tx, Some(txid), Some(Value::Object(extra)), net);
+            let mut obj = tx_to_json(
+                tx,
+                Some(txid),
+                Some(Value::Object(extra)),
+                net,
+                TxHex::Print,
+            );
             insert_vin_prevouts(&mut obj, &prevouts);
             return Ok(obj);
         }
     }
-    Ok(tx_to_json(tx, Some(txid), Some(Value::Object(extra)), net))
+    Ok(tx_to_json(
+        tx,
+        Some(txid),
+        Some(Value::Object(extra)),
+        net,
+        TxHex::Print,
+    ))
 }
 
 fn getrawtransaction_in_block(
@@ -662,6 +674,7 @@ pub fn getrawtransaction(ctx: &RpcContext, params: &RpcParams) -> Result<Value, 
                 Some(&want),
                 Some(extra),
                 rpc_btc_network(ctx.network),
+                TxHex::Print,
             ))
         }
         RawTxHit::Chain { tx, fk } => {
@@ -1520,6 +1533,19 @@ pub fn getmempooldescendants(ctx: &RpcContext, params: &RpcParams) -> Result<Val
     mempool_relatives(ctx, hex, verbose, false)
 }
 
+#[cfg(debug_assertions)]
+thread_local! {
+    static AFTER_RELATIVE: std::cell::Cell<Option<Box<dyn FnOnce()>>> =
+        const { std::cell::Cell::new(None) };
+}
+
+/// Run once after rendering the first verbose relative on this thread.
+#[cfg(debug_assertions)]
+#[doc(hidden)]
+pub fn after_next_relative(f: impl FnOnce() + 'static) {
+    AFTER_RELATIVE.set(Some(Box::new(f)));
+}
+
 pub fn mempool_relatives(
     ctx: &RpcContext,
     hex: &str,
@@ -1549,14 +1575,15 @@ pub fn mempool_relatives(
             .collect();
         return Ok(json!(hexes));
     }
-    let live = mp.list_live_meta();
     let mut map = serde_json::Map::new();
-    for id in ids {
-        if let Some((_, fee, weight)) = live.iter().find(|(t, _, _)| *t == id) {
-            map.insert(
-                hash_hex_display(&id.to_byte_array()),
-                mempool_graph_json(mp, &id, *fee, *weight),
-            );
+    for (id, fee, weight) in mp.live_meta_for(&ids) {
+        map.insert(
+            hash_hex_display(&id.to_byte_array()),
+            mempool_graph_json(mp, &id, fee, weight),
+        );
+        #[cfg(debug_assertions)]
+        if let Some(f) = AFTER_RELATIVE.take() {
+            f();
         }
     }
     Ok(Value::Object(map))

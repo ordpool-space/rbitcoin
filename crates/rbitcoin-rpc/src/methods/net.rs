@@ -3,18 +3,18 @@ use serde_json::{json, Value};
 use std::sync::atomic::Ordering;
 
 pub fn getnettotals(ctx: &RpcContext) -> Value {
-    let (recv, sent) = ctx
+    let bytes = ctx
         .peers
         .as_ref()
         .map(|h| h.byte_totals())
-        .unwrap_or((0, 0));
+        .unwrap_or_default();
     let timemillis = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_millis() as u64)
         .unwrap_or(0);
     json!({
-        "totalbytesrecv": recv,
-        "totalbytessent": sent,
+        "totalbytesrecv": bytes.recv,
+        "totalbytessent": bytes.sent,
         "timemillis": timemillis,
         "uploadtarget": {
             "timeframe": 86400,

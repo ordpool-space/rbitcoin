@@ -688,6 +688,26 @@ fn startup_repair_reports_only_the_indexes_it_seals() {
     assert_eq!(fin, [("blockfilter build", 1, total, total)]);
 }
 
+/// The watermark is still on the recorded drop, including when the tip is
+/// that same height. Follow stays off until the watermark passes the tip.
+#[test]
+fn prune_gate_refuses_a_tweak_watermark_on_the_drop() {
+    let (_dir, q) = rbitcoin_query::testutil::tiny_query_labeled("wb-prune-gate-eq");
+    q.set_sptweaks_enabled(true, Height(0)).unwrap();
+    coinbase_chain(&q, 0);
+    q.set_pruneheight(Some(Height(0))).unwrap();
+    assert!(!tweak_follow_for(&q));
+    let err = prepare_live_indexes_limited(&q, 0).unwrap_err();
+    assert!(err.to_string().contains("taproot"), "{err}");
+
+    let (_dir, ahead) = rbitcoin_query::testutil::tiny_query_labeled("wb-prune-gate-above");
+    ahead.set_sptweaks_enabled(true, Height(0)).unwrap();
+    coinbase_chain(&ahead, 2);
+    ahead.set_pruneheight(Some(Height(0))).unwrap();
+    let err = prepare_live_indexes_limited(&ahead, 2).unwrap_err();
+    assert!(err.to_string().contains("taproot"), "{err}");
+}
+
 /// The write-behind IO thread registers the stage from the watermark
 /// before it reads; with no CPU worker nothing commits, so it ends where
 /// it began.
@@ -769,4 +789,158 @@ fn index_caught_up_neighborhood() {
     assert!(index_caught_up(Some(4), None));
     assert!(!index_caught_up(Some(5), Some(5)));
     assert!(index_caught_up(Some(6), Some(5)));
+}
+
+#[test]
+fn flush_for_shutdown_and_tip_trim_release_side_index_prealloc() {
+    let (_dir, q) = rbitcoin_query::testutil::tiny_query_labeled("idx-prealloc-trim");
+    let store_dir = q.store().path().to_path_buf();
+    q.set_block_filter_index(true).unwrap();
+    q.set_sptweaks_enabled(true, Height(0)).unwrap();
+    coinbase_chain(&q, 3);
+    q.release_index_writebehind(Height(3));
+
+    // Backfill both side indexes through tip, and verify writebehind trims + tightens on catch-up.
+    let stop = Arc::new(AtomicBool::new(false));
+    let stop_bg = Arc::clone(&stop);
+    let q_arc = Arc::new(q);
+    let bf_body = rbitcoin_store::BlockFilterTable::seg_dirs(&store_dir).body_path(0);
+    let sp_body = rbitcoin_store::SpTweaksTable::seg_dirs(&store_dir).body_path(0);
+    let four = 4 * 1024 * 1024u64;
+    q_arc.block_filters.get().unwrap().read().segs[0]
+        .body
+        .ensure_capacity_grow(four)
+        .unwrap();
+    q_arc
+        .sp_tweaks
+        .lock()
+        .unwrap()
+        .as_ref()
+        .unwrap()
+        .inner
+        .lock()
+        .unwrap()
+        .segs[0]
+        .body
+        .ensure_capacity_grow(four)
+        .unwrap();
+    let handle = rbitcoin_query::spawn_index_writebehind(
+        Arc::clone(&q_arc),
+        stop_bg,
+        || panic!("index write-behind failed"),
+        || {},
+    );
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while q_arc.filter_index_next() != Some(4)
+        || q_arc.tweak_index_next() != Some(4)
+        || std::fs::metadata(&bf_body).unwrap().len() >= four
+        || std::fs::metadata(&sp_body).unwrap().len() >= four
+    {
+        assert!(
+            Instant::now() < deadline,
+            "writebehind did not catch up and trim"
+        );
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    stop.store(true, Ordering::SeqCst);
+    handle.join().unwrap();
+
+    // Side index files were trimmed to 4 KiB boundary and switched to Tight1MiB.
+    assert!(std::fs::metadata(&bf_body).unwrap().len() < 64 * 1024);
+    assert!(std::fs::metadata(&sp_body).unwrap().len() < 64 * 1024);
+    q_arc.block_filters.get().unwrap().read().segs[0]
+        .body
+        .ensure_capacity_grow(four)
+        .unwrap();
+    assert_eq!(std::fs::metadata(&bf_body).unwrap().len(), four + (1 << 20));
+
+    // Tip trim with trim_side_indexes=false trims store without touching side indexes;
+    // trim_side_indexes=true trims side indexes too; shutdown flush trims both.
+    q_arc
+        .store()
+        .txs
+        .body
+        .body
+        .ensure_capacity_grow(four)
+        .unwrap();
+    let released = q_arc.trim_prealloc_for_tip(false).unwrap();
+    assert!(released > 3 * 1024 * 1024, "released={released}");
+    assert_eq!(std::fs::metadata(&bf_body).unwrap().len(), four + (1 << 20));
+
+    let released_side = q_arc.trim_prealloc_for_tip(true).unwrap();
+    assert!(
+        released_side > 4 * 1024 * 1024,
+        "released_side={released_side}"
+    );
+    assert!(std::fs::metadata(&bf_body).unwrap().len() < 64 * 1024);
+
+    q_arc.block_filters.get().unwrap().read().segs[0]
+        .body
+        .ensure_capacity_grow(four)
+        .unwrap();
+    assert_eq!(std::fs::metadata(&bf_body).unwrap().len(), four + (1 << 20));
+    q_arc.flush_for_shutdown().unwrap();
+    assert!(std::fs::metadata(&bf_body).unwrap().len() < 64 * 1024);
+    assert_eq!(q_arc.filter_index_next(), Some(4));
+    assert_eq!(q_arc.tweak_index_next(), Some(4));
+
+    // Poisoning sp_tweaks must not prevent trimming/tightening block_filters
+    // or invalidating datadir_bytes_cache.
+    q_arc.block_filters.get().unwrap().read().segs[0]
+        .body
+        .ensure_capacity_grow(four)
+        .unwrap();
+    *q_arc.store().datadir_bytes_cache.lock().unwrap() = Some((Instant::now(), 999));
+    q_arc
+        .sp_tweaks
+        .lock()
+        .unwrap()
+        .as_ref()
+        .unwrap()
+        .inner
+        .lock()
+        .unwrap()
+        .segs[0]
+        .body
+        .poison();
+    assert!(q_arc.trim_prealloc_for_tip(true).is_err());
+    assert!(std::fs::metadata(&bf_body).unwrap().len() < 64 * 1024);
+    assert!(q_arc.store().datadir_bytes_cache.lock().unwrap().is_none());
+}
+
+#[test]
+fn catch_up_trim_retries_transient_failure_and_bounds_persistent_failure() {
+    use rbitcoin_query::index_writebehind::CatchUpTrim;
+    use rbitcoin_store::error::StoreError;
+
+    // Transient failure retries and marks done once a later attempt succeeds.
+    let mut transient = CatchUpTrim::default();
+    let mut calls = 0u8;
+    transient.step(|| {
+        calls += 1;
+        Err(StoreError::Rejected("transient"))
+    });
+    assert!(!transient.is_done());
+    transient.step(|| {
+        calls += 1;
+        Ok(4096)
+    });
+    assert!(transient.is_done());
+    transient.step(|| {
+        calls += 1;
+        Ok(0)
+    });
+    assert_eq!(calls, 2);
+
+    // Persistent failure stops retrying after CatchUpTrim::MAX_RETRIES attempts.
+    let mut persistent = CatchUpTrim::default();
+    let mut err_calls = 0u8;
+    for attempt in 1..=5u8 {
+        persistent.step(|| {
+            err_calls += 1;
+            Err(StoreError::Rejected("persistent"))
+        });
+        assert_eq!(persistent.is_done(), attempt >= CatchUpTrim::MAX_RETRIES);
+    }
+    assert_eq!(err_calls, CatchUpTrim::MAX_RETRIES);
 }

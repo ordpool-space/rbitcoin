@@ -1910,6 +1910,55 @@ fn retain_headers_missing_first_fk_is_corrupt() {
     );
 }
 
+fn retain_pin(tag: u8) -> rbitcoin_query::CreatePin {
+    rbitcoin_query::CreatePinInner::records(
+        TxRecord {
+            txid: [tag; 32],
+            version: 1,
+            locktime: 0,
+            input_count: 0,
+            output_count: 0,
+        },
+        Vec::new(),
+    )
+}
+
+/// The kept fk sits one past the packed rows. `i <= packed.len()` reads off
+/// the end. The pin row at that index is still copied.
+#[test]
+fn retain_pin_index_past_packed_keeps_the_pin() {
+    let mut plan = rbitcoin_query::archive::ArchiveWritePlan::empty();
+    plan.planned_fks = vec![Fk(1), Fk(2)];
+    plan.per_header_ranges = vec![(Fk(10), Fk(1), 1), (Fk(20), Fk(2), 1)];
+    plan.packed = vec![(retain_pin(1), Vec::new())];
+    plan.batch_pin = vec![retain_pin(1), retain_pin(2)];
+    let keep = plan
+        .retain_headers_needing_body(|hfk| Ok(hfk == Fk(10)))
+        .unwrap();
+    assert!(!keep);
+    assert!(plan.packed.is_empty());
+    assert_eq!(plan.planned_fks, vec![Fk(2)]);
+    assert_eq!(plan.batch_pin.len(), 1);
+}
+
+/// The kept fk sits one past the pin rows. `i <= pin.len()` reads off the
+/// end. The packed row at that index is still copied.
+#[test]
+fn retain_pin_index_past_pins_keeps_the_packed_row() {
+    let mut plan = rbitcoin_query::archive::ArchiveWritePlan::empty();
+    plan.planned_fks = vec![Fk(1), Fk(2)];
+    plan.per_header_ranges = vec![(Fk(10), Fk(1), 1), (Fk(20), Fk(2), 1)];
+    plan.packed = vec![(retain_pin(1), Vec::new()), (retain_pin(2), Vec::new())];
+    plan.batch_pin = vec![retain_pin(1)];
+    let keep = plan
+        .retain_headers_needing_body(|hfk| Ok(hfk == Fk(10)))
+        .unwrap();
+    assert!(keep);
+    assert_eq!(plan.packed.len(), 1);
+    assert_eq!(plan.planned_fks, vec![Fk(2)]);
+    assert!(plan.batch_pin.is_empty());
+}
+
 /// `wire_edges_match` is the release tripwire for a prevout the edge
 /// builder did not copy from the wire tx. A coinbase input is skipped.
 #[test]
@@ -2325,4 +2374,96 @@ fn wire_edges_match_rejects_vout_mismatch() {
     assert!(rbitcoin_query::archive::wire_edges_match(&tx, Fk(9), &[edge]).is_err());
     edge.vout = 1;
     assert!(rbitcoin_query::archive::wire_edges_match(&tx, Fk(9), &[edge]).is_ok());
+}
+
+fn bare_pin(tag: u8) -> rbitcoin_query::CreatePin {
+    rbitcoin_query::CreatePinInner::records(
+        rbitcoin_store::TxRecord {
+            txid: [tag; 32],
+            version: 1,
+            locktime: 0,
+            input_count: 0,
+            output_count: 0,
+        },
+        Vec::new(),
+    )
+}
+
+/// `stamp_inflight_hit_carries_create_pin` notes pins and does not drop a
+/// prefix or insert below the live base. This is that window: a dead prefix,
+/// a gap wider than the prefix, the lower id of a pack, and two overwrites.
+#[test]
+fn out_window_fills_a_dead_prefix_and_keeps_the_lower_id() {
+    let low: Vec<_> = (10..15).map(|id| bare_pin(id as u8)).collect();
+    let high: Vec<_> = (15..21).map(|id| bare_pin(id as u8)).collect();
+    let mut log = rbitcoin_query::InFlight::new();
+    log.note_pins(
+        (10..15).map(|id| (Fk(id), &low[(id - 10) as usize])),
+        Some(1),
+    );
+    log.note_pins(
+        (15..21).map(|id| (Fk(id), &high[(id - 15) as usize])),
+        Some(2),
+    );
+    log.prune_below_height(Some(2));
+    assert_eq!(log.out_base(), Some(15));
+    assert!(log.get_out(14).is_none());
+    assert!(log.get_out(15).is_some());
+    assert!(log.get_out(20).is_some());
+
+    let again = bare_pin(12);
+    log.note_pins([(Fk(12), &again)], Some(3));
+    assert_eq!(log.out_base(), Some(12));
+    assert_eq!(log.get_out(12).expect("reused slot").tx().txid, [12; 32]);
+    assert!(log.get_out(15).is_some());
+    assert!(log.get_out(20).is_some());
+
+    let below = bare_pin(4);
+    log.note_pins([(Fk(4), &below)], Some(4));
+    assert_eq!(log.out_base(), Some(4));
+    assert_eq!(log.get_out(4).expect("wide gap").tx().txid, [4; 32]);
+    assert!(log.get_out(12).is_some(), "compact keeps the reused pin");
+    assert!(log.get_out(15).is_some(), "compact keeps the live tail");
+    assert!(log.get_out(20).is_some());
+
+    let floor = bare_pin(5);
+    let earlier = bare_pin(20);
+    let later = bare_pin(10);
+    let mut heights = rbitcoin_query::InFlight::new();
+    heights.note_pins([(Fk(5), &floor)], Some(1));
+    heights.note_pins([(Fk(20), &earlier), (Fk(10), &later)], Some(2));
+    assert_eq!(heights.min_out_id(), Some(5));
+    heights.prune_below_height(Some(2));
+    assert_eq!(heights.min_out_id(), Some(10));
+
+    let first = bare_pin(10);
+    let second = bare_pin(30);
+    let under = bare_pin(4);
+    let mut absorbed = rbitcoin_query::InFlight::new();
+    absorbed.note_pins([(Fk(4), &under)], Some(1));
+    absorbed.note_pins([(Fk(10), &first)], Some(2));
+    absorbed.note_pins([(Fk(30), &second)], Some(2));
+    absorbed.prune_below_height(Some(2));
+    assert_eq!(absorbed.min_out_id(), Some(10));
+
+    let low_id = bare_pin(10);
+    let high_id = bare_pin(20);
+    let mut ordered = rbitcoin_query::InFlight::new();
+    ordered.note_pins([(Fk(10), &low_id), (Fk(20), &high_id)], Some(1));
+    assert_eq!(ordered.min_out_id(), Some(10));
+
+    let mut packs = rbitcoin_query::InFlight::new();
+    packs.note_creates([([1u8; 32], Fk(1))], Some(1));
+    packs.note_creates([([2u8; 32], Fk(2))], None);
+    assert!(!packs.is_empty());
+    assert_eq!(packs.pack_count(), 2);
+
+    let txid = [7u8; 32];
+    let mut evicted = rbitcoin_query::InFlight::new();
+    evicted.note_creates([(txid, Fk(1))], Some(1));
+    evicted.note_creates([(txid, Fk(2))], Some(2));
+    evicted.note_creates([(txid, Fk(3))], Some(3));
+    assert!(evicted.consume_eviction(&txid));
+    assert!(evicted.consume_eviction(&txid));
+    assert!(!evicted.consume_eviction(&txid));
 }

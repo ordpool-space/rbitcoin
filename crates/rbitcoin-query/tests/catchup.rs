@@ -89,6 +89,31 @@ fn seed_direct_chain(q: &Query, n: u32) {
     assert!(q.store.txs.count() >= u64::from(n));
 }
 
+/// `shindex` off returns before the seal publish. Deleting `!` would raise
+/// the seal to the include watermark.
+#[test]
+fn direct_mode_off_does_not_raise_seal_to_hwm() {
+    let (_dir, q) = rbitcoin_query::testutil::tiny_query_labeled("q-seal-off");
+    q.store.scripthash.note_include_hwm(5).unwrap();
+    q.enter_direct_index_mode_sh(false).unwrap();
+    assert_eq!(q.sh_run.sealed_max_create_fk(), 0);
+}
+
+/// An include watermark ahead of the seal is copied up. Equal watermarks
+/// stay put, so `>` versus `>=` is the same result.
+#[test]
+fn seal_rises_to_an_include_hwm_ahead_of_it() {
+    let (_dir, q) = rbitcoin_query::testutil::tiny_query_labeled("q-seal-sync");
+    q.store.scripthash.note_include_hwm(5).unwrap();
+    q.sync_sh_seal_from_include_hwm().unwrap();
+    assert_eq!(q.sh_run.sealed_max_create_fk(), 5);
+
+    let (_dir, q) = rbitcoin_query::testutil::tiny_query_labeled("q-seal-direct");
+    q.store.scripthash.note_include_hwm(5).unwrap();
+    q.enter_direct_index_mode_sh(true).unwrap();
+    assert_eq!(q.sh_run.sealed_max_create_fk(), 5);
+}
+
 fn extend_direct_chain(q: &Query, add: u32) {
     if add == 0 {
         return;

@@ -103,6 +103,7 @@ Clean smoke:
 | `--electrum-max-subs N` | `electrum_max_subs=` | **10000** — `blockchain.scripthash.subscribe` per Electrum connection (>= 1). Wallets subscribe every receive/change address up to their gap limit. |
 | `--electrum-idle-timeout SECS` | `electrum_idle_timeout=` | **600** — an Electrum connection that sends no request for SECS is closed (1 to 86400). Pushes to it do not count, so a wallet that subscribes and waits must ping within SECS. Writes to a client that stops reading still stall out at 120 s. NixOS `services.rbitcoin.electrum.idleTimeout` (null omits the flag) |
 | `--electrum-max-sp-subs N` | `electrum_max_sp_subs=` | **16** — `blockchain.silentpayments.subscribe` addresses per Electrum connection (>= 1). One address is one Silent Payments wallet. Each scans every new block, and each subscribe may scan the chain from its start. |
+| `--electrum-max-conn-per-source N` | `electrum_max_conn_per_source=` | **16** — concurrent Electrum connections one source address may hold: IPv4 `/32`, IPv6 `/64`. **0** turns the cap off. Loopback peers and `--wallet-trusted-proxy` addresses are exempt, so a local reverse proxy must enforce its own per-client limit. More than 16 wallets behind one NAT or CGNAT address share the cap; raise it for such a network. |
 | `--max-sh-creates N` | `max_sh_creates=` | **10000**: unpaged SH join above N creates is refused (503 / JSON-RPC error), and so is one above `N * 3 * 10 / 13` outputs paying the script or with one transaction paying it of more outputs than that. **0** is unlimited. A page of a script with no more creates than the page limit still returns, in either order. Any other page, including the first page of a script above the cap, and a height window, take the cap and, above it, are refused (with `--sh-spend-index`, answered from the index or refused with its cause). |
 | `--heavy-sh-creates N` | `heavy_sh_creates=` | **10000**: an unpaged SH join above N waits until no other such join runs, across every Electrum and Esplora client. **0** turns the wait off. Matters once `--max-sh-creates` is raised above it. NixOS `services.rbitcoin.heavyShCreates` (null omits the flag) |
 | `--utxos-limit N` | `utxos_limit=` | **500** (Blockstream electrs' default): an Esplora `/utxo` answered from the spend index (a script above `--max-sh-creates`) with more than N unspent outputs at the view, before or after the mempool overlay, is 400 `Too many unspent transaction outputs (>N). Contact support to raise limits.`; how many the script held at an earlier block does not count (unlike electrs, see [`COMPAT.md`](../../COMPAT.md)); with `--sh-totals` the kept totals decide before the lists are read. With `--sh-unspent`, a read that only the script's whole history answers (no kept set yet, a reorg below both kept sets, a marker that proves nothing at the view) is 503 `scripthash totals not yet kept, seeding` with `Retry-After: 60` at once and queues the script ahead of every other; only an `?asof=` more than 144 blocks back folds the whole history, under the heavy turn. NixOS `services.rbitcoin.utxosLimit` (null omits the flag) |
@@ -119,6 +120,8 @@ Clean smoke:
 | `--health-listen [ADDR]` | `health_listen=` | disabled; omit ADDR → `127.0.0.1:9332`. Unauthenticated `GET /healthz`, `/readyz`, and `/progress`, bound before the store opens ([Health probes and metrics](#health-probes-and-metrics)). A bind failure stops the node |
 | `--metrics[=0\|1]` | `metrics=` | **off** — Prometheus `GET /metrics` on the health listener. Refused without `--health-listen` |
 | `--esplora-max-inflight N` | `esplora_max_inflight=` | **256** — Esplora requests in flight across the whole listener (>= 1, at most tokio's semaphore limit). Accepted TCP is 8× that, and a further socket is closed. A socket that sends no headers is closed at the idle timeout. Further requests wait for a slot rather than being refused. The wait counts against the 120 s request timeout (**408**). One wallet rescan can fill it. Raise it for a busy public listener. |
+| `--esplora-max-conn-per-source N` | `esplora_max_conn_per_source=` | **16** — concurrent Esplora connections one source address may hold: IPv4 `/32`, IPv6 `/64`. **0** turns the cap off. Loopback peers and `--wallet-trusted-proxy` addresses are exempt; unix listeners are not capped. More than 16 wallets behind one NAT or CGNAT address share the cap; raise it for such a network. |
+| `--wallet-trusted-proxy ADDR` | `wallet_trusted_proxy=` | repeatable. IP address of a reverse proxy exempt from both wallet listeners' per-source cap (Electrum and Esplora). Loopback is already exempt. |
 | `--esplora-min-drain-rate BYTES` | `esplora_min_drain_rate=` | **16384** — minimum average rate an Esplora response write must sustain, in bytes per second (>= 1). A write may stall for the request timeout. Its total stalled time must stay under that timeout plus bytes-written/rate, so a client that accepts a little before each no-progress deadline is still closed. Lower it for slow clients on large histories. Raise it on a busy public listener. |
 | `--esplora-block-template` | `esplora_block_template=` | **off** — `GET /block-template` is 404; on = GBT JSON (same as RPC template mode) |
 | `--rpc` | `rpc=` | **off** — unix JSON-RPC `{datadir}/rpc.sock` (mode 0600) |
@@ -157,7 +160,7 @@ Clean smoke:
 | `--block-reserved-sigops N` | `block_reserved_sigops=` | 400 — sigop budget held for coinbase/template overhead; admission and template selection allow a running cost of exactly 80_000 and reject one that would pass it; range 0–80000 |
 | `--alert-notify CMD` | `alert_notify=` | unset — `%s` = warning; fires once |
 | `--startup-notify CMD` | `startup_notify=` | unset |
-| `--test-activation-height name@HEIGHT` | `test_activation_height=` | empty — buried deployment overlay |
+| `--test-activation-height name@HEIGHT` | `test_activation_height=` | empty — buried deployment overlay: `segwit`, `bip34`, `dersig`, `cltv`, `csv`, `p2mr`. Refused on mainnet; other networks accept it, so a node using it may split from its peers. [SHRINCSnet](#shrincsnet) uses `p2mr@1850` |
 | `--version-bits-params deployment:start:end[:min_activation_height]` | `version_bits_params=` | empty — Core `-vbparams`. Sets a BIP9 deployment's start time, timeout and `min_activation_height` (0 when omitted). A start of `-1` is always active and `-2` never active. The last value for a deployment wins. Refused on mainnet, as in Core; other networks accept it, so a node using it may split from its peers. States are cached in memory only, so the first template or `getdeploymentinfo` after start walks back to the first period at or after the start time. It reads 11 headers per period end, and every header of each period the deployment spent `STARTED`. Malformed values fail start with Core's errors |
 | `--test bip94` | `test=bip94` | unset — regtest only. Enforces BIP94 as Core's `-test=bip94` does: a difficulty period's first block is at most 600 seconds before its parent, and a retarget starts from the period's first `nBits`. Another network or another option fails start |
 | `--regtest-pow-bits BITS` | `regtest_pow_bits=` | unset — regtest only. Compact bits in hex (`0x1f7fffff`, `0x` optional). Without retargeting, a block at height >= 1 must carry them in place of `0x207fffff`, except a retarget height (a multiple of 144, as in Core), which keeps the parent's bits (including the pow limit), and a block more than 2 × spacing after its parent (block 1 on a real clock), which may still use the pow-limit bits. That sets the difficulty of a chain still at the pow limit: a chain already carrying harder bits keeps them, with or without the flag and whatever its value, so a new value needs a fresh chain. With `--regtest-block-time` or `--regtest-retarget-interval`, heights 1 through the first retarget height must carry them, on a new chain or an existing one, and later heights retarget. None of those exceptions applies. `generatetoaddress` returns an error when the target does not fit one nonce span. Refused on other networks, and for zero, negative or overflowing bits and bits not harder than the limit |
@@ -176,6 +179,36 @@ network=signet
 max_inbound=64
 mempool_size_mb=100
 ```
+
+### SHRINCSnet
+
+[SHRINCSnet](https://shrincsnet.com/) is a custom signet for post-quantum
+proposals. From height 1850 it runs HashCover: P2MR with `OP_CHECKSHRINCS*` in
+tapscript, which this node checks. From height 1 it also runs the Delving
+design's P2MR leaf versions 0xc2 and 0xc4 and its Tripwire. This node does not
+check those. To it they are unknown leaf versions, valid as in Taproot, and its
+mempool relays them.
+
+```
+network=signet
+signet_challenge=512103e315631984f5d5cbe7e95fe0cf05e9807e90a951c63fa4c01935e59286fb612551ae
+signet_block_time=150
+test_activation_height=p2mr@1850
+connect=shrincsnet.com:38333
+```
+
+`connect=` makes SHRINCSnet's public node the catch-up and outbound peer, as
+Core's `-connect` does. On an empty address book, a `seed_node=` is asked
+for addresses before catch-up picks its peers, and catch-up waits up to 180 s
+for its first row. SHRINCSnet has one public node, so `connect=` is the
+direct route to it.
+
+Use `p2mr@1850`, not the `p2mr@1` of SHRINCSnet's own `bitcoin.conf`. Here one
+height turns on both P2MR and `OP_CHECKSHRINCS*`. SHRINCSnet's node turns on
+HashCover at a second, built-in height, 1850. Before it, that node leaves 0xc0
+leaves and Taproot `OP_SUCCESS210`–`212` unchecked. This node leaves all witness
+v2 spends unchecked before 1850, which only loosens what it accepts. The message
+start is `2dae4e98`.
 
 ### P2P via system Tor SOCKS
 

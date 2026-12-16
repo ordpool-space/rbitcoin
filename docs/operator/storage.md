@@ -150,6 +150,10 @@ Reuse `logging include ["store"]` to turn the detail on at a lower level.
 
 After 60 failed checkpoints in a row (the sync thread retries about once a second at the cap), that wait returns a store error and confirm stops instead of stalling.
 
+## Preallocation trim
+
+During IBD, append-only tables (`txout.body`, `seqsigwit.body`, `txid.body`, `input.body`, `txstat.body`, `header.body`, `spent.ovf`, Class C arrays, and side-index bodies) preallocate in slabs up to 1 GiB ahead to limit `fallocate` churn. Once catch-up reaches tip follow, when `rbtc-idx-wb` finishes catching up, and on a clean shutdown flush, the node truncates excess preallocated tails to a 4 KiB boundary without rewriting file headers and switches those tables to 1 MiB growth for tip follow. `input.loc` and `input.off` use 1 MiB growth throughout, matching `create.loc` and `seqsigwit.loc`.
+
 ## Schema upgrade
 
 Live bytes: [`SCHEMA.md`](../../SCHEMA.md) (`SCHEMA_VERSION = 31`).

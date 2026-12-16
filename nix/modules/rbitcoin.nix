@@ -405,6 +405,10 @@ let
   ++ optional (cfg.electrum.enable && cfg.electrum.idleTimeout != null) (
     toString cfg.electrum.idleTimeout
   )
+  ++ optional (cfg.electrum.enable && cfg.electrum.maxConnPerSource != null) "--electrum-max-conn-per-source"
+  ++ optional (cfg.electrum.enable && cfg.electrum.maxConnPerSource != null) (
+    toString cfg.electrum.maxConnPerSource
+  )
   ++ optional cfg.esplora.enable "--esplora-listen"
   ++ optional cfg.esplora.enable (
     if cfg.esplora.socketPath != null then
@@ -416,6 +420,10 @@ let
   ++ optional (cfg.esplora.enable && cfg.esplora.maxInflight != null) "--esplora-max-inflight"
   ++ optional (cfg.esplora.enable && cfg.esplora.maxInflight != null) (
     toString cfg.esplora.maxInflight
+  )
+  ++ optional (cfg.esplora.enable && cfg.esplora.maxConnPerSource != null) "--esplora-max-conn-per-source"
+  ++ optional (cfg.esplora.enable && cfg.esplora.maxConnPerSource != null) (
+    toString cfg.esplora.maxConnPerSource
   )
   ++ optional (cfg.esplora.enable && cfg.esplora.minDrainRate != null) "--esplora-min-drain-rate"
   ++ optional (cfg.esplora.enable && cfg.esplora.minDrainRate != null) (
@@ -489,6 +497,7 @@ let
   ++ optional cfg.relay "--relay"
   ++ lib.concatMap (s: [ "--net-permission" s ]) cfg.netPermission
   ++ lib.concatMap (s: [ "--net-permission-bind" s ]) cfg.netPermissionBind
+  ++ lib.concatMap (a: [ "--wallet-trusted-proxy" a ]) cfg.walletTrustedProxies
   ++ optional (!cfg.netPermissionRelay) "--net-permission-relay=0"
   ++ optional cfg.netPermissionForceRelay "--net-permission-force-relay"
   ++ optional (cfg.blockVersion != null) "--block-version"
@@ -923,6 +932,17 @@ in
       type = types.bool;
       default = false;
       description = "Pass `--net-permission-force-relay` so a bare CIDR grant includes forcerelay.";
+    };
+
+    walletTrustedProxies = mkOption {
+      type = types.listOf types.str;
+      default = [ ];
+      example = [ "192.0.2.10" ];
+      description = ''
+        Repeatable `--wallet-trusted-proxy` IP addresses exempt from both wallet
+        listeners' per-source connection cap (Electrum and Esplora). Loopback is
+        already exempt.
+      '';
     };
 
     blockVersion = mkOption {
@@ -1433,6 +1453,19 @@ in
           the connection do not count.
         '';
       };
+
+      maxConnPerSource = mkOption {
+        type = types.nullOr types.ints.unsigned;
+        default = null;
+        example = 16;
+        description = ''
+          Concurrent Electrum connections one source address (IPv4 /32, IPv6 /64)
+          may hold (--electrum-max-conn-per-source). Null keeps the node default
+          (16); 0 turns the cap off. Loopback peers and walletTrustedProxies are
+          exempt. More than 16 wallets behind one NAT or CGNAT address share the
+          cap; raise it for such a network.
+        '';
+      };
     };
 
     esplora = {
@@ -1503,6 +1536,19 @@ in
           Esplora requests in flight across the whole listener (--esplora-max-inflight).
           Null keeps the node default (256). Further requests wait for a slot; the
           wait counts against the request timeout (408).
+        '';
+      };
+
+      maxConnPerSource = mkOption {
+        type = types.nullOr types.ints.unsigned;
+        default = null;
+        example = 16;
+        description = ''
+          Concurrent Esplora connections one source address (IPv4 /32, IPv6 /64)
+          may hold (--esplora-max-conn-per-source). Null keeps the node default
+          (16); 0 turns the cap off. Loopback peers and walletTrustedProxies are
+          exempt; unix listeners are not capped. More than 16 wallets behind one
+          NAT or CGNAT address share the cap; raise it for such a network.
         '';
       };
 

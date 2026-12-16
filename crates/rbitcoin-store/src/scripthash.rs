@@ -19,8 +19,8 @@ use crate::scripthash_layout::{
 use crate::scripthash_mphf::{mix_key16, MphfHead};
 use crate::scripthash_overflow::wipe_legacy_fullsize_overflow;
 use crate::scripthash_pages::{
-    sh_page_as_array, sh_page_chunk_ranges, sh_page_decode_slice_into, sh_page_extent,
-    sh_page_first_off, sh_page_is_last, sh_page_last_fk, sh_page_next,
+    sh_page_as_array, sh_page_chunk_ranges, sh_page_decode_slice_into, sh_page_entries_into,
+    sh_page_extent, sh_page_first_off, sh_page_is_last, sh_page_last_fk, sh_page_next,
     sh_page_pack_extent_last_fks, sh_page_pack_fks, sh_page_set_next, ShPageAppender, SH_PAGE_SIZE,
     SH_PAGE_STREAM_MAX,
 };
@@ -1370,9 +1370,19 @@ pub const SH_PAGE_CHAIN_MAX: u32 = 1_000_000;
 #[doc(hidden)]
 pub fn follow_page_chain(
     body: &TableFile,
-    mut off: u64,
+    off: u64,
     page_cap: u32,
     mut visit: impl FnMut(&TableFile, u64) -> Result<(), StoreError>,
+) -> Result<(), StoreError> {
+    walk_page_chain(body, off, page_cap, |off, _| visit(body, off))
+}
+
+/// [`follow_page_chain`] handing each visit the page it read.
+fn walk_page_chain(
+    body: &TableFile,
+    mut off: u64,
+    page_cap: u32,
+    mut visit: impl FnMut(u64, &[u8; SH_PAGE_SIZE]) -> Result<(), StoreError>,
 ) -> Result<(), StoreError> {
     let mut seen = HashSet::new();
     let mut guard = 0u32;
@@ -1387,7 +1397,7 @@ pub fn follow_page_chain(
         let mut page = [0u8; SH_PAGE_SIZE];
         body.read_at(off, &mut page)?;
         let next = sh_page_next(&page)?;
-        visit(body, off)?;
+        visit(off, &page)?;
         off = next;
     }
     Ok(())
@@ -1439,6 +1449,36 @@ pub fn collect_page_chain_linked(body: &TableFile, first_page: u64) -> Result<Ve
     Ok(out)
 }
 
+/// Collect a list by its `next` links from `first`, reading each page once.
+/// The links must end at `last_page`; otherwise the list is Corrupt, whatever
+/// its pages decode to, and no entries are returned.
+fn collect_links_ending_at(
+    body: &TableFile,
+    first: u64,
+    last_page: u64,
+) -> Result<Vec<Fk>, StoreError> {
+    let mut out = Vec::new();
+    let mut prev_last = None;
+    let mut entries_err = None;
+    let mut end = 0u64;
+    walk_page_chain(body, first, SH_PAGE_CHAIN_MAX, |off, page| {
+        end = off;
+        if entries_err.is_none() {
+            let at = out.len();
+            entries_err = sh_page_entries_into(page, &mut out)
+                .and_then(|()| extend_page_entries(&out, &mut prev_last, at))
+                .err();
+        }
+        Ok(())
+    })?;
+    if end != last_page {
+        return Err(StoreError::Corrupt(
+            "scripthash extent prefix next links broken",
+        ));
+    }
+    entries_err.map_or(Ok(out), Err)
+}
+
 #[doc(hidden)]
 pub fn collect_extent_then_tail(body: &TableFile, last_page: u64) -> Result<Vec<Fk>, StoreError> {
     if last_page == 0 {
@@ -1466,17 +1506,7 @@ pub fn collect_extent_then_tail(body: &TableFile, last_page: u64) -> Result<Vec<
         // The extent's pages do not link in a row: a list whose extent_n was
         // grown by a page linked after a tail. Its `next` links from the
         // first page are whole and in order, and they end at `last_page`.
-        let mut end = 0u64;
-        follow_page_chain(body, base, SH_PAGE_CHAIN_MAX, |_, off| {
-            end = off;
-            Ok(())
-        })?;
-        if end != last_page {
-            return Err(StoreError::Corrupt(
-                "scripthash extent prefix next links broken",
-            ));
-        }
-        return collect_page_chain_linked(body, base);
+        return collect_links_ending_at(body, base, last_page);
     };
     if last_page == last_in_ext {
         return Ok(out);

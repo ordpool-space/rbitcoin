@@ -7,14 +7,16 @@ use bitcoin::consensus::Encodable;
 use bitcoin::hashes::Hash;
 use rbitcoin_consensus::ChainParams;
 use rbitcoin_net::RequestMeter;
-use rbitcoin_net::{BlockingRegion, MempoolAnnounce, MempoolHub, TestAcceptRow, TestAcceptVerdict};
+use rbitcoin_net::{
+    BlockingRegion, MempoolAnnounce, MempoolHub, PoolOutpoint, TestAcceptRow, TestAcceptVerdict,
+};
 use rbitcoin_primitives::{Fk, Height};
 
 use rbitcoin_query::{ApiSurface, ChainView, ChainViewKind, HistoryFilter, Query, ShJoinSlot};
 use rbitcoin_store::StoreError;
 use serde_json::{json, Value};
 use std::collections::{HashMap, HashSet, VecDeque};
-use std::net::SocketAddr;
+use std::net::{IpAddr, SocketAddr};
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
@@ -119,6 +121,9 @@ pub fn meter_dispatch_wall(us: u64) {
 
 /// Max simultaneous query-surface clients (Electrum / Esplora).
 pub const DEFAULT_MAX_CONNECTIONS: usize = 256;
+/// Max simultaneous connections one source address may hold (IPv4 `/32`,
+/// IPv6 `/64`) by default. Fulcrum's `max_clients_per_ip` is 12.
+pub const DEFAULT_MAX_CONNECTIONS_PER_SOURCE: usize = 16;
 /// Max request payload bytes (Electrum: one JSON-RPC line incl. `\n`; Esplora: body).
 pub const DEFAULT_MAX_LINE_BYTES: usize = 1_048_576;
 /// Max requests in one JSON-RPC batch line: the work one line can queue on
@@ -182,6 +187,13 @@ const RAW_TX_NOT_FOUND: &str =
 pub struct ServeLimits {
     /// Max concurrent clients (TCP accept or HTTP).
     pub max_connections: usize,
+    /// Max concurrent clients one source address (IPv4 `/32`, IPv6 `/64`)
+    /// may hold; `0` disables the per-source cap.
+    pub max_connections_per_source: usize,
+    /// Loopback peers are exempt from the per-source cap.
+    pub exempt_loopback: bool,
+    /// Peer addresses exempt from the per-source cap (a reverse proxy).
+    pub trusted_proxies: Vec<IpAddr>,
     /// Max request payload (Electrum line or HTTP body), bytes.
     pub max_request_bytes: usize,
     /// Disconnect if no complete request within this duration.
@@ -200,9 +212,27 @@ impl ServeLimits {
     pub fn for_public_proxy() -> Self {
         Self {
             max_connections: DEFAULT_MAX_CONNECTIONS,
+            max_connections_per_source: DEFAULT_MAX_CONNECTIONS_PER_SOURCE,
+            exempt_loopback: true,
+            trusted_proxies: Vec::new(),
             max_request_bytes: DEFAULT_MAX_REQUEST_BYTES,
             idle_timeout: Duration::from_secs(DEFAULT_IDLE_TIMEOUT_SECS),
         }
+    }
+
+    /// Whether `ip` counts against [`Self::max_connections_per_source`].
+    pub fn source_capped(&self, ip: IpAddr) -> bool {
+        if self.max_connections_per_source == 0 {
+            return false;
+        }
+        let ip = ip.to_canonical();
+        if ip.is_loopback() && self.exempt_loopback {
+            return false;
+        }
+        !self
+            .trusted_proxies
+            .iter()
+            .any(|trusted| trusted.to_canonical() == ip)
     }
 }
 
@@ -397,6 +427,7 @@ pub async fn run_electrum(
     let shutdown_c = Arc::clone(&shutdown);
     let max_conn = config.max_connections().max(1);
     let conn_sem = Arc::new(Semaphore::new(max_conn));
+    let source_shares: Arc<Mutex<HashMap<u128, usize>>> = Arc::new(Mutex::new(HashMap::new()));
     let config = Arc::new(config);
     let params = Arc::new(params);
     let clients: Arc<Mutex<Vec<JoinHandle<()>>>> = Arc::new(Mutex::new(Vec::new()));
@@ -448,11 +479,32 @@ pub async fn run_electrum(
                         continue;
                     }
                     let Ok(permit) = conn_sem.clone().try_acquire_owned() else {
-                        rbitcoin_log::warn!(
-                            "electrum: reject {peer} (at max_connections={max_conn})"
+                        rbitcoin_log::warn_repeated(
+                            rbitcoin_log::RepeatedInfo::ElectrumAtMaxConnections,
+                            format_args!(
+                                "electrum: reject {peer} (at max_connections={max_conn})"
+                            ),
                         );
                         drop(stream);
                         continue;
+                    };
+                    let per_source = config.limits.max_connections_per_source;
+                    let source_share = if config.limits.source_capped(peer.ip()) {
+                        match rbitcoin_net::SourceShare::take(&source_shares, peer.ip(), per_source) {
+                            Some(share) => Some(share),
+                            None => {
+                                rbitcoin_log::warn_repeated(
+                                    rbitcoin_log::RepeatedInfo::ElectrumAtMaxConnections,
+                                    format_args!(
+                                        "electrum: reject {peer} (source at {per_source} connections)"
+                                    ),
+                                );
+                                drop(stream);
+                                continue;
+                            }
+                        }
+                    } else {
+                        None
                     };
                     rbitcoin_log::debug!(Electrum, "connect {peer}");
                     // Replies, batch slots included, are small writes the
@@ -468,6 +520,7 @@ pub async fn run_electrum(
                     let stop = shutdown_c.clone();
                     let h = tokio::spawn(async move {
                         let _connection_slot = permit;
+                        let _source_share = source_share;
                         let how = handle_client(stream, peer, q, cfg, p, tip_rx, mp, stop).await;
                         log_disconnect(peer, &how);
                     });
@@ -560,11 +613,11 @@ pub struct ElectrumConn {
     pub header_sub: bool,
     pub sh_subs: HashSet<[u8; 32]>,
     pub sh_join: Option<Arc<ShJoinSlot>>,
-    /// Subscribed outpoints, each with the pool spender (`spending_txid`) its
-    /// last status sent named. A spender can leave the pool, or a rollback
-    /// put one back, without an announce, so each block also restatuses the
-    /// outpoints whose pool spender is no longer the one sent.
-    pub outpoint_subs: HashMap<([u8; 32], u32), Option<String>>,
+    /// Subscribed outpoints, each with the pool side its last status sent
+    /// read. A spender can leave the pool, a rollback put one back, or a
+    /// block confirm a pool parent, without an announce for the outpoint, so
+    /// each block also restatuses the outpoints whose pool side moved.
+    pub outpoint_subs: HashMap<([u8; 32], u32), PoolOutpoint>,
     /// Height the outpoint statuses were last checked at. The next block
     /// restatuses only the outpoints it touches; a gap or a reorg restatuses
     /// all.
@@ -1907,9 +1960,9 @@ async fn on_tip_notes<W: AsyncWrite + Unpin>(
                 .outpoint_subs
                 .iter()
                 .filter(|(op, _)| !t.touches(op))
-                .map(|(op, sent)| (*op, sent.clone()))
+                .map(|(op, sent)| (*op, *sent))
                 .collect();
-            let changed = pool_spender_changed(query, mempool.clone(), rest).await;
+            let changed = pool_status_changed(query, mempool.clone(), rest).await;
             read_all &= changed.is_some();
             ops.extend(changed.into_iter().flatten());
         }
@@ -2181,13 +2234,13 @@ async fn emit_sp_tip<W: AsyncWrite + Unpin>(
 }
 
 /// Push the current status of each of `outpoints`, and note in `subs` the
-/// pool spender each status names. `false` when a status could not be read.
+/// pool side each status read. `false` when a status could not be read.
 pub async fn emit_outpoint_notes<W: AsyncWrite + Unpin>(
     writer: &mut ConnWrite<W>,
     query: &Arc<Query>,
     mempool: Option<Arc<MempoolHub>>,
     outpoints: Vec<([u8; 32], u32)>,
-    subs: &mut HashMap<([u8; 32], u32), Option<String>>,
+    subs: &mut HashMap<([u8; 32], u32), PoolOutpoint>,
 ) -> Result<bool, std::io::Error> {
     let asked = outpoints.len();
     let q = Arc::clone(query);
@@ -2205,45 +2258,42 @@ pub async fn emit_outpoint_notes<W: AsyncWrite + Unpin>(
     .unwrap_or_default();
     let read_all = looked.len() == asked;
     for (txid, vout, status) in looked {
-        note_pool_spender(subs, (txid, vout), &status);
+        note_pool_status(subs, (txid, vout), status.pool);
         let note = json!({
             "jsonrpc": "2.0",
             "method": "blockchain.outpoint.subscribe",
-            "params": [txid_hex(&txid), vout, status],
+            "params": [txid_hex(&txid), vout, status.to_json()],
         });
         writer.line(note).await?;
     }
     Ok(read_all)
 }
 
-/// Record the pool spender `status` names for the subscribed `op`.
-fn note_pool_spender(
-    subs: &mut HashMap<([u8; 32], u32), Option<String>>,
+/// Record the pool side a status sent for the subscribed `op` read.
+fn note_pool_status(
+    subs: &mut HashMap<([u8; 32], u32), PoolOutpoint>,
     op: ([u8; 32], u32),
-    status: &Value,
+    pool: PoolOutpoint,
 ) {
     if let Some(sent) = subs.get_mut(&op) {
-        *sent = status
-            .get("spending_txid")
-            .and_then(Value::as_str)
-            .map(str::to_owned);
+        *sent = pool;
     }
 }
 
-/// A subscribed outpoint and the pool spender its last status named.
-type SentSpender = (([u8; 32], u32), Option<String>);
+/// A subscribed outpoint and the pool side its last status read.
+type SentPool = (([u8; 32], u32), PoolOutpoint);
 
-/// Push each subscribed outpoint whose pool spender differs from the last
+/// Push each subscribed outpoint whose pool side differs from the last
 /// status sent. `false` when a connect or reorg held the pool, or when a
 /// read failed: the caller retries on the next tick.
 async fn emit_changed_outpoint_notes<W: AsyncWrite + Unpin>(
     writer: &mut ConnWrite<W>,
     query: &Arc<Query>,
     mempool: Option<Arc<MempoolHub>>,
-    subs: &mut HashMap<([u8; 32], u32), Option<String>>,
+    subs: &mut HashMap<([u8; 32], u32), PoolOutpoint>,
 ) -> Result<bool, std::io::Error> {
-    let sent: Vec<SentSpender> = subs.iter().map(|(op, sent)| (*op, sent.clone())).collect();
-    let Some(changed) = pool_spender_changed(query, mempool.clone(), sent).await else {
+    let sent: Vec<SentPool> = subs.iter().map(|(op, sent)| (*op, *sent)).collect();
+    let Some(changed) = pool_status_changed(query, mempool.clone(), sent).await else {
         return Ok(false);
     };
     if changed.is_empty() {
@@ -2252,14 +2302,14 @@ async fn emit_changed_outpoint_notes<W: AsyncWrite + Unpin>(
     emit_outpoint_notes(writer, query, mempool, changed, subs).await
 }
 
-/// The outpoints of `sent` (each with the pool spender its last status
-/// named) that the pool now spends with another transaction or not at all.
+/// The outpoints of `sent` (each with the pool side its last status read)
+/// whose pool funder or spender, or either one's height, has moved since.
 /// A pool lookup each, no store read. `None` when a connect or reorg holds
 /// the pool or overlaps the read, or when the blocking read fails.
-async fn pool_spender_changed(
+async fn pool_status_changed(
     query: &Arc<Query>,
     mempool: Option<Arc<MempoolHub>>,
-    sent: Vec<SentSpender>,
+    sent: Vec<SentPool>,
 ) -> Option<Vec<([u8; 32], u32)>> {
     let Some(mp) = mempool else {
         return Some(Vec::new());
@@ -2268,7 +2318,6 @@ async fn pool_spender_changed(
         return Some(Vec::new());
     }
     budgeted_blocking(query, move || {
-        use bitcoin::hashes::Hash;
         let gen = mp.pool_settle_gen();
         if gen % 2 == 1 {
             return None;
@@ -2276,11 +2325,7 @@ async fn pool_spender_changed(
         let changed = sent
             .iter()
             .filter(|((txid, vout), was)| {
-                let now = mp.spending_txid(&bitcoin::OutPoint {
-                    txid: bitcoin::Txid::from_byte_array(*txid),
-                    vout: *vout,
-                });
-                now.map(|t| t.to_string()) != *was
+                mp.outpoint_pool_status(&chain_outpoint(*txid, *vout)) != *was
             })
             .map(|(op, _)| *op)
             .collect();
@@ -3644,7 +3689,7 @@ fn broadcast_tx_from_params(
 
 fn package_broadcast_value(verbose: bool, accepted: &[rbitcoin_net::AcceptResult]) -> Value {
     if !verbose {
-        return json!("success");
+        return json!({ "success": true });
     }
     let mut tx_results = serde_json::Map::new();
     for r in accepted {
@@ -3680,7 +3725,39 @@ pub(crate) async fn broadcast_raw_tx_async(
     Ok(json!(txid.to_string()))
 }
 
+/// A refused package: the reason, and the member it belongs to when that
+/// member failed on its own.
+struct PackageRefusal {
+    member: Option<bitcoin::Txid>,
+    message: String,
+}
+
+impl PackageRefusal {
+    fn of(member: &bitcoin::Transaction, reject: rbitcoin_net::BroadcastReject) -> Self {
+        Self {
+            member: Some(member.compute_txid()),
+            message: reject.message,
+        }
+    }
+}
+
+/// Electrum 1.6 non-verbose refusal: `{"success": false, "errors": [...]}`.
+/// A refusal of the whole package lists every member.
+fn package_refused_value(members: &[bitcoin::Txid], refusal: PackageRefusal) -> Value {
+    let named = refusal
+        .member
+        .as_ref()
+        .map_or(members, std::slice::from_ref);
+    let errors: Vec<Value> = named
+        .iter()
+        .map(|txid| json!({ "txid": txid.to_string(), "error": refusal.message }))
+        .collect();
+    json!({ "success": false, "errors": errors })
+}
+
 /// Accept a package, with each member's scripts awaited on the connection task.
+/// A refused package is a result with `success: false` (Electrum 1.6); with
+/// `verbose` it is the daemon error.
 pub(crate) async fn broadcast_package_async(
     params: &Value,
     config: &ElectrumConfig,
@@ -3702,12 +3779,29 @@ pub(crate) async fn broadcast_package_async(
     let mp = mempool
         .ok_or_else(|| "mempool not available".to_string())?
         .clone();
-    if txs.iter().any(rbitcoin_net::submit_tx_version_nonstandard) {
-        return Err(ReplyError::daemon(
-            rbitcoin_net::BroadcastReject::version().message,
+    let members: Vec<bitcoin::Txid> = txs.iter().map(|tx| tx.compute_txid()).collect();
+    match admit_broadcast_package(&mp, txs).await {
+        Ok(accepted) => Ok(package_broadcast_value(verbose, &accepted)),
+        Err(refusal) if verbose => Err(ReplyError::daemon(refusal.message)),
+        Err(refusal) => Ok(package_refused_value(&members, refusal)),
+    }
+}
+
+/// The version and fee screens, then the atomic package admit.
+async fn admit_broadcast_package(
+    mp: &Arc<MempoolHub>,
+    txs: Vec<bitcoin::Transaction>,
+) -> Result<Vec<rbitcoin_net::AcceptResult>, PackageRefusal> {
+    if let Some(tx) = txs
+        .iter()
+        .find(|tx| rbitcoin_net::submit_tx_version_nonstandard(tx))
+    {
+        return Err(PackageRefusal::of(
+            tx,
+            rbitcoin_net::BroadcastReject::version(),
         ));
     }
-    let mp_fee = Arc::clone(&mp);
+    let mp_fee = Arc::clone(mp);
     let txs_fee = txs.clone();
     let budget = mp.query.api_read_budget();
     // The package walk reads the chain, so it holds the Electrum store permit.
@@ -3715,28 +3809,33 @@ pub(crate) async fn broadcast_package_async(
         budget,
         ApiSurface::Electrum,
         rbitcoin_net::off_pool_budgeted(move || {
-            txs_fee.iter().any(|tx| {
-                rbitcoin_net::package_tx_fee_exceeds_max(
-                    &mp_fee,
-                    tx,
-                    &txs_fee,
-                    rbitcoin_consensus::policy::DEFAULT_MAX_RAW_TX_FEE_SAT_KVB,
-                ) == Some(true)
-            })
+            txs_fee
+                .iter()
+                .find(|tx| {
+                    rbitcoin_net::package_tx_fee_exceeds_max(
+                        &mp_fee,
+                        tx,
+                        &txs_fee,
+                        rbitcoin_consensus::policy::DEFAULT_MAX_RAW_TX_FEE_SAT_KVB,
+                    ) == Some(true)
+                })
+                .cloned()
         }),
     )
     .await;
-    if over_max {
-        return Err(ReplyError::daemon(
-            rbitcoin_net::BroadcastReject::max_fee().message,
+    if let Some(tx) = over_max {
+        return Err(PackageRefusal::of(
+            &tx,
+            rbitcoin_net::BroadcastReject::max_fee(),
         ));
     }
     let budget = mp.query.api_read_budget();
-    let accepted =
-        rbitcoin_net::with_store_budget(budget, ApiSurface::Electrum, mp.accept_package_async(txs))
-            .await
-            .map_err(|e| ReplyError::daemon(rbitcoin_net::BroadcastReject::of(&e).message))?;
-    Ok(package_broadcast_value(verbose, &accepted))
+    rbitcoin_net::with_store_budget(budget, ApiSurface::Electrum, mp.accept_package_async(txs))
+        .await
+        .map_err(|r| PackageRefusal {
+            member: r.member,
+            message: rbitcoin_net::BroadcastReject::of(&r.error).message,
+        })
 }
 
 /// The first param as hex transactions, at most `max_broadcast_hex` chars in all.
@@ -3918,6 +4017,7 @@ fn dispatch_method(
         }
         "blockchain.block.header" => {
             let height = param_u32(params, 0)?;
+            refuse_cp_height(params, 1)?;
             let hdr = query
                 .wire_header_at_height(Height(height))
                 .map_err(|e| e.to_string())?;
@@ -3926,6 +4026,7 @@ fn dispatch_method(
         "blockchain.block.headers" => {
             let start = param_u32(params, 0)?;
             let count = param_u32(params, 1)?.min(2016);
+            refuse_cp_height(params, 2)?;
             let mut hexes = Vec::new();
             for h in start..start.saturating_add(count) {
                 match query.wire_header_at_height(Height(h)) {
@@ -4216,7 +4317,9 @@ fn dispatch_method(
                 "unbroadcastcount": unbroadcast,
             }))
         }
-        "blockchain.outpoint.get_status" => outpoint_status(query, mempool, params),
+        "blockchain.outpoint.get_status" => {
+            outpoint_status(query, mempool, params).map(|s| s.to_json())
+        }
         "blockchain.outpoint.subscribe" => {
             let (txid, vout) = param_outpoint(params)?;
             let first = conn.outpoint_subs.is_empty();
@@ -4232,8 +4335,8 @@ fn dispatch_method(
                 conn.outpoint_tip = query.tip_height().map(|h| h.0);
             }
             let status = outpoint_status(query, mempool, params)?;
-            note_pool_spender(&mut conn.outpoint_subs, (txid, vout), &status);
-            Ok(status)
+            note_pool_status(&mut conn.outpoint_subs, (txid, vout), status.pool);
+            Ok(status.to_json())
         }
         "blockchain.outpoint.unsubscribe" => {
             let (txid, vout) = param_outpoint(params)?;
@@ -4298,6 +4401,16 @@ pub fn header_hex(hdr: &bitcoin::block::Header) -> String {
     rbitcoin_primitives::hex_encode(&(buf))
 }
 
+/// Checkpoint proofs (`branch` and `root`) are not served, so a non-zero
+/// `cp_height` is refused rather than answered with the plain header reply.
+fn refuse_cp_height(params: &Value, idx: usize) -> Result<(), String> {
+    let asked = params.as_array().is_some_and(|a| a.len() > idx);
+    if asked && param_u32(params, idx)? != 0 {
+        return Err("cp_height is not supported; checkpoint proofs are not served".into());
+    }
+    Ok(())
+}
+
 pub fn param_u32(params: &Value, idx: usize) -> Result<u32, String> {
     params
         .as_array()
@@ -4346,7 +4459,7 @@ pub fn protocol_ge_1_6(protocol: &str) -> bool {
 
 #[doc(hidden)]
 pub fn admit_outpoint_sub(
-    subs: &mut HashMap<([u8; 32], u32), Option<String>>,
+    subs: &mut HashMap<([u8; 32], u32), PoolOutpoint>,
     txid: [u8; 32],
     vout: u32,
     cap: usize,
@@ -4355,7 +4468,7 @@ pub fn admit_outpoint_sub(
     if !subs.contains_key(&key) && subs.len() >= cap {
         return Err(format!("too many outpoint subscriptions (max {cap})"));
     }
-    subs.entry(key).or_insert(None);
+    subs.entry(key).or_default();
     Ok(())
 }
 
@@ -4366,12 +4479,47 @@ pub fn param_outpoint(params: &Value) -> Result<([u8; 32], u32), String> {
     Ok((txid, vout))
 }
 
+fn chain_outpoint(txid: [u8; 32], vout: u32) -> bitcoin::OutPoint {
+    bitcoin::OutPoint {
+        txid: bitcoin::Txid::from_byte_array(txid),
+        vout,
+    }
+}
+
+/// Electrum 1.7 `blockchain.outpoint` status: the height of the tx that
+/// creates the outpoint, and the tx that spends it with its height. A pool
+/// tx's height is 0, or -1 when it spends a pool tx.
+#[doc(hidden)]
+pub struct OutpointStatus {
+    funder_height: Option<i64>,
+    spender: Option<([u8; 32], i64)>,
+    /// The pool side read, which a pool change can move without a block
+    /// touching the outpoint.
+    pool: PoolOutpoint,
+}
+
+impl OutpointStatus {
+    /// `{}` when no tx creates the outpoint.
+    #[doc(hidden)]
+    pub fn to_json(&self) -> Value {
+        let Some(funder_height) = self.funder_height else {
+            return json!({});
+        };
+        let mut status = json!({ "funder_height": funder_height });
+        if let Some((txid, height)) = self.spender {
+            status["spender_txhash"] = json!(txid_hex(&txid));
+            status["spender_height"] = json!(height);
+        }
+        status
+    }
+}
+
 #[doc(hidden)]
 pub fn outpoint_status(
     query: &Query,
     mempool: Option<&MempoolHub>,
     params: &Value,
-) -> Result<Value, String> {
+) -> Result<OutpointStatus, String> {
     let (txid, vout) = param_outpoint(params)?;
     let settle0 = rbitcoin_net::pool_settle(mempool);
     outpoint_read_step(query, OutpointReadStep::StatusStart)?;
@@ -4379,53 +4527,84 @@ pub fn outpoint_status(
     // the status then holds until a block touches the outpoint, which is
     // when a tip pushes it.
     let tip = query.tip_height().map(|h| h.0);
-    let spenders = query
-        .spenders_at(&txid, vout, tip)
-        .map_err(|e| e.to_string())?;
-    outpoint_read_step(query, OutpointReadStep::StatusSpender)?;
-    // A spender with no height was disconnected after the spender read: it
-    // is not a confirmed spend, so read on to the pool.
-    let height = match spenders.first() {
-        Some(spend) => query
-            .store()
-            .tx_height_get_batch(&[spend.spending_tx_fk])
-            .map_err(|e| e.to_string())?
-            .first()
-            .copied()
-            .flatten(),
+    let funder = confirmed_funder(query, &txid, vout, tip)?;
+    let spender = match funder {
+        Some((create_fk, _)) => confirmed_spender(query, &txid, create_fk, vout, tip)?,
         None => None,
     };
-    if let Some(height) = height {
-        return Ok(json!({
-            "txid": txid_hex(&txid),
-            "vout": vout,
-            "spent": true,
-            "height": height,
-        }));
-    }
-    if let Some(mp) = mempool {
-        use bitcoin::hashes::Hash;
-        let op = bitcoin::OutPoint {
-            txid: bitcoin::Txid::from_byte_array(txid),
-            vout,
-        };
-        if let Some(spend) = mp.spending_txid(&op) {
-            return Ok(json!({
-                "txid": txid_hex(&txid),
-                "vout": vout,
-                "spent": true,
-                "height": 0,
-                "spending_txid": format!("{spend}"),
-            }));
-        }
-    }
-    // A spend that a disconnect took out may not be back in the pool yet.
+    let pool = mempool
+        .map(|mp| mp.outpoint_pool_status(&chain_outpoint(txid, vout)))
+        .unwrap_or_default();
+    let funder_height = funder.map(|(_, h)| i64::from(h)).or(pool.funder_height);
+    let status = OutpointStatus {
+        funder_height,
+        spender: funder_height.and(spender.or(pool.spender.map(|(t, h)| (t.to_byte_array(), h)))),
+        pool,
+    };
+    // A disconnect between the chain reads and the pool read can leave a
+    // funder or spend in neither, or a chain height the tip no longer has.
     rbitcoin_net::require_settled(mempool, settle0).map_err(|e| e.to_string())?;
-    Ok(json!({
-        "txid": txid_hex(&txid),
-        "vout": vout,
-        "spent": false,
-    }))
+    Ok(status)
+}
+
+/// The connected tx that creates `txid:vout`, and its height. `None` when
+/// no connected tx at or below `tip` has that txid, or it has no output
+/// `vout`.
+fn confirmed_funder(
+    query: &Query,
+    txid: &[u8; 32],
+    vout: u32,
+    tip: Option<u32>,
+) -> Result<Option<(Fk, u32)>, String> {
+    let store = query.store();
+    let Some((fk, height)) = store
+        .get_fk_by_txid_tip_height_at(txid, tip)
+        .map_err(|e| e.to_string())?
+    else {
+        return Ok(None);
+    };
+    let n_out = store
+        .tx_create_loc_range_batch(&[fk])
+        .map_err(|e| e.to_string())?
+        .into_iter()
+        .next()
+        .flatten()
+        .ok_or(StoreError::NotFound)
+        .map_err(|e| e.to_string())?
+        .n_out;
+    Ok((vout < n_out).then_some((fk, height)))
+}
+
+/// The confirmed-strong spender of the output `vout` of `create_fk`, and
+/// its height.
+fn confirmed_spender(
+    query: &Query,
+    txid: &[u8; 32],
+    create_fk: Fk,
+    vout: u32,
+    tip: Option<u32>,
+) -> Result<Option<([u8; 32], i64)>, String> {
+    let spenders = query
+        .spenders_at_fk(txid, create_fk, vout, tip)
+        .map_err(|e| e.to_string())?;
+    outpoint_read_step(query, OutpointReadStep::StatusSpender)?;
+    let Some(spend) = spenders.first() else {
+        return Ok(None);
+    };
+    let store = query.store();
+    // A spender with no height was disconnected after the spender read: it
+    // is not a confirmed spend, so the pool is read instead.
+    let Some(height) = store
+        .tx_height_get(spend.spending_tx_fk)
+        .map_err(|e| e.to_string())?
+    else {
+        return Ok(None);
+    };
+    let spender = store
+        .txs
+        .body_txid(spend.spending_tx_fk)
+        .map_err(|e| e.to_string())?;
+    Ok(Some((spender, i64::from(height))))
 }
 
 #[doc(hidden)]

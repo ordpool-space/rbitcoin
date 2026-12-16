@@ -539,9 +539,20 @@ pub struct NodeConfig {
     pub electrum_max_sp_subs: usize,
     /// Electrum read idle window (`--electrum-idle-timeout`, 1 to 86400 s).
     pub electrum_idle_timeout: Duration,
+    /// Max Electrum connections one source address (IPv4 `/32`, IPv6 `/64`)
+    /// may hold (0 = off). Default
+    /// [`rbitcoin_electrum::DEFAULT_MAX_CONNECTIONS_PER_SOURCE`].
+    pub electrum_max_conn_per_source: usize,
     /// Max Esplora requests in flight across the whole listener (>= 1).
     /// Default [`rbitcoin_electrum::DEFAULT_MAX_CONNECTIONS`].
     pub esplora_max_inflight: usize,
+    /// Max Esplora connections one source address (IPv4 `/32`, IPv6 `/64`)
+    /// may hold (0 = off). Default
+    /// [`rbitcoin_electrum::DEFAULT_MAX_CONNECTIONS_PER_SOURCE`].
+    pub esplora_max_conn_per_source: usize,
+    /// Reverse-proxy addresses exempt from the wallet listeners' per-source
+    /// cap (repeatable `--wallet-trusted-proxy`).
+    pub wallet_trusted_proxies: Vec<IpAddr>,
     /// Esplora response writes must average this many bytes per second after
     /// the request-timeout grace (>= 1). Default
     /// [`rbitcoin_esplora::DEFAULT_MIN_DRAIN_RATE`].
@@ -607,7 +618,7 @@ pub struct NodeConfig {
     pub asmap: Option<PathBuf>,
     /// `--ua-comment` fragments (BIP14 parens in subversion).
     pub uacomments: Vec<String>,
-    /// `--test-activation-height=name@height` (regtest).
+    /// `--test-activation-height=name@height` (every network but mainnet).
     pub test_activation_heights: Vec<(String, u32)>,
     /// `--version-bits-params=deployment:start:end[:min_activation_height]`
     /// (Core `-vbparams`).
@@ -745,7 +756,10 @@ impl Default for NodeConfig {
             electrum_idle_timeout: Duration::from_secs(
                 rbitcoin_electrum::DEFAULT_ELECTRUM_IDLE_TIMEOUT_SECS,
             ),
+            electrum_max_conn_per_source: rbitcoin_electrum::DEFAULT_MAX_CONNECTIONS_PER_SOURCE,
             esplora_max_inflight: rbitcoin_electrum::DEFAULT_MAX_CONNECTIONS,
+            esplora_max_conn_per_source: rbitcoin_electrum::DEFAULT_MAX_CONNECTIONS_PER_SOURCE,
+            wallet_trusted_proxies: Vec::new(),
             esplora_min_drain_rate: rbitcoin_esplora::DEFAULT_MIN_DRAIN_RATE,
             esplora_reply_bytes: rbitcoin_esplora::ESPLORA_REPLY_BYTES,
             store_read_budget: None,
@@ -1731,7 +1745,7 @@ impl NodeConfig {
                 }
             }
             "no_discover" => {
-                self.listen.discover = !is_conf_true(val);
+                self.listen.discover = !conf_bool("no_discover", val)?;
             }
             "discover_from_peers" => {
                 self.listen.discover_from_peers = conf_bool("discover_from_peers", val)?
@@ -1951,6 +1965,18 @@ impl NodeConfig {
                     })?;
                 self.electrum_idle_timeout = Duration::from_secs(secs);
             }
+            "electrum_max_conn_per_source" => {
+                self.electrum_max_conn_per_source = val.parse().map_err(|e| {
+                    NodeError::Config(format!("conf electrum_max_conn_per_source: {e}"))
+                })?;
+            }
+            "wallet_trusted_proxy" | "wallet_trusted_proxies" => {
+                let ip: IpAddr = val
+                    .trim()
+                    .parse()
+                    .map_err(|e| NodeError::Config(format!("conf wallet_trusted_proxy: {e}")))?;
+                self.wallet_trusted_proxies.push(ip);
+            }
             "store_read_budget" => {
                 let n: i64 = val
                     .parse()
@@ -1975,6 +2001,11 @@ impl NodeConfig {
                     )));
                 }
                 self.esplora_max_inflight = n;
+            }
+            "esplora_max_conn_per_source" => {
+                self.esplora_max_conn_per_source = val.parse().map_err(|e| {
+                    NodeError::Config(format!("conf esplora_max_conn_per_source: {e}"))
+                })?;
             }
             "esplora_min_drain_rate" => {
                 let n: u64 = val
@@ -2408,7 +2439,7 @@ impl NodeConfig {
                     self.alert_notify = Some(val.to_string());
                 }
             }
-            "no_seeds" => self.listen.use_seeds = !is_conf_true(val),
+            "no_seeds" => self.listen.use_seeds = !conf_bool("no_seeds", val)?,
             "regtest" => {
                 if conf_network_bool("regtest", val)? {
                     self.network = Network::Regtest;
@@ -2467,14 +2498,6 @@ pub fn is_listen_off(val: &str) -> bool {
     matches!(
         val.to_ascii_lowercase().as_str(),
         "0" | "false" | "off" | "no"
-    )
-}
-
-#[doc(hidden)]
-pub fn is_conf_true(val: &str) -> bool {
-    matches!(
-        val.to_ascii_lowercase().as_str(),
-        "1" | "true" | "yes" | "on" | ""
     )
 }
 

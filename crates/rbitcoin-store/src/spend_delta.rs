@@ -46,16 +46,18 @@
 //!    swap in a map allocated before it; after a disconnect, a note whose
 //!    spender left the best chain becomes an explicit zero. Then, outside
 //!    the exclusion, sort the frozen notes into slot order, 16 bytes a note;
-//! 2. merge each sealed page's notes over its committed record, folding
-//!    instead a committed record that already spends half its page's unset
-//!    slots, so the page's new record holds only the notes;
+//! 2. merge each sealed page's notes over its committed record in bounded
+//!    chunks (folding instead a committed record that already spends half its
+//!    page's unset slots, so the page's new record holds only the notes),
+//!    appending each chunk's records to the active segment and rolling at the
+//!    cap;
 //! 3. take the sparsest eligible segments whose live share is under a
 //!    threshold that rises with the delta's share of `spent.body`, reading
 //!    only their live records: fold each one that spends at least half its
 //!    page's unset slots, and keep the others to carry. Folds run in rounds,
 //!    each composed, written and synced into `spent.body`;
-//! 4. append the sealed pages' records and the carried ones to the active
-//!    segment, rolling at the cap, and sync the segments;
+//! 4. append any carried records to the active segment, rolling at the cap,
+//!    and sync the segments;
 //! 5. write each entry, records and the folded pages, as one log batch (or a
 //!    new base), and sync it;
 //! 6. rename `commit` and sync `spent.delta/`;
@@ -164,6 +166,10 @@ pub struct Policy {
     /// them into `spent.body` and syncs; a checkpoint runs as many rounds as
     /// it has pages to fold.
     pub fold_round_pages: usize,
+    /// Target byte budget per merge chunk during a checkpoint. Each chunk
+    /// reads its committed records, merges them, and appends the new records
+    /// to the active segment before moving to the next chunk.
+    pub merge_chunk_bytes: usize,
     /// The directory log folds into a new base once it is longer than this
     /// and than the base.
     pub log_fold_min: u64,
@@ -186,6 +192,7 @@ impl Policy {
         reclaim_slope: 2,
         reclaim_rate: 2,
         fold_round_pages: 4096,
+        merge_chunk_bytes: 8 << 20,
         log_fold_min: 4 << 20,
         open_edge_cap: OPEN_EDGE_CAP,
     };
@@ -1070,20 +1077,27 @@ impl Commit {
         self.ring.last().map(|&(_, tip)| tip)
     }
 
-    /// Newest generation whose sealed tip is at or below `durable`. Ring tips
-    /// never fall except all together, so every older generation qualifies
-    /// too. Zero when the ring cannot vouch for any generation.
+    /// Newest generation whose own tip, and every older ring tip, is at or
+    /// below `durable`. A disconnect can lower the newest tip and leave the
+    /// previous one above it; that older generation has not been filtered,
+    /// so it does not fold. Zero when the ring cannot vouch for any
+    /// generation.
     fn folds_through(&self, durable: u32) -> u32 {
-        match self.ring.iter().rev().find(|&&(_, tip)| tip <= durable) {
-            Some(&(generation, _)) => generation,
-            None => 0,
+        let mut through = 0;
+        for &(generation, tip) in &self.ring {
+            if tip > durable {
+                break;
+            }
+            through = generation;
         }
+        through
     }
 
-    /// The next commit. A checkpoint never lowers the ring tip: a record
+    /// The next commit. A `Raise` never lowers the ring tip: a record
     /// rewritten at this generation still carries every older slot on its
-    /// page. Only the open filter, which has dropped every slot above its tip,
-    /// lowers it.
+    /// page. `Seal::Filtered` lowers every ring tip to the filter's tip.
+    /// A disconnect, and a filter that rewrites no page, lower tips in
+    /// place and do not go through this function.
     #[allow(clippy::too_many_arguments)]
     fn next(
         &self,
@@ -1255,13 +1269,16 @@ fn open_aligned(path: PathBuf, kind: TableKind) -> Result<TableFile, StoreError>
     Ok(file)
 }
 
-/// What [`SpendPageLog::append_records`] wrote.
+/// What [`SpendPageLog::append_plan_pages`] wrote.
+#[derive(Default)]
 struct Appended {
     placed: Vec<(u64, Placed)>,
     record_bytes: u64,
     wrote_segs: BTreeSet<u32>,
     /// One past the highest page written.
     pages: u64,
+    /// True once the first record aligned the generation's starting block.
+    started: bool,
 }
 
 /// Where a commit finds the directory: base, its pages, and the log's end;
@@ -1710,6 +1727,12 @@ impl SpendPageLog {
     /// Lifetime counters and current sizes.
     pub fn stats(&self) -> SpendDeltaStats {
         self.lock().stats()
+    }
+
+    /// Highest confirmed tip the committed ring vouches for.
+    /// `None` when no generation has been published.
+    pub(crate) fn commit_sealed_tip(&self) -> Option<u32> {
+        self.lock().commit.sealed_tip()
     }
 
     pub fn bind_sync_wake(&self, wake: SpendSyncWake) {
@@ -2183,6 +2206,11 @@ impl SpendPageLog {
         Ok(())
     }
 
+    /// True when confirm has no spend notes waiting for this checkpoint.
+    pub(crate) fn open_is_empty(&self) -> bool {
+        self.lock().open.is_empty()
+    }
+
     /// Move the open notes into the sealed layer. `tip` is the confirmed tip
     /// those notes may name spends from.
     ///
@@ -2282,11 +2310,20 @@ impl SpendPageLog {
         g.frozen = None;
     }
 
+    /// The in-process freeze tip never stays above `tip`.
+    pub(crate) fn cap_sealed_tip(&self, tip: u32) {
+        let mut g = self.lock();
+        if g.sealed_tip.is_some_and(|have| have > tip) {
+            g.sealed_tip = Some(tip);
+        }
+    }
+
     /// Zero every committed slot `keep` rejects on pages a generation wrote
     /// while sealing spends above `tip`.
     ///
-    /// Open runs this after a crash may have cut blocks the delta names
-    /// spends from, and before anything is appended, so a spender fk past
+    /// Open runs this before replay, and every checkpoint runs it before
+    /// the fold. A crash may have cut blocks the delta names spends from.
+    /// On open this is before anything is appended, so a spender fk past
     /// the recovered tip has not been handed to another create yet. The ring
     /// names those generations. When all of it is above `tip`, older
     /// generations may be too, and every page is checked.
@@ -2299,15 +2336,28 @@ impl SpendPageLog {
             let g = self.lock();
             (g.commit.ring.clone(), g.commit.dir_pages)
         };
-        let suspect: Vec<u32> = ring
+        // A disconnect lowers the newest tip and leaves the previous entry
+        // above it. That decrease is the only one a publish does not write.
+        // Every named generation can still hold a spend from before the
+        // lower, including after the chain tip has caught the old height.
+        let decreased = ring.windows(2).any(|pair| pair[1].1 < pair[0].1);
+        let low = ring.iter().map(|&(_, t)| t).min().unwrap_or(tip);
+        let mut suspect: Vec<u32> = ring
             .iter()
-            .filter(|&&(_, t)| t > tip)
+            .filter(|&&(_, t)| t > tip || decreased)
             .map(|&(g, _)| g)
             .collect();
+        suspect.sort_unstable();
+        suspect.dedup();
         if suspect.is_empty() {
+            // No generation claims a height above `tip`. An in-process freeze
+            // can still remember one; the next raise would publish it.
+            self.cap_sealed_tip(tip);
             return Ok(());
         }
-        let every_page = ring.len() == RING && ring[0].1 > tip;
+        // Fallen generations are only at risk once the reorg passed the
+        // oldest ring tip. A one-block reorg stays inside the ring.
+        let every_page = ring.len() == RING && (ring[0].1 > tip || (decreased && low < ring[0].1));
         if every_page {
             rbitcoin_log::warn!(
                 "store: every spent.delta generation in the ring sealed spends above tip {tip}; checking every page"
@@ -2336,10 +2386,25 @@ impl SpendPageLog {
                 pages.abandon(start);
             }
         }
+        // The chain tip selects what is stale. The seal stays at a newer
+        // ring tip that is already behind the chain: that gap is what open
+        // replays, and sealing at the chain tip would skip it.
+        let seal_tip = self
+            .lock()
+            .commit
+            .sealed_tip()
+            .map_or(tip, |have| have.min(tip));
+        if pages.is_empty() {
+            // The scan found nothing above `tip`. Drop parked heights in
+            // place. A new generation would fill the ring and make the next
+            // disconnect read every page.
+            self.lower_all_ring_tips(&mut w, seal_tip)?;
+            return Ok(());
+        }
         let plan = Plan {
             pages,
             dir_pages,
-            seal: Seal::Filtered(tip),
+            seal: Seal::Filtered(seal_tip),
             ..Plan::default()
         };
         self.publish(&mut w, plan, &mut CheckpointReport::default())
@@ -2488,6 +2553,9 @@ impl SpendPageLog {
         let (sealed, tip) = {
             let g = self.lock();
             let Some(sealed) = g.sealed.clone() else {
+                let tip = g.sealed_tip.unwrap_or(0);
+                drop(g);
+                self.raise_commit_sealed_tip(&mut w, tip)?;
                 return Ok(report);
             };
             (sealed, g.sealed_tip.unwrap_or(0))
@@ -2499,8 +2567,8 @@ impl SpendPageLog {
         };
         let mut rounds = Rounds::new(self.policy.fold_round_pages);
         let merge = Instant::now();
-        let merged = self.merge_sealed(&sealed, touch, body, &mut rounds, &mut report)?;
-        report.merge_ms = ms_since(merge);
+        let merged = self.merge_sealed(&mut w, &sealed, touch, body, &mut rounds, &mut report)?;
+        report.merge_ms = merge.elapsed().saturating_sub(merged.seg_write).as_millis() as u64;
         let fold = self.fold(
             &w,
             &sealed,
@@ -2513,7 +2581,9 @@ impl SpendPageLog {
         rounds.finish(&self.dir, body, &mut report)?;
         let carried_bytes = fold.carried.bytes.len() as u64;
         let plan = Plan {
-            pages: merged.pages,
+            pages: PlanPages::default(),
+            appended: merged.appended,
+            seg_write: merged.seg_write,
             carried: fold.carried,
             folded: fold.folded,
             dir_pages: self.lock().commit.dir_pages,
@@ -2543,7 +2613,9 @@ impl SpendPageLog {
         Ok(report)
     }
 
-    /// Merge each sealed page's notes over its committed record.
+    /// Merge each sealed page's notes over its committed record in bounded
+    /// chunks, appending each chunk straight to the active segment so large
+    /// checkpoints do not hold every read and merged record in RAM at once.
     ///
     /// A committed record that already spends half its page's unset slots is
     /// folded into `spent.body` instead, when its segment's generations are
@@ -2553,43 +2625,79 @@ impl SpendPageLog {
     /// record every checkpoint it is touched.
     fn merge_sealed(
         &self,
+        w: &mut Writer,
         sealed: &SealedNotes,
         touch: TouchCtx,
         body: &mut dyn SpentBody,
         rounds: &mut Rounds,
         report: &mut CheckpointReport,
     ) -> Result<Merged, StoreError> {
-        let page_offs: Vec<u64> = sealed.pages().map(|(page_off, _)| page_off).collect();
-        report.sealed_pages = page_offs.len() as u64;
-        let mut committed = self.committed_records(&page_offs, report)?;
-        // Room for every committed record kept whole plus a header and an
-        // entry for each note: the merge never regrows the buffer.
-        let room = committed.buf.len() + page_offs.len() * REC_HEAD + sealed.len() * REC_ENTRY;
+        let chunk_budget = self.policy.merge_chunk_bytes.max(1);
         let mut out = Merged {
-            pages: PlanPages::with_capacity(page_offs.len(), room),
+            appended: Appended::default(),
+            seg_write: std::time::Duration::ZERO,
             new_bytes: 0,
             dense_bytes: 0,
         };
-        for (page_off, notes) in sealed.pages() {
-            let mut base = placed_at(&self.lock(), page_off).base();
-            let mut kept = None;
-            if let Some(c) = committed.take(page_off) {
-                if self.touch_folds(page_off, &c, touch, report) {
-                    base = rounds.push(&self.dir, body, page_off, &c, report)?.base();
-                    report.hot_folds += 1;
-                    report.hot_fold_record_bytes += c.record.0.len() as u64;
-                } else {
-                    kept = Some(c.record.ordered()?);
+        let mut chunk_pages: Vec<(u64, &[(u64, Slot)])> = Vec::new();
+        let mut chunk_offs: Vec<u64> = Vec::new();
+        let mut pages_iter = sealed.pages().peekable();
+        while pages_iter.peek().is_some() {
+            chunk_pages.clear();
+            chunk_offs.clear();
+            let mut chunk_cost = 0usize;
+            let mut chunk_notes = 0usize;
+            {
+                let g = self.lock();
+                while let Some(&(page_off, notes)) = pages_iter.peek() {
+                    let rec_len = match placed_at(&g, page_off).at() {
+                        At::Rec { len, .. } => len,
+                        At::Zero | At::Body => 0,
+                    };
+                    let page_cost = rec_len
+                        .saturating_add(REC_HEAD)
+                        .saturating_add(notes.len().saturating_mul(REC_ENTRY));
+                    if !chunk_pages.is_empty()
+                        && chunk_cost.saturating_add(page_cost) > chunk_budget
+                    {
+                        break;
+                    }
+                    chunk_pages.push((page_off, notes));
+                    chunk_offs.push(page_off);
+                    chunk_cost = chunk_cost.saturating_add(page_cost);
+                    chunk_notes = chunk_notes.saturating_add(notes.len());
+                    pages_iter.next();
                 }
             }
-            report.sealed_edges += notes.len() as u64;
-            let start = out.pages.begin(page_off);
-            let spends = merge_page(&mut out.pages, kept.into_iter().flatten(), notes);
-            let bytes = out.pages.end(start, page_off, base) as u64;
-            out.new_bytes += bytes;
-            if 2 * spends >= base.unset(page_off) {
-                out.dense_bytes += bytes;
+            report.sealed_pages += chunk_pages.len() as u64;
+            let mut committed = self.committed_records(&chunk_offs, report)?;
+            let room = committed.buf.len() + chunk_pages.len() * REC_HEAD + chunk_notes * REC_ENTRY;
+            let mut chunk_plan = PlanPages::with_capacity(chunk_pages.len(), room);
+            for &(page_off, notes) in &chunk_pages {
+                let mut base = placed_at(&self.lock(), page_off).base();
+                let mut kept = None;
+                if let Some(c) = committed.take(page_off) {
+                    if self.touch_folds(page_off, &c, touch, report) {
+                        base = rounds.push(&self.dir, body, page_off, &c, report)?.base();
+                        report.hot_folds += 1;
+                        report.hot_fold_record_bytes += c.record.0.len() as u64;
+                    } else {
+                        kept = Some(c.record.ordered()?);
+                    }
+                }
+                report.sealed_edges += notes.len() as u64;
+                let start = chunk_plan.begin(page_off);
+                let spends = merge_page(&mut chunk_plan, kept.into_iter().flatten(), notes);
+                let bytes = chunk_plan.end(start, page_off, base) as u64;
+                out.new_bytes += bytes;
+                if 2 * spends >= base.unset(page_off) {
+                    out.dense_bytes += bytes;
+                }
             }
+            drop(committed);
+            let t_seg = Instant::now();
+            self.append_plan_pages(w, &chunk_plan, &mut out.appended)?;
+            out.seg_write += t_seg.elapsed();
         }
         Ok(out)
     }
@@ -2801,17 +2909,10 @@ impl SpendPageLog {
                     *dying.entry(seg).or_default() += len as u64;
                 }
             }
-            let total: u64 = g
-                .segs
-                .iter()
-                .filter(|(id, _)| !rolled.contains(id))
-                .map(|(_, s)| s.data())
-                .sum::<u64>()
-                + w.rolled
-                    .iter()
-                    .map(|a| a.end.saturating_sub(BLOCK))
-                    .sum::<u64>();
-            let count = g.segs.keys().filter(|id| !rolled.contains(id)).count() + rolled.len();
+            // Committed segments only: the merge has already appended and
+            // rolled this generation's records into the writer.
+            let total: u64 = g.segs.values().map(Seg::data).sum();
+            let count = g.segs.len();
             // (live permille, id, file, size), sparsest first.
             let mut candidates: Vec<(u64, u32, Arc<TableFile>, u64)> = g
                 .segs
@@ -2927,15 +3028,22 @@ impl SpendPageLog {
             .checked_add(1)
             .ok_or(StoreError::Corrupt("spent.delta generation overflow"))?;
         let t = Instant::now();
+        let mut appended = plan.appended;
+        appended
+            .placed
+            .reserve(plan.pages.len() + plan.carried.len() + plan.folded.len());
+        self.append_plan_pages(w, &plan.pages, &mut appended)?;
+        self.append_plan_pages(w, &plan.carried, &mut appended)?;
         let Appended {
             mut placed,
             record_bytes,
             wrote_segs,
             pages: written_pages,
-        } = self.append_records(w, [&plan.pages, &plan.carried], plan.folded.len())?;
+            started: _,
+        } = appended;
         let mut dir_pages = u64::from(plan.dir_pages).max(written_pages);
         report.record_bytes = record_bytes;
-        report.seg_write_ms = ms_since(t);
+        report.seg_write_ms = (plan.seg_write + t.elapsed()).as_millis() as u64;
         let t = Instant::now();
         for &(page_off, at) in &plan.folded {
             placed.push((page_off / PAGE, at));
@@ -3009,6 +3117,12 @@ impl SpendPageLog {
                 g.place(page as usize, at);
             }
             g.commit = commit;
+            // The filter is the only publish that lowers the ring. The
+            // in-process tip has to follow, or the next raise publishes the
+            // old one again.
+            if let Seal::Filtered(tip) = plan.seal {
+                g.sealed_tip = Some(tip);
+            }
             if let Some(r) = &plan.retire {
                 if g.sealed.as_ref().is_some_and(|s| Arc::ptr_eq(s, r)) {
                     g.sealed = None;
@@ -3036,6 +3150,134 @@ impl SpendPageLog {
         self.unlink_doomed(w);
         report.unlink_ms = ms_since(t);
         self.pace.notify_room();
+        Ok(())
+    }
+
+    /// Lower the newest ring tip to `tip` without publishing a generation.
+    ///
+    /// The height that entry used to name stays on the ring, so a later
+    /// filter can still see spends sealed there. A one-entry ring gains a
+    /// second entry with the same generation. A longer ring parks that
+    /// height on the previous entry and then lowers the newest. Calling
+    /// again only moves the newest tip.
+    pub(crate) fn lower_sealed_tip(&self, tip: u32) -> Result<(), StoreError> {
+        let mut w = self.writer();
+        self.settle(&mut w)?;
+        let commit = {
+            let mut g = self.lock();
+            if g.sealed_tip.is_some_and(|have| have > tip) {
+                g.sealed_tip = Some(tip);
+            }
+            let mut commit = g.commit.clone();
+            let Some(&(_, old)) = commit.ring.last() else {
+                return Ok(());
+            };
+            if old <= tip {
+                return Ok(());
+            }
+            let n = commit.ring.len();
+            if n == 1 {
+                let generation = commit.ring[0].0;
+                commit.ring.push((generation, tip));
+            } else if commit.ring[n - 1].0 == commit.ring[n - 2].0
+                && commit.ring[n - 1].1 < commit.ring[n - 2].1
+            {
+                commit.ring[n - 1].1 = tip;
+            } else {
+                let old = commit.ring[n - 1].1;
+                if commit.ring[n - 2].1 < old {
+                    commit.ring[n - 2].1 = old;
+                }
+                commit.ring[n - 1].1 = tip;
+            }
+            commit
+        };
+        self.commit_ring_tips(&mut w, commit, tip)
+    }
+
+    /// The filter rewrote nothing. Every ring tip above `tip` falls to it.
+    /// A tip already behind `tip` stays: that is the replay cursor.
+    fn lower_all_ring_tips(&self, w: &mut Writer, tip: u32) -> Result<(), StoreError> {
+        self.settle(w)?;
+        let commit = {
+            let g = self.lock();
+            let mut commit = g.commit.clone();
+            let mut changed = false;
+            for entry in &mut commit.ring {
+                if entry.1 > tip {
+                    entry.1 = tip;
+                    changed = true;
+                }
+            }
+            if !changed {
+                drop(g);
+                self.cap_sealed_tip(tip);
+                return Ok(());
+            }
+            commit
+        };
+        self.commit_ring_tips(w, commit, tip)
+    }
+
+    /// Install `commit` as the ring on disk. Caps the in-process tip at
+    /// `cap_to` and no lower: the ring's newest tip can sit under the chain.
+    fn commit_ring_tips(
+        &self,
+        w: &mut Writer,
+        commit: Commit,
+        cap_to: u32,
+    ) -> Result<(), StoreError> {
+        let landed = self.write_commit(&commit)?;
+        {
+            let mut g = self.lock();
+            g.commit = commit;
+            if g.sealed_tip.is_some_and(|have| have > cap_to) {
+                g.sealed_tip = Some(cap_to);
+            }
+        }
+        if let Some(e) = landed {
+            w.dir_unsynced = true;
+            return Err(e);
+        }
+        Ok(())
+    }
+
+    /// Record `tip` on the newest ring entry when this checkpoint sealed no notes.
+    ///
+    /// The marker is about to name `tip`. Leaving the ring behind it would
+    /// make the next open replay a gap that has no spends. No new generation:
+    /// the last one already holds every spend this commit can name.
+    fn raise_commit_sealed_tip(&self, w: &mut Writer, tip: u32) -> Result<(), StoreError> {
+        let commit = {
+            let g = self.lock();
+            let mut commit = g.commit.clone();
+            // A disconnect parked the old height on the previous entry
+            // and lowered the newest. Raising that newest tip in place
+            // would hide the parked height from the filter.
+            if commit.ring.windows(2).any(|pair| pair[1].1 < pair[0].1) {
+                return Ok(());
+            }
+            let Some(last) = commit.ring.last_mut() else {
+                return Ok(());
+            };
+            if last.1 >= tip {
+                return Ok(());
+            }
+            last.1 = tip;
+            commit
+        };
+        let landed = self.write_commit(&commit)?;
+        {
+            let mut g = self.lock();
+            g.commit = commit;
+            if g.sealed_tip.is_none_or(|have| have < tip) {
+                g.sealed_tip = Some(tip);
+            }
+        }
+        if let Some(e) = landed {
+            w.dir_unsynced = true;
+            return Err(e);
+        }
         Ok(())
     }
 
@@ -3077,30 +3319,28 @@ impl SpendPageLog {
     /// segment's header. This generation starts on the next block past both,
     /// or in a new segment when that leaves no room, so no write touches a
     /// block holding committed bytes. A segment holds
-    /// [`Policy::segment_cap`] record bytes past its first block. `plans`
-    /// are written in order: the merged pages, then the carried ones.
-    fn append_records(
+    /// [`Policy::segment_cap`] record bytes past its first block.
+    fn append_plan_pages(
         &self,
         w: &mut Writer,
-        plans: [&PlanPages; 2],
-        extra: usize,
-    ) -> Result<Appended, StoreError> {
-        let mut out = Appended {
-            placed: Vec::with_capacity(plans.iter().map(|p| p.len()).sum::<usize>() + extra),
-            record_bytes: 0,
-            wrote_segs: BTreeSet::new(),
-            pages: 0,
-        };
+        pages: &PlanPages,
+        out: &mut Appended,
+    ) -> Result<(), StoreError> {
+        if pages.is_empty() {
+            return Ok(());
+        }
+        out.placed.reserve(pages.len());
         let cap = BLOCK + self.policy.segment_cap;
-        for (i, (p, bytes)) in plans.iter().flat_map(|p| p.iter()).enumerate() {
+        for (p, bytes) in pages.iter() {
             let len = bytes.len() as u64;
-            if i == 0 {
+            if !out.started {
                 let aligned = align_block(w.active.end.max(BLOCK));
                 if aligned + len <= cap {
                     w.active.end = aligned;
                 } else {
                     self.roll(w)?;
                 }
+                out.started = true;
             } else if w.active.end + len > cap {
                 self.roll(w)?;
             }
@@ -3113,7 +3353,7 @@ impl SpendPageLog {
             out.pages = out.pages.max(page + 1);
             out.placed.push((page, at));
         }
-        Ok(out)
+        Ok(())
     }
 
     /// Write this generation's entries and sync them. They go to the log as
@@ -3369,6 +3609,9 @@ impl CommittedRecords {
 /// One generation's content.
 struct Plan {
     pages: PlanPages,
+    /// Records already streamed to the active segment during `merge_sealed`.
+    appended: Appended,
+    seg_write: std::time::Duration,
     /// Records reclaim copies unchanged, appended after `pages`. A buffer of
     /// their own, so they never regrow the one the merge sized.
     carried: PlanPages,
@@ -3386,6 +3629,8 @@ impl Default for Plan {
     fn default() -> Self {
         Self {
             pages: PlanPages::default(),
+            appended: Appended::default(),
+            seg_write: std::time::Duration::ZERO,
             carried: PlanPages::default(),
             folded: Vec::new(),
             dir_pages: 0,
@@ -3452,7 +3697,8 @@ struct Folded {
 
 /// The sealed pages merged over their committed records.
 struct Merged {
-    pages: PlanPages,
+    appended: Appended,
+    seg_write: std::time::Duration,
     new_bytes: u64,
     /// Record bytes of pages whose merged record spends half their unset
     /// slots.

@@ -1,4 +1,5 @@
-use rbitcoin_sv2::session::{constraints_rebuild_at, Templates};
+use rbitcoin_sv2::session::{constraints_rebuild_at, Retained, Templates};
+use rbitcoin_sv2::template::Template;
 use rbitcoin_sv2::CONSTRAINTS_COOLDOWN;
 use std::time::Duration;
 use tokio::time::Instant;
@@ -35,4 +36,47 @@ fn tip_event_rebuilds_a_template_built_before_it() {
     // reconnects `new`; a build in that window precedes the second event.
     t.built_since_tip = true;
     assert!(t.on_tip(new), "reconnect of the same hash after a build");
+}
+
+fn blank_template() -> Template {
+    Template {
+        version: 2,
+        coinbase_prefix: Vec::new(),
+        coinbase_sequence: 0,
+        coinbase_locktime: 0,
+        value_remaining: 0,
+        coinbase_outputs: Vec::new(),
+        merkle_path: Vec::new(),
+        prev_hash: [0; 32],
+        header_timestamp: 0,
+        n_bits: 0,
+        target: [0; 32],
+        txs: Vec::new(),
+    }
+}
+
+fn retained(id: u64, retire_at: Option<Instant>) -> Retained {
+    let now = Instant::now();
+    Retained {
+        id,
+        t: blank_template(),
+        prev_sent: (0, now),
+        retire_at,
+        data_replies: 0,
+    }
+}
+
+/// A deadline equal to `now` is already due. A later deadline stays.
+/// `>=` would keep the equal deadline. `==` would drop the later one.
+#[test]
+fn retire_pin_drops_a_deadline_equal_to_now() {
+    let now = Instant::now();
+    let mut t = Templates::default();
+    t.retained.push_back(retained(1, None));
+    t.retained.push_back(retained(2, Some(now)));
+    t.retained
+        .push_back(retained(3, Some(now + Duration::from_secs(1))));
+    t.retire(now);
+    let ids: Vec<u64> = t.retained.iter().map(|r| r.id).collect();
+    assert_eq!(ids, vec![1, 3]);
 }

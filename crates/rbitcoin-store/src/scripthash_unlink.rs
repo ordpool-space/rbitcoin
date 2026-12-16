@@ -1089,11 +1089,7 @@ pub fn new_extent_n(base: u64, old_n: u32, boundary: u64) -> u32 {
 
 #[doc(hidden)]
 pub fn new_creates(old: u32, removed: u64) -> u32 {
-    if old == 0 {
-        0
-    } else {
-        old.saturating_sub(u32::try_from(removed).unwrap_or(u32::MAX))
-    }
+    old.saturating_sub(u32::try_from(removed).unwrap_or(u32::MAX))
 }
 
 #[doc(hidden)]

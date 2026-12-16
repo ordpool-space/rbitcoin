@@ -90,7 +90,7 @@ An editor with **rust-analyzer** at the repo root picks up `rust-toolchain.toml`
 
 ### Core JSON (consensus tests)
 
-`cargo test` for consensus Core vectors stages Bitcoin Core **master `e211dd01`**
+`cargo test` for consensus Core vectors stages Bitcoin Core **master `f9e4b897`**
 `src/test/data/*.json` from `third_party/bitcoin`. If that tree is missing,
 tests run [`scripts/core-functional/init-submodule.sh`](./scripts/core-functional/init-submodule.sh)
 (sparse clone, ~16 MiB). The script needs **git**, **bash**, and **`flock`**:
@@ -107,6 +107,13 @@ You can also run the script yourself before the first consensus test:
 ```bash
 ./scripts/core-functional/init-submodule.sh
 ```
+
+Run it again after a pull that moves the pin. The tests only check that
+the tree exists, so an older checkout stays in use and can lack the rows
+a new test reads. The script force-checks-out the pin, which discards
+tracked edits in `third_party/bitcoin`: save them first. If
+`RBITCOIN_CORE_DATA` is set, the tests read that directory instead of
+`third_party/bitcoin`, so point it at a corpus from the new pin or unset it.
 
 ### Day-to-day commands
 

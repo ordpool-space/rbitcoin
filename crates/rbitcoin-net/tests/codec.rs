@@ -42,6 +42,22 @@ fn block_hash_from_header_matches_full_block() {
         NetworkMessage::Block(b) => assert_eq!(b.block_hash(), want),
         _ => panic!("expected block"),
     }
+    // The header alone is enough. One byte less is not a header.
+    let mut header = serialize(&genesis.header);
+    assert_eq!(header.len(), 80);
+    let header_only = FramedMessage {
+        magic,
+        command: *b"block\0\0\0\0\0\0\0",
+        payload: header.clone(),
+    };
+    assert_eq!(header_only.block_hash_from_header(), Some(want));
+    header.pop();
+    let short = FramedMessage {
+        magic,
+        command: *b"block\0\0\0\0\0\0\0",
+        payload: header,
+    };
+    assert_eq!(short.block_hash_from_header(), None);
 }
 
 /// Core reads a `block` message with `vRecv >> TX_WITH_WITNESS(*pblock)` and
@@ -651,16 +667,38 @@ fn walk_witness_allows_an_empty_element_that_fills_the_tail() {
 }
 
 #[test]
-fn walk_cmpctblock_rejects_one_prefill_in_twelve_bytes() {
+fn walk_cmpctblock_rejects_one_prefill_in_ten_bytes() {
     let mut data = vec![0u8; 88];
     data.push(0);
     data.push(1);
-    data.extend_from_slice(&[0u8; 12]);
+    data.extend_from_slice(&[0u8; 10]);
     let mut cur: &[u8] = &data;
     assert!(
         matches!(walk_cmpctblock(&mut cur), Bound::TooLarge(_)),
-        "one prefill needs more than twelve bytes"
+        "one prefill needs an index byte and a ten-byte null tx"
     );
+}
+
+#[test]
+fn cmpctblock_null_tx_prefills_reach_the_decoder() {
+    for prefills in 1..=3u8 {
+        let mut payload = vec![0u8; 88];
+        payload.push(0);
+        payload.push(prefills);
+        for _ in 0..prefills {
+            payload.push(0);
+            payload.extend_from_slice(&2024i32.to_le_bytes());
+            payload.extend_from_slice(&[0, 0]);
+            payload.extend_from_slice(&0u32.to_le_bytes());
+        }
+        match frame(*b"cmpctblock\0\0", payload).try_decode() {
+            Ok(m) => assert!(
+                matches!(m.payload(), NetworkMessage::CmpctBlock(c) if c.compact_block.prefilled_txs.len() == usize::from(prefills)),
+                "{prefills} null-tx prefills"
+            ),
+            Err(e) => panic!("{prefills} null-tx prefills must decode, got {e:?}"),
+        }
+    }
 }
 
 /// Each count-prefixed command outside the tx family: the bytes before its
@@ -702,6 +740,13 @@ fn a_count_that_cannot_fit_is_message_too_large() {
                 assert_eq!(n, 1_000, "{name}")
             }
             other => panic!("{name}: a short frame with a large count, got {other:?}"),
+        }
+        // Core p2p_invalid_messages.py test_corrupt_compactsize: MAX_SIZE + 1.
+        match frame(padded(name), counted_payload(prefix, 0x0200_0001, 0)).try_decode() {
+            Err(rbitcoin_net::error::NetError::MessageTooLarge(n)) => {
+                assert_eq!(n, 0x0200_0001, "{name}")
+            }
+            other => panic!("{name}: a count past Core's MAX_SIZE, got {other:?}"),
         }
     }
 }

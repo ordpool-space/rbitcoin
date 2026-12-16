@@ -8,6 +8,7 @@
 use bitcoin::hashes::Hash;
 use bitcoin::Transaction;
 use rbitcoin_consensus::block::ScriptCheckJob;
+use rbitcoin_consensus::{block_reject_reason, OutPointSet};
 
 use super::core_script::{assemble_script, decode_hex};
 use bitcoin::consensus::deserialize;
@@ -220,6 +221,8 @@ fn flags_to_job(tx: Transaction, prevouts: Vec<TxOut>, flags: &TxFlags) -> Scrip
             bip66_active: flags.dersig,
             bip16_active: flags.p2sh,
             taproot_active: flags.taproot,
+            p2mr_active: false,
+            checkshrincs_active: false,
             minimal_if: flags.minimal_if,
             nullfail: flags.nullfail,
             low_s: flags.low_s,
@@ -331,51 +334,21 @@ fn parse_prevout(cell: &Value) -> Result<(bitcoin::Txid, u32, TxOut), String> {
     ))
 }
 
-/// Core `CheckTransaction` (context-free structural consensus checks).
+/// Core `CheckTransaction` through the shipped block checks, in Core's order.
 fn check_transaction_struct(tx: &Transaction) -> Result<(), String> {
-    const MAX_MONEY: u64 = 21_000_000 * 100_000_000;
-    if tx.input.is_empty() {
-        return Err("BADTX: vin empty".into());
-    }
-    if tx.output.is_empty() {
-        return Err("BADTX: vout empty".into());
-    }
-    // Output value range + sum (CVE-2010-5139).
-    let mut n_value_out: u64 = 0;
-    for o in &tx.output {
-        let v = o.value.to_sat();
-        // rust-bitcoin Amount is non-negative; oversized still possible.
-        if v > MAX_MONEY {
-            return Err("BADTX: vout toolarge".into());
-        }
-        n_value_out = n_value_out
-            .checked_add(v)
-            .ok_or_else(|| "BADTX: vouttotal toolarge".to_string())?;
-        if n_value_out > MAX_MONEY {
-            return Err("BADTX: vouttotal toolarge".into());
-        }
-    }
-    // Duplicate inputs (CVE-2018-17144).
-    let mut seen = std::collections::HashSet::new();
-    for vin in &tx.input {
-        let key = (vin.previous_output.txid, vin.previous_output.vout);
-        if !seen.insert(key) {
-            return Err("BADTX: inputs duplicate".into());
-        }
-    }
-    if tx.is_coinbase() {
-        let ss = tx.input[0].script_sig.as_bytes().len();
-        if !(2..=100).contains(&ss) {
-            return Err("BADTX: bad-cb-length".into());
-        }
-    } else {
-        for vin in &tx.input {
-            if vin.previous_output.is_null() {
-                return Err("BADTX: prevout null".into());
+    use rbitcoin_consensus::block::{
+        check_coinbase_script_sig, check_tx_shape, reject_duplicate_outpoints, reject_null_prevouts,
+    };
+    check_tx_shape(tx, tx.base_size())
+        .and_then(|()| reject_duplicate_outpoints(tx, &mut OutPointSet::default()))
+        .and_then(|()| {
+            if tx.is_coinbase() {
+                check_coinbase_script_sig(tx)
+            } else {
+                reject_null_prevouts(tx)
             }
-        }
-    }
-    Ok(())
+        })
+        .map_err(|e| format!("BADTX: {}", block_reject_reason(&e)))
 }
 
 fn verify_tx_row(
@@ -491,6 +464,39 @@ fn core_tx_invalid_all_rows() {
     assert!(total > 50, "expected many invalid rows, total={total}");
     assert_eq!(fail, 0, "tx_invalid failures: {fail}");
     assert_eq!(pass, total, "every invalid row must reject as expected");
+}
+
+/// The transaction in the data row after Core's one-string comment row.
+fn tx_after_comment(name: &str, comment: &str) -> Transaction {
+    let rows = load_array(name);
+    let at = rows
+        .iter()
+        .position(|r| {
+            r.as_array()
+                .is_some_and(|c| c.len() == 1 && c[0] == comment)
+        })
+        .unwrap_or_else(|| panic!("{name}: no comment row {comment:?}"));
+    let hex = rows
+        .get(at + 1)
+        .and_then(|r| r.get(1))
+        .and_then(Value::as_str)
+        .unwrap_or_else(|| panic!("{name}: no data row after {comment:?}"));
+    let bytes = decode_hex(hex).unwrap_or_else(|e| panic!("{comment}: {e}"));
+    deserialize(&bytes).unwrap_or_else(|e| panic!("{comment}: {e}"))
+}
+
+/// Core checks each output in wire order, so a negative output after a
+/// positive one is negative, not a too-large running sum (bitcoin/bitcoin#36931).
+#[test]
+fn core_tx_invalid_negative_outputs_are_vout_negative() {
+    for comment in ["Negative output", "Negative output after positive output"] {
+        let tx = tx_after_comment("tx_invalid.json", comment);
+        assert_eq!(
+            check_transaction_struct(&tx),
+            Err("BADTX: bad-txns-vout-negative".to_string()),
+            "{comment}"
+        );
+    }
 }
 
 fn load_tx_data_rows(name: &str) -> Vec<(Value, String, String)> {

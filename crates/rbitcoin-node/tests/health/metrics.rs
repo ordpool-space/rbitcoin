@@ -283,6 +283,84 @@ async fn ibd_header_height_survives_resume() {
     .unwrap();
 }
 
+/// `getnettotals` and the two byte metrics report the same totals, before
+/// and after a peer disconnects.
+#[test]
+fn byte_metrics_equal_getnettotals_across_a_disconnect() {
+    use rbitcoin_node::health::NodeStatus;
+    use std::net::SocketAddr;
+    use std::sync::Arc;
+
+    let (_dir, hub) = rbitcoin_net::chain::tiny_regtest_hub_labeled("byte-metrics");
+    let hub = Arc::new(hub);
+    let peers = rbitcoin_net::PeerHub::new();
+    let status = NodeStatus::new(rbitcoin_primitives::Network::Regtest, false);
+    status.peers.set(Arc::clone(&peers)).ok().unwrap();
+    let mut ctx = rpc_ctx(&hub);
+    ctx.peers = Some(Arc::clone(&peers));
+    let both = || {
+        let rpc = rbitcoin_rpc::methods::dispatch(&ctx, "getnettotals", vec![]).unwrap();
+        let text = render(&status);
+        let metric = |name: &str| {
+            text.lines()
+                .find_map(|l| l.strip_prefix(name)?.strip_prefix(' '))
+                .unwrap_or_else(|| panic!("{name} missing"))
+                .parse::<u64>()
+                .unwrap()
+        };
+        let rpc = (
+            rpc["totalbytesrecv"].as_u64().unwrap(),
+            rpc["totalbytessent"].as_u64().unwrap(),
+        );
+        let metrics = (
+            metric("rbitcoin_network_receive_bytes_total"),
+            metric("rbitcoin_network_transmit_bytes_total"),
+        );
+        assert_eq!(rpc, metrics);
+        rpc
+    };
+
+    let addr: SocketAddr = "203.0.113.5:8333".parse().unwrap();
+    let ver = bitcoin::p2p::message_network::VersionMessage {
+        version: 70016,
+        services: bitcoin::p2p::ServiceFlags::NETWORK,
+        timestamp: 0,
+        receiver: bitcoin::p2p::address::Address::new(&addr, bitcoin::p2p::ServiceFlags::NONE),
+        sender: bitcoin::p2p::address::Address::new(&addr, bitcoin::p2p::ServiceFlags::NONE),
+        nonce: 1,
+        user_agent: "/peer/".into(),
+        start_height: 0,
+        relay: true,
+    };
+    let peer = peers.register(
+        addr,
+        addr,
+        &ver,
+        false,
+        rbitcoin_net::PeerConnType::OutboundFullRelay,
+    );
+    let (mut read, mut write) = peer
+        .open_socket()
+        .wrap(tokio::io::repeat(0), tokio::io::sink());
+    tokio::runtime::Builder::new_current_thread()
+        .build()
+        .unwrap()
+        .block_on(async {
+            use tokio::io::{AsyncReadExt, AsyncWriteExt};
+            read.read_exact(&mut [0u8; 700]).await.unwrap();
+            write.write_all(&[0u8; 300]).await.unwrap();
+        });
+    assert_eq!(both(), (700, 300));
+
+    peers.unregister(peer.id);
+    drop((peer, read, write));
+    assert_eq!(
+        both(),
+        (700, 300),
+        "a disconnect must not lower either total"
+    );
+}
+
 fn stage(stage: &'static str, done: u64) -> Snapshot {
     Snapshot {
         stage,

@@ -787,6 +787,30 @@ pub fn package_full_slot(in_rest: bool, slot_err: bool) -> bool {
     in_rest && slot_err
 }
 
+/// A refused package admit. `member` is the tx whose own admit failed; a
+/// refusal of the package as a whole names none.
+#[derive(Debug)]
+pub struct PackageReject {
+    pub member: Option<Txid>,
+    pub error: AcceptError,
+}
+
+impl PackageReject {
+    fn member(txid: Txid, error: AcceptError) -> Self {
+        Self {
+            member: Some(txid),
+            error,
+        }
+    }
+
+    fn whole(error: AcceptError) -> Self {
+        Self {
+            member: None,
+            error,
+        }
+    }
+}
+
 /// Core `package_msg` for a failed package evaluation, for the reasons Core
 /// names bare. Its TRUC and package-RBF reasons carry detail this layer does
 /// not build, so they stay `transaction failed`.
@@ -1006,8 +1030,9 @@ pub struct MempoolAnnounce {
     pub replaced_scripthashes: Vec<[u8; 32]>,
     /// Output + spent-input scripthashes of the **new** body (Electrum notify filter).
     pub scripthashes: Vec<[u8; 32]>,
-    /// Outpoints whose spend status this accept may have changed: the inputs
-    /// of the new body and of every replaced body, sorted and deduplicated.
+    /// Outpoints whose status this accept may have changed: the inputs and
+    /// outputs of the new body and of every replaced body, sorted and
+    /// deduplicated.
     /// Shared, so each receiver's clone does not copy the list.
     pub outpoints: Arc<[OutPoint]>,
 }
@@ -1230,8 +1255,8 @@ pub struct AdmitSpec {
 /// Who admits through [`MempoolHub::accept_with_utxo`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum AcceptPath {
-    /// Relay or a local submit: trims, pairs or parks an orphan, records a
-    /// failure, and may evict a TRUC sibling.
+    /// Relay or a local submit: trims, pairs an orphan (parks it only when
+    /// relayed), records a failure, and may evict a TRUC sibling.
     Relay,
     /// A `submitpackage` member. The caller trims afterwards, and an orphan
     /// comes back instead of being paired or parked.
@@ -1239,10 +1264,6 @@ pub enum AcceptPath {
 }
 
 impl AcceptPath {
-    fn defer_trim(self) -> bool {
-        self.tentative().is_some()
-    }
-
     /// The admit that holds a member this path commits until it settles.
     fn tentative(self) -> Option<Tentative> {
         match self {
@@ -1264,8 +1285,14 @@ impl AcceptPath {
 /// 1p1c pair. Its members are tentative
 /// until [`MempoolHub::settle`]. Core runs each of these under `cs_main`, so
 /// no other submit sees a member before the admit is done.
+///
+/// Every member it commits takes the admit's one accept time, as Core's
+/// `ProcessNewPackage` reads `GetTime()` once for the whole package.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct Tentative(u64);
+pub struct Tentative {
+    id: u64,
+    accept_secs: u64,
+}
 
 /// Settles an admit when dropped, including when its task unwinds.
 ///
@@ -1527,6 +1554,10 @@ pub struct MempoolHub {
     pub recent: Mutex<std::collections::VecDeque<RecentAccept>>,
     /// Recently confirmed txid/wtxid for INV AlreadyHave.
     pub recent_confirmed: Mutex<RecentConfirmed>,
+    /// Test hook. Runs once right after a store read in [`Self::try_contains`]
+    /// ([`Self::set_after_tip_txid_read`]). Production leaves it empty.
+    #[cfg(debug_assertions)]
+    after_tip_txid_read: Mutex<Option<crate::chain::TestHook>>,
     /// Core `m_lazy_recent_rejects` (wtxid). Forcerelay second-send skips ATMP.
     pub recent_rejects: Mutex<RecentRejects>,
     /// Lane for this node's own API clients' admits and tests (Esplora,
@@ -2150,6 +2181,8 @@ impl MempoolHub {
                 MEMPOOL_RECENT_CAP,
             )),
             recent_confirmed: Mutex::new(RecentConfirmed::new()),
+            #[cfg(debug_assertions)]
+            after_tip_txid_read: Mutex::new(None),
             recent_rejects: Mutex::new(RecentRejects::default()),
             api_script_lane: Arc::new(tokio::sync::Semaphore::new(api_script_lane_permits())),
             confirm_feerate_memory: Mutex::new(std::collections::VecDeque::with_capacity(64)),
@@ -2248,6 +2281,7 @@ impl MempoolHub {
             let mut g = hub.lock_write();
             g.set_node_clock(Arc::clone(&hub.mock_now));
             g.recompute_missing_sigops(&QueryUtxoProvider::new(&hub.query));
+            g.stamp_loaded_height(hub.query.tip_height().map_or(0, |h| h.0));
             g.take_loaded_accept_times()
         };
         // Stored accept times feed expiry and `getmempoolentry.time`. A loaded
@@ -2270,7 +2304,8 @@ impl MempoolHub {
             let mut u = hub.unbroadcast.lock().unwrap();
             u.live.retain(|t| hub.contains(t));
         }
-        hub.reindex_live_scripthashes();
+        hub.reindex_live_scripthashes()
+            .map_err(|e| format!("mempool open: scripthash index: {e}"))?;
         hub.publish_fee_floor();
         Ok(Arc::new(hub))
     }
@@ -2328,8 +2363,11 @@ impl MempoolHub {
         out
     }
 
+    /// Build the scripthash index of every live tx and publish it. A store
+    /// read error fails the rebuild and publishes nothing, so no view serves
+    /// an index without that tx's prevout.
     #[doc(hidden)]
-    pub fn reindex_live_scripthashes(&self) {
+    pub fn reindex_live_scripthashes(&self) -> Result<(), rbitcoin_store::StoreError> {
         let g = self.lock_read();
         let mut idx = MempoolShIndex::new();
         let mut missing_ops: Vec<OutPoint> = Vec::new();
@@ -2346,7 +2384,7 @@ impl MempoolHub {
             }
         }
         drop(g);
-        let filled = self.batch_fill_script_hashes(&missing_ops);
+        let filled = self.batch_fill_script_hashes(&missing_ops)?;
         for (txid, mut shs, miss) in pending {
             for op in miss {
                 if let Some(sh) = filled.get(&op) {
@@ -2358,12 +2396,14 @@ impl MempoolHub {
             idx.insert(txid, shs);
         }
         *self.sh_index.lock().unwrap() = idx;
+        Ok(())
     }
 
     /// Scripthashes of confirmed prevouts `ops`, read from the store. A
-    /// prevout with no row (unknown txid, or a vout past the outputs), a
-    /// parent whose read fails, or a prevout whose script no scripthash view
-    /// lists ([`rbitcoin_query::scripthash::electrs_skips_script`]) gets none.
+    /// prevout with no row (unknown txid, or a vout past the outputs) or
+    /// whose script no scripthash view lists
+    /// ([`rbitcoin_query::scripthash::electrs_skips_script`]) gets none. Any
+    /// other read error is returned.
     ///
     /// After a power loss `tx.head` can miss a connected create that
     /// `txid.body` still holds. A txid the head lookup misses is read from
@@ -2371,11 +2411,14 @@ impl MempoolHub {
     /// reads it, so the index keeps the spend of such a parent. That scan
     /// runs once per call, and only when a lookup missed.
     #[doc(hidden)]
-    pub fn batch_fill_script_hashes(&self, ops: &[OutPoint]) -> HashMap<OutPoint, [u8; 32]> {
+    pub fn batch_fill_script_hashes(
+        &self,
+        ops: &[OutPoint],
+    ) -> Result<HashMap<OutPoint, [u8; 32]>, rbitcoin_store::StoreError> {
         use rbitcoin_store::script_hash;
         let mut out = HashMap::new();
         if ops.is_empty() {
-            return out;
+            return Ok(out);
         }
         let mut by_txid: HashMap<[u8; 32], Vec<u32>> = HashMap::new();
         for op in ops {
@@ -2388,12 +2431,9 @@ impl MempoolHub {
         let store = self.query.store();
         // Read before the head read, so it bounds what that read probed.
         let unsynced_from = store.head_unsynced_first_fk();
-        let Ok(rows) = store.get_fk_by_txid_batch(&txids) else {
-            return out;
-        };
         let mut hits: Vec<([u8; 32], Fk)> = Vec::with_capacity(txids.len());
         let mut lost: Vec<[u8; 32]> = Vec::new();
-        for (tid, row) in rows {
+        for (tid, row) in store.get_fk_by_txid_batch(&txids)? {
             match row {
                 Some((fk, _pair)) => hits.push((tid, fk)),
                 None => lost.push(tid),
@@ -2401,9 +2441,7 @@ impl MempoolHub {
         }
         if !lost.is_empty() {
             lost.sort_unstable();
-            if let Ok(found) = store.connected_in_unsynced_head(unsynced_from, &lost, || false) {
-                hits.extend(found);
-            }
+            hits.extend(store.connected_in_unsynced_head(unsynced_from, &lost, || false)?);
         }
         for (tid, fk) in hits {
             let Some(vouts) = by_txid.get(&tid) else {
@@ -2412,8 +2450,10 @@ impl MempoolHub {
             // One body read per parent: a read walks the parent's packed
             // outputs through the end of the row, so a read per vout costs
             // the parent's output count once per pooled input spending it.
-            let Ok(recs) = self.query.tx_outputs_at_fk(fk, vouts) else {
-                continue;
+            let recs = match self.query.tx_outputs_at_fk(fk, vouts) {
+                Ok(recs) => recs,
+                Err(rbitcoin_store::StoreError::NotFound) => continue,
+                Err(e) => return Err(e),
             };
             for (vout, rec) in recs {
                 if rbitcoin_query::scripthash::electrs_skips_script(&rec.script) {
@@ -2426,7 +2466,7 @@ impl MempoolHub {
                 out.insert(op, script_hash(&rec.script));
             }
         }
-        out
+        Ok(out)
     }
 
     /// Index `txid` under the scripthashes of its outputs and `prevouts`,
@@ -2782,6 +2822,12 @@ impl MempoolHub {
         let ix = self.relay_index.lock().unwrap();
         let w = ix.wtxid_by_txid.get(txid)?;
         ix.accept_at.get(w).copied()
+    }
+
+    /// Entry height for `getmempoolentry.height`: the tip the admit's
+    /// commit checked, stored on the graph entry under the write lock.
+    pub fn accept_height_txid(&self, txid: &Txid) -> Option<u32> {
+        self.lock_read().graph.get(txid).map(|e| e.height)
     }
 
     /// Drop live txs (and in-mempool descendants) older than `-mempoolexpiry`.
@@ -3449,11 +3495,13 @@ impl MempoolHub {
         r: &AcceptResult,
         scripthashes: Vec<[u8; 32]>,
     ) {
-        let mut outpoints: Vec<OutPoint> = tx
-            .input
-            .iter()
-            .chain(r.replaced_txs.iter().flat_map(|old| old.input.iter()))
-            .map(|i| i.previous_output)
+        let mut outpoints: Vec<OutPoint> = std::iter::once(tx)
+            .chain(r.replaced_txs.iter())
+            .flat_map(|t| {
+                let txid = t.compute_txid();
+                let created = (0..t.output.len() as u32).map(move |vout| OutPoint { txid, vout });
+                t.input.iter().map(|i| i.previous_output).chain(created)
+            })
             .collect();
         outpoints.sort_unstable();
         outpoints.dedup();
@@ -3552,11 +3600,35 @@ impl MempoolHub {
         {
             return true;
         }
-        self.query
+        let confirmed = self
+            .query
             .tx_fk_by_txid_tip(&txid.to_byte_array())
             .ok()
             .flatten()
-            .is_some()
+            .is_some();
+        #[cfg(debug_assertions)]
+        {
+            let hook = self
+                .after_tip_txid_read
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .take();
+            if let Some(hook) = hook {
+                hook();
+            }
+        }
+        confirmed
+    }
+
+    /// Run `hook` once, right after the next store read in
+    /// [`Self::try_contains`].
+    #[cfg(debug_assertions)]
+    #[doc(hidden)]
+    pub fn set_after_tip_txid_read(&self, hook: impl FnOnce() + Send + 'static) {
+        *self
+            .after_tip_txid_read
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = Some(Box::new(hook));
     }
 
     pub fn get_tx(&self, txid: &Txid) -> Option<Transaction> {
@@ -3771,7 +3843,7 @@ impl MempoolHub {
             &self.utxo_provider(),
             TxOrigin::Local,
             AcceptPath::PackageMember(admit),
-            &[],
+            0,
         )
     }
 
@@ -4037,10 +4109,16 @@ impl MempoolHub {
         body: Arc<Transaction>,
         mut prep: rbitcoin_mempool::PreparedAdmit,
         utxo: &impl UtxoProvider,
-        defer_trim: bool,
+        admit: Option<Tentative>,
         sample: &SampledCoins,
     ) -> CommitOutcome {
         let tx: &Transaction = &body;
+        // A member of a tentative admit trims with the admit and takes its
+        // accept time. A restored conflict keeps its own.
+        let defer_trim = admit.is_some();
+        if let Some(admit) = admit {
+            prep.keep_accept_secs.get_or_insert(admit.accept_secs);
+        }
         let tip = if self.sampled_coins_fresh(g, tx, utxo, sample) {
             if let Err(e) = Self::apply_sampled_coins(tx, &mut prep, sample) {
                 return CommitOutcome::err(e);
@@ -4087,7 +4165,7 @@ impl MempoolHub {
         utxo: &impl rbitcoin_mempool::UtxoProvider,
         origin: TxOrigin,
         path: AcceptPath,
-        announcers: &[u64],
+        taken_gen: u64,
     ) -> Result<AcceptResult, AcceptError> {
         let from = origin.peer();
         let t0 = Instant::now();
@@ -4133,12 +4211,17 @@ impl MempoolHub {
                         self.meter_accept_wall(us, true);
                         return Ok(r);
                     }
+                    if matches!(origin, TxOrigin::Local) {
+                        let us = t0.elapsed().as_micros() as u64;
+                        self.meter_accept_stages(lock_us, stages);
+                        return self.finish_accept_err(us, e);
+                    }
                     let parked = {
                         let mut g = self.lock_write();
-                        if announcers.is_empty() {
+                        if taken_gen == 0 {
                             g.park_orphan_from(tx, missing.clone(), from)
                         } else {
-                            g.park_announced(tx, missing.clone(), announcers)
+                            g.park_announced(tx, missing.clone(), taken_gen)
                         }
                     };
                     let us = t0.elapsed().as_micros() as u64;
@@ -4223,7 +4306,7 @@ impl MempoolHub {
             let mut g = self.lock_write();
             g.last_accept_stages = stages;
             let committed =
-                self.commit_rechecked(&mut g, body, prep, utxo, path.defer_trim(), &sample);
+                self.commit_rechecked(&mut g, body, prep, utxo, path.tentative(), &sample);
             self.note_committed(&mut g, tx, origin, &committed.result);
             if let Some(admit) = path.tentative() {
                 Self::hold_committed(&mut g, admit, &committed.result);
@@ -4478,7 +4561,8 @@ impl MempoolHub {
         let body_p = Arc::new(parent.clone());
         let parent_commit = {
             let mut g = self.lock_write();
-            let committed = self.commit_rechecked(&mut g, body_p, prep_p, utxo, true, &sample_p);
+            let committed =
+                self.commit_rechecked(&mut g, body_p, prep_p, utxo, Some(admit), &sample_p);
             self.note_committed(&mut g, parent, origin.pair_parent(), &committed.result);
             Self::hold_committed(&mut g, admit, &committed.result);
             committed
@@ -4514,7 +4598,8 @@ impl MempoolHub {
         let body_c = Arc::new(child.clone());
         let child_commit = {
             let mut g = self.lock_write();
-            let committed = self.commit_rechecked(&mut g, body_c, prep_c, utxo, true, &sample_c);
+            let committed =
+                self.commit_rechecked(&mut g, body_c, prep_c, utxo, Some(admit), &sample_c);
             self.note_committed(&mut g, child, origin, &committed.result);
             Self::hold_committed(&mut g, admit, &committed.result);
             committed
@@ -4579,6 +4664,7 @@ impl MempoolHub {
                 for id in &parent.replaced_trust {
                     g.trust_kept.insert(*id);
                 }
+                g.kept_heights.extend(&parent.replaced_heights);
                 gone.extend(g.remove_txid_tree(&parent.txid, Removal::Undo));
                 g.forget_admits(std::slice::from_ref(parent));
             }
@@ -4622,6 +4708,9 @@ impl MempoolHub {
             let mut g = self.lock_write();
             for id in accepted.iter().flat_map(|r| r.replaced_trust.iter()) {
                 g.trust_kept.insert(*id);
+            }
+            for r in accepted {
+                g.kept_heights.extend(&r.replaced_heights);
             }
             for r in accepted.iter().rev() {
                 gone.extend(g.remove_txid_tree(&r.txid, Removal::Undo));
@@ -4763,7 +4852,7 @@ impl MempoolHub {
             let utxo = hub.utxo_provider();
             let sample = hub.sample_chain_coins(&tx_c, &utxo);
             let mut g = hub.lock_write();
-            hub.commit_rechecked(&mut g, tx_c, prep, &utxo, false, &sample)
+            hub.commit_rechecked(&mut g, tx_c, prep, &utxo, None, &sample)
         })
         .await;
         match committed.result {
@@ -4808,7 +4897,7 @@ impl MempoolHub {
         let body = Arc::new(tx.clone());
         let committed = {
             let mut g = self.lock_write();
-            self.commit_rechecked(&mut g, body, prep, utxo, false, &sample)
+            self.commit_rechecked(&mut g, body, prep, utxo, None, &sample)
         };
         match committed.result {
             Ok(r) => Ok((r, committed.prevouts)),
@@ -4831,8 +4920,10 @@ impl MempoolHub {
     }
 
     /// A failed re-admit keeps the trust mark when the tx is still in the pool.
+    /// Its kept height goes either way.
     fn drop_trust_unless_live(&self, id: &Txid) {
         let mut g = self.lock_write();
+        g.kept_heights.remove(id);
         if !g.graph.contains(id) {
             g.trust_kept.remove(id);
         }
@@ -5003,16 +5094,14 @@ impl MempoolHub {
                                         child.tx,
                                         TxOrigin::Relay(from),
                                         AcceptPath::Relay,
-                                        child.announcers,
+                                        gen,
                                         None,
                                     )
                                     .await;
                                 log_promote_failure(&txid, &wtxid, &result);
                                 let hub = Arc::clone(self);
-                                crate::reactor::off_pool(move || {
-                                    hub.forget_taken_orphan(wtxid, gen)
-                                })
-                                .await;
+                                crate::reactor::off_pool(move || hub.forget_taken_orphan(gen))
+                                    .await;
                             }
                         }
                     }
@@ -5047,12 +5136,10 @@ impl MempoolHub {
                 utxo,
                 TxOrigin::Relay(from),
                 AcceptPath::Relay,
-                &child.announcers,
+                child.taken_gen,
             );
             log_promote_failure(&child.tx.compute_txid(), &wtxid, &result);
-            // Admitted or rejected without a repark. A repark already consumed
-            // this generation. A newer take of the same wtxid keeps its own.
-            self.forget_taken_orphan(wtxid, child.taken_gen);
+            self.forget_taken_orphan(child.taken_gen);
             self.enqueue_noted_orphans(&mut queue);
         }
     }
@@ -5101,7 +5188,7 @@ impl MempoolHub {
         max_fee_sat_kvb: Option<u64>,
     ) -> Result<AcceptResult, AcceptError> {
         let result = self
-            .accept_with_utxo_async(tx, origin, AcceptPath::Relay, Vec::new(), max_fee_sat_kvb)
+            .accept_with_utxo_async(tx, origin, AcceptPath::Relay, 0, max_fee_sat_kvb)
             .await;
         if let (TxOrigin::Local, Ok(r)) = (origin, &result) {
             let txid = r.txid;
@@ -5236,7 +5323,7 @@ impl MempoolHub {
             tx,
             TxOrigin::Local,
             AcceptPath::PackageMember(admit),
-            Vec::new(),
+            0,
             None,
         )
         .await
@@ -5247,7 +5334,7 @@ impl MempoolHub {
         tx: Transaction,
         origin: TxOrigin,
         path: AcceptPath,
-        announcers: Vec<u64>,
+        taken_gen: u64,
         max_fee_sat_kvb: Option<u64>,
     ) -> Result<AcceptResult, AcceptError> {
         let from = origin.peer();
@@ -5280,7 +5367,7 @@ impl MempoolHub {
                         tx,
                         origin,
                         path,
-                        announcers,
+                        taken_gen,
                         e,
                         stages,
                         lock_us,
@@ -5395,7 +5482,7 @@ impl MempoolHub {
         tx: Transaction,
         origin: TxOrigin,
         path: AcceptPath,
-        announcers: Vec<u64>,
+        taken_gen: u64,
         e: AcceptError,
         stages: rbitcoin_mempool::AcceptStageUs,
         lock_us: u64,
@@ -5466,16 +5553,25 @@ impl MempoolHub {
                 }
                 Ok(None) => {}
             }
+            if matches!(origin, TxOrigin::Local) {
+                let hub = Arc::clone(self);
+                return crate::reactor::off_pool(move || {
+                    let us = t0.elapsed().as_micros() as u64;
+                    hub.meter_accept_stages(lock_us, stages);
+                    hub.finish_accept_err(us, e)
+                })
+                .await;
+            }
             let hub = Arc::clone(self);
             let tx_p = tx;
             let missing_p = missing;
             return crate::reactor::off_pool(move || {
                 let parked = {
                     let mut g = hub.lock_write();
-                    if announcers.is_empty() {
+                    if taken_gen == 0 {
                         g.park_orphan_from(&tx_p, missing_p, from)
                     } else {
-                        g.park_announced(&tx_p, missing_p, &announcers)
+                        g.park_announced(&tx_p, missing_p, taken_gen)
                     }
                 };
                 let us = t0.elapsed().as_micros() as u64;
@@ -5697,8 +5793,14 @@ impl MempoolHub {
             let utxo = hub.utxo_provider();
             let sample = hub.sample_chain_coins(&parent_c, &utxo);
             let mut g = hub.lock_write();
-            let committed =
-                hub.commit_rechecked(&mut g, Arc::clone(&parent_c), prep_p, &utxo, true, &sample);
+            let committed = hub.commit_rechecked(
+                &mut g,
+                Arc::clone(&parent_c),
+                prep_p,
+                &utxo,
+                Some(admit),
+                &sample,
+            );
             hub.note_committed(&mut g, &parent_c, origin.pair_parent(), &committed.result);
             Self::hold_committed(&mut g, admit, &committed.result);
             committed
@@ -5776,8 +5878,14 @@ impl MempoolHub {
             let utxo = hub.utxo_provider();
             let sample = hub.sample_chain_coins(&child_c, &utxo);
             let mut g = hub.lock_write();
-            let committed =
-                hub.commit_rechecked(&mut g, Arc::clone(&child_c), prep_c, &utxo, true, &sample);
+            let committed = hub.commit_rechecked(
+                &mut g,
+                Arc::clone(&child_c),
+                prep_c,
+                &utxo,
+                Some(admit),
+                &sample,
+            );
             hub.note_committed(&mut g, &child_c, origin, &committed.result);
             Self::hold_committed(&mut g, admit, &committed.result);
             committed
@@ -5827,7 +5935,7 @@ impl MempoolHub {
     pub async fn accept_package_async(
         self: &Arc<Self>,
         txs: Vec<Transaction>,
-    ) -> Result<Vec<AcceptResult>, AcceptError> {
+    ) -> Result<Vec<AcceptResult>, PackageReject> {
         let hub = Arc::clone(self);
         crate::reactor::spawn_with_store_budget(async move {
             let _lane = hub.api_lane().await;
@@ -5850,7 +5958,7 @@ impl MempoolHub {
         self: &Arc<Self>,
         txs: Vec<Transaction>,
         admit: Tentative,
-    ) -> Result<Vec<AcceptResult>, AcceptError> {
+    ) -> Result<Vec<AcceptResult>, PackageReject> {
         let hub = Arc::clone(self);
         let txs_shape = txs.clone();
         let member_min = crate::reactor::off_pool_budgeted(move || {
@@ -5866,7 +5974,8 @@ impl MempoolHub {
             };
             Ok::<_, AcceptError>(member_min)
         })
-        .await?;
+        .await
+        .map_err(PackageReject::whole)?;
         let t0 = Instant::now();
         let mut stages = rbitcoin_mempool::AcceptStageUs::default();
         let mut lock_us = 0u64;
@@ -5894,12 +6003,13 @@ impl MempoolHub {
                     let stages_f = stages;
                     let lock_f = lock_us;
                     self.abandon_package_async(accepted).await;
-                    return crate::reactor::off_pool(move || {
+                    let e = crate::reactor::off_pool(move || {
                         let us = t0.elapsed().as_micros() as u64;
                         hub.meter_accept_stages(lock_f, stages_f);
-                        Err(hub.note_accept_failure(us, e))
+                        hub.note_accept_failure(us, e)
                     })
                     .await;
+                    return Err(PackageReject::member(id, e));
                 }
             };
             let hub = Arc::clone(self);
@@ -5910,8 +6020,14 @@ impl MempoolHub {
                 let t_lock = Instant::now();
                 let mut g = hub.lock_write();
                 g.last_accept_stages = stages;
-                let committed =
-                    hub.commit_rechecked(&mut g, Arc::clone(&tx_c), prep, &utxo, true, &sample);
+                let committed = hub.commit_rechecked(
+                    &mut g,
+                    Arc::clone(&tx_c),
+                    prep,
+                    &utxo,
+                    Some(admit),
+                    &sample,
+                );
                 hub.note_committed(&mut g, &tx_c, TxOrigin::Local, &committed.result);
                 Self::hold_committed(&mut g, admit, &committed.result);
                 let stages = g.last_accept_stages;
@@ -5939,12 +6055,13 @@ impl MempoolHub {
                     crate::reactor::off_pool(move || hub.publish_fee_floor()).await;
                     self.abandon_package_async(accepted).await;
                     let hub = Arc::clone(self);
-                    return crate::reactor::off_pool(move || {
+                    let e = crate::reactor::off_pool(move || {
                         let us = t0.elapsed().as_micros() as u64;
                         hub.meter_accept_stages(lock_f, stages_f);
-                        Err(hub.note_accept_failure(us, e))
+                        hub.note_accept_failure(us, e)
                     })
                     .await;
+                    return Err(PackageReject::member(id, e));
                 }
             }
         }
@@ -5960,7 +6077,7 @@ impl MempoolHub {
                 self.abandon_package_async(accepted).await;
                 let hub = Arc::clone(self);
                 crate::reactor::off_pool(move || hub.publish_fee_floor()).await;
-                Err(e)
+                Err(PackageReject::whole(e))
             }
             Ok(ids) => {
                 for id in ids {
@@ -6435,7 +6552,8 @@ impl MempoolHub {
             let committed = {
                 let mut g = self.lock_write();
                 g.last_accept_stages = stages;
-                let committed = self.commit_rechecked(&mut g, body, prep, &utxo, true, &sample);
+                let committed =
+                    self.commit_rechecked(&mut g, body, prep, &utxo, Some(admit), &sample);
                 self.note_committed(&mut g, tx, TxOrigin::Local, &committed.result);
                 Self::hold_committed(&mut g, admit, &committed.result);
                 stages = g.last_accept_stages;
@@ -6747,11 +6865,12 @@ impl MempoolHub {
         .await;
     }
 
-    fn forget_taken_orphan(&self, wtxid: Wtxid, gen: u64) {
-        let _ = self.orphan_write(|g| g.orphanage.forget_taken_gen(&wtxid, gen));
+    fn forget_taken_orphan(&self, gen: u64) {
+        let _ = self.orphan_write(|g| g.orphanage.forget_taken_gen(gen));
     }
 
-    pub fn erase_orphans_for_peer(&self, peer: u64) {
+    /// A busy pool on a Tokio worker hands the erase to `rbtc-off-pool`.
+    pub fn erase_orphans_for_peer(self: &Arc<Self>, peer: u64) {
         self.forget_parent_anns_for_peer(peer);
         let skip = self
             .inner
@@ -6761,7 +6880,17 @@ impl MempoolHub {
         if skip {
             return;
         }
-        let _ = self.orphan_write(|g| g.orphanage.erase_for_peer(peer));
+        if self
+            .orphan_write(|g| g.orphanage.erase_for_peer(peer))
+            .is_none()
+        {
+            let hub = Arc::downgrade(self);
+            crate::reactor::queue_off_pool(move || {
+                if let Some(hub) = hub.upgrade() {
+                    hub.lock_write().orphanage.erase_for_peer(peer);
+                }
+            });
+        }
     }
 
     /// Handshake/INV/disconnect run on the reactor. Prefer `try_write`; wait only off-reactor.
@@ -6830,6 +6959,11 @@ impl MempoolHub {
         can_ask_back: bool,
     ) -> WtxidInvState<P> {
         if self.try_recent_reject(wtxid) {
+            let id = peer.as_ref().map_or(0, |(id, _)| *id);
+            rbitcoin_log::debug!(
+                Txrelay,
+                "skip inv wtxid={wtxid} from peer={id}: recently rejected"
+            );
             return WtxidInvState::Have;
         }
         let hit = self
@@ -7077,7 +7211,7 @@ impl MempoolHub {
         let body = Arc::new(tx.clone());
         let committed = {
             let mut g = self.lock_write();
-            self.commit_rechecked(&mut g, body, prep, utxo, false, &sample)
+            self.commit_rechecked(&mut g, body, prep, utxo, None, &sample)
         };
         let prevouts = match committed.result {
             Ok(r) => {
@@ -7354,7 +7488,10 @@ impl MempoolHub {
 
     /// Start an admit whose members stay tentative until [`Self::settle`].
     pub fn begin_tentative(&self) -> Tentative {
-        Tentative(self.next_tentative.fetch_add(1, Ordering::Relaxed))
+        Tentative {
+            id: self.next_tentative.fetch_add(1, Ordering::Relaxed),
+            accept_secs: self.relay_now_secs(),
+        }
     }
 
     /// [`Self::begin_tentative`] with a drop guard for an admit on a task.
@@ -7370,7 +7507,7 @@ impl MempoolHub {
     /// `admit` is done: what it left in the pool stays. Wakes the local
     /// broadcasts waiting on one of its members.
     pub fn settle(&self, admit: Tentative) {
-        self.lock_write().settle_tentative(admit.0);
+        self.lock_write().settle_tentative(admit.id);
         self.tentative_settled.notify_waiters();
     }
 
@@ -7387,7 +7524,7 @@ impl MempoolHub {
         committed: &Result<AcceptResult, AcceptError>,
     ) {
         if let Ok(r) = committed {
-            g.hold_tentative(r.txid, admit.0);
+            g.hold_tentative(r.txid, admit.id);
         }
     }
 
@@ -7615,6 +7752,19 @@ impl MempoolHub {
                 fee + e.fee_sat,
             )
         })
+    }
+
+    /// Snapshot the requested live rows under one read lock so a removal
+    /// cannot split a branch while the caller renders it.
+    pub fn live_meta_for(&self, txids: &[Txid]) -> Vec<(Txid, u64, u64)> {
+        let mut rows = Vec::with_capacity(txids.len());
+        let g = self.lock_read();
+        for id in txids {
+            if let Some(e) = g.graph.get(id) {
+                rows.push((*id, e.fee_sat, e.weight));
+            }
+        }
+        rows
     }
 
     /// Fee/weight for one live mempool txid (no live-set scan).
@@ -7969,28 +8119,68 @@ impl MempoolHub {
         ))
     }
 
-    /// Prefix-maximal mining chunks as `{weight, fee}` points (decreasing feerate).
+    /// Core `getmempoolfeeratediagram`: `(0, 0)`, then the running sum of
+    /// `(sigop-adjusted weight, modified fee)` over every mining chunk, in
+    /// Core's chunk order: higher exact feerate, then smaller equal-feerate
+    /// prefix weight, then smaller maximum txid.
     pub fn feerate_diagram(&self) -> Vec<(u64, i64)> {
+        use rbitcoin_mempool::linearize::FeeFrac;
+        use std::cmp::Ordering;
         let deltas = self.fee_deltas.lock().unwrap().clone();
         let d = |id: Txid| deltas.get(&id).copied().unwrap_or(0);
         let g = self.lock_read();
-        let mut scored: Vec<(u64, i64, u64)> = Vec::new();
-        for ch in g.graph.mining_chunks_for_delta(&d) {
-            let ids: std::collections::BTreeSet<_> = ch.txids.iter().copied().collect();
-            let fee = g.graph.set_modified_fee(&ids, &d);
-            if fee <= 0 {
-                continue;
+        let mut chunks: Vec<((u64, i64), u64, Option<Txid>)> = g
+            .graph
+            .mining_chunks_for_delta(&d)
+            .into_iter()
+            .map(|ch| {
+                let ids: BTreeSet<_> = ch.txids.iter().copied().collect();
+                let fee = g.graph.set_modified_fee(&ids, &d);
+                let max_txid = ch.txids.iter().max().copied();
+                ((ch.weight, fee), ch.equal_feerate_prefix_weight, max_txid)
+            })
+            .collect();
+        drop(g);
+        chunks.sort_by(|((aw, af), a_prefix, a_max), ((bw, bf), b_prefix, b_max)| {
+            let (a, b) = (FeeFrac::new(*af, *aw), FeeFrac::new(*bf, *bw));
+            if a.higher_rate(&b) {
+                return Ordering::Less;
             }
-            let rate = rbitcoin_consensus::policy::fee_rate_sat_per_kvb(fee as u64, ch.weight);
-            scored.push((rate, fee, ch.weight));
-        }
-        scored.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| b.1.cmp(&a.1)));
-        scored.into_iter().map(|(_, fee, w)| (w, fee)).collect()
+            if b.higher_rate(&a) {
+                return Ordering::Greater;
+            }
+            a_prefix.cmp(b_prefix).then(a_max.cmp(b_max))
+        });
+        let sums = chunks
+            .into_iter()
+            .scan((0u64, 0i64), |sum, ((weight, fee), _, _)| {
+                *sum = (sum.0.saturating_add(weight), sum.1.saturating_add(fee));
+                Some(*sum)
+            });
+        std::iter::once((0, 0)).chain(sums).collect()
     }
 
     /// Live mempool spender of `op`, if any.
     pub fn spending_txid(&self, op: &OutPoint) -> Option<Txid> {
         self.lock_read().graph.conflict_txid(op)
+    }
+
+    /// The live tx that creates `op` and the live tx that spends it, with
+    /// their Electrum heights, under one read lock.
+    pub fn outpoint_pool_status(&self, op: &OutPoint) -> PoolOutpoint {
+        let g = self.lock_read();
+        let funder_height = g
+            .get_tx(&op.txid)
+            .filter(|tx| tx.output.len() > op.vout as usize)
+            .map(|tx| electrum_pool_height(&g, tx));
+        let spender = g.graph.conflict_txid(op).and_then(|txid| {
+            g.get_tx(&txid)
+                .map(|tx| (txid, electrum_pool_height(&g, tx)))
+        });
+        PoolOutpoint {
+            funder_height,
+            spender,
+        }
     }
 
     /// Sequential submitpackage: keep successes, then package-evaluate
@@ -8082,7 +8272,10 @@ impl MempoolHub {
         if package_eval && rest.len() >= 2 {
             // `accept_package_async` kicks. This path trims once more below,
             // so use the admit that does not kick and kick after that trim.
-            let admitted = self.admit_package_work(rest.clone(), admit).await;
+            let admitted = self
+                .admit_package_work(rest.clone(), admit)
+                .await
+                .map_err(|r| r.error);
             reason = Self::note_package_eval(&txs, &rest, &mut out, admitted);
         }
         let hub = Arc::clone(self);
@@ -8211,6 +8404,7 @@ impl MempoolHub {
             replaced_scripthashes: Vec::new(),
             replaced_txs: Vec::new(),
             replaced_accept_secs: Default::default(),
+            replaced_heights: Default::default(),
             replaced_trust: Vec::new(),
             evicted: Vec::new(),
         })
@@ -8693,16 +8887,9 @@ impl MempoolHub {
                 continue;
             };
             let Some(tx) = g.get_tx(&txid) else { continue };
-            let mut height = 0i64;
-            for inp in &tx.input {
-                if g.graph.contains(&inp.previous_output.txid) {
-                    height = -1;
-                    break;
-                }
-            }
             out.push(ElectrumMempoolItem {
                 txid: txid.to_byte_array(),
-                height,
+                height: electrum_pool_height(&g, tx),
                 fee: e.fee_sat as i64,
             });
         }
@@ -9196,6 +9383,28 @@ impl MempoolHub {
         self.mark_fee_dirty();
         stats
     }
+}
+
+/// Electrum height of a live tx: -1 when it spends another live tx, else 0.
+fn electrum_pool_height(g: &ActiveMempool, tx: &Transaction) -> i64 {
+    if tx
+        .input
+        .iter()
+        .any(|i| g.graph.contains(&i.previous_output.txid))
+    {
+        return -1;
+    }
+    0
+}
+
+/// The pool side of an Electrum 1.7 outpoint status. A height is 0, or -1
+/// when the tx spends another live tx.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct PoolOutpoint {
+    /// Height of the live tx that creates the outpoint.
+    pub funder_height: Option<i64>,
+    /// The live tx that spends the outpoint, and its height.
+    pub spender: Option<(Txid, i64)>,
 }
 
 /// One Electrum mempool history row.

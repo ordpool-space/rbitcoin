@@ -918,3 +918,26 @@ fn abort_guard_does_not_drain_leftover() {
         "abort_guard with a real pending pread",
     );
 }
+
+#[test]
+fn pool_grow_entries_in_place_reuses_backend() {
+    let mut session = UringSession::try_open_kind(SessionKind::Pool, 128).expect("pool");
+    assert_eq!(session.entries(), 128);
+    assert!(session.grow_entries_in_place(128));
+    assert_eq!(session.entries(), 128);
+    assert!(session.grow_entries_in_place(256));
+    assert_eq!(session.entries(), 256);
+    assert!(session.grow_entries_in_place(64));
+    assert_eq!(session.entries(), 256);
+    assert!(session.grow_entries_in_place(8192));
+    assert_eq!(session.entries(), 4096);
+    session.poison();
+    assert!(!session.grow_entries_in_place(256));
+    #[cfg(target_os = "linux")]
+    if let Ok(mut uring) = UringSession::try_open_kind(SessionKind::Uring, 128) {
+        assert_eq!(uring.kind(), SessionKind::Uring);
+        assert!(uring.grow_entries_in_place(128));
+        assert!(!uring.grow_entries_in_place(256));
+        assert_eq!(uring.entries(), 128);
+    }
+}

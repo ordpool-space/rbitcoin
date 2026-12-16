@@ -913,3 +913,77 @@ fn script_worker_cannot_pread() {
     drop(_clear);
     let _ = std::fs::remove_file(&path);
 }
+
+#[test]
+fn trim_prealloc_releases_slab_tail_on_block_boundary() {
+    let dir = rbitcoin_store::testutil::TempDir::labeled("trim-prealloc").unwrap();
+
+    // Fresh empty file keeps its 64-byte create slack untouched.
+    let empty_path = dir.path().join("empty");
+    let empty = TableFile::create(&empty_path, TableKind::TxOut).unwrap();
+    let empty_len = std::fs::metadata(&empty_path).unwrap().len();
+    assert_eq!(empty.trim_prealloc().unwrap(), 0);
+    assert_eq!(std::fs::metadata(&empty_path).unwrap().len(), empty_len);
+
+    // Slab-grown file trims to a 4 KiB boundary without touching payload.
+    let path = dir.path().join("slab");
+    let f = TableFile::create(&path, TableKind::TxOut).unwrap();
+    let payload = vec![0x5au8; 10_000];
+    f.write_at(FILE_HEADER_LEN as u64, &payload).unwrap();
+    f.ensure_capacity_grow(4 * 1024 * 1024).unwrap();
+    assert_eq!(std::fs::metadata(&path).unwrap().len(), 4 * 1024 * 1024);
+
+    let released = f.trim_prealloc().unwrap();
+    let want_len = f.logical_len().div_ceil(4096) * 4096;
+    assert_eq!(std::fs::metadata(&path).unwrap().len(), want_len);
+    assert_eq!(f.file_cap.load(Ordering::Acquire), want_len);
+    assert_eq!(released, 4 * 1024 * 1024 - want_len);
+    assert_eq!(f.trim_prealloc().unwrap(), 0);
+
+    // Tightening keeps the next grow around 1 MiB instead of jumping by a slab.
+    f.set_grow_tight(true);
+    f.ensure_capacity_grow(want_len + 1).unwrap();
+    let grown = std::fs::metadata(&path).unwrap().len();
+    assert!(
+        grown > want_len && grown < want_len + 2 * 1024 * 1024,
+        "got {grown}"
+    );
+
+    f.flush().unwrap();
+    drop(f);
+    let reopened = TableFile::open(&path, TableKind::TxOut).unwrap();
+    let mut got = vec![0u8; payload.len()];
+    reopened.read_at(FILE_HEADER_LEN as u64, &mut got).unwrap();
+    assert_eq!(got, payload);
+
+    // Sparse and trailing-header tables are no-ops even with a physical tail
+    // well past the 4 KiB rounded logical end.
+    let sparse_path = dir.path().join("sparse");
+    let sparse = TableFile::create_sparse(&sparse_path, TableKind::Spent).unwrap();
+    std::fs::OpenOptions::new()
+        .write(true)
+        .open(&sparse_path)
+        .unwrap()
+        .set_len(64 * 1024)
+        .unwrap();
+    assert_eq!(sparse.trim_prealloc().unwrap(), 0);
+    assert_eq!(std::fs::metadata(&sparse_path).unwrap().len(), 64 * 1024);
+
+    let trail_path = dir.path().join("trail");
+    let trail = TableFile::create_trailing_header(&trail_path, TableKind::HashHead).unwrap();
+    std::fs::OpenOptions::new()
+        .write(true)
+        .open(&trail_path)
+        .unwrap()
+        .set_len(64 * 1024)
+        .unwrap();
+    assert_eq!(trail.trim_prealloc().unwrap(), 0);
+    assert_eq!(std::fs::metadata(&trail_path).unwrap().len(), 64 * 1024);
+
+    // Poisoned file is refused.
+    reopened.poison();
+    assert!(matches!(
+        reopened.trim_prealloc(),
+        Err(rbitcoin_store::error::StoreError::Rejected(_))
+    ));
+}

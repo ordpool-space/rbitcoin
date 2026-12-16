@@ -197,6 +197,9 @@ fn clearnet_bogon_conjunctions_stay_tight() {
         v4(255, 255, 255, 255),
         v4(224, 0, 0, 1),
         v4(240, 0, 0, 1),
+        v4(169, 254, 1, 1),
+        v4(198, 18, 0, 1),
+        v4(198, 19, 255, 255),
     ] {
         assert!(clearnet_unroutable(ip), "{ip} is a clearnet bogon");
     }
@@ -209,6 +212,9 @@ fn clearnet_bogon_conjunctions_stay_tight() {
         v6("100:1::ffff:0:0:0"),
         v6("100:0:0:100:ff::"),
         v4(1, 2, 3, 4),
+        v4(198, 17, 0, 1),
+        v4(198, 20, 0, 1),
+        v4(199, 18, 0, 1),
         v6("2001:4860:4860::8888"),
     ] {
         assert!(!clearnet_unroutable(ip), "{ip} stays routable");

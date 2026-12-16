@@ -6,9 +6,11 @@
 
 use bitcoin_hashes::{sha256 as hashes, Hash, HashEngine};
 
-/// Streaming SHA-256.
+/// Streaming SHA-256. A clone resumes from the same midstate.
+#[derive(Clone)]
 pub struct Sha256Engine(Backend);
 
+#[derive(Clone)]
 enum Backend {
     Hashes(hashes::HashEngine),
     #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
@@ -100,6 +102,7 @@ mod arm {
 
     /// Exists only on a CPU with the SHA2 extension: [`Engine::detect`] is the
     /// one constructor.
+    #[derive(Clone)]
     pub struct Engine {
         state: [u32; 8],
         block: [u8; 64],

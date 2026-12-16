@@ -45,11 +45,31 @@ pub fn validate_signet_block_solution(
     block: &Block,
     challenge: &Script,
 ) -> Result<(), ConsensusError> {
+    validate_signet_block_solution_with_txids(block, challenge, &block_txids(block))
+}
+
+/// [`validate_signet_block_solution`] for a caller that already has the
+/// block's txids. Block confirm does, and hashing every transaction again
+/// costs more than the signature check.
+///
+/// `txids` must be this block's own, one per transaction in block order. The
+/// signed root is built from them (the coinbase slot is replaced), so the
+/// check covers the block only as far as they do. A count that differs from
+/// the block's is the caller's fault: an internal error, never softened and
+/// not a verdict on the block.
+pub fn validate_signet_block_solution_with_txids(
+    block: &Block,
+    challenge: &Script,
+    txids: &[[u8; 32]],
+) -> Result<(), ConsensusError> {
+    if txids.len() != block.txdata.len() {
+        return Err(ConsensusError::Internal(TXID_COUNT));
+    }
     if block.header.prev_blockhash.to_byte_array() == [0u8; 32] {
         return Ok(());
     }
 
-    let (to_spend, to_sign) = match signet_challenge_transactions(block, challenge) {
+    let (to_spend, to_sign) = match challenge_transactions(block, challenge, txids) {
         Ok(pair) => pair,
         Err(e) => {
             // Parse faults are warn-and-apply. `soften_at` keeps the hard
@@ -65,6 +85,20 @@ pub fn validate_signet_block_solution(
 pub fn signet_challenge_transactions(
     block: &Block,
     challenge: &Script,
+) -> Result<(Transaction, Transaction), ConsensusError> {
+    challenge_transactions(block, challenge, &block_txids(block))
+}
+
+const TXID_COUNT: &str = "invariant: signet txid count";
+
+fn block_txids(block: &Block) -> Vec<[u8; 32]> {
+    block.txdata.iter().map(txid).collect()
+}
+
+fn challenge_transactions(
+    block: &Block,
+    challenge: &Script,
+    txids: &[[u8; 32]],
 ) -> Result<(Transaction, Transaction), ConsensusError> {
     if block.txdata.is_empty() {
         return Err(ConsensusError::BadBlock("signet: no coinbase"));
@@ -85,7 +119,7 @@ pub fn signet_challenge_transactions(
             None => (ScriptBuf::new(), Witness::new()),
         };
 
-    let signet_merkle = modified_merkle_root(&modified_cb, block)?;
+    let signet_merkle = modified_merkle_root(&modified_cb, txids)?;
 
     let mut block_data = Vec::new();
     block
@@ -307,14 +341,16 @@ pub fn read_witness_stack(rdr: &mut &[u8]) -> Result<Witness, ConsensusError> {
     Ok(Witness::from_slice(&refs))
 }
 
+/// The block's merkle root with `modified_cb` in the coinbase slot of `txids`.
 #[doc(hidden)]
 pub fn modified_merkle_root(
     modified_cb: &Transaction,
-    block: &Block,
+    txids: &[[u8; 32]],
 ) -> Result<bitcoin::TxMerkleNode, ConsensusError> {
-    let mut leaves: Vec<[u8; 32]> = Vec::with_capacity(block.txdata.len());
-    leaves.push(txid(modified_cb));
-    leaves.extend(block.txdata.iter().skip(1).map(txid));
+    let mut leaves = txids.to_vec();
+    *leaves
+        .first_mut()
+        .ok_or(ConsensusError::Internal(TXID_COUNT))? = txid(modified_cb);
     Ok(bitcoin::TxMerkleNode::from_byte_array(
         rbitcoin_primitives::merkle_root_from_txids(&leaves),
     ))

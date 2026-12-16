@@ -36,6 +36,55 @@ fn scan_packed_p2tr_outs_ok_value() {
         .unwrap();
 }
 
+fn meta_body() -> Vec<u8> {
+    let meta = TxRecord {
+        txid: [0u8; 32],
+        version: 2,
+        locktime: 0,
+        input_count: 0,
+        output_count: 1,
+    };
+    let mut raw = Vec::new();
+    meta.encode_body_meta_into(&mut raw);
+    raw
+}
+
+/// The x-only key is the 32 bytes after the amount. A 32-byte P2WSH is not
+/// a P2TR out. One byte after the meta is a short record; two bytes are not.
+#[test]
+fn scan_packed_p2tr_outs_keeps_the_xonly_and_the_two_byte_floor() {
+    let mut raw = meta_body();
+    let (exp, mantissa) = amount_exp_mantissa(50_000);
+    raw.push(SCRIPT_KIND_V17_P2TR | (exp << 4));
+    write_uleb128(&mut raw, mantissa);
+    let xonly = [0x5a; 32];
+    raw.extend_from_slice(&xonly);
+    let rows = scan_packed_p2tr_outs(&raw, 1, None).unwrap();
+    assert_eq!(rows, vec![(0, xonly, 50_000)]);
+
+    let mut wsh = meta_body();
+    wsh.push(rbitcoin_store::compact::SCRIPT_KIND_V17_P2WSH);
+    wsh.push(0);
+    wsh.extend_from_slice(&[0xab; 32]);
+    let rows = scan_packed_p2tr_outs(&wsh, 1, None).unwrap();
+    assert!(rows.is_empty(), "{rows:?}");
+
+    let mut one = meta_body();
+    one.push(SCRIPT_KIND_V17_P2TR);
+    let err = scan_packed_p2tr_outs(&one, 1, None).unwrap_err();
+    assert!(format!("{err}").contains("short output record"), "{err}");
+
+    let mut two = meta_body();
+    two.push(SCRIPT_KIND_V17_P2TR);
+    two.push(0);
+    let err = scan_packed_p2tr_outs(&two, 1, None).unwrap_err();
+    assert!(
+        format!("{err}").contains("short v17 hash256 script payload"),
+        "{err}"
+    );
+    assert!(!format!("{err}").contains("short output record"), "{err}");
+}
+
 #[test]
 fn scan_packed_p2tr_outs_exp_mantissa_is_sats() {
     let meta = TxRecord {

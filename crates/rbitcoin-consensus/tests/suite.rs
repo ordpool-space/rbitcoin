@@ -10,6 +10,7 @@ mod regtest_pad;
 mod script;
 mod script_edge_fixtures;
 mod script_pool;
+mod shrincs;
 mod signet;
 mod silent_payments;
 mod tx_precompute;

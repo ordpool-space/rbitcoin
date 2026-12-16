@@ -24,7 +24,13 @@ pub fn decoderawtransaction(ctx: &RpcContext, params: &RpcParams) -> Result<Valu
             )
         })
         .ok_or_else(|| rpc_error(ERR_DESERIALIZATION, "TX decode failed"))?;
-    Ok(tx_to_json(&tx, None, None, rpc_btc_network(ctx.network)))
+    Ok(tx_to_json(
+        &tx,
+        None,
+        None,
+        rpc_btc_network(ctx.network),
+        TxHex::Omit,
+    ))
 }
 
 pub fn decodescript(ctx: &RpcContext, params: &RpcParams) -> Result<Value, Value> {
@@ -130,20 +136,20 @@ pub fn validateaddress(ctx: &RpcContext, params: &RpcParams) -> Result<Value, Va
         Err(_) => return Ok(json!({ "isvalid": false })),
     };
     let spk = addr.script_pubkey();
-    let (isscript, iswitness) = match addr.address_type() {
-        Some(AddressType::P2pkh) => (false, false),
-        Some(AddressType::P2sh) => (true, false),
-        Some(AddressType::P2wpkh) => (false, true),
-        Some(AddressType::P2wsh | AddressType::P2tr | AddressType::P2a) => (true, true),
-        Some(_) | None => (false, addr.witness_program().is_some()),
-    };
     let mut obj = json!({
         "isvalid": true,
         "address": addr.to_string(),
         "scriptPubKey": rbitcoin_primitives::hex_encode(spk.as_bytes() ),
-        "isscript": isscript,
-        "iswitness": iswitness,
+        "iswitness": addr.witness_program().is_some(),
     });
+    // Core `DescribeAddressVisitor` omits isscript for an unknown witness version.
+    match addr.address_type() {
+        Some(AddressType::P2pkh | AddressType::P2wpkh) => obj["isscript"] = json!(false),
+        Some(AddressType::P2sh | AddressType::P2wsh | AddressType::P2tr | AddressType::P2a) => {
+            obj["isscript"] = json!(true)
+        }
+        Some(_) | None => {}
+    }
     // Core omits witness_version / witness_program for pay-to-anchor.
     if addr.address_type() != Some(AddressType::P2a) {
         if let Some(wp) = addr.witness_program() {

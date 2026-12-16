@@ -655,7 +655,7 @@ async fn silent_headers_peer() -> SocketAddr {
         let Ok((stream, from)) = listener.accept().await else {
             return;
         };
-        let Ok((_ver, mut reader, _writer, _wire, _tcp)) = connect_and_handshake_timed(
+        let Ok((_ver, mut reader, _writer, _counters, _tcp)) = connect_and_handshake_timed(
             Duration::from_secs(5),
             stream,
             Magic::REGTEST,
@@ -665,6 +665,7 @@ async fn silent_headers_peer() -> SocketAddr {
             true,
             "/rbitcoin:silent-headers/",
             HandshakePolicy::plain(),
+            rbitcoin_net::CountersHandle::detached(),
         )
         .await
         else {
@@ -1172,6 +1173,7 @@ async fn replay_full_fork(
             true,
             "/full-header-replay/",
             HandshakePolicy::plain(),
+            rbitcoin_net::CountersHandle::detached(),
         )
         .await
         .unwrap();

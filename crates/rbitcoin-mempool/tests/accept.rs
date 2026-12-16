@@ -949,7 +949,7 @@ fn failed_package_putback_does_not_evict_a_sibling() {
         vout: 0,
     };
     let sibling = ver_tx(&[out_of(&parent, 1), late], 3, vec![pay(250_000)]);
-    let _ = mp.park_announced(&sibling, BTreeSet::from([late.txid]), &[]);
+    let _ = mp.park_orphan_from(&sibling, BTreeSet::from([late.txid]), None);
     utxos.map.insert(late, coin(pay(100_000)));
 
     // Two 0-value outputs: `dust`, after the sibling has committed.
@@ -3995,17 +3995,17 @@ fn disconnect_while_the_orphan_is_out_is_not_reparked() {
     missing.insert(parent_b.compute_txid());
     mp.park_orphan_from(&child, missing.clone(), Some(4));
     mp.orphanage.add_announcer(&child.compute_wtxid(), 8);
-    let _taken = mp.take_orphan_children(parent_a.compute_txid());
+    let taken = mp.take_orphan_children(parent_a.compute_txid());
     mp.orphanage.erase_for_peer(4);
-    let _ = mp.park_announced(&child, missing.clone(), &[4, 8]);
+    let _ = mp.park_announced(&child, missing.clone(), taken[0].taken_gen);
     assert_eq!(
         mp.orphanage.announcers_of(&child.compute_wtxid()),
         vec![8],
         "only the peer that is still connected is restored"
     );
-    let _taken = mp.take_orphan_children(parent_b.compute_txid());
+    let taken = mp.take_orphan_children(parent_b.compute_txid());
     mp.orphanage.erase_for_peer(8);
-    let _ = mp.park_announced(&child, missing, &[8]);
+    let _ = mp.park_announced(&child, missing, taken[0].taken_gen);
     assert!(
         !mp.orphanage.contains(&child_id),
         "the last live announcer disconnecting while the orphan is out drops it on repark"
@@ -4055,22 +4055,80 @@ fn older_promote_forget_does_not_clear_a_newer_take() {
     mp.park_orphan_from(&child, missing.clone(), Some(4));
     let first = mp.take_orphan_children(parent_a.compute_txid());
     let old_gen = first[0].taken_gen;
-    let _ = mp.park_announced(&child, missing.clone(), &[4]);
+    let _ = mp.park_announced(&child, missing.clone(), old_gen);
     let second = mp.take_orphan_children(parent_b.compute_txid());
     assert_eq!(
         second.len(),
         1,
         "the second promote took the reparked child"
     );
-    mp.orphanage
-        .forget_taken_gen(&child.compute_wtxid(), old_gen);
+    mp.orphanage.forget_taken_gen(old_gen);
+    assert!(
+        mp.orphanage.has_announcer(4),
+        "the second take's record outlives the first promote's forget"
+    );
     mp.orphanage.erase_for_peer(4);
-    let _ = mp.park_announced(&child, missing, &[4]);
+    let _ = mp.park_announced(&child, missing, second[0].taken_gen);
     assert!(
         !mp.orphanage.contains(&child_id),
         "a forget from the first promote must not drop the second promote's disconnect"
     );
     let _ = utxos;
+}
+
+/// A peer sends a taken orphan again, and a second promote takes that
+/// copy. Each take parks under its own announcers. The second take's peer
+/// disconnects after the first repark, so the second repark must not park
+/// the orphan under it. The first take's peer is connected and keeps it.
+#[test]
+fn second_repark_does_not_restore_a_disconnected_announcer() {
+    let dir = tmp_dir();
+    let mut mp = ActiveMempool::open_or_create(&dir).unwrap();
+    let parent = |tag: u8| OutPoint {
+        txid: Txid::from_byte_array([tag; 32]),
+        vout: 0,
+    };
+    let (a, b) = (parent(0xa0), parent(0xa1));
+    let child = ver_tx(&[a, b], 2, vec![pay(1_000)]);
+    let missing = BTreeSet::from([a.txid, b.txid]);
+    mp.park_orphan_from(&child, missing.clone(), Some(4));
+    let first = mp.take_orphan_children(a.txid);
+    mp.park_orphan_from(&child, missing.clone(), Some(8));
+    let second = mp.take_orphan_children(b.txid);
+    assert_eq!((first.len(), second.len()), (1, 1));
+    let _ = mp.park_announced(&child, missing.clone(), first[0].taken_gen);
+    mp.orphanage.erase_for_peer(8);
+    let _ = mp.park_announced(&child, missing, second[0].taken_gen);
+    assert_eq!(
+        mp.orphanage.announcers_of(&child.compute_wtxid()),
+        vec![4],
+        "peer 8 disconnected before the second repark, peer 4 did not"
+    );
+}
+
+/// Two promotes hold the same orphan. The newer one ends without a repark
+/// and forgets its take. The older one still parks the orphan under its
+/// own announcer.
+#[test]
+fn repark_survives_the_forget_of_another_take() {
+    let dir = tmp_dir();
+    let mut mp = ActiveMempool::open_or_create(&dir).unwrap();
+    let parent = |tag: u8| OutPoint {
+        txid: Txid::from_byte_array([tag; 32]),
+        vout: 0,
+    };
+    let (a, b) = (parent(0xa0), parent(0xa1));
+    let child = ver_tx(&[a, b], 2, vec![pay(1_000)]);
+    let wtxid = child.compute_wtxid();
+    let missing = BTreeSet::from([a.txid, b.txid]);
+    mp.park_orphan_from(&child, missing.clone(), Some(4));
+    let first = mp.take_orphan_children(a.txid);
+    mp.park_orphan_from(&child, missing.clone(), Some(8));
+    let second = mp.take_orphan_children(b.txid);
+    assert_eq!((first.len(), second.len()), (1, 1));
+    mp.orphanage.forget_taken_gen(second[0].taken_gen);
+    let _ = mp.park_announced(&child, missing, first[0].taken_gen);
+    assert_eq!(mp.orphanage.announcers_of(&wtxid), vec![4]);
 }
 
 #[test]

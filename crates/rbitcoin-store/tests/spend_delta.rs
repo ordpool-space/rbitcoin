@@ -1300,6 +1300,7 @@ const SMALL: Policy = Policy {
     reclaim_slope: u64::MAX,
     reclaim_rate: 1,
     fold_round_pages: usize::MAX,
+    merge_chunk_bytes: Policy::DEFAULT.merge_chunk_bytes,
     log_fold_min: 4 << 20,
     open_edge_cap: rbitcoin_store::spend_delta::OPEN_EDGE_CAP,
 };
@@ -2507,6 +2508,7 @@ fn reclaim_reads_only_the_live_records() {
         reclaim_slope: 0,
         reclaim_rate: 100,
         fold_round_pages: usize::MAX,
+        merge_chunk_bytes: Policy::DEFAULT.merge_chunk_bytes,
         log_fold_min: 4 << 20,
         open_edge_cap: rbitcoin_store::spend_delta::OPEN_EDGE_CAP,
     };
@@ -2545,6 +2547,7 @@ fn reclaim_does_not_read_a_record_this_checkpoint_rewrites() {
         reclaim_slope: 0,
         reclaim_rate: 100,
         fold_round_pages: usize::MAX,
+        merge_chunk_bytes: Policy::DEFAULT.merge_chunk_bytes,
         log_fold_min: 4 << 20,
         open_edge_cap: rbitcoin_store::spend_delta::OPEN_EDGE_CAP,
     };
@@ -3696,6 +3699,7 @@ fn confirm_spend_meta_reads_delta_records_in_one_bulk() {
         reclaim_slope: u64::MAX,
         reclaim_rate: 4,
         fold_round_pages: 64,
+        merge_chunk_bytes: Policy::DEFAULT.merge_chunk_bytes,
         log_fold_min: 4 << 20,
         open_edge_cap: rbitcoin_store::spend_delta::OPEN_EDGE_CAP,
     };
@@ -3818,4 +3822,120 @@ fn confirm_spend_meta_reads_delta_records_in_one_bulk() {
         "the bulk read dropped the segment file before the pread"
     );
     reset_delta_record_io();
+}
+
+/// A checkpoint streams `merge_sealed` in chunks bounded by `merge_chunk_bytes`
+/// and recovers cleanly when a fold write fails mid-merge after earlier chunks
+/// already appended to the active segment.
+#[test]
+fn a_merge_streams_in_bounded_chunks_and_recovers_after_mid_merge_failure() {
+    let d = dir();
+    let policy = Policy {
+        segment_cap: 1024,
+        merge_chunk_bytes: 80,
+        ..SMALL
+    };
+    let log = SpendPageLog::create_with(&d, policy).unwrap();
+    let mut body = MemBody::new(8 * 4096);
+    let pages = [4096u64, 2 * 4096, 3 * 4096, 4 * 4096, 5 * 4096, 6 * 4096];
+    log.note_slots(&pages.map(|p| (p + 16, [1u8; 8]))).unwrap();
+    reporting_commit(&log, 1, |_| Ok(true), &mut body, None).unwrap();
+
+    // Each page has a 20 B committed record + 10 B header + 10 B note = 40 B,
+    // so 80 B/chunk splits 6 contiguous pages into 3 merge chunks.
+    log.note_slots(&pages.map(|p| (p + 24, [2u8; 8]))).unwrap();
+    let r = reporting_commit(&log, 2, |_| Ok(true), &mut body, None).unwrap();
+    assert_eq!(r.merge_reads, 3);
+    assert_eq!(r.merge_read_bytes, 6 * 20);
+    assert_eq!(r.record_bytes, 6 * (10 + 2 * 10));
+    drop(log);
+    let reopened = SpendPageLog::load_with(&d, &mut body, policy).unwrap();
+    for p in pages {
+        assert_eq!(reopened.slot(p + 16).unwrap(), Some([1u8; 8]));
+        assert_eq!(reopened.slot(p + 24).unwrap(), Some([2u8; 8]));
+    }
+    drop(reopened);
+
+    // Mid-merge failure on a hot fold after chunk 1 already wrote to the active
+    // segment leaves the commit intact and succeeds on retry.
+    let d2 = dir();
+    let mut fold_body = spent_body(8);
+    let fold_policy = Policy {
+        segment_cap: 64,
+        merge_chunk_bytes: 40,
+        fold_round_pages: 1,
+        ..SMALL
+    };
+    let log2 = SpendPageLog::create_with(&d2, fold_policy).unwrap();
+    log2.adopt_v29(&fold_body).unwrap();
+    let fold_pages = [4096u64, 2 * 4096, 3 * 4096, 4 * 4096];
+    log2.note_slots(&fold_pages.map(|p| (p + 16, page_meta(p / 4096, 1))))
+        .unwrap();
+    folding_commit(&log2, 1, |_| Ok(true), &mut fold_body, None).unwrap();
+    // Roll past the first segment so its records become eligible for touch_folds.
+    log2.note_slots(&[
+        (5 * 4096 + 16, page_meta(5, 1)),
+        (6 * 4096 + 16, page_meta(6, 1)),
+    ])
+    .unwrap();
+    folding_commit(&log2, 2, |_| Ok(true), &mut fold_body, None).unwrap();
+
+    let segments = || {
+        std::fs::read_dir(delta_dir(&d2))
+            .unwrap()
+            .filter(|e| {
+                e.as_ref()
+                    .unwrap()
+                    .file_name()
+                    .to_string_lossy()
+                    .starts_with("seg.")
+            })
+            .count()
+    };
+    let before = segments();
+    fold_body.fail_writes = true;
+    // Page 0 never folds, so its chunk appends before page 1's hot fold fails.
+    log2.note_slots(&[(16, page_meta(0, 2))]).unwrap();
+    log2.note_slots(&fold_pages.map(|p| (p + 24, page_meta(p / 4096, 2))))
+        .unwrap();
+    assert!(folding_commit(&log2, 3, |_| Ok(true), &mut fold_body, Some(u32::MAX)).is_err());
+    assert!(
+        segments() > before,
+        "the first chunk appended before the fold failed"
+    );
+
+    fold_body.fail_writes = false;
+    folding_commit(&log2, 3, |_| Ok(true), &mut fold_body, Some(u32::MAX)).unwrap();
+    drop(log2);
+    let reloaded = SpendPageLog::load_with(&d2, &mut fold_body, fold_policy).unwrap();
+    assert_eq!(read_through(&reloaded, &fold_body, 16), page_meta(0, 2));
+    for p in fold_pages {
+        assert_eq!(
+            read_through(&reloaded, &fold_body, p + 16),
+            page_meta(p / 4096, 1)
+        );
+        assert_eq!(
+            read_through(&reloaded, &fold_body, p + 24),
+            page_meta(p / 4096, 2)
+        );
+    }
+}
+
+/// Reclaim weighs the committed segments. The rolls this checkpoint's merge
+/// already made are not reclaim pressure.
+#[test]
+fn reclaim_does_not_count_the_segments_its_own_merge_rolled() {
+    let (_clean, d) = CleanDir::new();
+    let mut body = MemBody::new(8 * 4096);
+    let log = SpendPageLog::create_with(&d, SMALL).unwrap();
+    log.note_slots(&[1u64, 2, 3].map(|p| (p * 4096 + 16, [1u8; 8])))
+        .unwrap();
+    reporting_commit(&log, 1, |_| Ok(true), &mut body, None).unwrap();
+    assert_eq!(log.stats().segments, SMALL.keep_segments as u64);
+
+    // Three records roll twice before reclaim runs.
+    log.note_slots(&[4u64, 5, 6].map(|p| (p * 4096 + 16, [2u8; 8])))
+        .unwrap();
+    let r = reporting_commit(&log, 2, |_| Ok(true), &mut body, Some(u32::MAX)).unwrap();
+    assert_eq!(r.reclaim_segments, 0, "{r:?}");
 }

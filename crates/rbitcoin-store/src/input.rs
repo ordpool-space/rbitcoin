@@ -107,7 +107,9 @@ impl Input {
 
     pub fn create(dir: &Path) -> Result<Self, StoreError> {
         let loc = TableFile::create(dir.join("input.loc"), TableKind::InputLoc)?;
+        loc.set_grow_tight(true);
         let off = TableFile::create(dir.join("input.off"), TableKind::ArrayLink)?;
+        off.set_grow_tight(true);
         let body = TableFile::create(dir.join("input.body"), TableKind::Input)?;
         Ok(Self {
             loc,
@@ -130,7 +132,9 @@ impl Input {
     /// unread. `None` (a table opened alone) keeps every row the files cover.
     pub fn open_through(dir: &Path, keep_through: Option<u64>) -> Result<Self, StoreError> {
         let loc = TableFile::open(dir.join("input.loc"), TableKind::InputLoc)?;
+        loc.set_grow_tight(true);
         let off = TableFile::open(dir.join("input.off"), TableKind::ArrayLink)?;
+        off.set_grow_tight(true);
         let body = TableFile::open(dir.join("input.body"), TableKind::Input)?;
         let loc_data = loc.data_len();
         if loc_data % LOC_SLOT != 0 {

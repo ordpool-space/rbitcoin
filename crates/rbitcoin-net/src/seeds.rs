@@ -29,7 +29,7 @@ pub fn net_addr_unspecified(addr: NetAddr) -> bool {
 }
 
 /// Skip a recently dialed addr while any other candidate remains.
-pub const DIAL_ATTEMPT_RECENT: Duration = Duration::from_secs(10 * 60);
+pub const DIAL_ATTEMPT_RECENT: Duration = Duration::from_mins(10);
 
 #[doc(hidden)]
 pub fn attempt_is_recent(when: Instant, now: Instant) -> bool {
@@ -67,17 +67,17 @@ pub fn dns_seeds(network: Network) -> &'static [&'static str] {
             "seed.bitcoin.sprovoost.nl.",
             "dnsseed.emzy.de.",
             "seed.bitcoin.wiz.biz.",
-            "seed.mainnet.achownodes.xyz.",
+            "seed.mainnet.achownodes.org.",
         ],
         Network::Testnet => &[
             "testnet-seed.bitcoin.jonasschnelli.ch.",
             "seed.tbtc.petertodd.net.",
             "testnet-seed.bluematt.me.",
-            "seed.testnet.achownodes.xyz.",
+            "seed.testnet.achownodes.org.",
         ],
         Network::Signet => &[
             "seed.signet.bitcoin.sprovoost.nl.",
-            "seed.signet.achownodes.xyz.",
+            "seed.signet.achownodes.org.",
         ],
         Network::Testnet4 => &[
             "seed.testnet4.bitcoin.sprovoost.nl.",

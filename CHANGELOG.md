@@ -12,7 +12,216 @@ before 1.0).
 ### Changed
 
 - **Workspace version 0.10.99:** in-tree toward 0.11.0.
-  Published GitHub Releases remain 0.10.2; `v0.10.x` is the patch branch.
+  Published GitHub Releases remain 0.10.3; `v0.10.x` is the patch branch.
+
+## [0.10.3] — 2026-12-15
+
+### Highlights
+
+- **Scripthash reads count the outputs that pay the script, not only its
+  transactions.** `--max-sh-creates` and `--heavy-sh-creates` now bound
+  the outputs an unpaged Electrum or Esplora join expands, so a few large
+  transactions cannot make one request decode unbounded outputs. An
+  address paid by fewer transactions than the cap but more outputs than
+  the cap, such as one that receives batched payouts, is now refused
+  (Esplora 503, Electrum error). Raise `--max-sh-creates`, or set it to 0,
+  to serve such addresses.
+- **A refused local submit is no longer parked in the orphanage.** A
+  `sendrawtransaction`, Electrum broadcast, or Esplora `POST /tx` with an
+  unknown parent is answered `bad-txns-inputs-missingorspent` and
+  forgotten, as in Core, so an API client cannot fill the orphanage.
+- **Peer transaction announcements cost less.** A notfound that ends a
+  transaction's last open request drops every announcement of it, so it
+  no longer counts toward the peer's 5,000-announcement cap. A txid
+  `inv` reads the store on the blocking pool, not a Tokio worker.
+- **Damaged store records no longer abort or panic the node.** A corrupt
+  input count fails with `Corrupt` before memory is reserved for it, a
+  header with a zero target saturates `chainwork` instead of wrapping it,
+  and a damaged block-filter or silent-payments slot fails a read with
+  `Corrupt` instead of panicking or growing the body file by gigabytes.
+- **The API call log no longer panics on non-ASCII params after an
+  extended private key.** That panic dropped the Electrum connection or
+  failed the RPC call with HTTP 500, even with the API log off.
+- **A stop on a nearly full disk no longer leaves a node that will not
+  start.** The `tx.head` snapshot is replaced atomically. A snapshot that
+  fails at stop now fails the stop, so the node exits non-zero instead of
+  logging `node: clean exit`.
+- **A power cut early in a new datadir no longer leaves a store that
+  never opens.** Such a datadir now opens, and
+  `RBITCOIN_SH_FORCE_REBUILD=1` requests the scripthash rebuild before the
+  store opens.
+- **A `spent.delta` commit that lags its marker no longer leaves spends
+  unspent after a restart.** Open replays from the commit's sealed tip.
+  Stop the node before copying a datadir.
+- **IBD no longer stalls, or re-requests one block in a tight loop,
+  after it abandons a header or rewinds the header walk.** A single-block
+  isolation request made while an earlier one is released is kept.
+- **Windows: the IOCP and worker-pool I/O sessions grow their queue in
+  place,** so files opened earlier stay bound to a live completion port.
+- **Mainnet, testnet, and signet DNS seeds move from achownodes.xyz to
+  achownodes.org,** matching Bitcoin Core.
+
+Thanks to @Husteem, @remcoros, @xstoicunicornx, @botcount, @hans-crypto,
+@Naomi-Gift, @niteshbalusu11, and @ordpool-space for changes in this
+release.
+
+### Changed
+
+
+- **`--max-sh-creates` and `--heavy-sh-creates` also count the outputs that pay the script.** An unpaged scripthash join (Esplora chain stats, `/utxo` and unpaged history; Electrum `get_balance`, `listunspent` and history; newest-first pages and `from_height` windows that read every create) is admitted on its transaction count as before, then counts the outputs paying the script as it expands them, in waves bounded by decoded outputs. Past `--max-sh-creates` outputs paying the script it is refused after the wave that crossed the cap (Esplora 503, Electrum JSON-RPC error `scripthash join exceeds --max-sh-creates (at least <outputs> outputs, cap <N>)`); past `--heavy-sh-creates` outputs it takes the heavy turn and holds it until the read returns. One wave decodes at most `--max-sh-creates` outputs (or a fixed internal ceiling when the cap is 0 or above it), counting every output of its transactions, and a transaction paying the script with more outputs than the cap in total is refused before it is decoded (`scripthash join exceeds --max-sh-creates (a transaction paying the script has <outputs> outputs, cap <N>)`). The Esplora history walk and newest-first pages no longer than their limit stay served whatever their outputs; they decode in the same waves, and a transaction with more outputs than one wave is decoded alone. A script paid by fewer transactions than the cap but with more outputs paying it than the cap, such as an address that receives batched payouts, is now refused where it was answered; raise `--max-sh-creates` or set it to 0 to serve such scripts.
+
+
+### Fixed
+
+
+- **IBD no longer stalls, or re-requests the next block in a tight loop,
+  after it abandons a header or rewinds the header walk.** When a manual or noban peer kept sending a
+  mutated copy of the tip+1 block, a copy that confirm had already taken
+  went back to the body queue after the abandon. The lookup mark still
+  covered that height, so nothing ever took the stale body, the equal-work
+  sibling was never requested, and a later block at that height was asked
+  for thousands of times a second. A header-walk rewind that dropped the
+  plan could leave the mark the same way. Dropping the plan now lowers the
+  lookup mark to the confirmed tip.
+
+
+- **A corrupt stored input count no longer reserves memory for that count
+  before decode.** `decode_input_run_prefix` and `scan_seqsigwit_prevouts`
+  sized their `Vec` from the `n_in` read off disk before checking the
+  `seqsigwit` payload. A damaged count of `u32::MAX` asked for hundreds of
+  GiB, and a failed allocation aborted the node on an RPC read such as
+  `getblock`. Each input record is at least one byte, so a count larger
+  than the payload is now `Corrupt` before any reservation (#2372).
+
+
+- **A damaged block-filter or silent-payments idx slot no longer panics a
+  read or grows the body by gigabytes.** Open checks only the newest slots,
+  so a damaged slot further down stayed published. `getcfilters` over it
+  could panic or allocate a span sized from the bad offset, and the next
+  reorg's truncate grew `blockfilter.body` or the sp_tweaks body to the bad
+  offset (about 4.5 GiB of real disk) and moved the next append there. A
+  read over a slot outside the body, a run of records that do not meet end
+  to start, or a record over 32 MiB (Core's `MAX_SIZE`) now fails with
+  `Corrupt` before any buffer is sized. A truncate, and the startup fit of
+  the last sp_tweaks record, now cut only inside the body and above the
+  records kept before the cut, with a warning when the cut moves off the
+  slot it would use first, and still keep exactly the slots asked for. A truncate that fails halfway
+  refuses later writes until a restart fits the pair (#2364).
+
+
+- **Windows IOCP and worker-pool thread-local sessions now grow their queue cap in place.**
+  Previously, requesting a larger `min_entries` on the same thread (for example, `bulk_io` at 128 followed by `index_build_uring` at 256) closed and recreated the IOCP completion port, leaving previously associated file handles permanently bound to the closed port and failing subsequent `CreateIoCompletionPort` calls with `ERROR_INVALID_PARAMETER`. `UringSession::grow_entries_in_place` raises the cap without reopening the backend for IOCP and pool sessions while preserving ring reopen on Linux `io_uring`.
+
+
+- **A refused local submit is no longer parked in the orphanage.**
+  `sendrawtransaction`, Electrum `blockchain.transaction.broadcast` and
+  Esplora `POST /tx` answered `bad-txns-inputs-missingorspent` for a tx with
+  an unknown parent, but kept it as an orphan. If the parent arrived, the tx
+  entered the mempool and was relayed as a peer's tx, not through isolated
+  broadcast, and an unauthenticated client could fill the orphanage. It is
+  now forgotten, as in Core (#2351).
+
+
+- **The API call log no longer panics on non-ASCII params after an
+  extended private key.** The redaction slice ended a fixed number of
+  bytes past the key, and when that byte fell inside a multibyte UTF-8
+  character the slice panicked. Every Electrum and JSON-RPC call runs this
+  step, even with the API log off, so an Electrum client lost its
+  connection and an RPC call returned HTTP 500 with the panic text. The
+  slice now ends on a character boundary.
+
+
+- **Concurrent net tests no longer split the decode budget.** Test fixtures
+  acquire all decode permits in one request, preventing a deadlock that could
+  stall compact-block, getdata, and ping-timeout tests.
+
+
+- **Drained and invalid-compact pending headers now drop their parked no-base marks.**
+  `drain_pending_once` now takes the peer follow state and clears both
+  `pending_no_base` and `pending_no_base_kids` via `remove_pending_header`,
+  and the `cmpctblock` invalid-header path does the same, instead of leaving
+  stale per-session marks allocated until disconnect (#2140).
+
+
+- **A notfound no longer holds a peer's tx request slot.** When a peer
+  answers notfound for the last open request of a transaction, every
+  announcement of it is dropped, as Core's `TxRequestTracker` does, so it
+  stops counting against the peer's 5,000-announcement cap and a later
+  announcement of the same transaction is requested again. A peer that
+  answered notfound for many transactions it had announced could reach
+  that cap and be disconnected on its next announcement.
+
+
+- **A power cut early in a new datadir no longer leaves a store that never
+  opens.** Creating the scripthash index now syncs each shard body's length
+  after its alloc page, and creating `spent.ovf` syncs its header and
+  directory entry. A datadir already cut in that window now opens: a shard
+  body left at a bare header is set up empty again, and a `spent.ovf` whose
+  header never reached disk is created again when no spend checkpoint has
+  committed (open refuses with a plain message when one has). A bare shard
+  under `scripthash.dirty` is still left to the automatic index rebuild.
+  `RBITCOIN_SH_FORCE_REBUILD=1` now requests the rebuild before the store
+  opens, so it recovers an index that no longer decodes (#2354).
+
+
+- **IBD keeps a single-block isolation request made while an earlier one
+  is being released.** When a confirmed tip reached the old request's last
+  height, the release loaded the request and then cleared it. A rewind and
+  a new multi-block reject between those two steps had its newer request
+  cleared too, so confirm spent one more multi-block attempt before
+  isolating again. The release now clears only the request it read (#2114).
+
+
+- **Replace achownodes.xyz DNS seeds with achownodes.org.** Updated mainnet, testnet, and signet DNS seed domains to match Bitcoin Core (#2383).
+
+
+- **serde is 1.0.230.** 1.0.229 is yanked, so `cargo deny` failed.
+
+
+- **`sh_writebehind_syncs_tables_before_include_hwm` no longer fails on a
+  loaded machine.** A queued scripthash job also syncs once a second has
+  passed since the last `include_hwm` advance, and the test's query starts
+  that second when it opens. When the three connects took longer than
+  that, the burst synced twice and the test asserted once. The test now
+  dates the last advance an hour ahead, so only the end of the burst
+  syncs, which is what it checks.
+
+
+- **A `spent.delta` commit older than `spend_durable` no longer leaves those spends unspent.** Open replays from the commit's sealed tip when the marker is ahead of it, and a checkpoint with no new spends records that tip on the commit. A disconnect lowers the newest ring tip with the chain and does not publish a generation per block. The next checkpoint drops committed spends above that tip. An empty checkpoint stays below a spend annotate that failed before it noted those spends. Notes already in the open map are sealed at the chain tip. Stop the node before copying a datadir.
+
+
+- **A stop on a nearly full disk no longer leaves a node that will not
+  start.** The `tx.head` snapshot is written to a temp file and renamed over
+  the old one, so a full disk keeps the previous image instead of leaving a
+  32-byte stub. A snapshot that fails after the store open rebuilt the
+  open tail is now a warning: the rebuilt tail stays in memory and the
+  node starts. A snapshot
+  that fails at stop now fails the stop, so the node no longer logs
+  `node: clean exit` and exits 0 (#2370).
+
+
+- **A txid `inv` no longer reads the store on a Tokio worker.** The check
+  whether an announced txid is already confirmed read the transaction table
+  on the peer session task. An `inv` with a txid item is now classified as
+  one job per message on the blocking pool, without a decode permit, and the
+  store is read at the decision, so a tx that confirms meanwhile is not
+  asked for. The relay and IBD gate is read once per message, so relay
+  turning on mid-message cannot move the store reads back onto the worker.
+  Announcement order, dedupe, relay and punishments are
+  unchanged.
+
+
+- **A corrupted stored header no longer wraps `chainwork`.** `getblock` and
+  `getblockheader` on a side-branch block, and REST `/rest/headers`, added
+  header work with an unchecked `+`. So did the chain-work prefix behind
+  active-chain `chainwork`, the header-path ranking a reorg uses, the header
+  walk, held-branch ranking, and the anti-DoS work threshold. A header record
+  whose `bits` decode to a zero target carries all-ones work, so a release
+  build used a wrapped sum and a debug build panicked. These sums now
+  saturate to all-ones, as the side-branch walk already did. Work on the
+  active chain above a fork whose total saturated is a store error instead
+  of the difference of two capped totals. No valid header has a zero target,
+  so intact stores and chain ranking are unaffected (#2371).
 
 ## [0.10.2] — 2026-12-07
 

@@ -404,27 +404,10 @@ fn wave_intake_does_not_clone_raw_for_asked_set() {
 
 #[test]
 fn block_queue_promote_wave_keeps_resolved_drops_raw() {
-    use bitcoin::block::{Header, Version};
-    use bitcoin::hashes::Hash;
-    use bitcoin::{Block, BlockHash, CompactTarget, TxMerkleNode};
-    use rbitcoin_query::ResolvedWire;
-    use std::sync::Arc;
-
     let (_dir, q) = temp_query();
     q.block_queue_enqueue(7, [7u8; 32], 1, b"wire-7").unwrap();
     q.block_queue_enqueue(8, [8u8; 32], 2, b"wire-8").unwrap();
-    let block = Block {
-        header: Header {
-            version: Version::ONE,
-            prev_blockhash: BlockHash::from_byte_array([0; 32]),
-            merkle_root: TxMerkleNode::from_byte_array([0; 32]),
-            time: 1,
-            bits: CompactTarget::from_consensus(0x207fffff),
-            nonce: 0,
-        },
-        txdata: vec![],
-    };
-    let wire = ResolvedWire::new(Arc::new(block), Arc::from(Vec::new()));
+    let wire = empty_resolved_wire();
     let intake = q.block_queue_wave_intake(&[7, 8]);
     assert_eq!(intake.raw.len(), 2);
     assert!(intake.resolved.is_empty());
@@ -446,6 +429,56 @@ fn block_queue_promote_wave_keeps_resolved_drops_raw() {
     q.block_queue_drop_resolved_from(7);
     assert!(q.block_queue_resolved(7).is_none());
     assert_eq!(q.block_queue_dequeue_height(8).unwrap(), 1);
+    assert!(q.block_queue_resolved(8).is_none());
+}
+
+fn empty_resolved_wire() -> rbitcoin_query::ResolvedWire {
+    use bitcoin::block::{Header, Version};
+    use bitcoin::hashes::Hash;
+    use bitcoin::{Block, BlockHash, CompactTarget, TxMerkleNode};
+    use rbitcoin_query::ResolvedWire;
+    use std::sync::Arc;
+
+    let block = Block {
+        header: Header {
+            version: Version::ONE,
+            prev_blockhash: BlockHash::from_byte_array([0; 32]),
+            merkle_root: TxMerkleNode::from_byte_array([0; 32]),
+            time: 1,
+            bits: CompactTarget::from_consensus(0x207fffff),
+            nonce: 0,
+        },
+        txdata: vec![],
+    };
+    ResolvedWire::new(Arc::new(block), Arc::from(Vec::new()))
+}
+
+/// Dropping from a height keeps the decoded body below it.
+#[test]
+fn block_queue_drop_from_keeps_the_lower_height() {
+    let (_dir, q) = temp_query();
+    let wire = empty_resolved_wire();
+    q.block_queue_promote_wave(vec![(6, wire.clone(), 64), (8, wire, 64)])
+        .unwrap();
+    q.block_queue_drop_resolved_from(8);
+    assert!(q.block_queue_resolved(6).is_some());
+    assert!(q.block_queue_resolved(8).is_none());
+}
+
+/// Dequeue above a height keeps the decoded body at and below it.
+#[test]
+fn block_queue_dequeue_above_keeps_the_height_at_the_bound() {
+    let (_dir, q) = temp_query();
+    let wire = empty_resolved_wire();
+    q.block_queue_promote_wave(vec![
+        (6, wire.clone(), 64),
+        (7, wire.clone(), 64),
+        (8, wire, 64),
+    ])
+    .unwrap();
+    q.block_queue_dequeue_above(7).unwrap();
+    assert!(q.block_queue_resolved(6).is_some());
+    assert!(q.block_queue_resolved(7).is_some());
     assert!(q.block_queue_resolved(8).is_none());
 }
 

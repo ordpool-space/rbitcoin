@@ -8,6 +8,7 @@ use crate::file::{TableFile, FILE_HEADER_LEN};
 use rbitcoin_primitives::{le_u64, TableKind, STORE_MAGIC};
 use std::io::Read;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 
 /// Longest record a reader sizes a buffer for: Core's `MAX_SIZE` (32 MiB).
 /// A damaged idx slot that stays inside the body would otherwise size a
@@ -84,6 +85,7 @@ pub struct SegDirs {
     pub idx: PathBuf,
     pub body: PathBuf,
     pub body_kind: TableKind,
+    tight_body: AtomicBool,
 }
 
 impl SegDirs {
@@ -92,6 +94,7 @@ impl SegDirs {
             idx,
             body,
             body_kind,
+            tight_body: AtomicBool::new(false),
         }
     }
 
@@ -117,6 +120,9 @@ impl SegDirs {
         let idx = TableFile::create(self.idx_path(file_id), TableKind::ArrayLink)?;
         idx.set_grow_tight(true);
         let body = TableFile::create(self.body_path(file_id), self.body_kind)?;
+        if self.tight_body.load(Ordering::Acquire) {
+            body.set_grow_tight(true);
+        }
         // A put appends with no mark, so the new names have to be durable
         // before a length in either file can be, and a name that survives
         // must find its header.
@@ -211,6 +217,34 @@ impl SegDirs {
         let first_slot = segs.iter().map(|s| s.n_slots).sum();
         segs.push(self.create(file_id, first_slot)?);
         Ok(())
+    }
+
+    pub(crate) fn trim_prealloc(
+        &self,
+        segs: &[SegPair],
+        tighten_slab: bool,
+        released: &mut u64,
+    ) -> Result<(), StoreError> {
+        if tighten_slab {
+            self.tight_body.store(true, Ordering::Release);
+            for seg in segs {
+                seg.body.tighten_slab();
+            }
+        }
+        let mut first_err: Option<StoreError> = None;
+        for seg in segs {
+            for file in [&seg.body, &seg.idx] {
+                match file.trim_prealloc() {
+                    Ok(n) => *released = released.saturating_add(n),
+                    Err(e) => {
+                        if first_err.is_none() {
+                            first_err = Some(e);
+                        }
+                    }
+                }
+            }
+        }
+        first_err.map_or(Ok(()), Err)
     }
 
     /// Keep the first `keep` pairs and unlink the rest.

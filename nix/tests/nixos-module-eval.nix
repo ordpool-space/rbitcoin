@@ -110,6 +110,7 @@ let
             maxSubs = 25000;
             maxSpSubs = 100;
             idleTimeout = 3600;
+            maxConnPerSource = 4;
           };
           esplora = {
             enable = true;
@@ -117,6 +118,7 @@ let
             hiddenService = true;
             i2p = true;
             maxInflight = 1024;
+            maxConnPerSource = 8;
             minDrainRate = 8192;
             blockTemplate = true;
           };
@@ -125,6 +127,10 @@ let
           heavyShCreates = 20000;
           utxosLimit = 1500;
           storeReadBudget = 8;
+          walletTrustedProxies = [
+            "203.0.113.7"
+            "2001:db8::1"
+          ];
           sv2.tp = {
             enable = true;
             port = 18447;
@@ -163,9 +169,11 @@ let
           electrum.maxSubs = 25000;
           electrum.maxSpSubs = 100;
           electrum.idleTimeout = 3600;
+          electrum.maxConnPerSource = 4;
           heavyShCreates = 0;
           utxosLimit = 0;
           esplora.maxInflight = 1024;
+          esplora.maxConnPerSource = 8;
           esplora.minDrainRate = 8192;
           p2p = {
             listen = false;
@@ -648,12 +656,15 @@ assert defaultCfg.electrum.i2p == false;
 assert defaultCfg.electrum.maxSubs == null;
 assert defaultCfg.electrum.maxSpSubs == null;
 assert defaultCfg.electrum.idleTimeout == null;
+assert defaultCfg.electrum.maxConnPerSource == null;
 assert defaultCfg.heavyShCreates == null;
 assert defaultCfg.utxosLimit == null;
 assert defaultCfg.storeReadBudget == null;
+assert defaultCfg.walletTrustedProxies == [ ];
 assert defaultCfg.esplora.hiddenService == false;
 assert defaultCfg.esplora.i2p == false;
 assert defaultCfg.esplora.maxInflight == null;
+assert defaultCfg.esplora.maxConnPerSource == null;
 assert defaultCfg.esplora.minDrainRate == null;
 assert defaultCfg.rpc.clientVersion == null;
 assert defaultCfg.i2p.sam == null;
@@ -768,6 +779,13 @@ assert builtins.match ".*--electrum-max-sp-subs 100.*" execStart != null;
 assert builtins.match ".*--electrum-max-sp-subs.*" listenOffExec == null;
 assert builtins.match ".*--electrum-idle-timeout 3600.*" execStart != null;
 assert builtins.match ".*--electrum-idle-timeout.*" listenOffExec == null;
+assert builtins.match ".*--electrum-max-conn-per-source 4.*" execStart != null;
+assert builtins.match ".*--electrum-max-conn-per-source.*" listenOffExec == null;
+assert builtins.match ".*--wallet-trusted-proxy 203.0.113.7.*" execStart != null;
+assert builtins.match ".*--wallet-trusted-proxy 2001:db8::1.*" execStart != null;
+assert builtins.match ".*--wallet-trusted-proxy.*" (
+  defaultSystem.config.systemd.services.rbitcoin.serviceConfig.ExecStart
+) == null;
 assert builtins.match ".*--heavy-sh-creates 20000.*" execStart != null;
 assert builtins.match ".*--heavy-sh-creates 0.*" listenOffExec != null;
 assert builtins.match ".*--heavy-sh-creates.*" (
@@ -792,6 +810,8 @@ assert builtins.match ".*--(electrum|esplora)-(onion|i2p).*" (
 ) == null;
 assert builtins.match ".*--esplora-max-inflight 1024.*" execStart != null;
 assert builtins.match ".*--esplora-max-inflight.*" listenOffExec == null;
+assert builtins.match ".*--esplora-max-conn-per-source 8.*" execStart != null;
+assert builtins.match ".*--esplora-max-conn-per-source.*" listenOffExec == null;
 assert builtins.match ".*--esplora-min-drain-rate 8192.*" execStart != null;
 assert builtins.match ".*--esplora-min-drain-rate.*" listenOffExec == null;
 assert builtins.match ".*--sh-index.*" execStart != null;

@@ -297,9 +297,15 @@ pub enum RepeatedInfo {
     /// The SV2 template provider refused a socket at its session cap or its
     /// netgroup's share.
     Sv2AtMaxSessions = 5,
+    /// The Electrum listener refused a socket at its connection cap or its
+    /// source's share.
+    ElectrumAtMaxConnections = 6,
+    /// The Esplora listener refused a socket at its connection cap or its
+    /// source's share.
+    EsploraAtMaxConnections = 7,
 }
 
-const REPEATED_INFO_SLOTS: usize = RepeatedInfo::Sv2AtMaxSessions as usize + 1;
+const REPEATED_INFO_SLOTS: usize = RepeatedInfo::EsploraAtMaxConnections as usize + 1;
 const REPEATED_INFO_GAP_MS: u64 = 1_000;
 
 thread_local! {

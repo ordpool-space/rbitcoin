@@ -170,6 +170,47 @@ fn torn_chunk_restores_from_ahead_image() {
     cleanup_hh(&path);
 }
 
+/// The header table names up to 2,000 rows per head insert, and in a large
+/// head each row sits in its own chunk. The cache holds them all, so the
+/// batch is one mark and one set of syncs, not one per 256 chunks.
+#[test]
+fn a_full_header_batch_reaches_the_head_under_one_mark() {
+    let path = tmp_path();
+    let slots = 1u64 << 18;
+    let mut chunks = std::collections::BTreeSet::new();
+    let batch: Vec<([u8; 32], Fk)> = (0u64..)
+        .map(|i| {
+            let mut key = [0u8; 32];
+            key[0..8].copy_from_slice(&i.to_le_bytes());
+            key
+        })
+        .filter(|key| {
+            chunks.insert(HashHead::hash_slot(&head_key_prefix(key), slots) / SLOTS_PER_CHUNK)
+        })
+        .take(2_001)
+        .enumerate()
+        .map(|(i, key)| (key, Fk(i as u64 + 1)))
+        .collect();
+    {
+        let h = HashHead::create_with_slots(&path, slots).unwrap();
+        // An empty head takes its first batch as one whole-table write.
+        h.insert_many(&batch[..1]).unwrap();
+        h.flush().unwrap();
+        fail_next_hash_head_flush_after_ahead(&path);
+        assert!(
+            h.insert_many(&batch[1..]).is_err(),
+            "the failpoint must stop the first flush before its pwrite"
+        );
+    }
+    let h = HashHead::open(&path).unwrap();
+    let missing = batch
+        .iter()
+        .filter(|(key, fk)| h.get(key).unwrap() != Some(*fk))
+        .count();
+    assert_eq!(missing, 0, "rows the batch's first mark did not hold");
+    cleanup_hh(&path);
+}
+
 #[test]
 fn leftover_ahead_pages_survive_a_later_write() {
     let path = tmp_path();

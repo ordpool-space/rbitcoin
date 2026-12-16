@@ -69,7 +69,7 @@ pub const SETUP_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// Upper bound on [`Sv2TpConfig::idle_timeout`]; the idle deadline is
 /// `Instant + idle_timeout`, which panics on overflow.
-pub const MAX_IDLE_TIMEOUT: Duration = Duration::from_secs(24 * 60 * 60);
+pub const MAX_IDLE_TIMEOUT: Duration = Duration::from_hours(24);
 
 /// Default [`Sv2TpConfig::write_timeout`].
 pub const WRITE_TIMEOUT: Duration = Duration::from_secs(30);
@@ -100,11 +100,11 @@ pub const MIN_TEMPLATE_INTERVAL: Duration = Duration::from_millis(100);
 
 /// Upper bound on [`Sv2TpConfig::template_interval`]; each check deadline is
 /// `Instant + template_interval`, which panics on overflow.
-pub const MAX_TEMPLATE_INTERVAL: Duration = Duration::from_secs(24 * 60 * 60);
+pub const MAX_TEMPLATE_INTERVAL: Duration = Duration::from_hours(24);
 
 /// Upper bound on [`Sv2TpConfig::stale_grace`]; the grace deadline is
 /// `Instant + stale_grace`, which panics on overflow.
-pub const MAX_STALE_GRACE: Duration = Duration::from_secs(24 * 60 * 60);
+pub const MAX_STALE_GRACE: Duration = Duration::from_hours(24);
 
 pub struct Sv2TpConfig {
     pub listen: SocketAddr,

@@ -184,6 +184,7 @@ fn submit_hooked(hub: &Arc<rbitcoin_net::ChainHub>, block: &Block) -> Value {
         SubmitBlockOutcome::IgnoredWeaker => json!("inconclusive"),
         SubmitBlockOutcome::Rejected(reason) => json!(reason),
         SubmitBlockOutcome::Error(e) => panic!("submit: {e}"),
+        SubmitBlockOutcome::Warmup => panic!("submit: catch-up owns the chain"),
     }
 }
 

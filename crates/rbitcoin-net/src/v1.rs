@@ -7,15 +7,16 @@
 use crate::codec::{command_bytes_ok, FramedMessage, MAX_PROTOCOL_MESSAGE_LENGTH};
 use crate::error::NetError;
 use crate::net_permissions::NetPermissionFlags;
+use crate::net_totals::{CountRead, CountWrite, CountersHandle, SocketCounters};
 use crate::v2::{
     bip324_halves, counted_halves, encode_v2_contents, read_v2_frame_with_progress, v1_prefix,
-    wait_v1_prefix_mismatch, write_v2_contents, write_v2_msg, CountRead, CountWrite, PrefixedRead,
-    V2Reader, V2Writer, WireBytes,
+    wait_v1_prefix_mismatch, write_v2_contents, write_v2_msg, PrefixedRead, V2Reader, V2Writer,
 };
 use bitcoin::p2p::message::NetworkMessage;
 use bitcoin::p2p::Magic;
 use rbitcoin_primitives::sha256::sha256d;
 use std::future::Future;
+use std::sync::Arc;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader};
 use tokio::net::tcp::{OwnedReadHalf, OwnedWriteHalf};
 use tokio::net::TcpStream;
@@ -210,13 +211,22 @@ impl From<V2Writer> for PeerWriter {
 /// Inbound accept. Nothing is written before the 16-byte v1 prefix check.
 /// A peer that sends the whole prefix gets v1 when `perms` has
 /// [`NetPermissionFlags::V1`], and [`NetError::V1Peer`] otherwise.
-pub async fn open_inbound_with_wire(
+pub async fn open_inbound(
     stream: TcpStream,
     magic: Magic,
-    wire: WireBytes,
+    counters_handle: CountersHandle,
     perms: NetPermissionFlags,
-) -> Result<(PeerReader, PeerWriter, WireBytes, std::net::TcpStream), NetError> {
-    let (mut reader, writer, tcp_shutdown) = counted_halves(stream, &wire)?;
+) -> Result<
+    (
+        PeerReader,
+        PeerWriter,
+        Arc<SocketCounters>,
+        std::net::TcpStream,
+    ),
+    NetError,
+> {
+    let counters = counters_handle.counters();
+    let (mut reader, writer, tcp_shutdown) = counted_halves(stream, counters_handle)?;
     let prefix = match wait_v1_prefix_mismatch(&mut reader, magic.to_bytes()).await {
         Err(NetError::V1Peer) if perms.has(NetPermissionFlags::V1) => {
             let reader = PrefixedRead {
@@ -227,14 +237,14 @@ pub async fn open_inbound_with_wire(
             return Ok((
                 PeerReader::V1(V1Reader::new(reader)),
                 PeerWriter::V1(V1Writer::new(writer, magic)),
-                wire,
+                counters,
                 tcp_shutdown,
             ));
         }
         other => other?,
     };
     let (r, w) = bip324_halves(reader, writer, prefix, magic, true).await?;
-    Ok((PeerReader::V2(r), PeerWriter::V2(w), wire, tcp_shutdown))
+    Ok((PeerReader::V2(r), PeerWriter::V2(w), counters, tcp_shutdown))
 }
 
 /// `getpeerinfo.transport_protocol_type`.

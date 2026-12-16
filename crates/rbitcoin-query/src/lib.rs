@@ -724,8 +724,10 @@ pub struct Query {
     /// dequeued into loadq (low 32 bits, `u32::MAX` = none). One word, so a
     /// take selected before a re-arm cannot overwrite it.
     pub lookup_taken: AtomicU64,
-    /// Highest height whose TipOnly **started** (`u32::MAX` = none).
-    pub lookup_started_hi: AtomicU32,
+    /// Re-arm generation of the last rewind (high 32 bits) and the highest
+    /// height whose TipOnly **started** (low 32 bits, `u32::MAX` = none).
+    /// One word, so a wave selected before a rewind cannot raise it again.
+    pub lookup_started: AtomicU64,
     /// Max height whose Class A append committed (`u32::MAX` = none).
     /// Debug builds only.
     #[cfg(debug_assertions)]
@@ -894,7 +896,8 @@ pub struct Query {
     seqsigwit_window_floor_cache: AtomicU32,
     /// This process created `seqsigwit.keep` and has not synced `store/` since.
     seqsigwit_window_dir_fresh: AtomicBool,
-    /// True while the net IBD engine is active.
+    /// True while catch-up owns the chain (`ChainHub::begin_catch_up` in
+    /// rbitcoin-net). Only the IBD engine connects blocks then.
     pub ibd_mode: AtomicBool,
     /// In prune+IBD mode, cap for recent witness kept in RAM.
     pub seqsigwit_ram_threshold_bytes: AtomicU64,
@@ -1221,7 +1224,7 @@ impl Query {
             block_queue_pressure: AtomicBool::new(false),
             soft_confirm_window: AtomicU32::new(0),
             lookup_taken: AtomicU64::new(u32::MAX as u64),
-            lookup_started_hi: AtomicU32::new(u32::MAX),
+            lookup_started: AtomicU64::new(u32::MAX as u64),
             #[cfg(debug_assertions)]
             class_a_hi: AtomicU32::new(u32::MAX),
             sh_run: sh_builder::ShRunBuilder::new(&store_path),
@@ -3108,8 +3111,8 @@ impl Query {
         } else {
             Some(height.saturating_sub(1))
         };
-        self.set_lookup_taken_hi(rewind);
-        self.set_lookup_started_hi(rewind);
+        let gen = self.set_lookup_taken_hi(rewind);
+        self.set_lookup_started_hi(gen, rewind);
         #[cfg(debug_assertions)]
         self.set_class_a_hi(rewind);
         self.block_queue_drop_resolved_from(height);
@@ -3486,7 +3489,78 @@ impl Query {
         let flushed = self.store.flush_for_shutdown(sealable.is_ok());
         sealable?;
         pins?;
-        flushed
+        flushed?;
+        match self.trim_side_indexes_prealloc(false) {
+            Ok(0) => {}
+            Ok(bytes) => rbitcoin_log::info!(
+                "store: shutdown flush — side-index prealloc trim released={bytes} B"
+            ),
+            Err(e) => {
+                rbitcoin_log::warn!(
+                    "store: shutdown flush — side-index prealloc trim skipped: {e}"
+                );
+            }
+        }
+        Ok(())
+    }
+
+    pub(crate) fn trim_side_indexes_prealloc(&self, tighten_slab: bool) -> Result<u64, QueryError> {
+        let mut released = 0u64;
+        let mut first_err: Option<QueryError> = None;
+        {
+            let guard = self.sp_tweaks.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(t) = guard.as_ref() {
+                match t.trim_prealloc(tighten_slab) {
+                    Ok(n) => released = released.saturating_add(n),
+                    Err(e) => first_err = Some(e),
+                }
+            }
+        }
+        if let Some(bf) = self.block_filters.get() {
+            match bf.trim_prealloc(tighten_slab) {
+                Ok(n) => released = released.saturating_add(n),
+                Err(e) => {
+                    if first_err.is_none() {
+                        first_err = Some(e);
+                    }
+                }
+            }
+        }
+        if first_err.is_some() {
+            self.store.invalidate_datadir_bytes_cache();
+        } else if released > 0 {
+            self.store.invalidate_datadir_bytes_cache();
+        }
+        match first_err {
+            Some(e) => Err(e),
+            None => Ok(released),
+        }
+    }
+
+    /// Release excess preallocated tail on quiescent store tables at tip entry
+    /// and switch Slab tables to tight growth.
+    pub fn trim_prealloc_for_tip(&self, trim_side_indexes: bool) -> Result<u64, QueryError> {
+        let _commit = self.lock_tip_commit()?;
+        let mut released = 0u64;
+        let mut first_err: Option<QueryError> = None;
+        match self.store.trim_prealloc(true) {
+            Ok(n) => released = released.saturating_add(n),
+            Err(e) => first_err = Some(e),
+        }
+        if trim_side_indexes {
+            match self.trim_side_indexes_prealloc(true) {
+                Ok(n) => released = released.saturating_add(n),
+                Err(e) => {
+                    if first_err.is_none() {
+                        first_err = Some(e);
+                    }
+                }
+            }
+        }
+        match first_err {
+            Some(e) => Err(e),
+            None => Ok(released),
+        }
     }
 }
 
@@ -3510,6 +3584,12 @@ pub struct BlockQueueOffer {
 #[doc(hidden)]
 pub fn lookup_taken_word(gen: u32, hi: u32) -> u64 {
     DisjointBits::place_above(u64::from(hi), u64::from(gen), 32)
+}
+
+/// `gen` was read before re-arm `other`. The generation wraps, so this
+/// compares the wrapping distance.
+fn rearm_gen_before(gen: u32, other: u32) -> bool {
+    (gen.wrapping_sub(other) as i32).is_negative()
 }
 
 impl Query {
@@ -3670,15 +3750,16 @@ impl Query {
 
     /// Re-arm the lookup consume high-water (disconnect, reject, rewind).
     /// `None` resets. Bumps the generation so a take selected earlier does
-    /// not advance past it.
-    pub fn set_lookup_taken_hi(&self, hi: Option<u32>) {
-        let lo = u64::from(hi.unwrap_or(u32::MAX));
-        let _ =
-            self.lookup_taken
-                .try_update(AtomicOrdering::AcqRel, AtomicOrdering::Acquire, |cur| {
-                    let gen = ((cur >> 32) as u32).wrapping_add(1);
-                    Some(lookup_taken_word(gen, lo as u32))
-                });
+    /// not advance past it, and returns the generation it stored.
+    pub fn set_lookup_taken_hi(&self, hi: Option<u32>) -> u32 {
+        let lo = hi.unwrap_or(u32::MAX);
+        let prev = self
+            .lookup_taken
+            .try_update(AtomicOrdering::AcqRel, AtomicOrdering::Acquire, |cur| {
+                Some(lookup_taken_word(((cur >> 32) as u32).wrapping_add(1), lo))
+            })
+            .unwrap_or_else(|cur| cur);
+        ((prev >> 32) as u32).wrapping_add(1)
     }
 
     /// Lower the mark to `hi` if it is above, in one step, so a rewind another
@@ -3709,7 +3790,7 @@ impl Query {
     }
 
     pub fn lookup_started_hi(&self) -> Option<u32> {
-        let h = self.lookup_started_hi.load(AtomicOrdering::Acquire);
+        let h = self.lookup_started.load(AtomicOrdering::Acquire) as u32;
         if h == u32::MAX {
             None
         } else {
@@ -3717,15 +3798,38 @@ impl Query {
         }
     }
 
-    pub fn set_lookup_started_hi(&self, hi: Option<u32>) {
-        self.lookup_started_hi
-            .store(hi.unwrap_or(u32::MAX), AtomicOrdering::Release);
+    /// Rewind (or set) [`Self::lookup_started_hi`] under re-arm generation
+    /// `gen`, the value [`Self::set_lookup_taken_hi`] returned for this
+    /// re-arm, so a wave selected before the re-arm cannot raise it. A
+    /// re-arm older than the one the mark holds leaves it.
+    pub fn set_lookup_started_hi(&self, gen: u32, hi: Option<u32>) {
+        let word = lookup_taken_word(gen, hi.unwrap_or(u32::MAX));
+        let _ = self.lookup_started.try_update(
+            AtomicOrdering::AcqRel,
+            AtomicOrdering::Acquire,
+            |cur| (!rearm_gen_before(gen, (cur >> 32) as u32)).then_some(word),
+        );
     }
 
-    /// Advance [`Self::lookup_started_hi`] to `hi` if higher (never rewind).
-    pub fn note_lookup_tiponly_start(&self, hi: u32) {
-        let next = self.lookup_started_hi().unwrap_or(0).max(hi);
-        self.set_lookup_started_hi(Some(next));
+    /// Advance [`Self::lookup_started_hi`] to `hi` if higher, in one step, for
+    /// a wave selected at re-arm generation `gen`. A wave selected before the
+    /// last rewind leaves the mark: its take fails, so it writes nothing.
+    pub fn note_lookup_tiponly_start(&self, gen: u32, hi: u32) {
+        let _ = self.lookup_started.try_update(
+            AtomicOrdering::AcqRel,
+            AtomicOrdering::Acquire,
+            |cur| {
+                let rewound_at = (cur >> 32) as u32;
+                if rearm_gen_before(gen, rewound_at) {
+                    return None;
+                }
+                let next = match cur as u32 {
+                    u32::MAX => hi,
+                    started => started.max(hi),
+                };
+                Some(lookup_taken_word(rewound_at, next))
+            },
+        );
     }
 
     #[cfg(debug_assertions)]

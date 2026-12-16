@@ -39,6 +39,20 @@ import core_chain_harness as core  # noqa: E402
 core.OPS = [op for op in core.OPS if op != "utxo_hash"]
 
 
+# Our regtest enforces the P2MR and OP_CHECKSHRINCS drafts from height 1
+# (one deployment, p2mr). The spec's bitcoind is a release without them, where
+# a witness v2 program and 0xd2..=0xd4 in a tapscript are unencumbered, so the
+# node runs with p2mr out of reach. A scenario that names p2mr keeps its height.
+P2MR_OFF = 4294967295
+
+
+def activation_heights(network, options):
+    heights = dict(options.get("testactivationheight", {}))
+    if network == "regtest":
+        heights.setdefault("p2mr", P2MR_OFF)
+    return heights
+
+
 def node_version():
     out = subprocess.run([NODE, "--version"], capture_output=True, text=True, timeout=30)
     return (out.stdout or out.stderr).strip().splitlines()[0]
@@ -70,7 +84,7 @@ class RNode(core.Node):
                 "--no-listen", "--no-seeds", "--no-discover"]
         if "signetchallenge" in options:
             args += ["--signet-challenge", options["signetchallenge"]]
-        for name, h in sorted(options.get("testactivationheight", {}).items()):
+        for name, h in sorted(activation_heights(network, options).items()):
             args += ["--test-activation-height", "%s@%d" % (name, h)]
         for t in options.get("test", []):
             args += ["--test", t]

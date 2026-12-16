@@ -2,7 +2,7 @@
 # status=run only when an unmodified script is green against rbitcoin.
 # Do not use reason=unknown.
 pin = "v32.1"
-core_commit = "e211dd0186e9646167d063a16f0da88e5f72e05f"
+core_commit = "f9e4b8970709b737abc50bbc73911fab40bd4cc1"
 
 [release]
 base_url = "https://bitcoincore.org/bin/bitcoin-core-32.1"
@@ -734,7 +734,7 @@ status = "run"
 name = "p2p_invalid_messages.py"
 status = "skip"
 reason = "core-net-policy"
-analog = "official: test_addrv2_empty missing 'received: addrv2 (0 bytes)' / ProcessMessages Exception / 'end of data'; then addrv2 zoo + oversized inv/headers; resource_exhaustion is v1-only"
+analog = "official: test_addrv2_empty missing 'received: addrv2 (0 bytes)' / ProcessMessages Exception / 'end of data'; then addrv2 zoo + oversized inv/headers; resource_exhaustion is v1-only; test_corrupt_compactsize (#36853): an inv count of MAX_SIZE+1 is MessageTooLarge and the peer is disconnected, where Core logs ReadCompactSize(): size too large and stays connected"
 
 [[test]]
 name = "p2p_invalid_tx.py"

@@ -59,5 +59,9 @@ tokio = { workspace = true, features = ["test-util"] }
 name = "suite"
 path = "tests/suite.rs"
 
+[[test]]
+name = "alloc_purge"
+path = "tests/alloc_purge.rs"
+
 [lints]
 workspace = true

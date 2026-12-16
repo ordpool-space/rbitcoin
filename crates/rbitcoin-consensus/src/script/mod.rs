@@ -11,6 +11,8 @@ pub mod interpreter;
 #[doc(hidden)]
 pub mod nested;
 #[doc(hidden)]
+pub mod p2mr;
+#[doc(hidden)]
 pub mod p2pkh;
 #[doc(hidden)]
 pub mod p2tr;
@@ -304,6 +306,9 @@ pub fn verify_native_witness(
             p2tr::verify(job, input_index, tx, tap_spent, amount, output_key, script)
         }
         (1, classify::ProgramLen::N32(_)) => Ok(()),
+        (2, classify::ProgramLen::N32(root)) if job.p2mr_active => {
+            p2mr::verify(job, input_index, tx, tap_spent, amount, root, script)
+        }
         (1, classify::ProgramLen::Other(prog)) if prog == PAY_TO_ANCHOR_PROGRAM => Ok(()),
         _ => {
             if job.discourage_upgradable_witness {
@@ -390,8 +395,11 @@ pub fn verify_bare(
 pub mod crypto {
     use bitcoin::hashes::Hash;
     use bitcoin::secp256k1::{ecdsa, Message, PublicKey, Secp256k1, VerifyOnly};
+    use rbitcoin_primitives::sha256::Sha256Engine;
+    use std::sync::OnceLock;
 
     use crate::error::ConsensusError;
+    use crate::tx_precompute::enc;
 
     thread_local! {
         pub static SECP: Secp256k1<VerifyOnly> = Secp256k1::verification_only();
@@ -540,8 +548,6 @@ pub mod crypto {
         raw_ty: u32,
         pre: &crate::TxScriptPrecompute,
     ) -> Result<[u8; 32], ConsensusError> {
-        use bitcoin::consensus::Encodable;
-        use bitcoin::hashes::{sha256d, Hash, HashEngine};
         use bitcoin::sighash::EcdsaSighashType;
 
         use EcdsaSighashType::*;
@@ -573,43 +579,29 @@ pub mod crypto {
         let hash_outputs: [u8; 32] = if base != Single && base != None {
             pre.hash_outputs()
         } else if base == Single && input_index.get() < tx.output.len() {
-            let mut eng = sha256d::Hash::engine();
-            tx.output[input_index.get()]
-                .consensus_encode(&mut eng)
-                .map_err(|_| ConsensusError::Script("bip143 single output".into()))?;
-            sha256d::Hash::from_engine(eng).to_byte_array()
+            let mut eng = Sha256Engine::new();
+            enc(&mut eng, &tx.output[input_index.get()]);
+            eng.finish_double()
         } else {
             zero
         };
 
-        let mut eng = sha256d::Hash::engine();
-        tx.version
-            .consensus_encode(&mut eng)
-            .map_err(|_| ConsensusError::Script("bip143 version".into()))?;
+        let mut eng = Sha256Engine::new();
+        enc(&mut eng, &tx.version);
         eng.input(&hash_prevouts);
         eng.input(&hash_sequence);
         {
             let txin = &tx.input[input_index.get()];
-            txin.previous_output
-                .consensus_encode(&mut eng)
-                .map_err(|_| ConsensusError::Script("bip143 outpoint".into()))?;
-            script_code
-                .consensus_encode(&mut eng)
-                .map_err(|_| ConsensusError::Script("bip143 scriptCode".into()))?;
-            amount
-                .consensus_encode(&mut eng)
-                .map_err(|_| ConsensusError::Script("bip143 amount".into()))?;
-            txin.sequence
-                .consensus_encode(&mut eng)
-                .map_err(|_| ConsensusError::Script("bip143 nSequence".into()))?;
+            enc(&mut eng, &txin.previous_output);
+            enc(&mut eng, script_code);
+            enc(&mut eng, &amount);
+            enc(&mut eng, &txin.sequence);
         }
         eng.input(&hash_outputs);
-        tx.lock_time
-            .consensus_encode(&mut eng)
-            .map_err(|_| ConsensusError::Script("bip143 locktime".into()))?;
+        enc(&mut eng, &tx.lock_time);
         // Core: raw nHashType as uint32 LE — not the normalized enum value.
         eng.input(&raw_ty.to_le_bytes());
-        Ok(sha256d::Hash::from_engine(eng).to_byte_array())
+        Ok(eng.finish_double())
     }
 
     /// P2WPKH BIP143 hash: `script_pubkey` is native spk **or** nested redeem (`00 14 <20>`).
@@ -694,15 +686,11 @@ pub mod crypto {
     /// SHA256 of `compact_size(annex) || annex` (BIP341, annex includes `0x50`).
     pub fn annex_hash(annex: &[u8]) -> [u8; 32] {
         use bitcoin::consensus::encode::VarInt;
-        use bitcoin::consensus::Encodable;
-        use bitcoin::hashes::{sha256, HashEngine};
 
-        let mut eng = sha256::Hash::engine();
-        VarInt(annex.len() as u64)
-            .consensus_encode(&mut eng)
-            .expect("hash engines do not error");
+        let mut eng = Sha256Engine::new();
+        enc(&mut eng, &VarInt(annex.len() as u64));
         eng.input(annex);
-        sha256::Hash::from_engine(eng).to_byte_array()
+        eng.finish()
     }
 
     /// BIP341 signature hash. `leaf` is `None` on the key path (ext flag 0)
@@ -716,19 +704,14 @@ pub mod crypto {
         hash_type: bitcoin::sighash::TapSighashType,
         spent: &TapSpentHashes,
         annex_hash: Option<[u8; 32]>,
-        leaf: Option<(bitcoin::TapLeafHash, u32)>,
+        leaf: Option<(bitcoin::TapLeafHash, u32, u8)>,
         single_output_hash: &std::cell::OnceCell<Option<[u8; 32]>>,
         spent_value: u64,
         spent_script: &[u8],
     ) -> Result<[u8; 32], ConsensusError> {
-        use bitcoin::consensus::Encodable;
-        use bitcoin::hashes::{sha256, HashEngine};
-        use bitcoin::sighash::TapSighash;
-
         const SIGHASH_ALL: u8 = 0x01;
         const SIGHASH_SINGLE: u8 = 0x03;
         const SIGHASH_ANYONECANPAY: u8 = 0x80;
-        const KEY_VERSION: u8 = 0;
 
         let tx = &*job.tx;
         let txin = &tx.input[input_index.get()];
@@ -741,14 +724,11 @@ pub mod crypto {
         let anyone_can_pay = hash_type & SIGHASH_ANYONECANPAY != 0;
         let ext_flag = u8::from(leaf.is_some());
 
-        let mut eng = TapSighash::engine();
+        static TAP_SIGHASH: OnceLock<Sha256Engine> = OnceLock::new();
+        let mut eng = tagged_engine(&TAP_SIGHASH, b"TapSighash");
         eng.input(&[0, hash_type]);
-        tx.version
-            .consensus_encode(&mut eng)
-            .expect("hash engines do not error");
-        tx.lock_time
-            .consensus_encode(&mut eng)
-            .expect("hash engines do not error");
+        enc(&mut eng, &tx.version);
+        enc(&mut eng, &tx.lock_time);
         if !anyone_can_pay {
             let [sha_amounts, sha_scriptpubkeys] = spent.get(job)?;
             eng.input(&pre.sha_prevouts);
@@ -761,18 +741,10 @@ pub mod crypto {
         }
         eng.input(&[(ext_flag << 1) + u8::from(annex_hash.is_some())]);
         if anyone_can_pay {
-            txin.previous_output
-                .consensus_encode(&mut eng)
-                .expect("hash engines do not error");
-            spent_value
-                .consensus_encode(&mut eng)
-                .expect("hash engines do not error");
-            bitcoin::Script::from_bytes(spent_script)
-                .consensus_encode(&mut eng)
-                .expect("hash engines do not error");
-            txin.sequence
-                .consensus_encode(&mut eng)
-                .expect("hash engines do not error");
+            enc(&mut eng, &txin.previous_output);
+            enc(&mut eng, &spent_value);
+            enc(&mut eng, bitcoin::Script::from_bytes(spent_script));
+            enc(&mut eng, &txin.sequence);
         } else {
             eng.input(&(input_index.get() as u32).to_le_bytes());
         }
@@ -782,22 +754,21 @@ pub mod crypto {
         if output_type == SIGHASH_SINGLE {
             let output_hash = single_output_hash.get_or_init(|| {
                 tx.output.get(input_index.get()).map(|out| {
-                    let mut out_eng = sha256::Hash::engine();
-                    out.consensus_encode(&mut out_eng)
-                        .expect("hash engines do not error");
-                    sha256::Hash::from_engine(out_eng).to_byte_array()
+                    let mut out_eng = Sha256Engine::new();
+                    enc(&mut out_eng, out);
+                    out_eng.finish()
                 })
             });
             let output_hash = output_hash
                 .ok_or_else(|| ConsensusError::Script("tapscript sighash single".into()))?;
             eng.input(&output_hash);
         }
-        if let Some((tapleaf_hash, codeseparator_pos)) = leaf {
+        if let Some((tapleaf_hash, codeseparator_pos, key_version)) = leaf {
             eng.input(tapleaf_hash.as_byte_array());
-            eng.input(&[KEY_VERSION]);
+            eng.input(&[key_version]);
             eng.input(&codeseparator_pos.to_le_bytes());
         }
-        Ok(TapSighash::from_engine(eng).to_byte_array())
+        Ok(eng.finish())
     }
 
     /// Core `ScriptExecutionData` for one tapscript spend: the BIP341/342
@@ -847,11 +818,13 @@ pub mod crypto {
         }
 
         /// BIP341 signature message hash with BIP342 extension (Core
-        /// `SignatureHashSchnorr`, `SigVersion::TAPSCRIPT`, key version 0).
+        /// `SignatureHashSchnorr`, `SigVersion::TAPSCRIPT`): key version 0 for
+        /// BIP340 keys, 3 for SHRINCS keys (bip-checkshrincs).
         pub fn signature_hash(
             &self,
             hash_type: bitcoin::sighash::TapSighashType,
             codeseparator_pos: u32,
+            key_version: u8,
         ) -> Result<[u8; 32], ConsensusError> {
             tap_signature_hash(
                 self.job,
@@ -859,7 +832,7 @@ pub mod crypto {
                 hash_type,
                 self.spent,
                 self.annex_hash,
-                Some((self.tapleaf_hash, codeseparator_pos)),
+                Some((self.tapleaf_hash, codeseparator_pos, key_version)),
                 &self.single_output_hash,
                 self.spent_value,
                 self.spent_script,
@@ -881,13 +854,48 @@ pub mod crypto {
     }
 
     pub fn hash160(data: &[u8]) -> [u8; 20] {
-        use bitcoin::hashes::hash160;
-        *hash160::Hash::hash(data).as_byte_array()
+        use bitcoin::hashes::ripemd160;
+        let sha = rbitcoin_primitives::sha256::sha256(data);
+        *ripemd160::Hash::hash(&sha).as_byte_array()
     }
 
     pub fn sha256(data: &[u8]) -> [u8; 32] {
-        use bitcoin::hashes::sha256;
-        *sha256::Hash::hash(data).as_byte_array()
+        rbitcoin_primitives::sha256::sha256(data)
+    }
+
+    /// Legacy signature hash of one input. `SIGHASH_SINGLE` with no output
+    /// at the input's index hashes to one, as in Core. `None` when the
+    /// input index is out of range.
+    pub(crate) fn legacy_signature_hash(
+        cache: &bitcoin::sighash::SighashCache<&bitcoin::Transaction>,
+        input_index: usize,
+        script_code: &bitcoin::Script,
+        raw_ty: u32,
+    ) -> Option<[u8; 32]> {
+        let mut eng = bitcoin::io::FromStd::new(Sha256Engine::new());
+        let single_bug = cache
+            .legacy_encode_signing_data_to(&mut eng, input_index, script_code, raw_ty)
+            .is_sighash_single_bug()
+            .ok()?;
+        if single_bug {
+            let mut one = [0u8; 32];
+            one[0] = 1;
+            return Some(one);
+        }
+        Some(eng.into_inner().finish_double())
+    }
+
+    /// An engine for a BIP340 tagged hash, with `SHA256(tag) || SHA256(tag)`
+    /// already hashed. `cell` keeps that state for one tag.
+    pub(crate) fn tagged_engine(cell: &'static OnceLock<Sha256Engine>, tag: &[u8]) -> Sha256Engine {
+        cell.get_or_init(|| {
+            let tag_hash = rbitcoin_primitives::sha256::sha256(tag);
+            let mut eng = Sha256Engine::new();
+            eng.input(&tag_hash);
+            eng.input(&tag_hash);
+            eng
+        })
+        .clone()
     }
 
     pub fn sha1(data: &[u8]) -> [u8; 20] {

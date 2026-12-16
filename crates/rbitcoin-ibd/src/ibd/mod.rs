@@ -706,12 +706,6 @@ pub async fn ibd_outcome_cancellable(
     cancel: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
     perms: Option<Arc<rbitcoin_net::peers::PeerHub>>,
 ) -> Result<IbdOutcome, NetError> {
-    struct IbdModeGuard(std::sync::Arc<rbitcoin_query::Query>);
-    impl Drop for IbdModeGuard {
-        fn drop(&mut self) {
-            self.0.set_ibd_mode(false);
-        }
-    }
     /// Catch-up's sessions leave the hub's outbound count when it ends.
     struct FullOutboundGuard(Option<Arc<rbitcoin_net::peers::PeerHub>>);
     impl Drop for FullOutboundGuard {
@@ -721,8 +715,8 @@ pub async fn ibd_outcome_cancellable(
             }
         }
     }
-    hub.query.set_ibd_mode(true);
-    let _ibd_mode_guard = IbdModeGuard(Arc::clone(&hub.query));
+    // Only this engine connects blocks until catch-up returns.
+    let _catch_up = hub.begin_catch_up();
 
     if peers.is_empty() {
         return Err(NetError::Protocol("no peers for ibd"));
