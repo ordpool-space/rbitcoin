@@ -2513,8 +2513,9 @@ pub async fn block_height(State(st): State<AppState>, Path(height): Path<u32>) -
 
 /// `GET /block/:hash/header` → 80-byte header hex.
 pub async fn block_header(State(st): State<AppState>, Path(hash_hex): Path<String>) -> Response {
-    let Ok(hash) = parse_hash32(&hash_hex) else {
-        return not_found();
+    let hash = match hash_or_400(&hash_hex) {
+        Ok(h) => h,
+        Err(r) => return r,
     };
     match st.query.connected_block_header(&hash) {
         Ok(Some((_, rec))) => match st.query.wire_header_from_record(&rec) {
@@ -2522,33 +2523,34 @@ pub async fn block_header(State(st): State<AppState>, Path(hash_hex): Path<Strin
                 Ok(hex) => plain_ok(hex),
                 Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, e).into_response(),
             },
-            Err(e) => store_err(e),
+            Err(e) => block_store_err(e),
         },
-        Ok(None) => not_found(),
-        Err(e) => store_err(e),
+        Ok(None) => block_not_found(),
+        Err(e) => block_store_err(e),
     }
 }
 
 /// `GET /tx/:txid` → full Esplora transaction JSON (incl. asm/type/address).
 pub async fn tx_full(State(st): State<AppState>, Path(txid_hex): Path<String>) -> Response {
     handlers::spawn_join(move || {
-        let Ok(txid) = parse_hash32(&txid_hex) else {
-            return not_found();
+        let txid = match hash_or_400(&txid_hex) {
+            Ok(h) => h,
+            Err(r) => return r,
         };
         match tx_body_source(&st, &txid) {
             Ok(Some(TxBody::Stored(fk))) => match build_tx_json(&st.query, fk, st.network, None) {
                 Ok(v) => json_reply_here(v),
-                Err(e) => store_err(e),
+                Err(e) => tx_store_err(e),
             },
             Ok(Some(TxBody::Mempool(tx))) => {
                 match build_tx_json_from_tx(&st.query, &tx, st.network, None, st.mempool.as_deref())
                 {
                     Ok(v) => json_reply_here(v),
-                    Err(e) => store_err(e),
+                    Err(e) => tx_store_err(e),
                 }
             }
-            Ok(None) => not_found(),
-            Err(e) => store_err(e),
+            Ok(None) => tx_not_found(),
+            Err(e) => tx_store_err(e),
         }
     })
     .await
@@ -2557,19 +2559,20 @@ pub async fn tx_full(State(st): State<AppState>, Path(txid_hex): Path<String>) -
 /// `GET /tx/:txid/hex` → raw consensus-encoded transaction hex.
 pub async fn tx_hex(State(st): State<AppState>, Path(txid_hex): Path<String>) -> Response {
     handlers::spawn_join(move || {
-        let Ok(txid) = parse_hash32(&txid_hex) else {
-            return not_found();
+        let txid = match hash_or_400(&txid_hex) {
+            Ok(h) => h,
+            Err(r) => return r,
         };
         match tx_body_source(&st, &txid) {
             Ok(Some(TxBody::Stored(fk))) => match st.query.tx_wire_bytes(fk) {
                 Ok(raw) => plain_ok(rbitcoin_primitives::hex_encode(&(raw))),
-                Err(e) => store_err(e),
+                Err(e) => tx_store_err(e),
             },
             Ok(Some(TxBody::Mempool(tx))) => plain_ok(rbitcoin_primitives::hex_encode(
                 bitcoin::consensus::serialize(&tx),
             )),
-            Ok(None) => not_found(),
-            Err(e) => store_err(e),
+            Ok(None) => tx_not_found(),
+            Err(e) => tx_store_err(e),
         }
     })
     .await
@@ -2582,8 +2585,9 @@ pub async fn tx_status(
     AsOf(asof): AsOf,
 ) -> Response {
     handlers::spawn_join(move || {
-        let Ok(txid) = parse_hash32(&txid_hex) else {
-            return not_found();
+        let txid = match hash_or_400(&txid_hex) {
+            Ok(h) => h,
+            Err(r) => return r,
         };
         tx_status_reply(&st, &txid, asof, || {})
     })
@@ -2653,6 +2657,85 @@ pub fn plain_ok(body: String) -> Response {
 
 pub fn not_found() -> Response {
     (StatusCode::NOT_FOUND, "Not Found").into_response()
+}
+
+/// 400 with electrs' plain-text body (`HttpError::from(String)`,
+/// ordpool-electrs 9267405 `src/rest.rs:2091-2095`).
+pub fn bad_request(msg: &'static str) -> Response {
+    (StatusCode::BAD_REQUEST, msg).into_response()
+}
+
+/// 404 `Transaction not found`, electrs' answer for a txid it does not have
+/// (ordpool-electrs 9267405 `src/rest.rs:1358`, `:1402`, `:1476`).
+pub fn tx_not_found() -> Response {
+    (StatusCode::NOT_FOUND, "Transaction not found").into_response()
+}
+
+/// 404 `Block not found`, electrs' answer for a block hash it does not have
+/// (ordpool-electrs 9267405 `src/rest.rs:794-876`).
+pub fn block_not_found() -> Response {
+    (StatusCode::NOT_FOUND, "Block not found").into_response()
+}
+
+/// [`store_err`], with a missing row answered as [`tx_not_found`].
+pub fn tx_store_err(e: rbitcoin_query::QueryError) -> Response {
+    match e {
+        StoreError::NotFound => tx_not_found(),
+        e => store_err(e),
+    }
+}
+
+/// 404 `Transaction not found or is unconfirmed`, electrs' answer on
+/// `/merkle-proof` and `/merkleblock-proof` (ordpool-electrs 9267405
+/// `src/rest.rs:1428`, `:1444`).
+pub fn tx_unconfirmed_not_found() -> Response {
+    (
+        StatusCode::NOT_FOUND,
+        "Transaction not found or is unconfirmed",
+    )
+        .into_response()
+}
+
+/// [`store_err`], with a missing row answered as [`tx_unconfirmed_not_found`].
+pub fn tx_unconfirmed_store_err(e: rbitcoin_query::QueryError) -> Response {
+    match e {
+        StoreError::NotFound => tx_unconfirmed_not_found(),
+        e => store_err(e),
+    }
+}
+
+/// [`store_err`], with a missing row answered as [`block_not_found`].
+pub fn block_store_err(e: rbitcoin_query::QueryError) -> Response {
+    match e {
+        StoreError::NotFound => block_not_found(),
+        e => store_err(e),
+    }
+}
+
+/// A txid or block hash path segment in display order, or electrs' 400
+/// `Invalid hex hash` for anything that is not exactly 64 hex digits
+/// (`Txid` / `BlockHash` `from_str` fails with `HexToArrayError`,
+/// ordpool-electrs 9267405 `src/rest.rs:2107-2111`). A `0x` prefix is
+/// refused as electrs refuses it.
+#[allow(clippy::result_large_err)] // axum Response, same as the other handlers
+pub fn hash_or_400(s: &str) -> Result<[u8; 32], Response> {
+    // `parse_hash32` takes a `0x` prefix; electrs does not.
+    if !s.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Err(bad_request("Invalid hex hash"));
+    }
+    parse_hash32(s).map_err(|()| bad_request("Invalid hex hash"))
+}
+
+/// A `:hash` scripthash path segment, or electrs' 400: `Invalid hex string`
+/// when it is not hex of even length, `Invalid scripthash` when it is not
+/// 32 bytes (ordpool-electrs 9267405 `parse_scripthash`,
+/// `src/rest.rs:2064-2071`, and `From<FromHexError>`, `:2101-2106`).
+#[allow(clippy::result_large_err)] // axum Response, same as the other handlers
+pub fn scripthash_or_400(s: &str) -> Result<[u8; 32], Response> {
+    if !s.len().is_multiple_of(2) || !s.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Err(bad_request("Invalid hex string"));
+    }
+    parse_scripthash(s).map_err(|()| bad_request("Invalid scripthash"))
 }
 
 pub fn store_err(e: rbitcoin_query::QueryError) -> Response {

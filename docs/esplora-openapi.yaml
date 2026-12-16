@@ -13,9 +13,17 @@ info:
     ## Hashes
     Every txid and block hash is 64 hex characters in display order (the
     order Core and Esplora print). A scripthash is SHA256(scriptPubKey) in
-    digest order, not reversed. `a-f` and `A-F` are both accepted, as is an
-    optional `0x` or `0X` prefix. A malformed hash in a path or in `?asof=`
-    returns **404** `Not Found`.
+    digest order, not reversed. `a-f` and `A-F` are both accepted. As
+    electrs answers them, a path txid or block hash that is not 64 hex
+    digits (a `0x` prefix included) is **400** `Invalid hex hash`; a path
+    scripthash that is not hex of even length is **400** `Invalid hex
+    string`, and one that is not 32 bytes **400** `Invalid scripthash`; an
+    address that does not parse is **400** `Invalid Bitcoin address`, one
+    for another network **400** `Address on invalid network`. An unknown
+    txid is **404** `Transaction not found` (`Transaction not found or is
+    unconfirmed` on the merkle proofs), an unknown block **404** `Block not
+    found`. `/internal/*`, `/block/{hash}/txs/summary` and `?asof=` keep
+    **404** `Not Found` for a malformed hash.
 
     ## Stored block reads
     Hash-addressed block routes admit active blocks and blocks disconnected

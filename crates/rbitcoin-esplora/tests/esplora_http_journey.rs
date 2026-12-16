@@ -469,11 +469,11 @@ async fn mempool_spend_outspends_and_hex(pad: &HttpPad, spend: &bitcoin::Transac
 async fn junk_paths_asof_and_post(addr: SocketAddr, genesis: &[u8; 32]) {
     let h0hex = block_hash_hex(genesis);
     for (path, want) in [
-        ("/block/zz".to_string(), 404),
-        ("/tx/aa".into(), 404),
-        ("/scripthash/aa".into(), 404),
+        ("/block/zz".to_string(), 400),
+        ("/tx/aa".into(), 400),
+        ("/scripthash/aa".into(), 400),
         ("/block-height/nope".into(), 400),
-        ("/address/not-an-address".into(), 404),
+        ("/address/not-an-address".into(), 400),
         (format!("/tx/{h0hex}/outspend/nope"), 400),
         (format!("/tx/{}/outspend/0", "ab".repeat(32)), 404),
         ("/blocks/nope".into(), 400),
@@ -1622,7 +1622,11 @@ async fn reorged_out_tx_is_gone_unless_the_mempool_holds_it() {
         if path.ends_with("/status") {
             assert_eq!((st, body.as_str()), (200, r#"{"confirmed":false}"#));
         } else {
-            assert_eq!((st, body.as_str()), (404, "Not Found"), "never seen: {path}");
+            assert_eq!(
+                (st, body.as_str()),
+                (404, "Transaction not found"),
+                "never seen: {path}"
+            );
         }
     }
 
@@ -1930,7 +1934,7 @@ async fn unlisted_tx_is_503_while_a_reorg_holds_the_pool() {
         if path.ends_with("/status") {
             assert_eq!((st, body.as_str()), (200, r#"{"confirmed":false}"#), "{path}");
         } else {
-            assert_eq!((st, body.as_str()), (404, "Not Found"), "{path}");
+            assert_eq!((st, body.as_str()), (404, "Transaction not found"), "{path}");
         }
     }
 
@@ -2817,4 +2821,96 @@ async fn mempool_recent_vsize_rounds_up_as_core() {
         parent.weight().to_wu().div_ceil(4) + weight.div_ceil(4),
         "/mempool vsize sums each tx's ceil(weight/4): {body}"
     );
+}
+
+/// Contract with ordpool-electrs 9267405 on malformed and unknown path
+/// segments: status and plain-text body as electrs answers them.
+/// Address: `Invalid Bitcoin address` / `Address on invalid network` (400,
+/// `src/rest.rs:2026-2050`, `:2113-2118`). Scripthash: `Invalid hex string`
+/// / `Invalid scripthash` (400, `:2064-2071`, `:2101-2106`). Txid and block
+/// hash: `Invalid hex hash` (400, `:2107-2111`). Unknown: `Block not found`,
+/// `tx index out of range`, `Transaction not found`, `Transaction not found
+/// or is unconfirmed` (404, `:794-876`, `:1358-1476`).
+#[tokio::test(flavor = "current_thread")]
+async fn malformed_and_unknown_segments_answer_as_electrs() {
+    let (_dir, q) = temp_query("electrs-error-texts");
+    let q = Arc::new(q);
+    let cfg = EsploraConfig::with_network("127.0.0.1:0".parse().unwrap(), Network::Regtest);
+    let handle = run_esplora(cfg, Arc::clone(&q), None).await.expect("listen");
+    let addr = handle.local_addr;
+    let mut tip = Fk::NULL;
+    let mut last = None;
+    let mut hashes = Vec::new();
+    for h in 0..3u32 {
+        let (header, cb) = coinbase(h, tip, last);
+        tip = q.connect_block(Height(h), &header, &[cb]).unwrap();
+        last = Some(header.hash);
+        hashes.push(header.hash);
+    }
+    let expect = |path: String, st: u16, body: &'static str| (path, st, body);
+    let mut cases = Vec::new();
+    let mainnet = "1A1zP1eP5QGefi2DMPTfTL5SLmv7DivfNa";
+    for suffix in ["", "/utxo", "/txs", "/txs/chain", "/txs/mempool", "/txs/summary"] {
+        cases.push(expect(
+            format!("/address/xyz{suffix}"),
+            400,
+            "Invalid Bitcoin address",
+        ));
+        cases.push(expect(
+            format!("/address/{mainnet}{suffix}"),
+            400,
+            "Address on invalid network",
+        ));
+        cases.push(expect(format!("/scripthash/zz{suffix}"), 400, "Invalid hex string"));
+        cases.push(expect(format!("/scripthash/abc{suffix}"), 400, "Invalid hex string"));
+        cases.push(expect(format!("/scripthash/abcd{suffix}"), 400, "Invalid scripthash"));
+    }
+    let short = "ab".repeat(31);
+    let prefixed = format!("0x{}", "ab".repeat(32));
+    let unknown = "ee".repeat(32);
+    for bad in ["zz", short.as_str(), prefixed.as_str()] {
+        for suffix in [
+            "", "/header", "/raw", "/status", "/txids", "/txid/0", "/txs", "/txs/0",
+        ] {
+            cases.push(expect(format!("/block/{bad}{suffix}"), 400, "Invalid hex hash"));
+        }
+        for suffix in [
+            "", "/hex", "/raw", "/status", "/outspends", "/outspend/0", "/merkle-proof",
+            "/merkleblock-proof",
+        ] {
+            cases.push(expect(format!("/tx/{bad}{suffix}"), 400, "Invalid hex hash"));
+        }
+    }
+    for suffix in ["", "/header", "/raw", "/txids", "/txid/0", "/txs", "/txs/0"] {
+        cases.push(expect(format!("/block/{unknown}{suffix}"), 404, "Block not found"));
+    }
+    let known = block_hash_hex(&hashes[1]);
+    cases.push(expect(
+        format!("/block/{known}/txid/1"),
+        404,
+        "tx index out of range",
+    ));
+    for suffix in ["", "/hex", "/raw", "/outspends"] {
+        cases.push(expect(
+            format!("/tx/{unknown}{suffix}"),
+            404,
+            "Transaction not found",
+        ));
+    }
+    for suffix in ["/merkle-proof", "/merkleblock-proof"] {
+        cases.push(expect(
+            format!("/tx/{unknown}{suffix}"),
+            404,
+            "Transaction not found or is unconfirmed",
+        ));
+    }
+    let mut wrong = Vec::new();
+    for (path, st, body) in &cases {
+        let (got_st, got_body) = http_get(addr, path).await;
+        if (got_st, got_body.as_str()) != (*st, *body) {
+            wrong.push(format!("{path}: {got_st} {got_body:?}, want {st} {body:?}"));
+        }
+    }
+    assert!(wrong.is_empty(), "{} of {}:\n{}", wrong.len(), cases.len(), wrong.join("\n"));
+    handle.shutdown().await;
 }

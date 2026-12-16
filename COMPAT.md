@@ -829,6 +829,24 @@ Unstamped stale summaries return **404** without reconstructing witnesses.
 JSON `bits` is the compact-target **u32** (Esplora schema, not Core hex).
 `size` / `weight` are BIP144 total size and BIP141 weight (witness included).
 
+### Errors on malformed and unknown path segments
+
+Status and plain-text body follow ordpool-electrs `9267405` (`src/rest.rs`; mempool/electrs `e55bd2a` answers the same):
+
+| Segment | Answer | electrs |
+|---|---|---|
+| txid or block hash that is not 64 hex digits (a `0x` prefix included) | **400** `Invalid hex hash` | `From<HexToArrayError>`, `:2107-2111` |
+| `/scripthash/:hash` not hex of even length | **400** `Invalid hex string` | `From<FromHexError>`, `:2101-2106` |
+| `/scripthash/:hash` not 32 bytes | **400** `Invalid scripthash` | `parse_scripthash`, `:2064-2071` |
+| `/address/:address` that does not parse | **400** `Invalid Bitcoin address` | `From<address::ParseError>`, `:2113-2118` |
+| `/address/:address` of another network | **400** `Address on invalid network` | `address_to_scripthash`, `:2045-2049` |
+| unknown block on `/block/:hash` and its `/header`, `/raw`, `/txids`, `/txid/:i`, `/txs[/:start]` | **404** `Block not found` | `:794-876` |
+| `/block/:hash/txid/:i` past the last tx | **404** `tx index out of range` | `:866-868` |
+| unknown txid on `/tx/:txid` and its `/hex`, `/raw`, `/outspends` | **404** `Transaction not found` | `:1358`, `:1402`, `:1476` |
+| unknown or unconfirmed txid on `/merkle-proof`, `/merkleblock-proof` | **404** `Transaction not found or is unconfirmed` | `:1428`, `:1444` |
+
+These hold on every `/address/:address` and `/scripthash/:hash` route (stats, `/utxo`, `/txs`, `/txs/chain[/:last_seen_txid]`, `/txs/mempool`, `/txs/summary[/:last_seen_txid]`) and on every `/block/:hash` and `/tx/:txid` route above, `/status` included for a malformed segment. Where electrs answers a 200 instead of a 404 (`/tx/:txid/outspend/:vout` and `/block/:hash/status` of something unknown), rbitcoin keeps its 404 with the body above. `/internal/*`, `/block/:hash/txs/summary`, the `?asof=` parameter and unknown paths keep **404** `Not Found`.
+
 ### Tx
 
 This row covers `/tx/:txid` full JSON, `/hex`, `/raw`, `/status`, Electrum `/merkle-proof`, BIP37 `/merkleblock-proof`, and `/outspend(s)`.
