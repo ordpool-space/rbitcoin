@@ -1106,6 +1106,23 @@ fn offset_page(
     offset_page_at(q, &view, offset, order, k, reader)
 }
 
+/// The `k` rows after `offset` in `order`, sliced from `newest`, the
+/// whole history newest first ([`joined_all`]): the reference a reader
+/// page is held to, one unpaged join for every offset of a test. The
+/// paged join below the cap answers each offset with a join of its own;
+/// [`assert_every_offset_is_join`] holds it to the same rows.
+fn join_slice(
+    newest: &[ScriptHashTxSummary],
+    offset: usize,
+    order: HistoryOrder,
+    k: usize,
+) -> Vec<ScriptHashTxSummary> {
+    match order {
+        HistoryOrder::HeightAsc => newest.iter().rev().skip(offset).take(k).cloned().collect(),
+        _ => newest.iter().skip(offset).take(k).cloned().collect(),
+    }
+}
+
 /// Every offset of A's history up to past its end, in both orders: the
 /// reader's page and the page of the join below the cap are both the `k`
 /// rows after `offset` in the whole history.
@@ -1782,10 +1799,11 @@ fn row_checkpoints_name_list_pages_and_reads_start_there() {
         }
     }
     assert!(named.iter().all(|n| *n >= 2), "pages named {named:?}");
-    let rows = joined_all(&q, A).len();
+    let newest = joined_all(&q, A);
+    let rows = newest.len();
     for order in [HistoryOrder::HeightAsc, HistoryOrder::NewestFirst] {
         for offset in [rows / 2, rows - 30] {
-            let want = offset_page(&q, offset, order, 25, false);
+            let want = join_slice(&newest, offset, order, 25);
             let r0 = hinted_reads();
             assert_eq!(
                 offset_page(&q, offset, order, 25, true),
@@ -1825,7 +1843,7 @@ fn row_checkpoints_name_list_pages_and_reads_start_there() {
                 HistoryOrder::HeightAsc => row,
                 _ => rows - 1 - row,
             };
-            let want = offset_page(&q, offset, order, 25, false);
+            let want = join_slice(&newest, offset, order, 25);
             let r0 = hinted_reads();
             assert_eq!(offset_page(&q, offset, order, 25, true), want);
             let r1 = hinted_reads();
@@ -1865,7 +1883,7 @@ fn row_checkpoints_name_list_pages_and_reads_start_there() {
     q.drop_sh_rows(&sh);
     let r0 = hinted_reads();
     for order in [HistoryOrder::HeightAsc, HistoryOrder::NewestFirst] {
-        let want = offset_page(&q, rows / 2, order, 25, false);
+        let want = join_slice(&newest, rows / 2, order, 25);
         assert_eq!(offset_page(&q, rows / 2, order, 25, true), want);
     }
     assert_eq!(hinted_reads(), r0);
@@ -1898,6 +1916,13 @@ fn list_layout_names_creates_history_and_live_by_their_own_lists() {
     assert_eq!(layout.max_tail_pages, 3 * u64::from(q.max_sh_creates()));
 }
 
+/// A's large script in [`reorg_below_the_history`] and
+/// [`blocks_without_a_reorg_keep_the_free_counts`]: 40 pay blocks, then 20
+/// spend blocks before the scan (the history list) and 20 after it (the
+/// live list).
+const STEADY_CREATES: u32 = 16_000;
+const STEADY_PER_BLOCK: u32 = 400;
+
 /// A's large script with row checkpoints, then a reorg that takes out the
 /// quiet blocks, every live spend block and the last `back` history spend
 /// blocks. With `same` the same blocks connect again; else the coins those
@@ -1906,7 +1931,7 @@ fn list_layout_names_creates_history_and_live_by_their_own_lists() {
 /// spends the history list held above the fork are now in the live list,
 /// and the history pages they filled were freed.
 fn reorg_below_the_history(q: &Query, g: &mut Gen, same: bool) {
-    let a = large_script(q, g, 32_000, 800);
+    let a = large_script(q, g, STEADY_CREATES, STEADY_PER_BLOCK);
     for _ in 0..7 {
         quiet(q, g);
     }
@@ -1937,8 +1962,9 @@ fn reorg_below_the_history(q: &Query, g: &mut Gen, same: bool) {
             g.reconnect(q, h, hash);
         }
     } else {
-        let spent = &a[..16_000];
-        for c in spent[spent.len() - 800 * back as usize..].chunks(400) {
+        let per_block = STEADY_PER_BLOCK as usize;
+        let spent = &a[..STEADY_CREATES as usize / 2];
+        for c in spent[spent.len() - per_block * back as usize..].chunks(per_block / 2) {
             g.spend(q, c, 1);
         }
         for _ in 0..7 {
@@ -1948,14 +1974,16 @@ fn reorg_below_the_history(q: &Query, g: &mut Gen, same: bool) {
 }
 
 /// Every offset of A, in both orders and spread over its rows, is the
-/// join's when the reader starts its list reads at checkpoint pages.
+/// unpaged join's rows at that offset when the reader starts its list
+/// reads at checkpoint pages.
 fn assert_offsets_with_checkpoints_are_join(q: &Query) {
-    let rows = joined_all(q, A).len();
+    let newest = joined_all(q, A);
+    let rows = newest.len();
     for order in [HistoryOrder::HeightAsc, HistoryOrder::NewestFirst] {
         for offset in (0..rows).step_by(rows / 23) {
             assert_eq!(
                 offset_page(q, offset, order, 25, true),
-                offset_page(q, offset, order, 25, false),
+                join_slice(&newest, offset, order, 25),
                 "{order:?} {offset}"
             );
         }
@@ -2024,7 +2052,7 @@ fn the_seed_advances_from_a_checkpoint_on_the_best_chain() {
 fn blocks_without_a_reorg_keep_the_free_counts() {
     let (_dir, q) = new_query("shsr-rows-steady");
     let mut g = Gen::default();
-    let a = large_script(&q, &mut g, 32_000, 800);
+    let a = large_script(&q, &mut g, STEADY_CREATES, STEADY_PER_BLOCK);
     for _ in 0..7 {
         quiet(&q, &mut g);
     }
@@ -2046,7 +2074,8 @@ fn blocks_without_a_reorg_keep_the_free_counts() {
         b.extend(g.pay_each(&q, B, n));
         g.pay_each(&q, A, 200);
     }
-    for c in a[16_000..20_000].chunks(800) {
+    let half = STEADY_CREATES as usize / 2;
+    for c in a[half..half + 5 * STEADY_PER_BLOCK as usize].chunks(STEADY_PER_BLOCK as usize) {
         g.spend(&q, c, 1);
     }
     for c in b.chunks(1_000) {
