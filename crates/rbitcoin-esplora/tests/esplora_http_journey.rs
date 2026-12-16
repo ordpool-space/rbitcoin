@@ -2656,3 +2656,71 @@ async fn bulk_history_pins_one_chain_view_across_tip_extension_and_reorg() {
     handle.shutdown().await;
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// Contract with ordpool-electrs 9267405 (and mempool/electrs e55bd2a,
+/// Blockstream/electrs a5e1bd6): a `/mempool/recent` row's `value` is the
+/// sum of the tx's prevout values, its inputs (`src/new_index/mempool.rs:529`,
+/// `prevouts.values().map(|prevout| prevout.value.to_sat()).sum()`), so it
+/// is the outputs plus the fee.
+#[tokio::test(flavor = "current_thread")]
+async fn mempool_recent_value_is_the_input_sum() {
+    use bitcoin::absolute::LockTime;
+    use bitcoin::consensus::encode::serialize_hex;
+    use bitcoin::hashes::Hash;
+    use bitcoin::transaction::Version as TxVersion;
+    use bitcoin::{Amount, OutPoint, ScriptBuf, Sequence, Transaction, TxIn, TxOut, Witness};
+
+    let (dir, q) = temp_query("mempool-recent-value");
+    let q = Arc::new(q);
+    let mp_dir = dir.join("mp");
+    std::fs::create_dir_all(&mp_dir).unwrap();
+    let hub = rbitcoin_net::MempoolHub::open(&mp_dir, Arc::clone(&q)).unwrap();
+    hub.set_relay_enabled(true);
+    let cfg = EsploraConfig::with_network("127.0.0.1:0".parse().unwrap(), Network::Regtest);
+    let handle = run_esplora(cfg, Arc::clone(&q), Some(Arc::clone(&hub)))
+        .await
+        .expect("listen");
+    let mut pad = HttpPad {
+        q,
+        hub,
+        addr: handle.local_addr,
+        cbs: Vec::new(),
+        hashes: Vec::new(),
+        tip_fk: Fk::NULL,
+    };
+    for _ in 0..102u32 {
+        pad.connect(Vec::new());
+    }
+    let tx = Transaction {
+        version: TxVersion::TWO,
+        lock_time: LockTime::ZERO,
+        input: vec![TxIn {
+            previous_output: OutPoint {
+                txid: bitcoin::Txid::from_byte_array(pad.cbs[1]),
+                vout: 0,
+            },
+            script_sig: ScriptBuf::new(),
+            sequence: Sequence::MAX,
+            witness: Witness::new(),
+        }],
+        output: vec![
+            TxOut {
+                value: Amount::from_sat(30_0000_0000),
+                script_pubkey: ScriptBuf::from_bytes(vec![0x51]),
+            },
+            TxOut {
+                value: Amount::from_sat(20_0000_0000 - 3_000),
+                script_pubkey: ScriptBuf::from_bytes(vec![0x52]),
+            },
+        ],
+    };
+    let (st, body) = http_post(pad.addr, "/tx", serialize_hex(&tx).as_bytes()).await;
+    assert_eq!(st, 200, "POST /tx: {body}");
+    let (st, body) = http_get(pad.addr, "/mempool/recent").await;
+    assert_eq!(st, 200, "{body}");
+    let rows: Vec<Value> = serde_json::from_str(&body).unwrap();
+    assert_eq!(rows.len(), 1, "{body}");
+    assert_eq!(rows[0]["txid"], tx.compute_txid().to_string(), "{body}");
+    assert_eq!(rows[0]["fee"], 3_000, "{body}");
+    assert_eq!(rows[0]["value"], 50_0000_0000u64, "inputs, not outputs: {body}");
+}

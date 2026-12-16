@@ -3151,7 +3151,8 @@ pub async fn mempool_recent(State(st): State<AppState>) -> Response {
                 "txid": block_hash_hex(&r.txid.to_byte_array()),
                 "fee": r.fee_sat,
                 "vsize": r.weight.saturating_add(3) / 4,
-                "value": r.value_sat,
+                // electrs: the prevouts' sum, so the outputs plus the fee.
+                "value": r.value_sat.saturating_add(r.fee_sat),
             })
         })
         .collect();

@@ -872,7 +872,7 @@ paths:
                     txid: { $ref: "#/components/schemas/Hash" }
                     fee: { type: integer, description: sats }
                     vsize: { type: integer }
-                    value: { type: integer, description: total output value in sats }
+                    value: { type: integer, description: "sum of the inputs' prevout values in sats (outputs plus fee), as electrs" }
   /mempool/removed:
     get:
       tags: [mempool]
