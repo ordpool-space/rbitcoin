@@ -1324,3 +1324,44 @@ fn a_marker_is_seeded_again_at_the_recheck_at_either_depth() {
     );
     assert!(c.q.sh_unspent_queue_stale() >= 1, "at the recheck");
 }
+
+/// The seed leaves out a tracked script electrs does not index: the wait
+/// queues it once, the seed folds none of its lists and keeps no set or
+/// row checkpoints for it, removing those a store still holds, and it is
+/// not queued again. Readiness then counts the other scripts only.
+#[test]
+fn the_seed_leaves_out_a_script_electrs_skips() {
+    use crate::sh_totals::skipped_tracked;
+    let (mut c, _genesis, a, r) = skipped_tracked("sh-unspent-skip");
+    c.q.set_sh_unspent(true, u64::MAX);
+    quiet_blocks(&mut c, SH_UNSPENT_DEEP_ANCHOR_DEPTH);
+    c.q.keep_sh_unspent(&r, S, &set(1, 2)).unwrap();
+    assert!(c.q.sh_unspent_load(&r, S).unwrap().is_some(), "a stale set");
+    let cp = rbitcoin_query::sh_rows::ShRowsCheckpoint {
+        height: 1,
+        rows_below: 0,
+        prev_hash: [0; 32],
+        pages: std::array::from_fn(|_| None),
+    };
+    c.q.set_sh_rows_checkpoints(&r, vec![cp]).unwrap();
+    assert!(c.q.sh_rows_checkpoints(&r).is_some(), "stale checkpoints");
+    let tracked = c.q.sh_spend.tracked_len() as u64;
+    assert_eq!(tracked, 3, "A, R and C are above the cap");
+    assert!(c.q.sh_unspent_wait(std::time::Duration::ZERO));
+    let lines = seed_queue(&c);
+    let r_hex = hex(&r);
+    assert!(
+        lines.iter().all(|l| !l.contains(&r_hex)),
+        "R not folded: {lines:?}"
+    );
+    assert!(lines.iter().any(|l| l.contains(&hex(&a))), "A folded");
+    for depth in [S, D] {
+        assert_eq!(c.q.sh_unspent_load(&r, depth).unwrap(), None, "no set");
+        assert!(c.q.sh_unspent_load(&a, depth).unwrap().is_some());
+    }
+    assert!(c.q.sh_rows_checkpoints(&r).is_none(), "no row checkpoints");
+    assert_eq!(c.q.sh_unspent_queue_stale(), 0, "R is not queued again");
+    // C crossed the cap in the quiet blocks; its history is not filled.
+    let p = c.q.sh_unspent_progress().unwrap();
+    assert_eq!((p.seeded, p.tracked), (1, tracked - 1), "A of A and C");
+}

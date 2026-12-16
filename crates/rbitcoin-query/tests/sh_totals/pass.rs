@@ -380,3 +380,26 @@ fn a_script_electrs_leaves_out_gets_no_kept_totals() {
     assert_eq!(kept.records.get(&r), None);
     assert_eq!(c.joined(&r), ScriptHashChainStats::default());
 }
+
+/// The shared pass over the tracked scripts leaves out a script electrs
+/// does not index: the pass holds only the other script, and only that one
+/// is kept.
+#[test]
+fn the_shared_pass_leaves_out_a_script_electrs_skips() {
+    let (c, _genesis, a, r) = skipped_tracked("sh-totals-skip-shared");
+    c.q.set_sh_totals(true);
+    c.q.force_sh_totals_path(Some(ShSpendHistoryPath::Sequential));
+    assert_eq!(
+        c.q.sh_totals_seed_next(Default::default(), &mut Free(false))
+            .unwrap(),
+        None,
+        "the shared pass starts"
+    );
+    let state = c.q.sh_totals_pass_state().unwrap().expect("a pass");
+    assert_eq!(state.scripts, vec![a], "A only");
+    seed_all(&c);
+    let kept = c.q.sh_totals.snapshot();
+    assert_eq!(kept.records.keys().collect::<Vec<_>>(), vec![&a]);
+    assert_eq!(kept.records.get(&a), Some(&c.lifted(&a)));
+    assert!(!kept.records.contains_key(&r));
+}

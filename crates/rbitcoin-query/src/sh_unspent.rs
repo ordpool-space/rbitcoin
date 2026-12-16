@@ -613,25 +613,31 @@ impl Query {
         Ok(())
     }
 
-    /// The readiness of the kept sets; `None` without `--sh-unspent`.
+    /// The readiness of the kept sets; `None` without `--sh-unspent`. A
+    /// tracked script the seed found electrs does not index has no sets and
+    /// counts as neither seeded nor tracked.
     pub fn sh_unspent_progress(&self) -> Option<ShUnspentProgress> {
         if !self.sh_unspent_enabled() {
             return None;
         }
         let keys = self.sh_spend.snapshot()?;
         let k = self.sh_unspent.kept();
-        let seeded = keys
+        let tracked: Vec<&[u8; 32]> = keys
             .keys
             .keys()
+            .filter(|sh| !self.sh_seed_skip_known(sh))
+            .collect();
+        let seeded = tracked
+            .iter()
             .filter(|sh| {
                 ShUnspentDepth::ALL
                     .iter()
-                    .all(|d| k.files.contains_key(&(**sh, *d)))
+                    .all(|d| k.files.contains_key(&(***sh, *d)))
             })
             .count() as u64;
         Some(ShUnspentProgress {
             seeded,
-            tracked: keys.keys.len() as u64,
+            tracked: tracked.len() as u64,
             bytes: k.bytes,
         })
     }
@@ -642,7 +648,8 @@ impl Query {
     /// the limit, or whose set's anchor fell more than
     /// [`SH_UNSPENT_REFRESH_LAG`] blocks behind its depth (a too-many
     /// marker: [`SH_UNSPENT_TOO_MANY_RECHECK`] blocks), in scripthash
-    /// order. The number newly queued; the queue takes at
+    /// order; not a script the seed found electrs does not index. The
+    /// number newly queued; the queue takes at
     /// most [`SH_UNSPENT_SEED_QUEUE`].
     pub fn sh_unspent_queue_stale(&self) -> usize {
         if !self.sh_unspent_enabled() {
@@ -665,7 +672,11 @@ impl Query {
             let k = self.sh_unspent.kept();
             keys.keys
                 .keys()
-                .filter(|sh| keys.history_done.contains(*sh) && !k.unkeepable.contains(*sh))
+                .filter(|sh| {
+                    keys.history_done.contains(*sh)
+                        && !k.unkeepable.contains(*sh)
+                        && !self.sh_seed_skip_known(sh)
+                })
                 .filter(|sh| {
                     ShUnspentDepth::ALL
                         .iter()
@@ -1072,7 +1083,9 @@ impl Query {
     /// both its sets: the deep one first, then the shallow one, which
     /// starts from the deep one when its own set cannot be moved forward.
     /// Paced to the read budget after every list read; a cancelled seed
-    /// keeps nothing more.
+    /// keeps nothing more. A script electrs does not index
+    /// ([`Self::sh_seed_skips`]) is not folded, and whatever is kept for it
+    /// is removed.
     fn sh_unspent_seed(
         &self,
         sh: &[u8; 32],
@@ -1080,6 +1093,11 @@ impl Query {
         pacer: &mut dyn ShSpendPacer,
     ) -> Result<(), QueryError> {
         if !self.sh_unspent_enabled() || self.sh_spend.history_complete(sh) != Some(true) {
+            return Ok(());
+        }
+        if self.sh_seed_skips(sh)? {
+            self.drop_sh_unspent(sh);
+            self.drop_sh_rows(sh);
             return Ok(());
         }
         let Some(view) = self.pin_sh_chain_view()? else {

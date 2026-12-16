@@ -1064,3 +1064,89 @@ fn the_pass_seeds_the_fewest_creates_first() {
     assert_eq!(kept.records.get(&small), Some(&c.lifted(&small)));
     assert_eq!(kept.records.get(&big), Some(&c.lifted(&big)));
 }
+
+/// A script electrs does not index (`OP_RETURN` first).
+pub(crate) const R: &[u8] = &[0x6a, 0x01, 0x02];
+
+/// A chain with A and the `OP_RETURN` script R paid in every block, both
+/// above the cap of 2 and tracked by the spend index with a complete
+/// history: R by its creates, though its views have none. Returns the
+/// chain, the genesis txid, and the scripthashes of A and R.
+pub(crate) fn skipped_tracked(label: &str) -> (Chain, [u8; 32], [u8; 32], [u8; 32]) {
+    let mut c = Chain::new(label);
+    let g = c.coinbase(&[(50, B)]);
+    let genesis = g.tx.txid;
+    c.q.set_genesis_coinbase_txid(genesis);
+    c.block(&[g], 0);
+    for v in 1..=4 {
+        let cb = c.coinbase(&[(10 * v, A), (0, R)]);
+        c.block(&[cb], 0);
+    }
+    track(&c, 2);
+    let (a, r) = (script_hash(A), script_hash(R));
+    assert!(rbitcoin_query::scripthash::electrs_skips_script(R));
+    assert_eq!(c.q.scripthash_create_count(&r).unwrap(), 0, "no views");
+    for sh in [&a, &r] {
+        assert_eq!(c.q.sh_spend.history_complete(sh), Some(true), "tracked");
+    }
+    (c, genesis, a, r)
+}
+
+/// The per-script pass over the tracked scripts leaves out a script
+/// electrs does not index: it is not queued and not folded, and only the
+/// other script is kept. Queued for its own seed, it is still not kept.
+#[test]
+fn the_tracked_pass_leaves_out_a_script_electrs_skips() {
+    let (c, _genesis, a, r) = skipped_tracked("sh-totals-skip-per-script");
+    c.q.set_sh_totals(true);
+    c.q.force_sh_totals_path(Some(PerScript));
+    assert_eq!(c.q.sh_totals_queue_tracked().unwrap(), 1, "A only");
+    let next = || {
+        c.q.sh_totals_seed_next(Default::default(), &mut Free(false))
+            .unwrap()
+    };
+    assert_eq!(next(), Some(a));
+    assert_eq!(next(), None, "R is not seeded");
+    assert!(c.q.sh_totals.queue_seed(&r));
+    assert_eq!(next(), Some(r), "a queued R is taken");
+    let kept = c.q.sh_totals.snapshot();
+    assert_eq!(kept.records.keys().collect::<Vec<_>>(), vec![&a]);
+    assert_eq!(kept.records.get(&a), Some(&c.lifted(&a)));
+    assert!(!kept.records.contains_key(&r));
+    assert_eq!(c.joined(&r), ScriptHashChainStats::default());
+}
+
+/// Kept totals a store holds for a script electrs does not index (written
+/// before the views left it out) are removed by the next pass over the
+/// tracked scripts, and its stats are zero again.
+#[test]
+fn the_tracked_pass_removes_kept_totals_of_a_script_electrs_skips() {
+    let (c, genesis, a, r) = skipped_tracked("sh-totals-skip-kept");
+    c.q.set_sh_totals(true);
+    c.q.force_sh_totals_path(Some(PerScript));
+    seed_queue(&c);
+    assert!(c.q.sh_totals.snapshot().records.contains_key(&a));
+    let mut c = c;
+    let cb = c.coinbase(&[(1, C)]);
+    c.block(&[cb], 0);
+    let path = c
+        ._dir
+        .path()
+        .join(rbitcoin_query::sh_totals::SH_TOTALS_NAME);
+    let mut bytes = std::fs::read(&path).unwrap();
+    let at = bytes
+        .windows(32)
+        .position(|w| w == a)
+        .expect("A's record written");
+    bytes[at..at + 32].copy_from_slice(&r);
+    std::fs::write(&path, &bytes).unwrap();
+    let c = c.reopen(genesis);
+    let stale = c.q.sh_totals.snapshot().records.get(&r).cloned();
+    assert!(stale.is_some(), "R's record loaded");
+    c.q.sh_totals_queue_tracked().unwrap();
+    assert!(
+        !c.q.sh_totals.snapshot().records.contains_key(&r),
+        "removed"
+    );
+    assert_eq!(c.joined(&r), ScriptHashChainStats::default());
+}

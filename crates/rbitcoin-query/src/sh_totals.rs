@@ -996,6 +996,13 @@ impl Query {
         }
     }
 
+    /// Remove the kept totals of `sh`, if any.
+    fn drop_sh_totals_of(&self, sh: &[u8; 32]) {
+        if self.sh_totals.write().records.remove(sh).is_some() {
+            self.sh_totals.dirty.store(true, AtomicOrdering::SeqCst);
+        }
+    }
+
     /// Seed the oldest queued script ([`ShTotals::queue_seed`]); with none
     /// queued, run the shared pass under way ([`Self::sh_totals_pass_run`]),
     /// or seed the next tracked script of the pass
@@ -1058,22 +1065,24 @@ impl Query {
     /// Begin a pass: every script the spend index tracks with a complete
     /// history and no kept totals, fewest creates first and by scripthash
     /// among equals, so the scripts that cost the least leave the 503
-    /// first. The scripts the pass holds.
+    /// first. A script electrs does not index
+    /// ([`crate::scripthash::electrs_skips_script`]) is left out and its
+    /// kept totals, if any, removed. The scripts the pass holds.
     pub fn sh_totals_queue_tracked(&self) -> Result<usize, QueryError> {
         let mut creates = 0u64;
         let todo: VecDeque<[u8; 32]> = match self.sh_spend.snapshot() {
             Some(keys) if self.sh_totals_passes() => {
-                let unkept: Vec<[u8; 32]> = {
-                    let kept = self.sh_totals.read();
-                    keys.history_done
-                        .iter()
-                        .filter(|sh| keys.keys.contains_key(*sh) && !kept.records.contains_key(*sh))
-                        .copied()
-                        .collect()
-                };
-                let mut todo = Vec::with_capacity(unkept.len());
-                for sh in unkept {
-                    todo.push((self.scripthash_create_count(&sh)?, sh));
+                let mut todo = Vec::new();
+                for sh in keys
+                    .history_done
+                    .iter()
+                    .filter(|sh| keys.keys.contains_key(*sh))
+                {
+                    if self.sh_seed_skips(sh)? {
+                        self.drop_sh_totals_of(sh);
+                    } else if !self.sh_totals.holds(sh) {
+                        todo.push((self.scripthash_create_count(sh)?, *sh));
+                    }
                 }
                 todo.sort_unstable();
                 creates = todo.iter().map(|(n, _)| u64::from(*n)).sum();
@@ -1131,7 +1140,9 @@ impl Query {
     /// scripthash view, moved to the kept height and stored only if both
     /// blocks are still on the best chain, the kept height did not change
     /// meanwhile, and the set has room. Nothing for a script already kept,
-    /// without a complete spend history, or with totals off.
+    /// without a complete spend history, or with totals off. A script
+    /// electrs does not index ([`Self::sh_seed_skips`]) is not folded and
+    /// its kept totals, if any, are removed.
     pub(crate) fn sh_totals_seed(
         &self,
         sh: &[u8; 32],
@@ -1139,6 +1150,10 @@ impl Query {
         pacer: &mut dyn ShSpendPacer,
     ) -> Result<(), QueryError> {
         if !self.sh_totals_enabled() || self.sh_spend.history_complete(sh) != Some(true) {
+            return Ok(());
+        }
+        if self.sh_seed_skips(sh)? {
+            self.drop_sh_totals_of(sh);
             return Ok(());
         }
         let Some(view) = self.pin_sh_chain_view()? else {
