@@ -637,8 +637,9 @@ impl Query {
     }
 
     /// Queue for the background seed every tracked script with a complete
-    /// history that lacks a set, keeps one a read cannot start from
-    /// ([`kept_set_answers`]), or whose set's anchor fell more than
+    /// history that lacks a set, keeps a marker a read cannot start from
+    /// (no coins, or other than `--utxos-limit` and one) or a set above
+    /// the limit, or whose set's anchor fell more than
     /// [`SH_UNSPENT_REFRESH_LAG`] blocks behind its depth (a too-many
     /// marker: [`SH_UNSPENT_TOO_MANY_RECHECK`] blocks), in scripthash
     /// order. The number newly queued; the queue takes at
@@ -1219,8 +1220,11 @@ impl Query {
     /// paid since are unspent at `view`, the read is too many. A read that
     /// would need the whole history (neither set's block on the best chain
     /// at or below `view`, a marker without its coins, or one whose coins
-    /// no longer prove the script over the limit) never folds it: see
-    /// [`Self::sh_unspent_whole_history`]. A fold that reads more than a
+    /// no longer prove the script over the limit) never folds it where the
+    /// seed keeps a set for `view` (`view` at or above the deep set's
+    /// target): the script is queued first, its markers are folded anew,
+    /// and the read is seeding. Below that it folds the whole history. A
+    /// fold that reads more than a
     /// reader page's budget (which queues the script too), the whole
     /// history, and a set larger than `--heavy-sh-creates` outputs hold
     /// the heavy turn (a read without it is refused, marked so that its
