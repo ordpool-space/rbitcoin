@@ -78,6 +78,24 @@ pub fn take_sh_unspent_set_decodes() -> u64 {
     SET_DECODES.with(|c| c.replace(0))
 }
 
+#[cfg(debug_assertions)]
+thread_local! {
+    static FOLDS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+/// Kept-set folds begun on this thread since the last call, which resets
+/// it.
+#[cfg(debug_assertions)]
+#[doc(hidden)]
+pub fn take_sh_unspent_folds() -> u64 {
+    FOLDS.with(|c| c.replace(0))
+}
+
+fn note_fold() {
+    #[cfg(debug_assertions)]
+    FOLDS.with(|c| c.set(c.get() + 1));
+}
+
 fn note_set_decode() {
     #[cfg(debug_assertions)]
     SET_DECODES.with(|c| c.set(c.get() + 1));
@@ -91,9 +109,9 @@ fn note_fold_coins(n: usize) {
 }
 /// Fks per list read of a fold.
 const SH_UNSPENT_WINDOW: usize = 4096;
-/// A set over `--utxos-limit` at its anchor is seeded again once the view
-/// is this many blocks above its anchor, as spends may have brought it
-/// under.
+/// A set over `--utxos-limit` at its anchor is seeded again once its
+/// anchor is this many blocks behind its depth, as spends may have brought
+/// it under.
 pub const SH_UNSPENT_TOO_MANY_RECHECK: u32 = 144;
 
 /// The unspent outputs of one script as of its anchor block.
@@ -237,6 +255,9 @@ struct ShUnspentKept {
     bytes: u64,
     tick: u64,
     unkeepable: HashSet<[u8; 32]>,
+    /// Scripts whose marker a read found unable to answer: their next seed
+    /// folds a marker anchored below its target anew, however fresh.
+    refold: HashSet<[u8; 32]>,
 }
 
 #[derive(Clone, Copy)]
@@ -245,6 +266,19 @@ struct KeptFile {
     last_read: u64,
     anchor: u32,
     too_many: bool,
+    coins: u64,
+}
+
+/// A kept set a read can start from without the script's whole history:
+/// a marker holding the limit and one coin, or a set of at most the limit.
+/// A marker of other coins (none, or kept under another limit) and a set
+/// above the limit are folded anew by the seed.
+fn kept_set_answers(too_many: bool, coins: u64, limit: u32) -> bool {
+    if too_many {
+        coins == u64::from(limit) + 1
+    } else {
+        coins <= u64::from(limit)
+    }
 }
 
 /// The kept unspent sets (`--sh-unspent`) and the scripts queued for the
@@ -289,6 +323,12 @@ impl ShUnspent {
     /// when the queue is full; a script already queued stays where it is.
     pub fn queue_seed(&self, sh: &[u8; 32]) -> bool {
         self.seeds.queue(sh)
+    }
+
+    /// Queue `sh` for the background seed ahead of every queued script
+    /// ([`SeedQueue::queue_first`]), for a read that waits for it.
+    pub fn queue_seed_first(&self, sh: &[u8; 32]) -> bool {
+        self.seeds.queue_first(sh)
     }
 
     /// Scripts queued for the seed, counting the one being seeded.
@@ -350,7 +390,7 @@ impl Query {
     }
 
     fn list_sh_unspent(&self) {
-        let mut found: Vec<(SetKey, u64, u32, bool)> = Vec::new();
+        let mut found: Vec<(SetKey, u64, ShUnspentHead)> = Vec::new();
         if let Ok(dir) = std::fs::read_dir(self.sh_unspent_dir()) {
             for entry in dir.flatten() {
                 let name = entry.file_name();
@@ -366,9 +406,7 @@ impl Query {
                 let len = entry.metadata().map(|m| m.len()).ok();
                 let head = sh_unspent_read_head(&entry.path());
                 match (key, len, head) {
-                    (Some(key), Some(len), Some((anchor, too_many))) => {
-                        found.push((key, len, anchor, too_many));
-                    }
+                    (Some(key), Some(len), Some(head)) => found.push((key, len, head)),
                     _ => {
                         let _ = std::fs::remove_file(entry.path());
                     }
@@ -380,7 +418,7 @@ impl Query {
         *k = ShUnspentKept::default();
         let max = self.sh_unspent.max_bytes.load(AtomicOrdering::SeqCst);
         let max_keys = self.sh_unspent.max_keys();
-        for ((sh, depth), len, anchor, too_many) in found {
+        for ((sh, depth), len, head) in found {
             if k.files.len() >= max_keys || k.bytes.saturating_add(len) > max {
                 let _ = std::fs::remove_file(self.sh_unspent_path(&sh, depth));
                 continue;
@@ -392,8 +430,9 @@ impl Query {
                 KeptFile {
                     bytes: len,
                     last_read,
-                    anchor,
-                    too_many,
+                    anchor: head.anchor.0,
+                    too_many: head.too_many,
+                    coins: head.coins,
                 },
             );
             k.bytes += len;
@@ -565,6 +604,7 @@ impl Query {
                 last_read,
                 anchor: set.anchor.0,
                 too_many: set.too_many,
+                coins: set.coins.len() as u64,
             },
         ) {
             k.bytes -= old.bytes;
@@ -597,10 +637,12 @@ impl Query {
     }
 
     /// Queue for the background seed every tracked script with a complete
-    /// history that lacks a set, or whose set's anchor fell more than
+    /// history that lacks a set, keeps a marker a read cannot start from
+    /// (no coins, or other than `--utxos-limit` and one) or a set above
+    /// the limit, or whose set's anchor fell more than
     /// [`SH_UNSPENT_REFRESH_LAG`] blocks behind its depth (a too-many
-    /// marker: [`SH_UNSPENT_TOO_MANY_RECHECK`] blocks behind its anchor),
-    /// in scripthash order. The number newly queued; the queue takes at
+    /// marker: [`SH_UNSPENT_TOO_MANY_RECHECK`] blocks), in scripthash
+    /// order. The number newly queued; the queue takes at
     /// most [`SH_UNSPENT_SEED_QUEUE`].
     pub fn sh_unspent_queue_stale(&self) -> usize {
         if !self.sh_unspent_enabled() {
@@ -618,6 +660,7 @@ impl Query {
             return 0;
         };
         let h = view.height.0;
+        let limit = self.utxos_limit();
         let mut stale: Vec<[u8; 32]> = {
             let k = self.sh_unspent.kept();
             keys.keys
@@ -628,8 +671,12 @@ impl Query {
                         .iter()
                         .any(|d| match k.files.get(&(**sh, *d)) {
                             None => true,
+                            Some(f) if !kept_set_answers(f.too_many, f.coins, limit) => true,
                             Some(f) if f.too_many => {
-                                h >= f.anchor.saturating_add(SH_UNSPENT_TOO_MANY_RECHECK)
+                                h >= f
+                                    .anchor
+                                    .saturating_add(d.blocks())
+                                    .saturating_add(SH_UNSPENT_TOO_MANY_RECHECK)
                             }
                             Some(f) => {
                                 h > f
@@ -705,14 +752,13 @@ impl ShUnspentHead {
     }
 }
 
-/// Anchor height and too-many flag from the header of the set file at
-/// `path`; `None` when it does not start with one.
-fn sh_unspent_read_head(path: &std::path::Path) -> Option<(u32, bool)> {
+/// The header of the set file at `path`; `None` when it does not start
+/// with one.
+fn sh_unspent_read_head(path: &std::path::Path) -> Option<ShUnspentHead> {
     use std::io::Read;
     let mut head = [0u8; SH_UNSPENT_HEAD_LEN];
     std::fs::File::open(path).ok()?.read_exact(&mut head).ok()?;
-    let head = ShUnspentHead::parse(&head)?;
-    Some((head.anchor.0, head.too_many))
+    ShUnspentHead::parse(&head)
 }
 
 /// A script's creates and spending transactions, read in fk order, folded
@@ -848,6 +894,7 @@ impl Query {
         ceiling: usize,
         step: &mut dyn FnMut() -> Result<bool, QueryError>,
     ) -> Result<Option<ShUnspentFolded>, QueryError> {
+        note_fold();
         let gap = self.sh_spend_fold_gap(sh, view)?;
         let genesis = self.genesis_coinbase_fk()?;
         let limit = self.utxos_limit() as usize;
@@ -1051,14 +1098,21 @@ impl Query {
         else {
             return Ok(());
         };
-        self.sh_unspent_advance(sh, ShUnspentDepth::Shallow, &view, Some(deep), &mut step)?;
+        if self
+            .sh_unspent_advance(sh, ShUnspentDepth::Shallow, &view, Some(deep), &mut step)?
+            .is_some()
+        {
+            self.sh_unspent.kept().refold.remove(sh);
+        }
         Ok(())
     }
 
     /// Keep the set of `sh` at `depth` as of that many blocks below `view`
     /// and return it; `None` when `step` stopped the fold. A too-many
-    /// marker less than [`SH_UNSPENT_TOO_MANY_RECHECK`] blocks old, with
-    /// more coins than `--utxos-limit`, is kept as it is. Otherwise the fold
+    /// marker less than [`SH_UNSPENT_TOO_MANY_RECHECK`] blocks behind its
+    /// depth, with more coins than `--utxos-limit`, is kept as it is,
+    /// unless a read asked for the script anew and the target is above it.
+    /// Otherwise the fold
     /// starts from the first of the set at `depth` and `fallback` whose
     /// block is on the best chain at or below the target, and from the
     /// whole history without one.
@@ -1076,9 +1130,16 @@ impl Query {
         };
         let own = self.sh_unspent_load(sh, depth)?;
         if let Some(set) = &own {
+            let asked = set.anchor.0 < target && self.sh_unspent.kept().refold.contains(sh);
             let fresh_marker = set.too_many
                 && set.coins.len() > self.utxos_limit() as usize
-                && view.height.0 < set.anchor.0.saturating_add(SH_UNSPENT_TOO_MANY_RECHECK);
+                && view.height.0
+                    < set
+                        .anchor
+                        .0
+                        .saturating_add(depth.blocks())
+                        .saturating_add(SH_UNSPENT_TOO_MANY_RECHECK)
+                && !asked;
             if fresh_marker && self.sh_unspent_anchor_live(set.anchor)? {
                 return Ok(own);
             }
@@ -1154,24 +1215,29 @@ impl Query {
     /// The read starts from the shallow set, or from the deep one when a
     /// reorg took the shallow set's block out of the best chain or `view`
     /// is below it, and folds in the creates and spending transactions
-    /// above that set's block. When neither set's block is on the best
-    /// chain at or below `view`, it folds the whole history and queues the
-    /// script for the seed. A too-many marker starts the read from its
+    /// above that set's block. A too-many marker starts the read from its
     /// coins: while more than `--utxos-limit` of them and of the outputs
-    /// paid since are unspent at `view`, the read is too many; once not,
-    /// or for a marker without them, the read folds the whole history and
-    /// queues the script. A fold that reads more than a reader page's
-    /// budget (which queues the script too), the whole history, and a set
-    /// larger than `--heavy-sh-creates` outputs hold the heavy turn
-    /// (a read without it is refused, marked so that its
+    /// paid since are unspent at `view`, the read is too many. A read that
+    /// would need the whole history (neither set's block on the best chain
+    /// at or below `view`, a marker without its coins, or one whose coins
+    /// no longer prove the script over the limit) never folds it where the
+    /// seed keeps a set for `view` (`view` at or above the deep set's
+    /// target): the script is queued first, its markers are folded anew,
+    /// and the read is seeding. Below that it folds the whole history. A
+    /// fold that reads more than a
+    /// reader page's budget (which queues the script too), the whole
+    /// history, and a set larger than `--heavy-sh-creates` outputs hold
+    /// the heavy turn (a read without it is refused, marked so that its
     /// [`crate::scripthash::heavy_turn_job`] runs again holding it, the
     /// answer's JSON included).
     ///
     /// `None` leaves the read to the join: `--sh-unspent` off, a thread
     /// without the reader, or a script at or below the cap. Refusals: a
     /// spend history that is not complete is
-    /// [`ShSpendRefusal::Building`]; a script without either set, which
-    /// is queued, is [`StoreError::ShTotalsSeeding`]; a set larger than
+    /// [`ShSpendRefusal::Building`]; a script without either set, or one
+    /// whose read would need its whole history where the seed keeps a set
+    /// for `view`, which is queued first, is
+    /// [`StoreError::ShTotalsSeeding`]; a set larger than
     /// the byte cap is [`ShSpendRefusal::PageBudget`]; more than
     /// `--utxos-limit` outputs unspent at `view` is
     /// [`StoreError::TooManyUtxos`], however many the script held before.
@@ -1244,8 +1310,8 @@ impl Query {
     /// its coins, the first fk above its block (`None` when its block is
     /// `view`), and whether it is a too-many marker. A marker at `view`
     /// with more than `limit` coins is too many. No set, or a marker
-    /// without more than `limit` coins, is the whole history: the script is
-    /// queued and the read needs the heavy turn.
+    /// without more than `limit` coins, is the whole history
+    /// ([`Self::sh_unspent_whole_history`]).
     fn sh_unspent_read_start(
         &self,
         sh: &[u8; 32],
@@ -1269,17 +1335,36 @@ impl Query {
                 Ok((set.coins, Some(lo), false))
             }
             _ => {
-                self.sh_unspent.queue_seed(sh);
-                self.require_heavy_turn()?;
+                self.sh_unspent_whole_history(sh, view)?;
                 Ok((Vec::new(), Some(0), false))
             }
         }
     }
 
+    /// A read of `sh` at `view` that only the whole history answers. Where
+    /// the seed keeps a set the read can start from (`view` at or above
+    /// the deep set's target), the script is queued ahead of the others,
+    /// its markers are folded anew however fresh, and the read is
+    /// [`StoreError::ShTotalsSeeding`] without folding anything. Below that
+    /// (an `asof` older than both sets) the script is queued and the read
+    /// needs the heavy turn, under which it folds the whole history.
+    fn sh_unspent_whole_history(&self, sh: &[u8; 32], view: &ChainView) -> Result<(), QueryError> {
+        let seeded_for_view = self
+            .sh_visible_through_height()
+            .is_some_and(|h| view.height.0.saturating_add(SH_UNSPENT_DEEP_ANCHOR_DEPTH) >= h);
+        if seeded_for_view {
+            self.sh_unspent.kept().refold.insert(*sh);
+            self.sh_unspent.queue_seed_first(sh);
+            return Err(StoreError::ShTotalsSeeding);
+        }
+        self.sh_unspent.queue_seed(sh);
+        self.require_heavy_turn()
+    }
+
     /// [`Self::sh_unspent_fold_within`] from `coins` at fk `lo`. From a
     /// marker (`marker`) whose coins no longer prove the script over the
     /// limit, which says nothing of the rest of its set, the whole history
-    /// instead, under the heavy turn, and the script is queued.
+    /// instead ([`Self::sh_unspent_whole_history`]).
     #[allow(clippy::too_many_arguments)]
     fn sh_unspent_read_fold(
         &self,
@@ -1295,8 +1380,7 @@ impl Query {
         if !marker || folded.is_err() {
             return Ok(folded);
         }
-        self.sh_unspent.queue_seed(sh);
-        self.require_heavy_turn()?;
+        self.sh_unspent_whole_history(sh, view)?;
         self.sh_unspent_fold_within(sh, Vec::new(), 0, view, ceiling, limit)
     }
 
@@ -1307,7 +1391,8 @@ impl Query {
     /// than `ceiling`: its count when it is the answer (its block is
     /// `view`), else the larger of its count (a marker holds `limit` and
     /// one) and `limit`. A script without either set is queued for
-    /// the seed and refused with [`StoreError::ShTotalsSeeding`].
+    /// the seed ahead of the others and refused with
+    /// [`StoreError::ShTotalsSeeding`].
     fn sh_unspent_base_within(
         &self,
         sh: &[u8; 32],
@@ -1341,7 +1426,7 @@ impl Query {
             }
         }
         if !kept {
-            self.sh_unspent.queue_seed(sh);
+            self.sh_unspent.queue_seed_first(sh);
             return Err(StoreError::ShTotalsSeeding);
         }
         Ok(Ok(None))

@@ -1729,7 +1729,8 @@ async fn reads_above_the_cap_while_the_index_builds_are_503_building() {
 /// seeding` with `Retry-After: 60` until the background seed has run, then
 /// the body the uncapped join gives, on the address and the scripthash
 /// routes, on the live tip and on `asof` of the tip, with and without the
-/// heavy turn.
+/// heavy turn. A set kept as a marker without coins is the same 503 until
+/// the seed folds it again.
 #[tokio::test]
 async fn utxo_above_the_entry_bound_answers_from_the_kept_set() {
     let (addr, spk) = regtest_p2wpkh();
@@ -1775,6 +1776,36 @@ async fn utxo_above_the_entry_bound_answers_from_the_kept_set() {
         let (hst, heavy) = http_get(at, r).await;
         q.set_heavy_sh_creates(rbitcoin_query::DEFAULT_HEAVY_SH_CREATES);
         assert_eq!((hst, &heavy), (st, &body), "{r} under the heavy turn");
+    }
+    // A marker without coins proves nothing at the view: 503 seeding at
+    // once, without the heavy turn, and the seed's fold answers again.
+    let shk = script_hash(spk.as_bytes());
+    for d in rbitcoin_query::sh_unspent::ShUnspentDepth::ALL {
+        let set = q.sh_unspent_load(&shk, d).unwrap().expect("kept");
+        let marker = rbitcoin_query::sh_unspent::ShUnspentSet {
+            anchor: set.anchor,
+            too_many: true,
+            coins: Vec::new(),
+        };
+        q.keep_sh_unspent(&shk, d, &marker).unwrap();
+    }
+    for r in &routes {
+        let (st, _, retry, body) = refusal_get(at, r).await;
+        assert_eq!(
+            (st, body.as_str(), retry.as_deref()),
+            (503, rbitcoin_store::error::SH_TOTALS_SEEDING, Some("60")),
+            "{r}"
+        );
+    }
+    assert_eq!(
+        q.sh_unspent_seed_next(Default::default(), &mut NoPace)
+            .unwrap(),
+        Some(shk)
+    );
+    for r in &routes {
+        let (st, body) = http_get(at, r).await;
+        assert_eq!(st, 200, "{r}: {body}");
+        assert_eq!(serde_json::from_str::<Vec<Value>>(&body).unwrap().len(), 28, "{r}");
     }
     handle.shutdown().await;
     let _ = std::fs::remove_dir_all(&dir);
