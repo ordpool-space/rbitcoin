@@ -39,7 +39,7 @@ info:
     `POST /txs/package` are not stamped. `/internal/mempool/*` is stamped.
     If two sequential fetches disagree on the hash, drop the batch
     and restart. If the pin leaves the best chain mid-request, the response is
-    **503** `chain view moved`. A handler error on a route that already took a
+    **503** `chain view moved`, with `Retry-After: 1`. A handler error on a route that already took a
     pin still carries the chain-tip headers. A bad `?asof=` is rejected before
     that pin and does not.
 
