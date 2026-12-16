@@ -965,6 +965,7 @@ No `--sh-index`.
 
 This row covers `/mempool`, `/mempool/txids`, `/mempool/txids/page[/:last]`, `/mempool/recent` (accept-order ring), `/mempool/removed` (dialect; next row), and `/fee-estimates`.
 A `/mempool/recent` row's `value` is the sum of the tx's prevout values (outputs plus fee), as electrs computes it (ordpool-electrs `9267405` and mempool/electrs `e55bd2a` `src/new_index/mempool.rs:529`, Blockstream/electrs `a5e1bd6` `src/new_index/mempool.rs:460`).
+`vsize` on `/mempool` and `/mempool/recent` is BIP141 vsize, `ceil(weight / 4)`, as Bitcoin Core rounds it. Deliberate deviation (reason: Bitcoin Core / BIP141): electrs rounds down (ordpool-electrs `9267405` `src/util/fees.rs:16`, `tx.weight().to_wu() / 4`, read by `src/new_index/mempool.rs:527` and summed at `:728-731`), so a tx whose weight is not a multiple of 4 is one vbyte larger here.
 `/mempool/txids` is encoded directly to JSON bytes.
 It is shared across concurrent and sequential hits at the same `mempool_sequence` via singleflight.
 It is bounded with `GET /block-template` by a 64 MiB reply-byte budget held across 64 KiB write frames until dropped.

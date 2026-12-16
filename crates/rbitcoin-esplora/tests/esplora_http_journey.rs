@@ -2724,3 +2724,97 @@ async fn mempool_recent_value_is_the_input_sum() {
     assert_eq!(rows[0]["fee"], 3_000, "{body}");
     assert_eq!(rows[0]["value"], 50_0000_0000u64, "inputs, not outputs: {body}");
 }
+
+/// Deliberate deviation from electrs: `/mempool/recent` `vsize` is BIP141
+/// vsize, `ceil(weight / 4)`, as Bitcoin Core rounds it. ordpool-electrs
+/// 9267405 rounds down (`src/util/fees.rs:16`, `tx.weight().to_wu() / 4`).
+/// The second tx spends a P2WSH output with a witness, so its weight is not
+/// a multiple of 4.
+#[tokio::test(flavor = "current_thread")]
+async fn mempool_recent_vsize_rounds_up_as_core() {
+    use bitcoin::absolute::LockTime;
+    use bitcoin::consensus::encode::serialize_hex;
+    use bitcoin::hashes::Hash;
+    use bitcoin::transaction::Version as TxVersion;
+    use bitcoin::{Amount, OutPoint, ScriptBuf, Sequence, Transaction, TxIn, TxOut, Witness};
+
+    let (dir, q) = temp_query("mempool-recent-vsize");
+    let q = Arc::new(q);
+    let mp_dir = dir.join("mp");
+    std::fs::create_dir_all(&mp_dir).unwrap();
+    let hub = rbitcoin_net::MempoolHub::open(&mp_dir, Arc::clone(&q)).unwrap();
+    hub.set_relay_enabled(true);
+    let cfg = EsploraConfig::with_network("127.0.0.1:0".parse().unwrap(), Network::Regtest);
+    let handle = run_esplora(cfg, Arc::clone(&q), Some(Arc::clone(&hub)))
+        .await
+        .expect("listen");
+    let mut pad = HttpPad {
+        q,
+        hub,
+        addr: handle.local_addr,
+        cbs: Vec::new(),
+        hashes: Vec::new(),
+        tip_fk: Fk::NULL,
+    };
+    for _ in 0..102u32 {
+        pad.connect(Vec::new());
+    }
+    let witness_script = ScriptBuf::from_bytes(vec![0x51]);
+    let p2wsh = ScriptBuf::new_p2wsh(&witness_script.wscript_hash());
+    let parent = Transaction {
+        version: TxVersion::TWO,
+        lock_time: LockTime::ZERO,
+        input: vec![TxIn {
+            previous_output: OutPoint {
+                txid: bitcoin::Txid::from_byte_array(pad.cbs[1]),
+                vout: 0,
+            },
+            script_sig: ScriptBuf::new(),
+            sequence: Sequence::MAX,
+            witness: Witness::new(),
+        }],
+        output: vec![TxOut {
+            value: Amount::from_sat(50_0000_0000 - 2_000),
+            script_pubkey: p2wsh,
+        }],
+    };
+    let (st, body) = http_post(pad.addr, "/tx", serialize_hex(&parent).as_bytes()).await;
+    assert_eq!(st, 200, "POST /tx parent: {body}");
+    let child = Transaction {
+        version: TxVersion::TWO,
+        lock_time: LockTime::ZERO,
+        input: vec![TxIn {
+            previous_output: OutPoint {
+                txid: parent.compute_txid(),
+                vout: 0,
+            },
+            script_sig: ScriptBuf::new(),
+            sequence: Sequence::MAX,
+            witness: Witness::from_slice(&[witness_script.as_bytes()]),
+        }],
+        output: vec![TxOut {
+            value: Amount::from_sat(50_0000_0000 - 5_000),
+            script_pubkey: ScriptBuf::from_bytes(vec![0x51]),
+        }],
+    };
+    let weight = child.weight().to_wu();
+    assert_ne!(weight % 4, 0, "fixture weight {weight} must not divide by 4");
+    let (st, body) = http_post(pad.addr, "/tx", serialize_hex(&child).as_bytes()).await;
+    assert_eq!(st, 200, "POST /tx child: {body}");
+    let (st, body) = http_get(pad.addr, "/mempool/recent").await;
+    assert_eq!(st, 200, "{body}");
+    let rows: Vec<Value> = serde_json::from_str(&body).unwrap();
+    let row = rows
+        .iter()
+        .find(|r| r["txid"] == child.compute_txid().to_string())
+        .unwrap_or_else(|| panic!("child missing: {body}"));
+    assert_eq!(row["vsize"], weight.div_ceil(4), "ceil(weight/4): {body}");
+    let (st, body) = http_get(pad.addr, "/mempool").await;
+    assert_eq!(st, 200, "{body}");
+    let info: Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(
+        info["vsize"],
+        parent.weight().to_wu().div_ceil(4) + weight.div_ceil(4),
+        "/mempool vsize sums each tx's ceil(weight/4): {body}"
+    );
+}
