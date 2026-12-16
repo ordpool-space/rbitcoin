@@ -1,11 +1,12 @@
 //! Answers the spend-index reader serves for a script above
 //! `--max-sh-creates` are bounded by outputs, as a counted read is: a
-//! transaction with more outputs than the cap is refused from its
-//! `create.loc` row before its body is decoded, and the outputs paying the
-//! script count against the reader's bound and its heavy turn.
+//! transaction with more outputs than the outputs bound of the cap
+//! ([`sh_outputs_bound`]) is refused from its `create.loc` row before its
+//! body is decoded, and the outputs paying the script count against the
+//! reader's bound and its heavy turn.
 
 use super::*;
-use rbitcoin_query::scripthash::{HistoryFilter, ScriptHashTxSummary};
+use rbitcoin_query::scripthash::{sh_outputs_bound, HistoryFilter, ScriptHashTxSummary};
 use rbitcoin_query::sh_spend_reader::{
     allow_sh_spend_reader, set_sh_spend_reader_max_entries, set_sh_spend_reader_page_budget,
     ShSpendBound,
@@ -113,22 +114,27 @@ fn entries_and_outputs(q: &Query) -> (u64, u64, u64) {
     (entries, listed, outputs)
 }
 
-/// A transaction paying A once and C `T` times has `T + 1` outputs. Every
-/// unpaged reader answer refuses it with [`QueryError::ShTxOutputsCap`]
-/// from its `create.loc` row, so no decode of the read holds its body.
+/// A transaction paying A once and C `B - 1` times has `B` outputs, `B`
+/// the outputs bound of `T`, more than `T`: every unpaged reader answer is
+/// served. One paying C `B` times has `B + 1` outputs: every unpaged
+/// reader answer refuses it with [`QueryError::ShTxOutputsCap`] from its
+/// `create.loc` row, so no decode of the read holds its body.
 #[test]
 fn an_unpaged_reader_answer_refuses_a_transaction_past_the_cap_before_its_decode() {
+    let b = u32::try_from(sh_outputs_bound(T)).unwrap();
     let (_dir, q) = new_query("shoc-unpaged-tx");
     let mut g = Gen::default();
     tracked_a(&q, &mut g);
     assert!(all_ok(&unpaged_reader(&q, u64::MAX)), "served below");
-    pay_wide(&q, &mut g, 1, T);
+    pay_wide(&q, &mut g, 1, b - 1);
+    assert!(all_ok(&unpaged_reader(&q, u64::MAX)), "served at the bound");
+    pay_wide(&q, &mut g, 1, b);
     let _ = q.sample_reset_sh_decode_wave_peak();
     let u = unpaged_reader(&q, u64::MAX);
     assert!(
         all_err(&u, |e| matches!(
             e,
-            QueryError::ShTxOutputsCap { outputs, cap } if *outputs == T + 1 && *cap == T
+            QueryError::ShTxOutputsCap { outputs, cap } if *outputs == b + 1 && *cap == T
         )),
         "{u:?}"
     );
@@ -194,16 +200,18 @@ fn an_unpaged_reader_answer_takes_the_heavy_turn_on_outputs() {
     );
 }
 
-/// A reader page values only its own rows, and refuses a body past the cap
-/// before decoding it: a page row from a transaction with `T + 1`
-/// outputs, a page spender with an input from such a transaction, and a
-/// cursor that is one, each with [`QueryError::ShTxOutputsCap`].
+/// A reader page values only its own rows, and refuses a body past the
+/// outputs bound `B` of the cap before decoding it: a page row from a
+/// transaction with `B + 1` outputs, a page spender with an input from
+/// such a transaction, and a cursor that is one, each with
+/// [`QueryError::ShTxOutputsCap`].
 #[test]
 fn a_reader_page_refuses_a_transaction_past_the_cap_before_its_decode() {
+    let b = u32::try_from(sh_outputs_bound(T)).unwrap();
     let tx_cap = |r: &Result<Vec<ScriptHashTxSummary>, QueryError>| {
         matches!(
             r,
-            Err(QueryError::ShTxOutputsCap { outputs, cap }) if *outputs == T + 1 && *cap == T
+            Err(QueryError::ShTxOutputsCap { outputs, cap }) if *outputs == b + 1 && *cap == T
         )
     };
     // A row of the page.
@@ -211,7 +219,7 @@ fn a_reader_page_refuses_a_transaction_past_the_cap_before_its_decode() {
     let mut g = Gen::default();
     tracked_a(&q, &mut g);
     assert_eq!(reader_page(&q, None, 5).unwrap().len(), 5);
-    pay_wide(&q, &mut g, 1, T);
+    pay_wide(&q, &mut g, 1, b);
     let _ = q.sample_reset_sh_decode_wave_peak();
     let r = reader_page(&q, None, 5);
     assert!(tx_cap(&r), "{r:?}");
@@ -222,7 +230,7 @@ fn a_reader_page_refuses_a_transaction_past_the_cap_before_its_decode() {
     let (_dir, q) = new_query("shoc-page-parent");
     let mut g = Gen::default();
     let a = tracked_a(&q, &mut g);
-    let wide = pay_wide(&q, &mut g, 0, T + 1);
+    let wide = pay_wide(&q, &mut g, 0, b + 1);
     let cb = g.tx(&[], &[(10_000, C)]);
     let spend = g.tx(&[(a[1], 0), (wide, 0)], &[(900, C)]);
     g.block(&q, &[cb, spend]);
@@ -236,19 +244,21 @@ fn a_reader_page_refuses_a_transaction_past_the_cap_before_its_decode() {
 }
 
 /// A reader page counts the outputs paying the script beyond the first of
-/// each transaction it decodes: two rows paying A `T` times each put the
-/// page past the cap, refused with [`QueryError::ShOutputsCap`]. A page of
-/// rows paying A once each, below them, is served.
+/// each transaction it decodes: two rows paying A `B` times each, `B` the
+/// outputs bound of the cap, put the page past that bound, refused with
+/// [`QueryError::ShOutputsCap`]. A page of rows paying A once each, below
+/// them, is served.
 #[test]
 fn a_reader_page_counts_the_outputs_its_rows_pay() {
+    let b = u32::try_from(sh_outputs_bound(T)).unwrap();
     let (_dir, q) = new_query("shoc-page-outputs");
     let mut g = Gen::default();
     tracked_a(&q, &mut g);
-    let first = pay_wide(&q, &mut g, T, 0);
-    pay_wide(&q, &mut g, T, 0);
+    let first = pay_wide(&q, &mut g, b, 0);
+    pay_wide(&q, &mut g, b, 0);
     let r = reader_page(&q, None, 5);
     assert!(
-        matches!(r, Err(QueryError::ShOutputsCap { outputs, cap }) if outputs > T && cap == T),
+        matches!(r, Err(QueryError::ShOutputsCap { outputs, cap }) if outputs > b && cap == T),
         "{r:?}"
     );
     let below = reader_page(&q, Some(first), 25).unwrap();

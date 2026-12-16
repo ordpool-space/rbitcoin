@@ -180,12 +180,12 @@ impl Drop for MaxShCreatesLifted {
 }
 
 /// [`StoreError::ShTxOutputsCap`] for a transaction of `n_out` outputs
-/// above `cap` (0: no cap). Checked from its `create.loc` row before its
-/// body is decoded: a create's whole output body decodes at once, so a
-/// transaction past the cap would hold that many decoded outputs however
-/// few of them pay the script.
+/// above [`sh_outputs_bound`] of `cap` (0: no cap). Checked from its
+/// `create.loc` row before its body is decoded: a create's whole output
+/// body decodes at once, so a transaction past the bound would hold that
+/// many decoded outputs however few of them pay the script.
 fn refuse_tx_outputs_past(n_out: u64, cap: u32) -> Result<(), QueryError> {
-    if cap > 0 && n_out > u64::from(cap) {
+    if cap > 0 && n_out > sh_outputs_bound(cap) {
         return Err(StoreError::ShTxOutputsCap {
             outputs: u32::try_from(n_out).unwrap_or(u32::MAX),
             cap,
@@ -195,12 +195,12 @@ fn refuse_tx_outputs_past(n_out: u64, cap: u32) -> Result<(), QueryError> {
 }
 
 /// [`StoreError::ShOutputsCap`] once `extra`, the outputs paying the script
-/// beyond the first of each transaction, passes `cap` (0: no cap). Every
-/// row of a newest page pays the script or spends from it at least once,
-/// so the extra outputs, not the rows, are what such a page can hold
-/// without bound.
+/// beyond the first of each transaction, passes [`sh_outputs_bound`] of
+/// `cap` (0: no cap). Every row of a newest page pays the script or spends
+/// from it at least once, so the extra outputs, not the rows, are what such
+/// a page can hold without bound.
 fn refuse_extra_outputs_past(extra: u64, cap: u32) -> Result<(), QueryError> {
-    if cap > 0 && extra > u64::from(cap) {
+    if cap > 0 && extra > sh_outputs_bound(cap) {
         return Err(StoreError::ShOutputsCap {
             outputs: u32::try_from(extra).unwrap_or(u32::MAX),
             cap,
@@ -220,6 +220,30 @@ fn extra_outputs_of(wave: &[ScriptHashOutpoint]) -> u64 {
     fks.sort_unstable();
     fks.dedup();
     (wave.len() - fks.len()) as u64
+}
+
+/// Outputs a scripthash read under `--max-sh-creates` = `cap` may hold
+/// before it is refused; `cap` 0 has no bound. It bounds the outputs paying
+/// the script that an unpaged read expands ([`StoreError::ShOutputsCap`]),
+/// the outputs beyond the first of each transaction on a newest page no
+/// longer than its limit (the same error), and the outputs of one
+/// transaction paying the script, checked before its decode
+/// ([`StoreError::ShTxOutputsCap`]).
+///
+/// The cap counts creates, the transactions paying the script, and a read
+/// is admitted on that count. A transaction can pay the script more than
+/// once and can carry more outputs than the cap, so an outputs bound equal
+/// to the cap would refuse scripts the create cap admits. The bound is the
+/// spend-index reader's entry bound
+/// ([`crate::sh_spend_reader::sh_spend_reader_max_entries`]), which bounds
+/// the same unpaged answers, counting outputs in place of creates, when the
+/// reader serves them: one answer is held to the same number of outputs
+/// whichever path serves it. A refused unpaged read holds at most this many
+/// outputs plus one decode wave, and one decode holds at most the wave
+/// budget ([`SH_JOIN_WAVE_OUTPUTS`], at most the cap) or, for a single
+/// transaction larger than that, this bound.
+pub fn sh_outputs_bound(cap: u32) -> u64 {
+    crate::sh_spend_reader::sh_spend_reader_max_entries(cap)
 }
 
 /// Class A expand / spend-join wave. Bounds decoded `txout` pages in RAM.
@@ -261,8 +285,9 @@ struct UnpagedOutputs<'q> {
 /// What an unpaged read's output count is refused past.
 #[derive(Clone, Copy)]
 enum OutputsBound {
-    /// `--max-sh-creates` outputs ([`StoreError::ShOutputsCap`]), none while
-    /// this thread holds [`MaxShCreatesLifted`].
+    /// [`sh_outputs_bound`] of `--max-sh-creates`
+    /// ([`StoreError::ShOutputsCap`]), none while this thread holds
+    /// [`MaxShCreatesLifted`].
     Cap,
     /// The spend-index reader's entry bound
     /// ([`crate::sh_spend_reader::sh_spend_reader_max_entries`]): the
@@ -1426,11 +1451,12 @@ impl Query {
         } else {
             let t_a = std::time::Instant::now();
             // The read counts the outputs paying the script wave by wave,
-            // refuses a transaction past the cap before its decode, refuses
-            // past its bound and takes the heavy turn past
+            // refuses a transaction past [`sh_outputs_bound`] before its
+            // decode, refuses past its bound and takes the heavy turn past
             // `--heavy-sh-creates` outputs ([`Self::expand_creates_counted`]).
-            // The reader serves a script above the create cap, so its bound
-            // is the reader's entry bound, not the cap.
+            // The reader serves a script above the create cap, so its count
+            // starts at the reader's list entries under the reader's entry
+            // bound.
             let creates = self.expand_creates_counted(scripthash, &fks, need, &mut counted)?;
             let class_a_us = t_a.elapsed().as_micros();
             let t_s = std::time::Instant::now();
@@ -1719,7 +1745,7 @@ impl Query {
         match bound {
             OutputsBound::Cap => {
                 let cap = self.sh_decode_cap();
-                if cap > 0 && outputs > u64::from(cap) {
+                if cap > 0 && outputs > sh_outputs_bound(cap) {
                     return Err(StoreError::ShOutputsCap {
                         outputs: u32::try_from(outputs).unwrap_or(u32::MAX),
                         cap,
@@ -1743,7 +1769,8 @@ impl Query {
 
     /// `--max-sh-creates`, or 0 (no cap) while this thread holds
     /// [`MaxShCreatesLifted`]: the outputs a decode of an unpaged read may
-    /// hold for one transaction, and a capped read's output bound.
+    /// hold for one transaction, and what a capped read's output bound
+    /// ([`sh_outputs_bound`]) is derived from.
     fn sh_decode_cap(&self) -> u32 {
         if MAX_SH_CREATES_LIFTED.with(std::cell::Cell::get) {
             0
@@ -1754,7 +1781,8 @@ impl Query {
 
     /// Expand `fks` for a counted unpaged read: decode in output-bounded
     /// waves ([`Self::expand_create_fks_waved`]), refuse before decoding a
-    /// create whose `n_out` alone exceeds the cap, and after each wave count
+    /// create whose `n_out` alone exceeds [`sh_outputs_bound`], and after
+    /// each wave count
     /// the outputs paying the script ([`Self::count_unpaged_outputs`], which
     /// refuses past the count's [`OutputsBound`] and takes the heavy turn
     /// past `--heavy-sh-creates`). The refusal comes before the next wave is
@@ -1767,11 +1795,12 @@ impl Query {
         counted: &mut UnpagedOutputs<'q>,
     ) -> Result<Vec<ScriptHashOutpoint>, QueryError> {
         // A create's whole output body decodes in one `expand_create_fks_wave`
-        // call, so a transaction whose total `n_out` exceeds the cap would
-        // hold that many decoded outputs at once, however few of them pay the
-        // script. Refuse it before the decode (its `n_out` is read from
-        // create.loc metadata first, [`StoreError::ShTxOutputsCap`]), so no
-        // decode of a counted read holds more than `--max-sh-creates` outputs.
+        // call, so a transaction whose total `n_out` exceeds the outputs bound
+        // would hold that many decoded outputs at once, however few of them
+        // pay the script. Refuse it before the decode (its `n_out` is read
+        // from create.loc metadata first, [`StoreError::ShTxOutputsCap`]), so
+        // no decode of a counted read holds more than [`sh_outputs_bound`]
+        // outputs.
         let decode_cap = self.sh_decode_cap();
         self.expand_create_fks_waved(
             scripthash,
@@ -2965,10 +2994,10 @@ impl Query {
 
     /// The spend read of a page no longer than its limit, under the bounds
     /// [`Self::sh_matched_outs_within`] puts on the page's body decode: a
-    /// transaction past `--max-sh-creates` outputs is refused from its
+    /// transaction past [`sh_outputs_bound`] outputs is refused from its
     /// `create.loc` row before its decode ([`StoreError::ShTxOutputsCap`]),
-    /// and more than the cap of outputs paying the script beyond the first
-    /// of each transaction after the wave that passed it
+    /// and more than that bound of outputs paying the script beyond the
+    /// first of each transaction after the wave that passed it
     /// ([`StoreError::ShOutputsCap`]), so the read holds no more than that
     /// many outputs plus one wave. With the cap lifted nothing is refused.
     fn expand_creates_short(
@@ -3001,10 +3030,11 @@ impl Query {
     }
 
     /// [`Self::sh_matched_outs`] under `cap` (0: none): a transaction with
-    /// more outputs than `cap` is refused from its `create.loc` row before
-    /// its body is decoded ([`StoreError::ShTxOutputsCap`]), and more than
-    /// `cap` outputs paying the script beyond the first of each transaction
-    /// are refused after the wave that passed it
+    /// more outputs than [`sh_outputs_bound`] of `cap` is refused from its
+    /// `create.loc` row before its body is decoded
+    /// ([`StoreError::ShTxOutputsCap`]), and more outputs paying the script
+    /// beyond the first of each transaction than that bound are refused
+    /// after the wave that passed it
     /// ([`refuse_extra_outputs_past`]). For every page body: a newest page's
     /// rows and its spenders' parents, a reader page's, and a reader
     /// cursor.

@@ -64,8 +64,9 @@ fn peak_by<R>(f: impl FnOnce() -> R) -> (R, u64) {
 
 /// The script every create pays.
 const A: &[u8] = &[0x52];
-/// Outputs per paying transaction for the accumulate shape.
-const OUTS_PER_TX: u32 = 5_000;
+/// Paying transactions of the answered read at the outputs bound: the
+/// bound at the default cap is split evenly among them.
+const AT_BOUND_TXS: u32 = 4;
 
 /// A store whose script A is paid by `txs` transactions of `outs_per_tx`
 /// outputs each, one per block, at the default caps.
@@ -133,48 +134,57 @@ fn stats_peak(txs: u32, outs_per_tx: u32) -> (u64, Result<u32, StoreError>) {
 }
 
 /// `--max-sh-creates` bounds what an unpaged read holds by the outputs
-/// paying the script, not by its transactions, and the bound holds whether
-/// the outputs accumulate across many transactions or arrive in one.
+/// paying the script through its outputs bound
+/// ([`rbitcoin_query::scripthash::sh_outputs_bound`]), not by its
+/// transactions, and the bound holds whether the outputs accumulate across
+/// many transactions or arrive in one.
 ///
 /// Every store here has far fewer paying transactions than the default cap.
-/// At the cap in outputs the read answers. At four and at sixteen times the
-/// cap, accumulated across transactions, it refuses and holds less than the
-/// answered read: the refusal comes after one bounded wave, not the whole
-/// join. A single transaction carrying twice the cap in outputs, more than
-/// one decode wave ([`rbitcoin_query::scripthash::SH_JOIN_WAVE_OUTPUTS`]),
-/// refuses before that create is decoded and holds less still: a create's
-/// whole output body decodes at once, so the bound must stop it before the
-/// decode, not after. Relay policy keeps a standard transaction well under
+/// At the outputs bound the read answers. At four and at sixteen times the
+/// bound, accumulated across transactions, it refuses and holds less than
+/// the answered read: the refusal comes after one bounded wave, not the
+/// whole join. A single transaction carrying one output more than the
+/// bound, more than one decode wave
+/// ([`rbitcoin_query::scripthash::SH_JOIN_WAVE_OUTPUTS`]), refuses before
+/// that create is decoded and holds less still: a create's whole output
+/// body decodes at once, so the bound must stop it before the decode, not
+/// after. Relay policy keeps a standard transaction well under
 /// the cap, but a miner can include a non-standard one and the index keeps
 /// whatever a block carries, so the bound must not rest on relay policy. One
 /// test, so every read runs after the last in the one process-wide counter.
 #[test]
 fn an_unpaged_read_holds_memory_bounded_by_outputs_not_transactions() {
     let cap = DEFAULT_MAX_SH_CREATES;
-    let at_cap = cap / OUTS_PER_TX;
-    let (answered, funded) = stats_peak(at_cap, OUTS_PER_TX);
-    assert_eq!(funded.unwrap(), cap);
-    let (small, refused) = stats_peak(4 * at_cap, OUTS_PER_TX);
+    let bound = rbitcoin_query::scripthash::sh_outputs_bound(cap);
+    assert_eq!(
+        bound % u64::from(AT_BOUND_TXS),
+        0,
+        "bound {bound} splits evenly"
+    );
+    let outs_per_tx = u32::try_from(bound / u64::from(AT_BOUND_TXS)).unwrap();
+    let (answered, funded) = stats_peak(AT_BOUND_TXS, outs_per_tx);
+    assert_eq!(u64::from(funded.unwrap()), bound);
+    let (small, refused) = stats_peak(4 * AT_BOUND_TXS, outs_per_tx);
     assert!(
         matches!(refused, Err(StoreError::ShOutputsCap { cap: c, .. }) if c == cap),
         "{refused:?}"
     );
-    let (large, refused) = stats_peak(16 * at_cap, OUTS_PER_TX);
+    let (large, refused) = stats_peak(16 * AT_BOUND_TXS, outs_per_tx);
     assert!(
         matches!(refused, Err(StoreError::ShOutputsCap { cap: c, .. }) if c == cap),
         "{refused:?}"
     );
     assert!(
         small < answered,
-        "accumulated refused read held {small} bytes, the answered read at the cap {answered}"
+        "accumulated refused read held {small} bytes, the answered read at the bound {answered}"
     );
     assert!(
         large < answered,
-        "accumulated refused read held {large} bytes, the answered read at the cap {answered}"
+        "accumulated refused read held {large} bytes, the answered read at the bound {answered}"
     );
 
-    // One transaction with twice the cap in outputs, more than one wave.
-    let big = 2 * cap;
+    // One transaction with one output past the bound, more than one wave.
+    let big = u32::try_from(bound + 1).unwrap();
     assert!(
         big > rbitcoin_query::scripthash::SH_JOIN_WAVE_OUTPUTS as u32,
         "the single create must exceed one decode wave"
@@ -186,6 +196,6 @@ fn an_unpaged_read_holds_memory_bounded_by_outputs_not_transactions() {
     );
     assert!(
         single < answered,
-        "oversized-create read held {single} bytes, the answered read at the cap {answered}: it must refuse before decoding the create"
+        "oversized-create read held {single} bytes, the answered read at the bound {answered}: it must refuse before decoding the create"
     );
 }
