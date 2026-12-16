@@ -21,6 +21,17 @@ Read this file before changing shipped behavior.
 Name the row you are changing.
 Do not mix unrelated dialect work into the same step.
 
+## Reference order for the Esplora dialect
+
+An Esplora route answers as the first of these that defines the answer:
+
+0. Bitcoin Core, for every value Core defines (vsize, weight, fee rates, block and tx order). Where in doubt, Core wins over Esplora.
+1. The electrs ordpool runs, ordpool-electrs `9267405`, a fork of mempool/electrs `e55bd2a`. Where the two differ, the entry names both commits.
+2. Blockstream/electrs `a5e1bd6`, for a route mempool/electrs does not have.
+3. Every deviation from that answer is listed in this file with its reason and pinned by a contract test.
+
+The entries below cite these rules by number.
+
 ## Active product track
 
 Full **P2P participant** (blocks + tip-mode tx relay) and **wallet-client
@@ -829,6 +840,10 @@ Unstamped stale summaries return **404** without reconstructing witnesses.
 JSON `bits` is the compact-target **u32** (Esplora schema, not Core hex).
 `size` / `weight` are BIP144 total size and BIP141 weight (witness included).
 
+### JSON object key order
+
+Deviation (rule 3, open): every JSON object is written with its keys in alphabetical order (`serde_json` without `preserve_order`); electrs writes them in its struct field order. JSON object member order carries no meaning (RFC 8259 section 4), and a parser that reads by name sees the same document. Matching electrs byte for byte needs ordered maps or one serializer per route.
+
 ### Errors on malformed and unknown path segments
 
 Status and plain-text body follow ordpool-electrs `9267405` (`src/rest.rs`; mempool/electrs `e55bd2a` answers the same):
@@ -917,7 +932,7 @@ No `--sh-index`.
 
 `:hash` and `POST /scripthashes/*` entries are `sha256(scriptPubKey)` hex in digest order, as electrs reads them (Electrum's scripthash is the same bytes reversed).
 This row covers stats + `/utxo` + `/txs` + `/txs/mempool` + `/txs/chain[/:last_seen_txid]` + `/txs/summary[/:last_seen_txid]` (dialect; next row).
-`/utxo` matches Electrum listunspent (mempool funding + drop mempool-spent confirmed). A `/utxo` request takes its share of the shared Esplora reply-byte budget (`--esplora-reply-bytes`) before it reads its list, for the list, the block-hash map and the longest the rows can encode to. The share also covers a kept unspent set's read: the set, the tree its fold holds and the answer. The first share covers the rows a script can hold at most: above `--max-sh-creates` at most `--utxos-limit` + 1, or the kept totals' count when they are kept; under it one row per create, never more than `--max-sh-creates`; plus the mempool outputs paying the script. A read that finds more rows holds none past its share, counts them, and reads once more at that count; a kept unspent set with more coins than the share's rows is not read, and the fold from it stops one coin past them, so the second read is sized to `--utxos-limit`, the most the fold holds short of a 400; the share shrinks to the rows read, then to the encoded length, which it keeps until the client has read it. When a share stays spent for 30 s it is **503** `reply budget exceeded` with `Retry-After: 30`; a request waiting for its share holds no rows. A reply that could hold more than the whole budget, or a second read that finds more rows again, gets the same 503 at once. With Esplora on, the node does not start when the budget cannot hold one `/utxo` read at `--utxos-limit` + 1 rows, since every answer at the limit would then be that 503; a `--utxos-limit` that no budget can hold is refused the same way, so a node without a practical limit sets both high together. At most two such bodies encode at once, on the blocking pool, never on the `rbtc-scripts-*` workers that check block and mempool scripts.
+`/utxo` matches Electrum listunspent (mempool funding + drop mempool-spent confirmed). Its rows are in listunspent order, height ascending, then output index. electrs gives no order (rule 1 leaves it open): it lists the confirmed outputs from a `HashMap` and appends the mempool ones (ordpool-electrs `9267405` `src/new_index/schema.rs:107`, `:950-952`, `src/new_index/query.rs:135-145`), so a client cannot rely on any order and this one is not a deviation. A `/utxo` request takes its share of the shared Esplora reply-byte budget (`--esplora-reply-bytes`) before it reads its list, for the list, the block-hash map and the longest the rows can encode to. The share also covers a kept unspent set's read: the set, the tree its fold holds and the answer. The first share covers the rows a script can hold at most: above `--max-sh-creates` at most `--utxos-limit` + 1, or the kept totals' count when they are kept; under it one row per create, never more than `--max-sh-creates`; plus the mempool outputs paying the script. A read that finds more rows holds none past its share, counts them, and reads once more at that count; a kept unspent set with more coins than the share's rows is not read, and the fold from it stops one coin past them, so the second read is sized to `--utxos-limit`, the most the fold holds short of a 400; the share shrinks to the rows read, then to the encoded length, which it keeps until the client has read it. When a share stays spent for 30 s it is **503** `reply budget exceeded` with `Retry-After: 30`; a request waiting for its share holds no rows. A reply that could hold more than the whole budget, or a second read that finds more rows again, gets the same 503 at once. With Esplora on, the node does not start when the budget cannot hold one `/utxo` read at `--utxos-limit` + 1 rows, since every answer at the limit would then be that 503; a `--utxos-limit` that no budget can hold is refused the same way, so a node without a practical limit sets both high together. At most two such bodies encode at once, on the blocking pool, never on the `rbtc-scripts-*` workers that check block and mempool scripts.
 `/txs` and `/txs/mempool` use full Esplora tx JSON for mempool-only rows (wire from the hub).
 `?after_txid=` on `/txs` and `/txs/summary` skips through that tx (mempool then chain).
 Unknown or unparseable → **422** `after_txid not found`, and so is a path cursor (`/txs/chain/:last_seen_txid`, `/txs/summary/:last_seen_txid`) that is not 64 hex digits. Blockstream and mempool/electrs drop such a path cursor and answer the first page (`src/rest.rs`, `Txid::from_str(txid).ok()`), which a client cannot tell from a real first page.
@@ -994,6 +1009,7 @@ A single reply larger than 64 MiB takes the whole budget so one still goes out a
 A target without an estimate is left out.
 When none has one, mainnet is **503** `fee estimates unavailable` and every other network is **200** `{}`.
 mempool.space `/api/v1/fees/recommended` is its backend's surface, not served here (**404**).
+Deliberate deviation (rule 3, reason: rbitcoin is the node and has no bitcoind to ask): ordpool-electrs `9267405` has no `/fee-estimates` (**404**, removed in `01fd173`); mempool/electrs `e55bd2a` and Blockstream/electrs `a5e1bd6` answer it from bitcoind `estimatesmartfee` (`src/rest.rs:1788`, `:1764`). The values here come from rbitcoin's own estimator, pinned by the `/fee-estimates` cases in `crates/rbitcoin-esplora/tests/server.rs`.
 
 ### `/mempool/removed`
 
