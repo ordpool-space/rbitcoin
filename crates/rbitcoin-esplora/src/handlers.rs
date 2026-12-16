@@ -2564,7 +2564,37 @@ enum BulkPage<T> {
     Stale,
 }
 
-fn collect_bulk_pages<T>(
+/// A row of a merged multi-script page: its order key and how a second
+/// script's row of the same tx folds into it.
+trait BulkRow {
+    /// Height, fk and txid: newest first in block order, deduplicated by
+    /// txid.
+    fn key(&self) -> (i64, Fk, [u8; 32]);
+    fn merge(&mut self, other: &Self);
+}
+
+impl BulkRow for rbitcoin_query::scripthash::ScriptHashHistoryItem {
+    fn key(&self) -> (i64, Fk, [u8; 32]) {
+        (self.height, self.tx_fk, self.txid)
+    }
+
+    /// The full-tx page keeps the first row.
+    fn merge(&mut self, _: &Self) {}
+}
+
+impl BulkRow for rbitcoin_query::scripthash::ScriptHashTxSummary {
+    fn key(&self) -> (i64, Fk, [u8; 32]) {
+        (self.height, self.tx_fk, self.txid)
+    }
+
+    /// electrs `summary_group` keeps one row per tx and sums its value over
+    /// every posted script (`collate_summaries`).
+    fn merge(&mut self, other: &Self) {
+        self.value = self.value.saturating_add(other.value);
+    }
+}
+
+fn collect_bulk_pages<T: BulkRow>(
     query: &Query,
     scripts: &[[u8; 32]],
     filter: &HistoryFilter,
@@ -2579,12 +2609,10 @@ fn collect_bulk_pages<T>(
         rbitcoin_query::FilteredHistory<T>,
         rbitcoin_query::QueryError,
     >,
-    key: impl Fn(&T) -> (i64, Fk, [u8; 32]),
-    merge: impl Fn(&mut T, &T),
 ) -> Result<BulkPage<Vec<T>>, rbitcoin_query::QueryError> {
     let mut saw_cursor = filter.after_txid.is_none();
     let mut seen: HashMap<[u8; 32], usize> = HashMap::new();
-    let mut rows = Vec::new();
+    let mut rows: Vec<T> = Vec::new();
     for sh in scripts {
         let mut slot = bag.remove(sh);
         let page = query_script(query, sh, &mut slot, view);
@@ -2597,10 +2625,8 @@ fn collect_bulk_pages<T>(
             return Ok(BulkPage::CursorMissing);
         };
         for item in items {
-            match seen.entry(key(&item).2) {
-                std::collections::hash_map::Entry::Occupied(at) => {
-                    merge(&mut rows[*at.get()], &item)
-                }
+            match seen.entry(item.key().2) {
+                std::collections::hash_map::Entry::Occupied(at) => rows[*at.get()].merge(&item),
                 std::collections::hash_map::Entry::Vacant(slot) => {
                     slot.insert(rows.len());
                     rows.push(item);
@@ -2619,8 +2645,8 @@ fn collect_bulk_pages<T>(
     // Newest first in block order, as one script's page
     // (`HistoryOrder::NewestFirst`).
     rows.sort_by(|a, b| {
-        let (ha, fa, ta) = key(a);
-        let (hb, fb, tb) = key(b);
+        let (ha, fa, ta) = a.key();
+        let (hb, fb, tb) = b.key();
         hb.cmp(&ha)
             .then_with(|| fb.0.cmp(&fa.0))
             .then_with(|| tb.cmp(&ta))
@@ -2727,8 +2753,6 @@ pub fn multi_txs(
                 bag,
                 view,
                 |q, sh, slot, v| q.scripthash_history_filtered_slot_in(sh, &filter, slot, v),
-                |item| (item.height, item.tx_fk, item.txid),
-                |_, _| {},
             )? {
                 BulkPage::Rows(items) => items,
                 BulkPage::CursorMissing => return Ok(BulkPage::CursorMissing),
@@ -2781,10 +2805,6 @@ pub fn multi_summary(
                 |q, sh, slot, v| {
                     q.scripthash_history_summary_filtered_slot_in(sh, &filter, slot, v)
                 },
-                |item| (item.height, item.tx_fk, item.txid),
-                // electrs `summary_group` keeps one row per tx and sums its
-                // value over every posted script (`collate_summaries`).
-                |row, more| row.value = row.value.saturating_add(more.value),
             )? {
                 BulkPage::Rows(items) => items,
                 BulkPage::CursorMissing => return Ok(BulkPage::CursorMissing),
