@@ -2,8 +2,8 @@ Changed
 
 - **`--sh-totals` seeds every tracked script without a read asking.**
   The seeder thread goes over the scripts the spend index tracks above
-  `--max-sh-creates` with a complete history and no kept totals, in
-  scripthash order, at the spend-index backfill's read budget. A new pass
+  `--max-sh-creates` with a complete history and no kept totals,
+  fewest creates first, at the spend-index backfill's read budget. A new pass
   begins once the last one is done and at most every 10 minutes. The first
   `/address/:address` or `/scripthash/:hash` read of such a script after its
   seed answers 200 instead of 503 `scripthash totals not yet kept, seeding`.

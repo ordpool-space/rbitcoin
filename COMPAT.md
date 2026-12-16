@@ -192,7 +192,7 @@ bounded by the cap and answers whatever its count.
 read budget, from the script's creates and its spend lists a window at a time, so it needs
 `--sh-spend-index` and a complete spend history (until then **503** `scripthash spend index:
 building`). It goes over every script the spend index tracks above the cap without being asked,
-in passes that begin at most every 10 minutes. A read of a script before its seed queues it and is **503**
+fewest creates first, in passes that begin at most every 10 minutes. A read of a script before its seed queues it and is **503**
 `scripthash totals not yet kept, seeding` with `Retry-After: 60` (also when the queue of 64 scripts
 is full); a queued script is seeded before the pass goes on, and the pass's current seed stops
 for it. The kept totals then move per connected and disconnected block. A read at most 8 blocks from the kept height

@@ -68,7 +68,7 @@ pub const SH_TOTALS_FOLD_WINDOW: usize = 16;
 pub const SH_TOTALS_SEED_QUEUE: usize = 64;
 /// Least time between two passes over the tracked scripts
 /// ([`Query::sh_totals_queue_tracked`]). A pass takes each tracked script
-/// without kept totals once, so a script whose seed fails is tried again
+/// without kept totals once, fewest creates first, so a script whose seed fails is tried again
 /// at most once per this, and a script tracked meanwhile waits at most
 /// this after the pass before it ends.
 pub const SH_TOTALS_PASS_EVERY: Duration = Duration::from_secs(600);
@@ -931,27 +931,33 @@ impl Query {
     }
 
     /// Begin a pass: every script the spend index tracks with a complete
-    /// history and no kept totals, in scripthash order. The scripts the
-    /// pass holds.
-    pub fn sh_totals_queue_tracked(&self) -> usize {
+    /// history and no kept totals, fewest creates first and by scripthash
+    /// among equals, so the scripts that cost the least leave the 503
+    /// first. The scripts the pass holds.
+    pub fn sh_totals_queue_tracked(&self) -> Result<usize, QueryError> {
         let todo: VecDeque<[u8; 32]> = match self.sh_spend.snapshot() {
             Some(keys) if self.sh_totals_passes() => {
-                let kept = self.sh_totals.read();
-                let mut todo: Vec<[u8; 32]> = keys
-                    .history_done
-                    .iter()
-                    .filter(|sh| keys.keys.contains_key(*sh) && !kept.records.contains_key(*sh))
-                    .copied()
-                    .collect();
+                let unkept: Vec<[u8; 32]> = {
+                    let kept = self.sh_totals.read();
+                    keys.history_done
+                        .iter()
+                        .filter(|sh| keys.keys.contains_key(*sh) && !kept.records.contains_key(*sh))
+                        .copied()
+                        .collect()
+                };
+                let mut todo = Vec::with_capacity(unkept.len());
+                for sh in unkept {
+                    todo.push((self.scripthash_create_count(&sh)?, sh));
+                }
                 todo.sort_unstable();
-                todo.into()
+                todo.into_iter().map(|(_, sh)| sh).collect()
             }
             _ => VecDeque::new(),
         };
         let mut pass = self.sh_totals.tracked();
         pass.began = Some(std::time::Instant::now());
         pass.order = todo;
-        pass.order.len()
+        Ok(pass.order.len())
     }
 
     /// The next script of the pass still without kept totals and above
@@ -963,7 +969,7 @@ impl Query {
             return Ok(None);
         }
         if self.sh_totals.tracked().due() {
-            self.sh_totals_queue_tracked();
+            self.sh_totals_queue_tracked()?;
         }
         loop {
             let Some(sh) = self.sh_totals.tracked().order.pop_front() else {
