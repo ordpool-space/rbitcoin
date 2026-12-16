@@ -265,6 +265,41 @@ fn linux_task_id() -> Option<u64> {
     path.file_name()?.to_str()?.parse().ok()
 }
 
+thread_local! {
+    static TIP_MOVE_HOOK: std::cell::RefCell<Option<Box<dyn FnMut()>>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// Run `body` with `hook` armed on this thread. A confirm commit on this
+/// thread that is about to move the tip calls `hook` first, before any write
+/// a reader can see at the new tip (strong marks, `confirmed[]`, the
+/// published tip, scripthash records). A commit that finds its blocks
+/// already confirmed does not call it. The hook that was armed before is
+/// back when `body` returns or unwinds.
+///
+/// The tip-follow connect uses it to start the API settle window at the tip
+/// move rather than at the start of block validation.
+pub fn with_tip_move_hook<R>(hook: Box<dyn FnMut()>, body: impl FnOnce() -> R) -> R {
+    struct Restore(Option<Box<dyn FnMut()>>);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            let prev = self.0.take();
+            TIP_MOVE_HOOK.with(|h| *h.borrow_mut() = prev);
+        }
+    }
+    let prev = TIP_MOVE_HOOK.with(|h| h.borrow_mut().replace(hook));
+    let _restore = Restore(prev);
+    body()
+}
+
+fn note_tip_move() {
+    TIP_MOVE_HOOK.with(|h| {
+        if let Some(hook) = h.borrow_mut().as_mut() {
+            hook();
+        }
+    });
+}
+
 impl Query {
     /// Tip hash from the last confirm or disconnect, if it still matches `height`.
     pub fn published_tip(&self) -> Option<PublishedTip> {
@@ -915,6 +950,7 @@ impl Query {
             return Ok(vec![fk]);
         }
 
+        note_tip_move();
         // The spill is the witness. Write it before any tip publish, so a
         // failed write leaves the old tip in place and the append cache intact.
         self.seal_confirmed_seqsigwit_spills(items)?;

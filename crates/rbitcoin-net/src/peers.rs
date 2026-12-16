@@ -1255,7 +1255,7 @@ impl LivePeer {
     pub fn can_serve_blocks(&self) -> bool {
         let net = ServiceFlags::NETWORK.to_u64();
         let lim = ServiceFlags::NETWORK_LIMITED.to_u64();
-        self.services & (net | lim) != 0
+        self.services & net != 0 || self.services & lim != 0
     }
 
     pub fn note_awaiting_headers(&self) {

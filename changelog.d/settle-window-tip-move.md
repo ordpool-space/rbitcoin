@@ -1,0 +1,4 @@
+Fixed
+
+- **A block connect no longer refuses coin reads while the block is checked.** Esplora (`/utxo`, script stats, outspends, unconfirmed tx lookups, the `/internal` batches), Electrum `get_balance` and `listunspent`, and `gettxout` waited for, and past 5 s refused with `chain view moved`, every block connect from before script checks to after the pool strip. They now answer from the previous tip and its pool until the connect moves the tip, and wait only from that move to the end of the strip. A disconnect or reorg still holds them until the disconnected transactions are back in the pool. A connect longer than the 5 s bound no longer turns these reads into 503s. Templates still wait for the whole connect.
+- **A `chain view moved` 503 says when to retry.** Esplora sends `Retry-After: 1` with it.

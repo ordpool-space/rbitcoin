@@ -35,6 +35,24 @@ fn ver(ua: &str) -> VersionMessage {
     }
 }
 
+/// `can_serve_blocks` is true for NETWORK alone and for NETWORK_LIMITED
+/// alone. Witness-only is not a block peer. Deleting either side fails.
+#[test]
+fn can_serve_blocks_network_or_limited() {
+    let hub = PeerHub::new();
+    let addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 1);
+    let mut msg = ver("serve");
+    msg.services = ServiceFlags::NETWORK;
+    let peer = hub.register(addr, addr, &msg, false, PeerConnType::OutboundFullRelay);
+    assert!(peer.can_serve_blocks());
+    msg.services = ServiceFlags::NETWORK_LIMITED;
+    let limited = hub.register(addr, addr, &msg, false, PeerConnType::OutboundFullRelay);
+    assert!(limited.can_serve_blocks());
+    msg.services = ServiceFlags::WITNESS;
+    let witness = hub.register(addr, addr, &msg, false, PeerConnType::OutboundFullRelay);
+    assert!(!witness.can_serve_blocks());
+}
+
 #[test]
 fn pending_sendcmpct_from_u8_maps_wire_payload() {
     assert_eq!(PendingSendCmpct::from_u8(0), PendingSendCmpct::None);

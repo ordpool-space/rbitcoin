@@ -2633,15 +2633,24 @@ pub fn spawn_confirm_engine(
                     .collect();
                 // Same lock as a block connect. The chain tip must not move
                 // while the relay-on purge is choosing the tip it stripped.
+                // API reads are held only from the tip move to the strip's end.
                 let mp_hold = hub_wb.mempool().cloned();
-                let mut template_hold = mp_hold.as_ref().map(|mp| mp.template_hold());
-                match write_batch_trusted(&hub_wb, &mut batch) {
+                let mut template_hold = mp_hold.as_ref().map(|mp| mp.connect_hold());
+                let settle_window = mp_hold.as_ref().map(|mp| mp.settle_window());
+                let written = rbitcoin_net::tx_relay::open_at_tip_move(settle_window.as_ref(), || {
+                    write_batch_trusted(&hub_wb, &mut batch)
+                });
+                match written {
                     Ok(_fks) => {
+                        if let Some(window) = &settle_window {
+                            window.open();
+                        }
                         if let Err(e) =
                             hub_wb.note_confirmed_tip_while(&meta, &headers, template_hold.as_mut())
                         {
                             warn!("ibd: confirm write note tip: {e}");
                         }
+                        drop(settle_window);
                         let t_deq = Instant::now();
                         for (index, (height, raw)) in heights_hashes.iter().enumerate() {
                             let hash = BlockHash::from_byte_array(*raw);
@@ -2706,6 +2715,9 @@ pub fn spawn_confirm_engine(
                                     &heights_hashes,
                                 ) {
                                     Ok(()) => {
+                                        if let Some(window) = &settle_window {
+                                            window.open();
+                                        }
                                         if let Err(e) = hub_wb.note_confirmed_tip_while(
                                             &meta,
                                             &headers,

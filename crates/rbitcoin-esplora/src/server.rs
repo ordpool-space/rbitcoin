@@ -2821,11 +2821,21 @@ pub fn scripthash_or_400(s: &str) -> Result<[u8; 32], Response> {
     parse_scripthash(s).map_err(|()| bad_request("Invalid scripthash"))
 }
 
+/// `Retry-After` on a 503 for a moved view or a settling pool, in seconds.
+pub const STALE_RETRY_AFTER_SECS: &str = "1";
+
 pub fn store_err(e: rbitcoin_query::QueryError) -> Response {
     match e {
         StoreError::NotFound => not_found(),
         StoreError::Pruned { .. } => (StatusCode::NOT_FOUND, "pruned").into_response(),
-        StoreError::Stale(m) => (StatusCode::SERVICE_UNAVAILABLE, m).into_response(),
+        // The view moved or the pool is settling: a moment later the same
+        // read answers.
+        StoreError::Stale(m) => (
+            StatusCode::SERVICE_UNAVAILABLE,
+            [(header::RETRY_AFTER, STALE_RETRY_AFTER_SECS)],
+            m,
+        )
+            .into_response(),
         StoreError::Rejected(m) => (StatusCode::SERVICE_UNAVAILABLE, m).into_response(),
         e @ (StoreError::ShCreatesCap { .. }
         | StoreError::ShOutputsCap { .. }

@@ -49,9 +49,9 @@ pub fn parse_btc_to_sat(s: &str) -> Result<u64, &'static str> {
         whole_s.parse().map_err(|_| "invalid")?
     };
     let mut frac = frac_s.to_string();
-    if frac.len() > 8 {
-        frac.truncate(8);
-    }
+    // One digit at a time. An empty pop ends the walk, so a short fraction
+    // cannot spin, and `>=` drops the eighth digit.
+    while frac.len() > 8 && frac.pop().is_some() {}
     while frac.len() < 8 {
         frac.push('0');
     }
