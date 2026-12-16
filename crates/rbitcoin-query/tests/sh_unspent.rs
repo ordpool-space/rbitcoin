@@ -387,9 +387,11 @@ fn the_seed_keeps_both_sets_at_their_anchors_and_moves_them_forward() {
     );
 }
 
-/// A set that grows past `--utxos-limit` while it is folded is kept as a
-/// marker without coins, as electrs refuses once its set exceeds the
-/// limit at any point. A cancelled seed keeps nothing.
+/// A set with more than `--utxos-limit` unspent outputs at its anchor is
+/// kept as a marker holding the limit and one of them. A set that held
+/// more than the limit only at an earlier block is kept whole: the limit
+/// judges the set at the anchor, not electrs' running peak. A cancelled
+/// seed keeps nothing.
 #[test]
 fn the_seed_marks_too_many_and_keeps_nothing_when_cancelled() {
     let (mut c, _) = busy_chain("sh-unspent-too-many");
@@ -412,7 +414,12 @@ fn the_seed_marks_too_many_and_keeps_nothing_when_cancelled() {
     seed_queue(&c);
     let set = c.q.sh_unspent_load(&sh, S).unwrap().expect("marker kept");
     assert!(set.too_many);
-    assert!(set.coins.is_empty());
+    let unspent = lifted_coins(&c, &sh, &view);
+    assert_eq!(set.coins.len(), n as usize, "the limit and one");
+    assert!(
+        set.coins.iter().all(|u| unspent.contains(u)),
+        "every one unspent at the anchor"
+    );
     // The marker is seeded again once the view is
     // `SH_UNSPENT_TOO_MANY_RECHECK` blocks above its anchor.
     c.q.sh_unspent_queue_stale();
@@ -434,9 +441,9 @@ fn the_seed_marks_too_many_and_keeps_nothing_when_cancelled() {
         markers,
         "the markers at the recheck"
     );
-    // The fold counts the outputs unspent at each point of the history,
-    // as electrs does: coins spent later count while they are unspent.
-    c.q.set_utxos_limit(n + 8);
+    // The limit judges the set at the anchor: busy_chain's A held more
+    // than its set at the anchor at earlier blocks, which do not count.
+    c.q.set_utxos_limit(n);
     c.q.drop_sh_unspent(&sh);
     c.q.sh_unspent.queue_seed(&sh);
     seed_queue(&c);
@@ -713,9 +720,12 @@ fn the_read_keeps_the_budget_the_turn_and_the_limit() {
 }
 
 /// A set kept under a higher `--utxos-limit` than the one in force is
-/// over the limit at its anchor, where electrs refuses: the read answers
-/// too many and the seed keeps the set as it is, both from the file's
-/// header without decoding the set.
+/// over the limit at its anchor, but its header alone holds no coins that
+/// prove the set over the limit at the view: the read folds the whole
+/// history under the heavy turn and queues the script, and the seed folds
+/// a marker with the limit and one coin anew, neither decoding the set.
+/// From that marker the read is too many without the turn while its coins
+/// stay unspent. At the set's count the read answers it.
 #[test]
 fn a_set_above_the_limit_is_too_many_from_its_header() {
     let (mut c, _) = busy_chain("sh-unspent-head-limit");
@@ -732,39 +742,118 @@ fn a_set_above_the_limit_is_too_many_from_its_header() {
             .len() as u32;
     let view = tip_view(&c);
     c.q.set_utxos_limit(n - 1);
+    let too_many = Err(format!(
+        "Too many unspent transaction outputs (>{}). Contact support to raise limits.",
+        n - 1
+    ));
     rbitcoin_query::sh_unspent::take_sh_unspent_set_decodes();
     assert_eq!(
         kept_read(&c, &sh, &view, None),
-        Err(format!(
-            "Too many unspent transaction outputs (>{}). Contact support to raise limits.",
-            n - 1
-        ))
+        Err("heavy turn busy".into()),
+        "the whole history waits for the heavy turn"
     );
+    assert_eq!(c.q.sh_unspent.seeds_pending(), 1, "and queues the script");
+    assert_eq!(with_turn(&c, || kept_read(&c, &sh, &view, None)), too_many);
     assert_eq!(
         rbitcoin_query::sh_unspent::take_sh_unspent_set_decodes(),
         0,
         "read"
     );
-    c.q.sh_unspent.queue_seed(&sh);
     seed_queue(&c);
     assert_eq!(
         rbitcoin_query::sh_unspent::take_sh_unspent_set_decodes(),
         0,
         "seed"
     );
+    let marker = c.q.sh_unspent_load(&sh, S).unwrap().expect("kept");
+    assert!(marker.too_many);
+    assert_eq!(marker.coins.len(), n as usize);
+    assert_eq!(kept_read(&c, &sh, &view, None), too_many, "from the marker");
+    assert_eq!(
+        within(&c, &sh, &view, n as usize - 1),
+        Err(n as usize),
+        "a read needs room for the marker's coins"
+    );
     c.q.set_utxos_limit(n);
     assert_eq!(
-        kept_read(&c, &sh, &view, None),
+        with_turn(&c, || kept_read(&c, &sh, &view, None)),
         Ok(Some(lifted_list(&c, &sh, &view)))
     );
-    assert!(rbitcoin_query::sh_unspent::take_sh_unspent_set_decodes() >= 1);
+    // At the marker's block its coins, the limit now, are not too many.
+    let at_anchor = c.view_at(marker.anchor.0);
+    assert_eq!(
+        with_turn(&c, || kept_read(&c, &sh, &at_anchor, None)),
+        Ok(Some(lifted_list(&c, &sh, &at_anchor)))
+    );
 }
 
-/// A transaction that spends coins of A and pays A applies its spends
-/// first, as electrs orders a transaction's spending rows before its
-/// funding rows: with the limit at the set after the transaction, both the
-/// read folding over it and a seed past it answer the set, though the
-/// set with the payments added before the spends would be over the limit.
+/// A marker whose coins are spent below the limit says nothing of the
+/// rest of the set: the read folds the whole history under the heavy turn,
+/// answers the set at the view, and queues the script, whose seed keeps
+/// the set. While more than the limit of the marker's coins and the
+/// outputs paid since are unspent, the read is too many without the turn.
+#[test]
+fn a_marker_answers_once_its_coins_are_spent_below_the_limit() {
+    let (mut c, coins) = busy_chain("sh-unspent-marker-spent");
+    let sh = script_hash(A);
+    c.q.set_sh_unspent(true, u64::MAX);
+    quiet_blocks(&mut c, 6);
+    let n = lifted_list(&c, &sh, &tip_view(&c)).len();
+    let limit = n - 2;
+    c.q.set_utxos_limit(limit as u32);
+    c.q.sh_unspent.queue_seed(&sh);
+    seed_queue(&c);
+    let marker = c.q.sh_unspent_load(&sh, S).unwrap().expect("kept");
+    assert!(marker.too_many);
+    assert_eq!(marker.coins.len(), limit + 1);
+    let too_many = Err(format!(
+        "Too many unspent transaction outputs (>{limit}). Contact support to raise limits."
+    ));
+
+    // One of the marker's coins spent, one coin paid: the marker's other
+    // coins and the new one are over the limit at the view.
+    let cb = c.coinbase(&[(1, C)]);
+    let t = c.spend(&[(coins[0], 0)], &[(1, A)]);
+    c.block(&[cb, t], 0);
+    let view = tip_view(&c);
+    assert_eq!(lifted_list(&c, &sh, &view).len(), limit + 2);
+    assert_eq!(kept_read(&c, &sh, &view, None), too_many, "over the limit");
+    assert_eq!(c.q.sh_unspent.seeds_pending(), 0);
+
+    // Two more spent: at the limit, though the set was over it before.
+    let cb = c.coinbase(&[(1, C)]);
+    let t = c.spend(&[(coins[1], 0), (coins[2], 0)], &[(1, C)]);
+    c.block(&[cb, t], 0);
+    let view = tip_view(&c);
+    let want = lifted_list(&c, &sh, &view);
+    assert_eq!(want.len(), limit);
+    assert_eq!(
+        kept_read(&c, &sh, &view, None),
+        Err("heavy turn busy".into()),
+        "the whole history waits for the heavy turn"
+    );
+    assert_eq!(c.q.sh_unspent.seeds_pending(), 1, "and queues the script");
+    assert_eq!(
+        with_turn(&c, || kept_read(&c, &sh, &view, None)),
+        Ok(Some(want.clone()))
+    );
+    quiet_blocks(&mut c, SH_UNSPENT_ANCHOR_DEPTH);
+    c.q.drop_sh_unspent(&sh);
+    c.q.sh_unspent.queue_seed(&sh);
+    seed_queue(&c);
+    let set = c.q.sh_unspent_load(&sh, S).unwrap().expect("kept");
+    assert!(!set.too_many, "the seed keeps the set");
+    let view = tip_view(&c);
+    assert_eq!(kept_read(&c, &sh, &view, None), Ok(Some(want)));
+}
+
+/// The limit judges the set at the view, not a set in between: with the
+/// limit below the most A held in busy_chain's history, the seed keeps A's
+/// set. A transaction that spends coins of A and pays A more than it
+/// spends is too many for that limit; at the set after the transaction,
+/// both the read folding over it and a seed past it answer the set, though
+/// the set with the payments added before the spends would be over the
+/// limit.
 #[test]
 fn a_transaction_spends_before_it_pays_against_the_limit() {
     let (mut c, coins) = busy_chain("sh-unspent-spend-first");
@@ -773,10 +862,10 @@ fn a_transaction_spends_before_it_pays_against_the_limit() {
     quiet_blocks(&mut c, 6);
     let view = tip_view(&c);
     let before = lifted_list(&c, &sh, &view).len();
-    // The most A held at once in busy_chain's history, after its fourth
-    // transaction of block 7; the limit stays at or above it.
+    // The most A held at once in busy_chain's history is two more, after
+    // its fourth transaction of block 7.
     let limit = before + 2;
-    c.q.set_utxos_limit(limit as u32);
+    c.q.set_utxos_limit(before as u32);
     c.q.sh_unspent.queue_seed(&sh);
     seed_queue(&c);
     let kept = c.q.sh_unspent_load(&sh, S).unwrap().expect("kept");
@@ -789,6 +878,14 @@ fn a_transaction_spends_before_it_pays_against_the_limit() {
     let view = tip_view(&c);
     let want = lifted_list(&c, &sh, &view);
     assert_eq!(want.len(), limit, "the set after the transaction");
+    assert_eq!(
+        kept_read(&c, &sh, &view, None),
+        Err(format!(
+            "Too many unspent transaction outputs (>{before}). Contact support to raise limits."
+        )),
+        "over the limit at the view"
+    );
+    c.q.set_utxos_limit(limit as u32);
     assert_eq!(kept_read(&c, &sh, &view, None), Ok(Some(want)), "read");
     quiet_blocks(&mut c, SH_UNSPENT_ANCHOR_DEPTH + 1);
     c.q.drop_sh_unspent(&sh);
@@ -817,9 +914,10 @@ fn within(
 
 /// A kept read holds at most its ceiling and one more coin: a set above
 /// the ceiling is not decoded and asks for its count when it is the
-/// answer, else for `--utxos-limit`; a fold that grows past the ceiling
-/// (40 outputs paid to A, 39 of them spent in the next block) stops one
-/// past it and asks for `--utxos-limit`, though its answer would fit. With
+/// answer, else for `--utxos-limit`. A fold over 40 outputs paid to A, 39
+/// of them spent in the next block, adds only the one still unspent, so
+/// it answers within a ceiling above its answer; with a ceiling below its
+/// answer it stops one past the ceiling and asks for `--utxos-limit`. With
 /// that ceiling the read answers.
 #[test]
 fn a_kept_read_holds_at_most_its_ceiling_and_one() {
@@ -866,10 +964,13 @@ fn a_kept_read_holds_at_most_its_ceiling_and_one() {
     assert_eq!(want.len(), kept + 1);
     let ceiling = kept + 5;
     take_sh_unspent_fold_most_coins();
-    assert_eq!(within(&c, &sh, &view, ceiling), Err(limit));
+    assert_eq!(within(&c, &sh, &view, ceiling), Ok(want.clone()));
+    let most = take_sh_unspent_fold_most_coins();
+    assert_eq!(most, kept + 1, "the fold holds the answer");
+    assert_eq!(within(&c, &sh, &view, kept), Err(limit));
     let most = take_sh_unspent_fold_most_coins();
     assert!(most > kept, "the fold ran: {most}");
-    assert!(most <= ceiling + 1, "{most} coins held, ceiling {ceiling}");
+    assert!(most <= kept + 1, "{most} coins held, ceiling {kept}");
     assert_eq!(within(&c, &sh, &view, limit), Ok(want));
 }
 

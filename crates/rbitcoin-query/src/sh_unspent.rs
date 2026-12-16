@@ -91,8 +91,9 @@ fn note_fold_coins(n: usize) {
 }
 /// Fks per list read of a fold.
 const SH_UNSPENT_WINDOW: usize = 4096;
-/// A set that grew past `--utxos-limit` is seeded again once the view is
-/// this many blocks above its anchor, as spends may have brought it under.
+/// A set over `--utxos-limit` at its anchor is seeded again once the view
+/// is this many blocks above its anchor, as spends may have brought it
+/// under.
 pub const SH_UNSPENT_TOO_MANY_RECHECK: u32 = 144;
 
 /// The unspent outputs of one script as of its anchor block.
@@ -100,9 +101,10 @@ pub const SH_UNSPENT_TOO_MANY_RECHECK: u32 = 144;
 pub struct ShUnspentSet {
     /// Height and hash of the block the set is as of.
     pub anchor: (u32, [u8; 32]),
-    /// The set grew past `--utxos-limit` while it was folded, as electrs
-    /// refuses when its set exceeds the limit at any point. `coins` is
-    /// empty then.
+    /// The script held more than `--utxos-limit` unspent outputs at the
+    /// anchor. `coins` is then the limit and one of them, which a read
+    /// checks against the blocks since: while more than the limit of them
+    /// and the outputs paid since are unspent, so is the script's set.
     pub too_many: bool,
     /// In create fk, then vout order.
     pub coins: Vec<ScriptHashUtxo>,
@@ -415,8 +417,9 @@ impl Query {
     }
 
     /// [`Self::sh_unspent_load`], with a set of more than `max_coins` coins
-    /// (and at most `--utxos-limit`) not read: `Err` with its anchor and
-    /// its count.
+    /// (and at most `--utxos-limit`, a marker's limit and one) not read:
+    /// `Err` with its anchor and its count. A file of more coins than that
+    /// loads as a marker without coins.
     fn sh_unspent_load_within(
         &self,
         sh: &[u8; 32],
@@ -448,17 +451,18 @@ impl Query {
             Err(e) if e.kind() == std::io::ErrorKind::UnexpectedEof => None,
             Err(e) => return Err(StoreError::io(&path, e)),
         };
+        let limit = u64::from(self.utxos_limit());
         let set = match head {
-            // Over the limit at its anchor, where electrs refuses: a marker,
-            // without reading the coins.
-            Some(h) if !h.too_many && h.coins > u64::from(self.utxos_limit()) => {
+            // Over the limit at its anchor, kept under a higher limit: a
+            // marker without its coins, which are not read.
+            Some(h) if h.coins > limit + u64::from(h.too_many) => {
                 return Ok(Some(Ok(ShUnspentSet {
                     anchor: h.anchor,
                     too_many: true,
                     coins: Vec::new(),
                 })));
             }
-            Some(h) if !h.too_many && h.coins > max_coins => {
+            Some(h) if h.coins > max_coins => {
                 return Ok(Some(Err((h.anchor, h.coins))));
             }
             Some(_) => {
@@ -714,11 +718,13 @@ fn sh_unspent_read_head(path: &std::path::Path) -> Option<(u32, bool)> {
 /// A script's creates and spending transactions, read in fk order, folded
 /// into its unspent outputs.
 pub struct ShUnspentFolded {
-    /// In create fk, then vout order. Empty when `too_many`.
+    /// In create fk, then vout order. With `too_many`, the coins it held
+    /// when it stopped, every one unspent at its height.
     pub coins: Vec<ScriptHashUtxo>,
     /// Creates and spenders folded.
     pub entries: u64,
-    /// The set grew past `--utxos-limit`; the fold stopped there.
+    /// More than `--utxos-limit` coins are unspent at the fold's height;
+    /// the fold stopped there.
     pub too_many: bool,
     /// The set grew past the fold's ceiling, at most `--utxos-limit`; the
     /// fold stopped there. `coins` is empty then.
@@ -812,15 +818,20 @@ pub fn sh_unspent_read_bytes_bound(rows: usize) -> usize {
 }
 
 impl Query {
-    /// The unspent outputs of `sh` at `view`: `base`, the set at the block
-    /// below fk `lo`, with the creates and spending transactions from `lo`
-    /// (and below `hi`, when given) applied in fk order. Fks ascend with
-    /// height on the best chain, so a create below `lo` that is unspent at
-    /// `view` was unspent at that block and is in `base`; a transaction's
-    /// spends apply before its payments. Each list read
+    /// The unspent outputs of `sh` as of height `at`: `base`, the set at the
+    /// block below fk `lo`, with the transactions from `lo` (and below
+    /// `hi`, when given) applied. Fks ascend with height on the best chain,
+    /// so a create below `lo` that is unspent at `at` was unspent at that
+    /// block and is in `base`. First the spending transactions take out
+    /// the coins of `base` they spend; then each create adds only the
+    /// outputs that are still unspent at `at`. So every coin the fold holds
+    /// is in the answer, the set only grows while the creates are read, and
+    /// it holds more than `--utxos-limit` coins only when the script has
+    /// more unspent outputs at `at`: the fold then stops with `too_many`
+    /// and those coins, at most the limit and one beyond `base`. How many
+    /// the script held at any earlier point does not count. Each list read
     /// is a window of [`SH_UNSPENT_WINDOW`]; after it `step` runs, and a
-    /// `false` from it ends the fold with `None`. Stops with `too_many`
-    /// once the set holds more than `--utxos-limit` outputs.
+    /// `false` from it ends the fold with `None`.
     ///
     /// Needs a complete spend history and a view near the spend index
     /// ([`Self::sh_spend_fold_gap`]). A view a disconnect took out
@@ -832,23 +843,42 @@ impl Query {
         base: Vec<ScriptHashUtxo>,
         lo: u64,
         hi: Option<u64>,
+        at: u32,
         view: &ChainView,
         ceiling: usize,
         step: &mut dyn FnMut() -> Result<bool, QueryError>,
     ) -> Result<Option<ShUnspentFolded>, QueryError> {
         let gap = self.sh_spend_fold_gap(sh, view)?;
         let genesis = self.genesis_coinbase_fk()?;
-        let keys = (sh_spend_history_key(sh), sh_spend_live_key(sh));
         let limit = self.utxos_limit() as usize;
         let stop = limit.min(ceiling);
         let mut coins = ShUnspentCoins::from_base(base);
-        let (mut creates, mut spends) = (FoldSide::from(lo), FoldSide::from(lo));
         let mut entries = 0u64;
+        if !coins.is_empty() {
+            let keys = (sh_spend_history_key(sh), sh_spend_live_key(sh));
+            let mut spends = FoldSide::from(lo);
+            while !spends.done {
+                let fks = self.sh_spend_window(sh, &keys, &gap, spends.lo, SH_UNSPENT_WINDOW)?;
+                spends.take_below(fks, SH_UNSPENT_WINDOW, hi);
+                if !step()? {
+                    return Ok(None);
+                }
+                while let Some(s) = spends.pending.pop_front() {
+                    entries += 1;
+                    if self.confirmed_strong_in(Fk(s), view)? {
+                        for (parent, vout) in self.tx_prevouts_for_fk(Fk(s))? {
+                            coins.remove(parent.0, vout);
+                        }
+                    }
+                }
+            }
+        }
+        let mut creates = FoldSide::from(lo);
         loop {
             note_fold_coins(coins.len());
             if coins.len() > limit {
                 return Ok(Some(ShUnspentFolded {
-                    coins: Vec::new(),
+                    coins: coins.into_list(),
                     entries,
                     too_many: true,
                     over_ceiling: false,
@@ -862,7 +892,10 @@ impl Query {
                     over_ceiling: true,
                 }));
             }
-            if creates.pending.is_empty() && !creates.done {
+            if creates.pending.is_empty() {
+                if creates.done {
+                    break;
+                }
                 let fks = self.stable_sh_create_fks_from(sh, creates.lo, SH_UNSPENT_WINDOW)?;
                 creates.take_below(fks, SH_UNSPENT_WINDOW, hi);
                 if !step()? {
@@ -870,43 +903,9 @@ impl Query {
                 }
                 continue;
             }
-            if spends.pending.is_empty() && !spends.done {
-                let fks = self.sh_spend_window(sh, &keys, &gap, spends.lo, SH_UNSPENT_WINDOW)?;
-                spends.take_below(fks, SH_UNSPENT_WINDOW, hi);
-                if !step()? {
-                    return Ok(None);
-                }
-                continue;
-            }
-            // A transaction's spends come before its payments, as electrs
-            // orders a transaction's spending rows before its funding rows
-            // and refuses once the set is over the limit after any row.
-            let next_spend = spends.pending.front().copied();
-            match creates.pending.front() {
-                Some(&c) if next_spend.is_none_or(|s| c < s) => {
-                    let mut run = Vec::new();
-                    while let Some(&c) = creates.pending.front() {
-                        if next_spend.is_some_and(|s| c >= s) {
-                            break;
-                        }
-                        run.push(Fk(c));
-                        creates.pending.pop_front();
-                    }
-                    entries += run.len() as u64;
-                    self.fold_unspent_creates(sh, &run, genesis, view, stop, &mut coins)?;
-                }
-                _ => {
-                    let Some(s) = spends.pending.pop_front() else {
-                        break;
-                    };
-                    entries += 1;
-                    if self.confirmed_strong_in(Fk(s), view)? {
-                        for (parent, vout) in self.tx_prevouts_for_fk(Fk(s))? {
-                            coins.remove(parent.0, vout);
-                        }
-                    }
-                }
-            }
+            let run: Vec<Fk> = creates.pending.drain(..).map(Fk).collect();
+            entries += run.len() as u64;
+            self.fold_unspent_creates(sh, &run, genesis, at, view, stop, &mut coins)?;
         }
         if !view.still_live(self)? {
             return Err(StoreError::Stale("chain view moved"));
@@ -920,15 +919,19 @@ impl Query {
     }
 
     /// Add the coins of `sh` that the creates in `run` confirmed-strong at
-    /// `view` pay (the genesis coinbase's never: it is unspendable).
+    /// `view` pay and that no transaction confirmed at or below `at` spends
+    /// (the genesis coinbase's never: it is unspendable). Each decode
+    /// wave's outputs are looked up in the spent slots of their creates.
     /// Stops adding once `coins` holds more than `stop`: the fold then ends
     /// with `too_many` or `over_ceiling`, so it never holds more than
     /// `stop` + 1 coins.
+    #[allow(clippy::too_many_arguments)]
     fn fold_unspent_creates(
         &self,
         sh: &[u8; 32],
         run: &[Fk],
         genesis: Option<Fk>,
+        at: u32,
         view: &ChainView,
         stop: usize,
         coins: &mut ShUnspentCoins,
@@ -966,11 +969,24 @@ impl Query {
             ShJoinNeed::BALANCE,
             |_| Ok(()),
             |outs| {
+                let mut items: Vec<(Fk, Vec<u32>)> = Vec::new();
+                for out in outs.iter().filter(|o| !o.unspendable) {
+                    match items.last_mut() {
+                        Some((fk, vouts)) if *fk == out.create_tx_fk => vouts.push(out.vout),
+                        _ => items.push((out.create_tx_fk, vec![out.vout])),
+                    }
+                }
+                let unspent = self.unspent_create_vouts_batch_at(&items, Some(at))?;
+                let unspent: std::collections::HashSet<(u64, u32)> = items
+                    .iter()
+                    .zip(unspent)
+                    .flat_map(|((fk, _), vouts)| vouts.into_iter().map(move |v| (fk.0, v)))
+                    .collect();
                 for out in outs {
                     if coins.len() > stop {
                         break;
                     }
-                    if out.unspendable {
+                    if !unspent.contains(&(out.create_tx_fk.0, out.vout)) {
                         continue;
                     }
                     let Some(&tx_hash) = by_fk.get(&out.create_tx_fk.0) else {
@@ -1041,8 +1057,8 @@ impl Query {
 
     /// Keep the set of `sh` at `depth` as of that many blocks below `view`
     /// and return it; `None` when `step` stopped the fold. A too-many
-    /// marker less than [`SH_UNSPENT_TOO_MANY_RECHECK`] blocks old is kept
-    /// as it is. Otherwise the fold
+    /// marker less than [`SH_UNSPENT_TOO_MANY_RECHECK`] blocks old, with
+    /// more coins than `--utxos-limit`, is kept as it is. Otherwise the fold
     /// starts from the first of the set at `depth` and `fallback` whose
     /// block is on the best chain at or below the target, and from the
     /// whole history without one.
@@ -1061,6 +1077,7 @@ impl Query {
         let own = self.sh_unspent_load(sh, depth)?;
         if let Some(set) = &own {
             let fresh_marker = set.too_many
+                && set.coins.len() > self.utxos_limit() as usize
                 && view.height.0 < set.anchor.0.saturating_add(SH_UNSPENT_TOO_MANY_RECHECK);
             if fresh_marker && self.sh_unspent_anchor_live(set.anchor)? {
                 return Ok(own);
@@ -1092,7 +1109,7 @@ impl Query {
                     None
                 };
                 let Some(folded) =
-                    self.sh_unspent_fold(sh, coins, lo, hi, view, usize::MAX, step)?
+                    self.sh_unspent_fold(sh, coins, lo, hi, target, view, usize::MAX, step)?
                 else {
                     return Ok(None);
                 };
@@ -1139,7 +1156,11 @@ impl Query {
     /// is below it, and folds in the creates and spending transactions
     /// above that set's block. When neither set's block is on the best
     /// chain at or below `view`, it folds the whole history and queues the
-    /// script for the seed. A fold that reads more than a reader page's
+    /// script for the seed. A too-many marker starts the read from its
+    /// coins: while more than `--utxos-limit` of them and of the outputs
+    /// paid since are unspent at `view`, the read is too many; once not,
+    /// or for a marker without them, the read folds the whole history and
+    /// queues the script. A fold that reads more than a reader page's
     /// budget (which queues the script too), the whole history, and a set
     /// larger than `--heavy-sh-creates` outputs hold the heavy turn
     /// (a read without it is refused, marked so that its
@@ -1152,8 +1173,8 @@ impl Query {
     /// [`ShSpendRefusal::Building`]; a script without either set, which
     /// is queued, is [`StoreError::ShTotalsSeeding`]; a set larger than
     /// the byte cap is [`ShSpendRefusal::PageBudget`]; more than
-    /// `--utxos-limit` outputs (a too-many marker included) is
-    /// [`StoreError::TooManyUtxos`].
+    /// `--utxos-limit` outputs unspent at `view` is
+    /// [`StoreError::TooManyUtxos`], however many the script held before.
     pub fn sh_unspent_listunspent(
         &self,
         sh: &[u8; 32],
@@ -1197,17 +1218,25 @@ impl Query {
             Ok(base) => base,
             Err(need) => return Ok(Some(Err(need))),
         };
-        let (coins, lo) = match base {
-            Some(set) if set.too_many => return Err(sh_unspent_too_many(limit)),
-            Some(set) if set.anchor.0 == view.height.0 => (set.coins, None),
-            Some(set) => {
+        let (coins, lo, marker) = match base {
+            Some(set) if set.too_many && set.coins.len() > limit as usize => {
+                if set.anchor.0 == view.height.0 {
+                    return Err(sh_unspent_too_many(limit));
+                }
                 let lo = self.first_fk_above(set.anchor.0)?;
-                (set.coins, Some(lo))
+                (set.coins, Some(lo), true)
             }
-            None => {
+            Some(set) if !set.too_many && set.anchor.0 == view.height.0 => (set.coins, None, false),
+            Some(set) if !set.too_many => {
+                let lo = self.first_fk_above(set.anchor.0)?;
+                (set.coins, Some(lo), false)
+            }
+            // No set to start from, or a marker without the coins that
+            // prove it: the whole history.
+            _ => {
                 self.sh_unspent.queue_seed(sh);
                 self.require_heavy_turn()?;
-                (Vec::new(), Some(0))
+                (Vec::new(), Some(0), false)
             }
         };
         if coins.len() > self.heavy_sh_creates() as usize {
@@ -1221,6 +1250,17 @@ impl Query {
                 coins
             }
             Some(lo) => match self.sh_unspent_fold_within(sh, coins, lo, view, ceiling, limit)? {
+                // A marker whose coins no longer prove the script over the
+                // limit says nothing of the rest of its set: the whole
+                // history, and a new seed.
+                Ok(_) if marker => {
+                    self.sh_unspent.queue_seed(sh);
+                    self.require_heavy_turn()?;
+                    match self.sh_unspent_fold_within(sh, Vec::new(), 0, view, ceiling, limit)? {
+                        Ok(coins) => coins,
+                        Err(need) => return Ok(Some(Err(need))),
+                    }
+                }
                 Ok(coins) => coins,
                 Err(need) => return Ok(Some(Err(need))),
             },
@@ -1234,7 +1274,8 @@ impl Query {
     /// chain at or below `view`, or `None` when no kept set's block is.
     /// `Err` is the rows a read needs room for when that set is larger
     /// than `ceiling`: its count when it is the answer (its block is
-    /// `view`), else `limit`. A script without either set is queued for
+    /// `view`), else the larger of its count (a marker holds `limit` and
+    /// one) and `limit`. A script without either set is queued for
     /// the seed and refused with [`StoreError::ShTotalsSeeding`].
     fn sh_unspent_base_within(
         &self,
@@ -1257,10 +1298,11 @@ impl Query {
                 }
                 Err((anchor, coins)) => {
                     if anchor.0 <= view.height.0 && self.sh_unspent_anchor_live(anchor)? {
+                        let coins = usize::try_from(coins).unwrap_or(usize::MAX);
                         let need = if anchor.0 == view.height.0 {
-                            usize::try_from(coins).unwrap_or(usize::MAX)
+                            coins
                         } else {
-                            limit as usize
+                            coins.max(limit as usize)
                         };
                         return Ok(Err(need));
                     }
@@ -1298,9 +1340,16 @@ impl Query {
                 crate::sh_spend_reader::sh_spend_reader_page_limit(self.max_sh_creates())
             },
         };
-        let folded = match self.sh_unspent_fold(sh, coins, lo, None, view, ceiling, &mut || {
-            budget.check().map(|()| true)
-        }) {
+        let folded = match self.sh_unspent_fold(
+            sh,
+            coins,
+            lo,
+            None,
+            view.height.0,
+            view,
+            ceiling,
+            &mut || budget.check().map(|()| true),
+        ) {
             Ok(Some(folded)) => folded,
             Ok(None) => {
                 return Err(StoreError::Corrupt("invariant: SH unspent read stopped"));

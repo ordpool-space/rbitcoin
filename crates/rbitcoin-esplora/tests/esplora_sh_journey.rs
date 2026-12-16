@@ -1696,11 +1696,12 @@ async fn a_utxo_read_past_the_limit_is_400_after_one_read() {
 }
 
 /// A kept unspent set is held against the same share, at the most coins
-/// its fold holds: from the set kept below the tip it passes through the
-/// 31 coins paid before the three spends. A budget whose share covers 31
-/// rows serves the 28 of the answer in one read, live and at `asof`; one
-/// byte less and the fold stops one past its 30 rows and asks for
-/// `--utxos-limit` rows, above the budget: 503 at once, after one read.
+/// its fold holds: from the set kept below the tip it adds only the coins
+/// still unspent at the view, so it holds the 28 of the answer, not the 31
+/// paid before the three spends. A budget whose share covers 28 rows
+/// serves them in one read, live and at `asof`; one byte less and the fold
+/// stops one past its 27 rows and asks for `--utxos-limit` rows, above the
+/// budget: 503 at once, after one read.
 #[tokio::test]
 async fn a_kept_utxo_set_past_its_share_is_refused() {
     let (_addr, spk) = regtest_p2wpkh();
@@ -1726,7 +1727,7 @@ async fn a_kept_utxo_set_past_its_share_is_refused() {
         .unwrap()
         .expect("kept");
     assert!(kept.anchor.0 < 31, "the fold passes the last pays");
-    let hold = rbitcoin_esplora::tx_json::utxo_hold_bound(31);
+    let hold = rbitcoin_esplora::tx_json::utxo_hold_bound(28);
     for asof in [None, Some(tip)] {
         let fits = state(hold);
         let resp = handlers::utxo_reply(fits.clone(), sh, asof, None).await;

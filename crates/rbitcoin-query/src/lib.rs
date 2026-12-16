@@ -3582,6 +3582,16 @@ impl Query {
         self.store.unspent_create_vouts_batch(items)
     }
 
+    /// [`Self::unspent_create_vouts_batch`] as of a confirmed height: a
+    /// spender above `tip` leaves its output unspent.
+    pub fn unspent_create_vouts_batch_at(
+        &self,
+        items: &[(Fk, Vec<u32>)],
+        tip: Option<u32>,
+    ) -> Result<Vec<Vec<u32>>, QueryError> {
+        self.store.unspent_create_vouts_batch_at(items, tip)
+    }
+
     /// Enable/disable txid hash-head inserts on archive (default on). Off under
     /// milestone IBD; Class A bodies remain complete via header_txs fk lists.
     pub fn set_tx_index(&self, enabled: bool) {
