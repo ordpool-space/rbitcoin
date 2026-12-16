@@ -1462,9 +1462,22 @@ pub fn collect_extent_then_tail(body: &TableFile, last_page: u64) -> Result<Vec<
         return collect_page_chain_linked(body, first);
     }
     let last_in_ext = base.saturating_add(((n - 1) as u64).saturating_mul(SH_PAGE_SIZE as u64));
-    let (mut out, tail_off) = collect_page_chain_span(body, base, n)?.ok_or(
-        StoreError::Corrupt("scripthash extent prefix next links broken"),
-    )?;
+    let Some((mut out, tail_off)) = collect_page_chain_span(body, base, n)? else {
+        // The extent's pages do not link in a row: a list whose extent_n was
+        // grown by a page linked after a tail. Its `next` links from the
+        // first page are whole and in order, and they end at `last_page`.
+        let mut end = 0u64;
+        follow_page_chain(body, base, SH_PAGE_CHAIN_MAX, |_, off| {
+            end = off;
+            Ok(())
+        })?;
+        if end != last_page {
+            return Err(StoreError::Corrupt(
+                "scripthash extent prefix next links broken",
+            ));
+        }
+        return collect_page_chain_linked(body, base);
+    };
     if last_page == last_in_ext {
         return Ok(out);
     }
@@ -3381,7 +3394,15 @@ impl ScriptHashTable {
                 let new_off = self.alloc_page(body, alloc, &mut staged.gaps)?;
                 sh_page_set_next(&mut page, new_off)?;
                 staged.write(last, &page);
-                let glued = new_off == base.saturating_add(u64::from(n) * SH_PAGE_SIZE as u64);
+                // The new page joins the extent only when it follows the
+                // extent's own last page. A page after a linked tail stays a
+                // tail page even when it lands at `base + n*4096` (a freed
+                // page there, or the bump): growing extent_n then would count
+                // it as extent page n while page n-1 still links to the tail.
+                let extent_last =
+                    base.saturating_add(u64::from(n.saturating_sub(1)) * SH_PAGE_SIZE as u64);
+                let glued = last == extent_last
+                    && new_off == base.saturating_add(u64::from(n) * SH_PAGE_SIZE as u64);
                 n = if glued { n.saturating_add(1) } else { n };
                 sh_page_pack_extent_last_fks(&mut page, &[fk.0], base, n, 0)?;
                 if creates > 0 {

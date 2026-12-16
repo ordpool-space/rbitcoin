@@ -27,8 +27,8 @@ use rbitcoin_store::scripthash_materialize::{
 };
 
 use rbitcoin_store::scripthash_pages::{
-    sh_page_as_array_mut, sh_page_set_extent, sh_page_set_extent_creates,
-    SH_PAGE_EXTENT_STREAM_MAX, SH_PAGE_OFF_N_FKS,
+    sh_page_as_array_mut, sh_page_pack_extent_last_fks, sh_page_set_extent,
+    sh_page_set_extent_creates, SH_PAGE_EXTENT_STREAM_MAX, SH_PAGE_OFF_N_FKS,
 };
 
 fn tmp() -> rbitcoin_store::testutil::TempDir {
@@ -2433,6 +2433,152 @@ fn extent_append_glued_bumps_extent_n() {
     assert_eq!(n1, 3, "glued HWM grows extent_n in place");
     assert_eq!(last, base + 2 * SH_PAGE_SIZE as u64);
     assert_eq!(t.entries(&sh).unwrap().len(), n + 1);
+}
+
+/// A two-page extent `sh`, a one-page neighbour right after it, and one
+/// overflow fk of `sh` in a linked tail past the neighbour. Returns the
+/// extent base, the tail page, the neighbour key and its fks, and the count
+/// of `sh`'s fks.
+fn extent_with_tail_and_neighbour(
+    t: &ScriptHashTable,
+    sh: [u8; 32],
+) -> (u64, u64, [u8; 32], Vec<Fk>, usize) {
+    let n = SH_PAGE_STREAM_MAX + SH_PAGE_EXTENT_STREAM_MAX - 1;
+    let ents: Vec<_> = (1..=n as u64).map(Fk).collect();
+    let mut neighbour = sh;
+    neighbour[1] = neighbour[1].wrapping_add(1);
+    let neighbour_ents: Vec<_> = (1..=3000u64).map(Fk).collect();
+    let mut session = t.pack_shard_session(0).unwrap();
+    push_chain(&mut session, sh, &ents);
+    push_chain(&mut session, neighbour, &neighbour_ents);
+    seal_session(t, 0, session);
+    let (base, _, n0) = extent_meta(t, &sh);
+    assert_eq!(n0, 2);
+    let glue_spot = base + 2 * SH_PAGE_SIZE as u64;
+    assert_eq!(
+        extent_meta(t, &neighbour),
+        (glue_spot, glue_spot, 1),
+        "the neighbour is one page right after the extent"
+    );
+    put_create(t, rec(sh, n as u64 + 1, 0));
+    let (_, tail, n1) = extent_meta(t, &sh);
+    assert_eq!(n1, 2, "the first overflow page is a linked tail");
+    assert!(tail > glue_spot, "the tail sits past the neighbour");
+    (base, tail, neighbour, neighbour_ents, n)
+}
+
+/// The chain ends in a linked tail, and the page right after the extent is
+/// freed (a full drop, as the spend index empties a live or history list)
+/// and then taken by the next overflow page. That page links after the
+/// tail, so extent_n stays: the extent's last page still links to the tail.
+#[test]
+fn extent_append_after_tail_into_freed_neighbour_keeps_the_list() {
+    let dir = tmp();
+    let t = ScriptHashTable::create_tiny(&dir).unwrap();
+    let mut sh = [0u8; 32];
+    sh[0] = 0x21;
+    sh[1] = 0xb0;
+    let (base, _, neighbour, neighbour_ents, n) = extent_with_tail_and_neighbour(&t, sh);
+    let glue_spot = base + 2 * SH_PAGE_SIZE as u64;
+    t.unlink_creates_batch(&[(neighbour, neighbour_ents)])
+        .unwrap();
+    t.commit_deferred_empty_heads().unwrap();
+    assert!(t.create_fks(&neighbour).unwrap().is_empty());
+    let extra: Vec<_> = ((n as u64 + 2)..=(n as u64 + 1 + SH_PAGE_EXTENT_STREAM_MAX as u64))
+        .map(|i| rec(sh, i, 0))
+        .collect();
+    assert_eq!(put_create_batch(&t, &extra), extra.len());
+    let want: Vec<Fk> = (1..=(n + 1 + extra.len()) as u64).map(Fk).collect();
+    assert_eq!(t.create_fks(&sh).unwrap(), want);
+    let lo = n as u64 - 5;
+    assert_eq!(
+        t.create_fks_from(&sh, lo, want.len()).unwrap(),
+        want[(lo - 1) as usize..].to_vec()
+    );
+    let (base2, last2, n2) = extent_meta(&t, &sh);
+    assert_eq!(base2, base);
+    assert_eq!(last2, glue_spot, "the overflow page reuses the freed page");
+    assert_eq!(n2, 2, "a page linked after a tail does not grow extent_n");
+}
+
+/// Write the list an append that grew extent_n past a linked tail leaves:
+/// the page right after the extent is marked last with extent_n 3 while
+/// extent page 1 still links to the tail. With `link_tail` the tail links to
+/// that page, as the append wrote it. Returns the extent base, the page
+/// after the extent, and the count of fks before the overflow.
+fn write_inflated_after_tail(
+    t: &ScriptHashTable,
+    sh: [u8; 32],
+    link_tail: bool,
+) -> (u64, u64, usize) {
+    let (base, tail, neighbour, neighbour_ents, n) = extent_with_tail_and_neighbour(t, sh);
+    let glue_spot = base + 2 * SH_PAGE_SIZE as u64;
+    t.unlink_creates_batch(&[(neighbour, neighbour_ents)])
+        .unwrap();
+    t.commit_deferred_empty_heads().unwrap();
+    {
+        let home = t.key_home(&sh).unwrap();
+        let body = t.body_for(&sh, home);
+        let mut alloc = t.alloc_for(&sh, home).lock().unwrap();
+        let mut gaps = Vec::new();
+        let page_off = t.alloc_page(body, &mut alloc, &mut gaps).unwrap();
+        assert_eq!(page_off, glue_spot);
+        if link_tail {
+            let mut tail_page = [0u8; SH_PAGE_SIZE];
+            body.read_at(tail, &mut tail_page).unwrap();
+            sh_page_set_next(&mut tail_page, glue_spot).unwrap();
+            body.write_at(tail, &tail_page).unwrap();
+        }
+        let mut page = [0u8; SH_PAGE_SIZE];
+        sh_page_pack_extent_last_fks(&mut page, &[n as u64 + 2], base, 3, 0).unwrap();
+        body.write_at(glue_spot, &page).unwrap();
+    }
+    let (_, home) = t.locate_head(&sh).unwrap().unwrap();
+    t.unlink_write_home(&sh, home, &ShHeadValue::extent(glue_spot))
+        .unwrap();
+    assert_eq!(extent_meta(t, &sh), (base, glue_spot, 3));
+    (base, glue_spot, n)
+}
+
+/// A list already written with the inflated extent_n reads whole by its
+/// `next` links, and an append onto it keeps it readable.
+#[test]
+fn extent_with_inflated_n_after_tail_reads_by_links() {
+    let dir = tmp();
+    let t = ScriptHashTable::create_tiny(&dir).unwrap();
+    let mut sh = [0u8; 32];
+    sh[0] = 0x21;
+    sh[1] = 0xc0;
+    let (_, _, n) = write_inflated_after_tail(&t, sh, true);
+    let want: Vec<Fk> = (1..=(n + 2) as u64).map(Fk).collect();
+    assert_eq!(t.create_fks(&sh).unwrap(), want);
+    assert_eq!(t.entries(&sh).unwrap().len(), want.len());
+    let lo = n as u64 - 5;
+    assert_eq!(
+        t.create_fks_from(&sh, lo, want.len()).unwrap(),
+        want[(lo - 1) as usize..].to_vec()
+    );
+    put_create(&t, rec(sh, n as u64 + 3, 0));
+    let want: Vec<Fk> = (1..=(n + 3) as u64).map(Fk).collect();
+    assert_eq!(t.create_fks(&sh).unwrap(), want);
+}
+
+/// Extent pages that do not link in a row, and `next` links from the first
+/// page that end somewhere other than the last page, are still corrupt.
+#[test]
+fn extent_broken_prefix_not_ending_at_last_page_is_corrupt() {
+    let dir = tmp();
+    let t = ScriptHashTable::create_tiny(&dir).unwrap();
+    let mut sh = [0u8; 32];
+    sh[0] = 0x21;
+    sh[1] = 0xd0;
+    write_inflated_after_tail(&t, sh, false);
+    match t.create_fks(&sh) {
+        Err(StoreError::Corrupt(m)) => {
+            assert_eq!(m, "scripthash extent prefix next links broken");
+        }
+        other => panic!("expected Corrupt, got {other:?}"),
+    }
 }
 
 /// A tip disconnect removes the highest creates. That must rewrite the tail
