@@ -944,7 +944,11 @@ fn tx_json_reads_each_parent_body_once() {
             let alone = prevout_json(&q, inputs, i, tin, Network::Regtest, None).unwrap();
             assert_eq!(
                 vin[i].get("prevout"),
-                alone.as_ref().map(|(prev, _, _)| prev),
+                Some(
+                    alone
+                        .as_ref()
+                        .map_or(&serde_json::Value::Null, |(prev, _, _)| prev)
+                ),
                 "input {i} by {path}"
             );
         }
@@ -1076,7 +1080,11 @@ fn json_and_reads(
         let alone = prevout_json(q, stored, i, tin, Network::Regtest, None).unwrap();
         assert_eq!(
             vin[i].get("prevout"),
-            alone.as_ref().map(|(prev, _, _)| prev),
+            Some(
+                alone
+                    .as_ref()
+                    .map_or(&serde_json::Value::Null, |(prev, _, _)| prev)
+            ),
             "input {i}"
         );
     }
@@ -1170,7 +1178,7 @@ fn tx_json_failed_parent_read_is_read_once() {
         .as_array()
         .unwrap()
         .iter()
-        .map(|v| v.get("prevout").is_some())
+        .map(|v| !v["prevout"].is_null())
         .collect();
     assert_eq!(has_prevout, vec![false, false, false, true]);
     assert!(obj.get("fee").is_none());
@@ -1203,4 +1211,95 @@ fn tx_json_failed_parent_read_is_read_once() {
         assert!(obj.get("fee").is_none());
     }
     refuse.store(0, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// Contract with ordpool-electrs 9267405 (the mempool/electrs fork behind
+/// ordpool.space): `TxInValue.prevout` is `Option<TxOutValue>` without
+/// `skip_serializing_if` (`src/rest.rs:233`), so every `vin` object carries
+/// the key, and it is `null` for a coinbase input and for an input whose
+/// spent output is unknown (`TransactionValue::new` looks each prevout up
+/// with `txos.get`). Blockstream/electrs a5e1bd6 serializes the same struct.
+/// Covers the wire path (mempool body, reconstructed block txs) and the
+/// pruned coinbase.
+#[test]
+fn vin_prevout_is_null_for_coinbase_and_unknown_parent() {
+    use bitcoin::absolute::LockTime;
+    use bitcoin::hashes::Hash;
+    use bitcoin::transaction::Version;
+    use bitcoin::{Amount, OutPoint, ScriptBuf, Sequence, Transaction, TxIn, TxOut, Witness};
+    use rbitcoin_query::TxApply;
+    use rbitcoin_store::{HeaderRecord, InputRecord, OutputRecord, TxRecord};
+
+    let (dir, q) = rbitcoin_query::testutil::tiny_query_labeled("vin-prevout-null");
+    let input = |previous_output| TxIn {
+        previous_output,
+        script_sig: ScriptBuf::from_bytes(vec![0x51]),
+        sequence: Sequence::MAX,
+        witness: Witness::new(),
+    };
+    let coinbase = Transaction {
+        version: Version::TWO,
+        lock_time: LockTime::ZERO,
+        input: vec![input(OutPoint::null())],
+        output: vec![TxOut {
+            value: Amount::from_sat(50),
+            script_pubkey: ScriptBuf::from_bytes(vec![0x51]),
+        }],
+    };
+    let v = build_tx_json_from_tx(&q, &coinbase, Network::Regtest, None, None).unwrap();
+    assert_eq!(
+        v["vin"][0].get("prevout"),
+        Some(&serde_json::Value::Null),
+        "coinbase: {v}"
+    );
+
+    let unknown = Transaction {
+        input: vec![input(OutPoint {
+            txid: bitcoin::Txid::from_byte_array([0xee; 32]),
+            vout: 3,
+        })],
+        ..coinbase.clone()
+    };
+    let v = build_tx_json_from_tx(&q, &unknown, Network::Regtest, None, None).unwrap();
+    assert_eq!(
+        v["vin"][0].get("prevout"),
+        Some(&serde_json::Value::Null),
+        "unknown parent: {v}"
+    );
+
+    // Pruned: the stored coinbase's one input edge.
+    let mut cb_txid = [0u8; 32];
+    cb_txid[31] = 0xc1;
+    let h0 = HeaderRecord {
+        prev_fk: Fk::NULL,
+        version: 1,
+        timestamp: 1,
+        bits: 0x207fffff,
+        nonce: 0,
+        merkle_root: cb_txid,
+        hash: [1u8; 32],
+        size: 0,
+        weight: 0,
+    };
+    let cb = TxApply {
+        tx: TxRecord {
+            txid: cb_txid,
+            version: 1,
+            locktime: 0,
+            input_count: 1,
+            output_count: 1,
+        },
+        inputs: vec![InputRecord::coinbase(u32::MAX, vec![0], vec![])],
+        outputs: vec![OutputRecord::unspent(50_0000_0000, vec![0x51])],
+    };
+    q.connect_block(Height(0), &h0, &[cb]).unwrap();
+    let cb_fk = q.block_tx_fks(Height(0)).unwrap()[0];
+    let pruned = build_tx_json_pruned(&q, cb_fk, Network::Regtest, None).unwrap();
+    assert_eq!(pruned["vin"][0]["is_coinbase"], true, "{pruned}");
+    assert_eq!(
+        pruned["vin"][0].get("prevout"),
+        Some(&serde_json::Value::Null),
+        "pruned coinbase: {pruned}"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
 }

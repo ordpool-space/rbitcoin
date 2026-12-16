@@ -368,6 +368,8 @@ pub const NEWEST_TAIL_CHUNK: usize = 256;
 pub struct NewestPageScan {
     pub high: u32,
     pub strict: bool,
+    /// The cursor's fk when `strict`: its place inside `high`.
+    pub after_fk: Option<Fk>,
     /// Lowest height an oldest-first page without a cursor starts at.
     pub low: u32,
 }
@@ -617,8 +619,20 @@ pub enum HistoryOrder {
     /// Electrum: ascending height.
     #[default]
     HeightAsc,
-    /// Esplora chain pages: newest first (height desc, then txid desc for stability).
+    /// Esplora chain pages: newest first, height desc, then block position
+    /// desc (the tx fk, which follows the block's tx order), as electrs
+    /// orders `TxHistoryKey { confirmed_height, tx_position }` in reverse.
     NewestFirst,
+    /// Esplora `order=asc`: the exact reverse of [`Self::NewestFirst`],
+    /// height asc, then block position asc.
+    OldestFirst,
+}
+
+impl HistoryOrder {
+    /// Oldest rows first ([`Self::HeightAsc`], [`Self::OldestFirst`]).
+    pub fn ascending(self) -> bool {
+        !matches!(self, Self::NewestFirst)
+    }
 }
 
 /// Immutable filter for history lists (Electrum windows + Esplora paging).
@@ -643,10 +657,10 @@ pub struct HistoryFilter {
     /// stays set so the caller can see this scripthash did not contain it.
     /// Single-address pages leave this false.
     pub after_absent_keeps_older: bool,
-    /// Confirmed height of `after_txid`. The newest-page walk fills this
-    /// when `after_absent_keeps_older` is set. `None` keeps every row the
-    /// walk already bounded.
-    pub after_height: Option<i64>,
+    /// Confirmed height and fk of `after_txid`. The newest-page walk fills
+    /// this when `after_absent_keeps_older` is set. `None` keeps every row
+    /// the walk already bounded.
+    pub after_height: Option<(i64, Fk)>,
     /// Rows skipped after the window, the order and the cursor, before
     /// `limit`: a classic page number is `offset = page * limit`.
     pub offset: usize,
@@ -743,8 +757,21 @@ pub fn apply_history_filter(
         HistoryOrder::HeightAsc => {
             out.sort_by(|a, b| a.height.cmp(&b.height).then_with(|| a.txid.cmp(&b.txid)));
         }
+        HistoryOrder::OldestFirst => {
+            out.sort_by(|a, b| {
+                a.height
+                    .cmp(&b.height)
+                    .then_with(|| a.tx_fk.0.cmp(&b.tx_fk.0))
+                    .then_with(|| a.txid.cmp(&b.txid))
+            });
+        }
         HistoryOrder::NewestFirst => {
-            out.sort_by(|a, b| b.height.cmp(&a.height).then_with(|| b.txid.cmp(&a.txid)));
+            out.sort_by(|a, b| {
+                b.height
+                    .cmp(&a.height)
+                    .then_with(|| b.tx_fk.0.cmp(&a.tx_fk.0))
+                    .then_with(|| b.txid.cmp(&a.txid))
+            });
         }
     }
 
@@ -757,8 +784,17 @@ pub fn apply_history_filter(
             // so a merged page can still use them. `cursor_missing` tells
             // the caller the cursor itself was absent.
             cursor_missing = true;
-            if let Some(high) = filter.after_height {
-                out.retain(|i| i.height < high || (i.height == high && i.txid < after));
+            if let Some((high, at)) = filter.after_height {
+                let by_fk = filter.order != HistoryOrder::HeightAsc;
+                out.retain(|i| {
+                    i.height < high
+                        || (i.height == high
+                            && if by_fk {
+                                i.tx_fk.0 < at.0
+                            } else {
+                                i.txid < after
+                            })
+                });
             }
         } else {
             // Not this history. Empty, not the first page: a wallet that
@@ -789,7 +825,7 @@ fn page_filter(filter: &HistoryFilter, scan: &NewestPageScan) -> HistoryFilter {
     let mut applied = filter.clone();
     if applied.after_absent_keeps_older {
         if scan.strict {
-            applied.after_height = Some(i64::from(scan.high));
+            applied.after_height = scan.after_fk.map(|fk| (i64::from(scan.high), fk));
         }
     }
     applied
@@ -868,9 +904,10 @@ pub fn page_fill_rows() -> u64 {
 #[doc(hidden)]
 pub struct PageFill<'a> {
     filter: &'a HistoryFilter,
-    by_txid: HashMap<[u8; 32], i64>,
-    /// The rows inside the height window, in height-ascending order.
-    rows: std::collections::BTreeSet<(i64, [u8; 32])>,
+    by_txid: HashMap<[u8; 32], (i64, Fk)>,
+    /// The rows inside the height window in the page's order read
+    /// ascending: height, then [`Self::tie`], then txid.
+    rows: std::collections::BTreeSet<(i64, u64, [u8; 32])>,
 }
 
 impl<'a> PageFill<'a> {
@@ -888,20 +925,29 @@ impl<'a> PageFill<'a> {
         height >= i64::from(self.filter.from_height)
     }
 
-    fn note(&mut self, txid: [u8; 32], height: i64) {
+    /// Same-height order: block position (the fk) on Esplora pages, txid
+    /// on Electrum's [`HistoryOrder::HeightAsc`] ([`apply_history_filter`]).
+    fn tie(&self, fk: Fk) -> u64 {
+        match self.filter.order {
+            HistoryOrder::NewestFirst | HistoryOrder::OldestFirst => fk.0,
+            HistoryOrder::HeightAsc => 0,
+        }
+    }
+
+    fn note(&mut self, txid: [u8; 32], height: i64, fk: Fk) {
         if self.filter.to_height.is_some_and(|to| height >= to) {
             return;
         }
         let old = match self.by_txid.get(&txid).copied() {
-            Some(old) if old <= height => return,
+            Some((old, _)) if old <= height => return,
             old => old,
         };
-        if let Some(old) = old {
-            self.rows.remove(&(old, txid));
+        if let Some((old, old_fk)) = old {
+            self.rows.remove(&(old, self.tie(old_fk), txid));
         }
-        self.by_txid.insert(txid, height);
+        self.by_txid.insert(txid, (height, fk));
         if self.in_window(height) {
-            self.rows.insert((height, txid));
+            self.rows.insert((height, self.tie(fk), txid));
         }
     }
 
@@ -913,9 +959,9 @@ impl<'a> PageFill<'a> {
             if self.filter.to_height.is_some_and(|to| created >= to) {
                 continue;
             }
-            self.note(rec.out.txid, created);
+            self.note(rec.out.txid, created, rec.out.create_tx_fk);
             for sp in &rec.spenders {
-                self.note(sp.txid, i64::from(sp.height));
+                self.note(sp.txid, i64::from(sp.height), sp.fk);
             }
         }
     }
@@ -929,15 +975,15 @@ impl<'a> PageFill<'a> {
         let Some(after) = self.filter.after_txid else {
             return self.rows.len() >= need;
         };
-        let Some(&height) = self.by_txid.get(&after) else {
+        let Some(&(height, fk)) = self.by_txid.get(&after) else {
             return false;
         };
         if !self.in_window(height) {
             return false;
         }
-        let at = (height, after);
+        let at = (height, self.tie(fk), after);
         let past = match self.filter.order {
-            HistoryOrder::HeightAsc => self
+            HistoryOrder::HeightAsc | HistoryOrder::OldestFirst => self
                 .rows
                 .range((std::ops::Bound::Excluded(at), std::ops::Bound::Unbounded))
                 .take(need)
@@ -1333,7 +1379,9 @@ impl Query {
             .map(|(fk, h)| (h.unwrap_or(0), *fk))
             .collect();
         match filter.order {
-            HistoryOrder::HeightAsc => keyed.sort_by_key(|(h, fk)| (*h, fk.0)),
+            HistoryOrder::HeightAsc | HistoryOrder::OldestFirst => {
+                keyed.sort_by_key(|(h, fk)| (*h, fk.0))
+            }
             HistoryOrder::NewestFirst => {
                 keyed.sort_by(|a, b| b.0.cmp(&a.0).then(b.1 .0.cmp(&a.1 .0)))
             }
@@ -1380,7 +1428,7 @@ impl Query {
         if rest.is_empty() {
             return Ok(0);
         }
-        if filter.order != HistoryOrder::HeightAsc {
+        if !filter.order.ascending() {
             return Ok(rest.len());
         }
         let page = history_items_from_joined(joined, filter).rows;
@@ -2490,7 +2538,7 @@ impl Query {
         let Some(k) = filter.limit else {
             return Ok(None);
         };
-        if filter.order != HistoryOrder::HeightAsc {
+        if !filter.order.ascending() {
             return Ok(None);
         }
         let creates = self.scripthash_create_count(scripthash)?;
@@ -2595,6 +2643,7 @@ impl Query {
             return Ok(Some(NewestPageScan {
                 high,
                 strict: false,
+                after_fk: None,
                 low: 0,
             }));
         };
@@ -2615,6 +2664,7 @@ impl Query {
         Ok(Some(NewestPageScan {
             high: h,
             strict: true,
+            after_fk: Some(fk),
             low: 0,
         }))
     }
@@ -3354,7 +3404,7 @@ impl Query {
         if filter.offset == 0 {
             return self.reader_page(scripthash, filter, view, &scan, k, reader);
         }
-        let asc = filter.order == HistoryOrder::HeightAsc;
+        let asc = filter.order.ascending();
         let Some((h, within)) =
             self.reader_offset_start(scripthash, view, reader, filter.offset, asc)?
         else {
@@ -3369,6 +3419,7 @@ impl Query {
             NewestPageScan {
                 high: h,
                 strict: false,
+                after_fk: None,
                 low: 0,
             }
         };
@@ -3635,7 +3686,7 @@ impl Query {
     /// index ([`crate::sh_spend_reader`]). Newest first: the newest `k`
     /// creates and the newest `k` spenders by the same window walk, both
     /// kept from the higher of their two bounds down, so every row newer
-    /// than the page's last is there. Oldest first ([`HistoryOrder::HeightAsc`]):
+    /// than the page's last is there. Oldest first ([`HistoryOrder::ascending`]):
     /// the oldest `k` of each from the cursor's height up, kept up to the
     /// lower of the two bounds. Only the rows on the page are valued
     /// ([`Self::reader_page_rows`]). Logs the reads at INFO.
@@ -3650,7 +3701,7 @@ impl Query {
     ) -> Result<FilteredHistory<ScriptHashTxSummary>, QueryError> {
         let t0 = std::time::Instant::now();
         let r0 = rbitcoin_store::read_count::now();
-        let asc = filter.order == HistoryOrder::HeightAsc;
+        let asc = filter.order.ascending();
         // The lists are read by range from the cursor's fk bound
         // ([`Self::height_first_fk`]), never from their far end.
         let (creates, spenders, keep): (NewestWindow, NewestWindow, Box<dyn Fn(u32) -> bool>) =

@@ -188,10 +188,11 @@ fn row_txids(rows: &[Value]) -> Vec<&str> {
     rows.iter().filter_map(|v| v["txid"].as_str()).collect()
 }
 
-/// Script A has 30 creates, all newer than script B's 30. The merged page is
-/// 25. The second page is A's remainder plus the front of B, and the third
-/// page is the rest of B. One script over the create cap still returns 200
-/// and leaves the wallet join slot empty.
+/// Script A has 30 creates, all newer than script B's 30. The merged
+/// `/txs` page is 50: all of A and the front of B, then the rest of B. The
+/// merged `/txs/summary` page is 5000, so it holds all 60, and a cursor
+/// continues in the merged order. One script over the create cap still
+/// returns 200 and leaves the wallet join slot empty.
 #[tokio::test]
 async fn multi_page_is_one_newest_window_per_script() {
     let (_a, spk_a) = regtest_p2wpkh();
@@ -219,10 +220,6 @@ async fn multi_page_is_one_newest_window_per_script() {
     }
     let a_new: Vec<&str> = newer.iter().rev().map(String::as_str).collect();
     let b_new: Vec<&str> = older.iter().rev().map(String::as_str).collect();
-    let page1: Vec<&str> = a_new[..25].to_vec();
-    let mut page2: Vec<&str> = a_new[25..].to_vec();
-    page2.extend_from_slice(&b_new[..20]);
-    let page3: Vec<&str> = b_new[20..].to_vec();
 
     q.set_max_sh_creates(100);
     let q = Arc::new(q);
@@ -232,41 +229,42 @@ async fn multi_page_is_one_newest_window_per_script() {
 
     #[cfg(debug_assertions)]
     let _ = q.store().txs.sample_reset_body_decodes();
+    // `/txs` pages are 50 rows in all (no mempool here): A's 30 and the
+    // front of B, then the rest of B.
+    let mut txs1: Vec<&str> = a_new.clone();
+    txs1.extend_from_slice(&b_new[..20]);
+    let txs2: Vec<&str> = b_new[20..].to_vec();
     let rows = post_wallet_rows(&app, "/scripthashes/txs", &body, None).await;
-    assert_eq!(row_txids(&rows), page1);
+    assert_eq!(row_txids(&rows), txs1);
     #[cfg(debug_assertions)]
     assert_eq!(
         q.store().txs.sample_reset_body_decodes(),
-        25,
-        "page 1 must reconstruct only the 25 surviving confirmed txs"
+        50,
+        "page 1 must reconstruct only the 50 surviving confirmed txs"
     );
     assert_eq!(cache.lock().unwrap().bulk_len("wallet"), 0);
-    let rows = post_wallet_rows(&app, "/scripthashes/txs", &body, Some(page1[24])).await;
-    assert_eq!(row_txids(&rows), page2);
-    #[cfg(debug_assertions)]
-    assert_eq!(
-        q.store().txs.sample_reset_body_decodes(),
-        25,
-        "page 2 must reconstruct only the 25 surviving confirmed txs"
-    );
-    assert_eq!(cache.lock().unwrap().bulk_len("wallet"), 0);
-    let rows = post_wallet_rows(&app, "/scripthashes/txs", &body, Some(page2[24])).await;
-    assert_eq!(row_txids(&rows), page3);
+    let rows = post_wallet_rows(&app, "/scripthashes/txs", &body, Some(txs1[49])).await;
+    assert_eq!(row_txids(&rows), txs2);
     #[cfg(debug_assertions)]
     assert_eq!(
         q.store().txs.sample_reset_body_decodes(),
         10,
-        "page 3 must reconstruct only the 10 surviving confirmed txs"
+        "page 2 must reconstruct only the 10 surviving confirmed txs"
     );
+    assert_eq!(cache.lock().unwrap().bulk_len("wallet"), 0);
 
+    // `/txs/summary` pages are 5000 rows: all 60, then from a cursor the
+    // rest of the merged order.
+    let mut all: Vec<&str> = a_new.clone();
+    all.extend_from_slice(&b_new);
     let rows = post_wallet_rows(&app, "/scripthashes/txs/summary", &body, None).await;
-    assert_eq!(row_txids(&rows), page1);
+    assert_eq!(row_txids(&rows), all);
     assert!(rows.iter().all(|v| v["value"] == 1_0000_0000));
-    let rows = post_wallet_rows(&app, "/scripthashes/txs/summary", &body, Some(page1[24])).await;
-    assert_eq!(row_txids(&rows), page2);
+    let rows = post_wallet_rows(&app, "/scripthashes/txs/summary", &body, Some(all[24])).await;
+    assert_eq!(row_txids(&rows), all[25..].to_vec());
     assert!(rows.iter().all(|v| v["value"] == 1_0000_0000));
-    let rows = post_wallet_rows(&app, "/scripthashes/txs/summary", &body, Some(page2[24])).await;
-    assert_eq!(row_txids(&rows), page3);
+    let rows = post_wallet_rows(&app, "/scripthashes/txs/summary", &body, Some(all[59])).await;
+    assert!(row_txids(&rows).is_empty());
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -360,11 +358,13 @@ async fn multi_shared_confirmed_tx_rebuilds_once() {
 
     let rows = post_wallet_rows(&app, "/scripthashes/txs/summary", &body, None).await;
     assert_eq!(row_txids(&rows), vec![new_id.as_str(), old_id.as_str()]);
-    assert_eq!(rows[0]["value"], 333_000);
-    assert_eq!(rows[1]["value"], 111_000);
+    // One row per tx, its value summed over all 20 scripts, as electrs'
+    // `summary_group`.
+    assert_eq!(rows[0]["value"], 333_000 + 19 * 444_000);
+    assert_eq!(rows[1]["value"], 111_000 + 19 * 222_000);
     let rows = post_wallet_rows(&app, "/scripthashes/txs/summary", &body, Some(&new_id)).await;
     assert_eq!(row_txids(&rows), vec![old_id.as_str()]);
-    assert_eq!(rows[0]["value"], 111_000);
+    assert_eq!(rows[0]["value"], 111_000 + 19 * 222_000);
 
     let _ = std::fs::remove_dir_all(&dir);
 }
@@ -379,10 +379,12 @@ fn same_height_pay(mark: u8, second: u8, spk: bitcoin::ScriptBuf) -> TxApply {
     pay
 }
 
-/// Same-height rows are ordered by internal txid, the key the next page
-/// uses. Display hex would put a different row last and repeat the others.
+/// Same-height rows are newest first in block order, as electrs
+/// (`tx_position` desc), and the next page continues from the last of
+/// them. The txids sort neither in block order nor in its reverse, by
+/// internal bytes or by display hex.
 #[tokio::test]
-async fn multi_page_same_height_follows_internal_txid() {
+async fn multi_page_same_height_follows_block_order() {
     let (_a, spk) = regtest_p2wpkh();
     let sh = hex_encode(script_hash(spk.as_bytes()));
     let (dir, q) = temp_query("same-height-page");
@@ -391,18 +393,105 @@ async fn multi_page_same_height_follows_internal_txid() {
     let w = same_height_pay(0x10, 0x00, spk.clone());
     let c = same_height_pay(0x02, 0x00, spk.clone());
     let v = same_height_pay(0x01, 0xff, spk);
-    let ids = [w.tx.txid, c.tx.txid, v.tx.txid].map(|id| block_hash_hex(&id));
+    // Block order w, v, c; newest first c, v, w.
+    let ids = [c.tx.txid, v.tx.txid, w.tx.txid].map(|id| block_hash_hex(&id));
     let (h1, cb1) = coinbase(1, prev, Some(h0.hash));
-    q.connect_block(Height(1), &h1, &[cb1, w, c, v]).unwrap();
+    q.connect_block(Height(1), &h1, &[cb1, w, v, c]).unwrap();
     let q = Arc::new(q);
     let app = app_with_join(q, Arc::new(Mutex::new(JoinCache::default())), true);
     let body = serde_json::to_vec(&json!([sh])).unwrap();
     for path in ["/scripthashes/txs", "/scripthashes/txs/summary"] {
         let rows = post_wallet_rows(&app, path, &body, None).await;
         assert_eq!(row_txids(&rows), ids.iter().map(String::as_str).collect::<Vec<_>>(), "{path}");
+        let rows = post_wallet_rows(&app, path, &body, Some(&ids[0])).await;
+        assert_eq!(row_txids(&rows), vec![ids[1].as_str(), ids[2].as_str()], "{path} after the first");
         let rows = post_wallet_rows(&app, path, &body, Some(&ids[2])).await;
         assert!(row_txids(&rows).is_empty(), "{path} page 2: {rows:?}");
     }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A cursor of one script keeps the other script's rows older than it in
+/// block order, at its own height too. Block 1 holds a1, b1, a2 at
+/// positions 1 to 3; after b1 the merged page is a1, then block 0's rows.
+/// The txids sort the other way, so a txid bound keeps a2 and drops a1.
+#[tokio::test]
+async fn multi_cursor_of_one_script_keeps_the_others_older_in_block_order() {
+    let (addr_a, spk_a) = regtest_p2wpkh();
+    let (addr_b, spk_b) = regtest_p2wpkh_sk(9);
+    let sh_a = hex_encode(script_hash(spk_a.as_bytes()));
+    let sh_b = hex_encode(script_hash(spk_b.as_bytes()));
+    let (dir, q) = temp_query("multi-cursor-block-order");
+    let (h0, cb0) = coinbase(0, Fk::NULL, None);
+    let a0 = same_height_pay(0x40, 0x00, spk_a.clone());
+    let a0_id = block_hash_hex(&a0.tx.txid);
+    let prev = q.connect_block(Height(0), &h0, &[cb0, a0]).unwrap();
+    let a1 = same_height_pay(0x30, 0x00, spk_a.clone());
+    let b1 = same_height_pay(0x20, 0x00, spk_b);
+    let a2 = same_height_pay(0x10, 0x00, spk_a);
+    let [a1_id, b1_id, a2_id] = [a1.tx.txid, b1.tx.txid, a2.tx.txid].map(|id| block_hash_hex(&id));
+    let (h1, cb1) = coinbase(1, prev, Some(h0.hash));
+    q.connect_block(Height(1), &h1, &[cb1, a1, b1, a2]).unwrap();
+    let q = Arc::new(q);
+    let app = app_with_join(Arc::clone(&q), Arc::new(Mutex::new(JoinCache::default())), true);
+    let body = serde_json::to_vec(&json!([sh_a, sh_b])).unwrap();
+    for path in ["/scripthashes/txs", "/scripthashes/txs/summary"] {
+        let rows = post_wallet_rows(&app, path, &body, None).await;
+        assert_eq!(
+            row_txids(&rows),
+            vec![a2_id.as_str(), b1_id.as_str(), a1_id.as_str(), a0_id.as_str()],
+            "{path}"
+        );
+        let rows = post_wallet_rows(&app, path, &body, Some(&b1_id)).await;
+        assert_eq!(row_txids(&rows), vec![a1_id.as_str(), a0_id.as_str()], "{path} after b1");
+    }
+    // electrs' path cursor on the summary posts (ordpool-electrs `9267405`
+    // `src/rest.rs:1209-1224`): the same page as `?after_txid=`.
+    let cfg = EsploraConfig::with_network("127.0.0.1:0".parse().unwrap(), Network::Regtest);
+    let handle = run_esplora(cfg, Arc::clone(&q), None).await.expect("listen");
+    for path in ["/addresses/txs/summary", "/scripthashes/txs/summary"] {
+        let body = if path.starts_with("/addresses") {
+            serde_json::to_vec(&json!([addr_a.to_string(), addr_b.to_string()])).unwrap()
+        } else {
+            body.clone()
+        };
+        let (st, resp) = http_post(handle.local_addr, &format!("{path}/{b1_id}"), &body).await;
+        assert_eq!(st, 200, "{path}/:last: {resp}");
+        assert_eq!(txids_of(&resp), vec![a1_id.clone(), a0_id.clone()], "{path}/:last");
+        let (st, resp) = http_post(handle.local_addr, &format!("{path}/zz"), &body).await;
+        assert_eq!((st, resp.as_str()), (422, "after_txid not found"), "{path}/zz");
+    }
+    handle.shutdown().await;
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Contract with ordpool-electrs 9267405 `summary_group`: one row per tx,
+/// its value summed over every posted script (`collate_summaries`,
+/// `src/new_index/schema.rs:656-753`). A tx paying 1 BTC to A and 2 BTC to
+/// B is one row worth 3 BTC on `POST /scripthashes/txs/summary [A, B]`.
+#[tokio::test]
+async fn multi_summary_sums_a_shared_tx_over_the_scripts() {
+    let (_a, spk_a) = regtest_p2wpkh();
+    let (_b, spk_b) = regtest_p2wpkh_sk(9);
+    let sh_a = hex_encode(script_hash(spk_a.as_bytes()));
+    let sh_b = hex_encode(script_hash(spk_b.as_bytes()));
+    let (dir, q) = temp_query("multi-summary-sum");
+    let (h0, cb0) = coinbase(0, Fk::NULL, None);
+    let prev = q.connect_block(Height(0), &h0, &[cb0]).unwrap();
+    let mut both = same_height_pay(0x31, 0x00, spk_a.clone());
+    both.outputs = vec![
+        OutputRecord::unspent(1_0000_0000, spk_a.to_bytes()),
+        OutputRecord::unspent(2_0000_0000, spk_b.to_bytes()),
+    ];
+    both.tx.output_count = 2;
+    let id = block_hash_hex(&both.tx.txid);
+    let (h1, cb1) = coinbase(1, prev, Some(h0.hash));
+    q.connect_block(Height(1), &h1, &[cb1, both]).unwrap();
+    let app = app_with_join(Arc::new(q), Arc::new(Mutex::new(JoinCache::default())), true);
+    let body = serde_json::to_vec(&json!([sh_a, sh_b])).unwrap();
+    let rows = post_wallet_rows(&app, "/scripthashes/txs/summary", &body, None).await;
+    assert_eq!(row_txids(&rows), vec![id.as_str()]);
+    assert_eq!(rows[0]["value"], 3_0000_0000, "{rows:?}");
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -925,7 +1014,9 @@ async fn paged_routes_above_the_cap_answer_from_the_spend_index() {
             assert_eq!(*jst, 200, "{p}: {jbody}");
             assert_eq!(body, jbody, "{p}");
         }
-        let rows: Vec<Value> = serde_json::from_str(&read[0].2).unwrap();
+        // The cursor walks `/txs/chain`: 25 rows a page (`/txs` is 50).
+        let chain = if last.is_none() { 1 } else { 0 };
+        let rows: Vec<Value> = serde_json::from_str(&read[chain].2).unwrap();
         pages += 1;
         let Some(tail) = rows.last() else {
             break;
@@ -936,7 +1027,7 @@ async fn paged_routes_above_the_cap_answer_from_the_spend_index() {
 
     q.set_max_sh_creates(14);
     q.set_sh_spend_index(false).unwrap();
-    let (st, body) = http_get(handle.local_addr, &format!("/address/{addr}/txs")).await;
+    let (st, body) = http_get(handle.local_addr, &format!("/address/{addr}/txs?limit=25")).await;
     assert_eq!(st, 503, "{body}");
     assert!(body.contains("scripthash join exceeds --max-sh-creates"), "{body}");
     handle.shutdown().await;
@@ -1024,8 +1115,9 @@ fn page_txids(body: &str) -> Vec<String> {
 
 /// `limit` out of range, not a decimal integer, or an `order` other than
 /// `asc` and `desc` is 400 with the reason, on every paged route. Without
-/// the parameters, and with `order=desc` or `limit=25`, the body is the
-/// Esplora page.
+/// the parameters, and with `order=desc` or `limit` at the default page
+/// (50 on `/txs`, 5000 on `/txs/summary`, 25 on `/txs/chain`), the body is
+/// the electrs page.
 #[tokio::test]
 async fn limit_and_order_are_validated_and_default_to_the_esplora_page() {
     let (addr, spk) = regtest_p2wpkh();
@@ -1066,7 +1158,18 @@ async fn limit_and_order_are_validated_and_default_to_the_esplora_page() {
             }
             let (st, plain) = http_get(handle.local_addr, r).await;
             assert_eq!(st, 200, "{r}: {plain}");
-            for same in ["order=desc", "limit=25", "limit=25&order=desc"] {
+            // `/txs` is 50 rows in all (no mempool here), `/txs/summary`
+            // 5000, `/txs/chain` 25.
+            let page = if r.ends_with("/txs") {
+                50
+            } else if r.contains("/txs/summary") {
+                5000
+            } else {
+                25
+            };
+            let limit = format!("limit={page}");
+            let both = format!("limit={page}&order=desc");
+            for same in ["order=desc", limit.as_str(), both.as_str()] {
                 let (st, body) = http_get(handle.local_addr, &format!("{r}?{same}")).await;
                 assert_eq!(st, 200, "{r}?{same}: {body}");
                 assert_eq!(body, plain, "{r}?{same}");
@@ -1679,15 +1782,17 @@ async fn reads_above_the_cap_while_the_index_builds_are_503_building() {
     let q = Arc::new(q);
     let cfg = EsploraConfig::with_network("127.0.0.1:0".parse().unwrap(), Network::Regtest);
     let handle = run_esplora(cfg, Arc::clone(&q), None).await.expect("listen");
+    // `/txs` at its default 50 rows covers the whole history, which a
+    // page serves above the cap; 25 rows do not.
     let reads = [
-        format!("/address/{addr}/txs"),
+        format!("/address/{addr}/txs?limit=25"),
         format!("/address/{addr}/txs?order=asc"),
         format!("/address/{addr}/txs/chain"),
         format!("/address/{addr}/txs/chain/{own}"),
         format!("/address/{addr}/txs/chain/{own}?order=asc"),
-        format!("/address/{addr}/txs/summary"),
-        format!("/scripthash/{sh}/txs/summary?order=asc"),
-        format!("/scripthash/{sh}/txs?after_txid={own}"),
+        format!("/address/{addr}/txs/summary?limit=25"),
+        format!("/scripthash/{sh}/txs/summary?order=asc&limit=25"),
+        format!("/scripthash/{sh}/txs?after_txid={own}&limit=25"),
         format!("/address/{addr}/utxo"),
         format!("/address/{addr}"),
     ];
@@ -1965,8 +2070,10 @@ async fn reads_above_the_entry_bound_are_503_page_read_budget_exceeded() {
     q.set_max_sh_creates(0);
     let (st, body) = http_get(handle.local_addr, &utxo).await;
     assert_eq!(st, 200, "{utxo} uncapped: {body}");
+    // `/txs` at its default 50 rows covers all 31 creates, which a page
+    // serves above the cap; 25 rows do not.
     let pages = [
-        format!("/address/{addr}/txs"),
+        format!("/address/{addr}/txs?limit=25"),
         format!("/address/{addr}/txs/chain?order=asc"),
     ];
     for r in &pages {

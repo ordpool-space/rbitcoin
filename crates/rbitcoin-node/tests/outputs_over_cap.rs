@@ -682,7 +682,8 @@ const WIDE_ROUTES: &[&str] = &[
 /// reads every create and counts its outputs as an unpaged read does).
 /// One output past the bound, the routes that read every create or decode
 /// the wide transaction are 503 with the bound's text; `/txs/mempool`, and
-/// for `MANYPAST` the offset page, answer as uncapped.
+/// for `MANYPAST` the pages that hold all its creates (the offset page, the
+/// newest `/txs` and `/txs/summary`), answer as uncapped.
 #[tokio::test]
 async fn outputs_bound_on_newest_pages_and_wide_transactions_across_production_configs() {
     assert_eq!(sh_outputs_bound(30), 69);
@@ -766,8 +767,12 @@ fn wide_refusal(route: &str) -> Option<&'static str> {
     // The offset page reads limit + offset = 26 creates, every one of this
     // script's, so it is a page no longer than its limit and counts only the
     // outputs beyond the first of each transaction: 70 - 26 = 44, within
-    // the bound.
-    if route.starts_with("/address/MANYPAST") && !route.contains("offset=1") {
+    // the bound. The newest `/txs` page (50 rows) and `/txs/summary` page
+    // (5000 rows) hold all 26 creates the same way.
+    let whole_page = route.contains("offset=1")
+        || route.ends_with("MANYPAST/txs")
+        || route.ends_with("MANYPAST/txs/summary");
+    if route.starts_with("/address/MANYPAST") && !whole_page {
         return Some("scripthash join exceeds --max-sh-creates (at least 70 outputs, cap 30)");
     }
     if route.starts_with("/address/WIDEPAST") {

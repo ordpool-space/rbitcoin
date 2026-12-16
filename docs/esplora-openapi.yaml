@@ -13,9 +13,17 @@ info:
     ## Hashes
     Every txid and block hash is 64 hex characters in display order (the
     order Core and Esplora print). A scripthash is SHA256(scriptPubKey) in
-    digest order, not reversed. `a-f` and `A-F` are both accepted, as is an
-    optional `0x` or `0X` prefix. A malformed hash in a path or in `?asof=`
-    returns **404** `Not Found`.
+    digest order, not reversed. `a-f` and `A-F` are both accepted. As
+    electrs answers them, a path txid or block hash that is not 64 hex
+    digits (a `0x` prefix included) is **400** `Invalid hex hash`; a path
+    scripthash that is not hex of even length is **400** `Invalid hex
+    string`, and one that is not 32 bytes **400** `Invalid scripthash`; an
+    address that does not parse is **400** `Invalid Bitcoin address`, one
+    for another network **400** `Address on invalid network`. An unknown
+    txid is **404** `Transaction not found` (`Transaction not found or is
+    unconfirmed` on the merkle proofs), an unknown block **404** `Block not
+    found`. `/internal/*`, `/block/{hash}/txs/summary` and `?asof=` keep
+    **404** `Not Found` for a malformed hash.
 
     ## Stored block reads
     Hash-addressed block routes admit active blocks and blocks disconnected
@@ -581,7 +589,7 @@ paths:
   /address/{address}/txs:
     get:
       tags: [addresses]
-      summary: Mempool txs (up to 50) then the first 25 confirmed, newest first
+      summary: Up to 50 txs in all, mempool first, then confirmed newest first
       description: With `?asof=`, only the confirmed page as of that block (no mempool rows).
       parameters:
         - { $ref: "#/components/parameters/Address" }
@@ -595,7 +603,7 @@ paths:
   /scripthash/{scripthash}/txs:
     get:
       tags: [addresses]
-      summary: Mempool txs (up to 50) then the first 25 confirmed, newest first
+      summary: Up to 50 txs in all, mempool first, then confirmed newest first
       description: With `?asof=`, only the confirmed page as of that block (no mempool rows).
       parameters:
         - { $ref: "#/components/parameters/Scripthash" }
@@ -688,7 +696,8 @@ paths:
       summary: Compact confirmed history (rbitcoin dialect)
       description: |
         Not in Blockstream Esplora API.md; shaped like mempool.space
-        `/address/:addr/txs/summary`. Confirmed only, 25 per page, newest first.
+        `/address/:addr/txs/summary`. Confirmed only, 5000 per page as electrs'
+        `--rest-default-max-address-summary-txs` default, newest first.
         A short page is served above `--max-sh-creates`; a full page reads every
         create and takes the cap.
       parameters:
@@ -746,8 +755,9 @@ paths:
       tags: [addresses]
       summary: Merged tx page for several addresses
       description: |
-        Mempool rows first (up to 50 per page merged from each script's first
-        50), then one merged page of 25 confirmed rows, newest first. Continuing
+        At most 50 rows in all, as electrs' `max_txs` default: mempool rows
+        first (up to 50, merged from each script's first 50), then merged
+        confirmed rows newest first up to 50 in all. Continuing
         through mempool rows beyond 50 requires passing the 50th mempool txid as
         `?after_txid=` (a confirmed cursor skips mempool rows). Does **not**
         accept `?asof=` (404).
@@ -771,13 +781,27 @@ paths:
         "413": { $ref: "#/components/responses/TooLarge" }
         "422": { $ref: "#/components/responses/AfterTxidNotFound" }
         "503": { $ref: "#/components/responses/Unavailable" }
+  /addresses/txs/summary/{last_seen_txid}:
+    post:
+      tags: [addresses]
+      summary: Next merged compact page for several addresses after `last_seen_txid`
+      description: The cursor is the path segment only, as electrs. `?after_txid=` is not read. An unknown or unparseable path txid is 422 `after_txid not found`.
+      parameters: [{ $ref: "#/components/parameters/LastSeenTxid" }, { $ref: "#/components/parameters/ClientHeader" }]
+      requestBody: { $ref: "#/components/requestBodies/AddressArray" }
+      responses:
+        "200": { $ref: "#/components/responses/SummaryList" }
+        "400": { $ref: "#/components/responses/BadRequest" }
+        "413": { $ref: "#/components/responses/TooLarge" }
+        "422": { $ref: "#/components/responses/AfterTxidNotFound" }
+        "503": { $ref: "#/components/responses/Unavailable" }
   /scripthashes/txs:
     post:
       tags: [addresses]
       summary: Merged tx page for several scripthashes
       description: |
-        Mempool rows first (up to 50 per page merged from each script's first
-        50), then one merged page of 25 confirmed rows, newest first. Continuing
+        At most 50 rows in all, as electrs' `max_txs` default: mempool rows
+        first (up to 50, merged from each script's first 50), then merged
+        confirmed rows newest first up to 50 in all. Continuing
         through mempool rows beyond 50 requires passing the 50th mempool txid as
         `?after_txid=` (a confirmed cursor skips mempool rows). Does **not**
         accept `?asof=` (404).
@@ -794,6 +818,20 @@ paths:
       tags: [addresses]
       summary: Merged compact page for several scripthashes (rbitcoin dialect)
       parameters: [{ $ref: "#/components/parameters/AfterTxid" }, { $ref: "#/components/parameters/ClientHeader" }]
+      requestBody: { $ref: "#/components/requestBodies/ScripthashArray" }
+      responses:
+        "200": { $ref: "#/components/responses/SummaryList" }
+        "400": { $ref: "#/components/responses/BadRequest" }
+        "413": { $ref: "#/components/responses/TooLarge" }
+        "422": { $ref: "#/components/responses/AfterTxidNotFound" }
+        "503": { $ref: "#/components/responses/Unavailable" }
+
+  /scripthashes/txs/summary/{last_seen_txid}:
+    post:
+      tags: [addresses]
+      summary: Next merged compact page for several scripthashes after `last_seen_txid`
+      description: The cursor is the path segment only, as electrs. `?after_txid=` is not read. An unknown or unparseable path txid is 422 `after_txid not found`.
+      parameters: [{ $ref: "#/components/parameters/LastSeenTxid" }, { $ref: "#/components/parameters/ClientHeader" }]
       requestBody: { $ref: "#/components/requestBodies/ScripthashArray" }
       responses:
         "200": { $ref: "#/components/responses/SummaryList" }
@@ -872,7 +910,7 @@ paths:
                     txid: { $ref: "#/components/schemas/Hash" }
                     fee: { type: integer, description: sats }
                     vsize: { type: integer }
-                    value: { type: integer, description: total output value in sats }
+                    value: { type: integer, description: "sum of the inputs' prevout values in sats (outputs plus fee), as electrs" }
   /mempool/removed:
     get:
       tags: [mempool]

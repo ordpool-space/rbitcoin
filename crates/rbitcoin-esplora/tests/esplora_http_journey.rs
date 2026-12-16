@@ -146,7 +146,7 @@ async fn chain_cursor_matches_chain_page(pad: &HttpPad, mempool_tx: &bitcoin::Tr
 
     let (st, chain) = http_get(
         pad.addr,
-        &format!("/scripthash/{sh}/txs/chain/{confirmed}"),
+        &format!("/scripthash/{sh}/txs/chain/{confirmed}?limit=50"),
     )
     .await;
     assert_eq!(st, 200, "{chain}");
@@ -162,7 +162,9 @@ async fn chain_cursor_matches_chain_page(pad: &HttpPad, mempool_tx: &bitcoin::Tr
         "mempool tx on a confirmed cursor: {combined}"
     );
 
-    let (st, first_chain) = http_get(pad.addr, &format!("/scripthash/{sh}/txs/chain")).await;
+    // `/txs` is 50 rows in all; the mempool part after this cursor is empty.
+    let (st, first_chain) =
+        http_get(pad.addr, &format!("/scripthash/{sh}/txs/chain?limit=50")).await;
     assert_eq!(st, 200, "{first_chain}");
     let (st, after_mem) = http_get(
         pad.addr,
@@ -469,11 +471,11 @@ async fn mempool_spend_outspends_and_hex(pad: &HttpPad, spend: &bitcoin::Transac
 async fn junk_paths_asof_and_post(addr: SocketAddr, genesis: &[u8; 32]) {
     let h0hex = block_hash_hex(genesis);
     for (path, want) in [
-        ("/block/zz".to_string(), 404),
-        ("/tx/aa".into(), 404),
-        ("/scripthash/aa".into(), 404),
+        ("/block/zz".to_string(), 400),
+        ("/tx/aa".into(), 400),
+        ("/scripthash/aa".into(), 400),
         ("/block-height/nope".into(), 400),
-        ("/address/not-an-address".into(), 404),
+        ("/address/not-an-address".into(), 400),
         (format!("/tx/{h0hex}/outspend/nope"), 400),
         (format!("/tx/{}/outspend/0", "ab".repeat(32)), 404),
         ("/blocks/nope".into(), 400),
@@ -715,7 +717,8 @@ async fn mempool_cursor_past_the_page_is_the_confirmed_page() {
     }
     admitted.sort_unstable();
     let past = block_hash_hex(admitted.last().unwrap());
-    let (st, chain) = http_get(pad.addr, &format!("/scripthash/{sh}/txs/chain")).await;
+    // `/txs` is 50 rows in all; past the mempool page they are all confirmed.
+    let (st, chain) = http_get(pad.addr, &format!("/scripthash/{sh}/txs/chain?limit=50")).await;
     assert_eq!(st, 200, "{chain}");
     let (st, combined) =
         http_get(pad.addr, &format!("/scripthash/{sh}/txs?after_txid={past}")).await;
@@ -753,7 +756,11 @@ async fn mempool_cursor_past_the_page_is_the_confirmed_page() {
     let tail_ids = txids_of(&tail);
     assert!(!tail_ids.iter().any(|id| id == &first), "{tail}");
     let mid = block_hash_hex(&pad.cbs[80]);
-    let (st, chain) = http_get(pad.addr, &format!("/scripthash/{sh}/txs/chain/{mid}")).await;
+    let (st, chain) = http_get(
+        pad.addr,
+        &format!("/scripthash/{sh}/txs/chain/{mid}?limit=50"),
+    )
+    .await;
     assert_eq!(st, 200, "{chain}");
     let (st, posted) = http_post(
         pad.addr,
@@ -995,13 +1002,12 @@ async fn multi_mempool_dedups_skips_and_caps_before_json_build() {
     #[cfg(debug_assertions)]
     assert_eq!(pad.q.store().txs.sample_reset_body_decodes(), 0);
 
-    // Mixed 61 mempool + 2 confirmed rows across three scripts.
+    // Mixed 61 mempool + 2 confirmed rows across three scripts: 50 mempool
+    // rows fill the 50-row page, so no confirmed row follows.
     let mut mixed_mp = distinct_mp.clone();
     mixed_mp.push(shared_mp_id.clone());
     mixed_mp.sort_by(|a, b| b.cmp(a));
-    let mut expected_mixed = mixed_mp[..handlers::MEMPOOL_TX_PAGE].to_vec();
-    expected_mixed.push(c_new_id.clone());
-    expected_mixed.push(c_old_id.clone());
+    let expected_mixed = mixed_mp[..handlers::MEMPOOL_TX_PAGE].to_vec();
     let mixed_body = serde_json::to_vec(&json!([&sh_a, &sh_b, &shared_shs[0]])).unwrap();
     let (st, resp) = http_post(pad.addr, "/scripthashes/txs", &mixed_body).await;
     assert_eq!(st, 200, "{resp}");
@@ -1009,8 +1015,8 @@ async fn multi_mempool_dedups_skips_and_caps_before_json_build() {
     #[cfg(debug_assertions)]
     assert_eq!(
         pad.q.store().txs.sample_reset_body_decodes(),
-        handlers::MEMPOOL_TX_PAGE as u64 + 2,
-        "mixed page must build only 50 mempool + 2 confirmed txs"
+        handlers::MEMPOOL_TX_PAGE as u64,
+        "mixed page must build only the 50 mempool txs"
     );
 
     let (st, resp) = http_post(
@@ -1622,7 +1628,11 @@ async fn reorged_out_tx_is_gone_unless_the_mempool_holds_it() {
         if path.ends_with("/status") {
             assert_eq!((st, body.as_str()), (200, r#"{"confirmed":false}"#));
         } else {
-            assert_eq!((st, body.as_str()), (404, "Not Found"), "never seen: {path}");
+            assert_eq!(
+                (st, body.as_str()),
+                (404, "Transaction not found"),
+                "never seen: {path}"
+            );
         }
     }
 
@@ -1930,7 +1940,7 @@ async fn unlisted_tx_is_503_while_a_reorg_holds_the_pool() {
         if path.ends_with("/status") {
             assert_eq!((st, body.as_str()), (200, r#"{"confirmed":false}"#), "{path}");
         } else {
-            assert_eq!((st, body.as_str()), (404, "Not Found"), "{path}");
+            assert_eq!((st, body.as_str()), (404, "Transaction not found"), "{path}");
         }
     }
 
@@ -2653,6 +2663,496 @@ async fn bulk_history_pins_one_chain_view_across_tip_extension_and_reorg() {
     assert!(rows.iter().any(|r| r["txid"] == id_b4d), "{resp}");
     assert!(!rows.iter().any(|r| r["txid"] == id_a4c || r["txid"] == id_b4c));
 
+    handle.shutdown().await;
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Contract with ordpool-electrs 9267405 (and mempool/electrs e55bd2a,
+/// Blockstream/electrs a5e1bd6): a `/mempool/recent` row's `value` is the
+/// sum of the tx's prevout values, its inputs (`src/new_index/mempool.rs:529`,
+/// `prevouts.values().map(|prevout| prevout.value.to_sat()).sum()`), so it
+/// is the outputs plus the fee.
+#[tokio::test(flavor = "current_thread")]
+async fn mempool_recent_value_is_the_input_sum() {
+    use bitcoin::absolute::LockTime;
+    use bitcoin::consensus::encode::serialize_hex;
+    use bitcoin::hashes::Hash;
+    use bitcoin::transaction::Version as TxVersion;
+    use bitcoin::{Amount, OutPoint, ScriptBuf, Sequence, Transaction, TxIn, TxOut, Witness};
+
+    let (dir, q) = temp_query("mempool-recent-value");
+    let q = Arc::new(q);
+    let mp_dir = dir.join("mp");
+    std::fs::create_dir_all(&mp_dir).unwrap();
+    let hub = rbitcoin_net::MempoolHub::open(&mp_dir, Arc::clone(&q)).unwrap();
+    hub.set_relay_enabled(true);
+    let cfg = EsploraConfig::with_network("127.0.0.1:0".parse().unwrap(), Network::Regtest);
+    let handle = run_esplora(cfg, Arc::clone(&q), Some(Arc::clone(&hub)))
+        .await
+        .expect("listen");
+    let mut pad = HttpPad {
+        q,
+        hub,
+        addr: handle.local_addr,
+        cbs: Vec::new(),
+        hashes: Vec::new(),
+        tip_fk: Fk::NULL,
+    };
+    for _ in 0..102u32 {
+        pad.connect(Vec::new());
+    }
+    let tx = Transaction {
+        version: TxVersion::TWO,
+        lock_time: LockTime::ZERO,
+        input: vec![TxIn {
+            previous_output: OutPoint {
+                txid: bitcoin::Txid::from_byte_array(pad.cbs[1]),
+                vout: 0,
+            },
+            script_sig: ScriptBuf::new(),
+            sequence: Sequence::MAX,
+            witness: Witness::new(),
+        }],
+        output: vec![
+            TxOut {
+                value: Amount::from_sat(30_0000_0000),
+                script_pubkey: ScriptBuf::from_bytes(vec![0x51]),
+            },
+            TxOut {
+                value: Amount::from_sat(20_0000_0000 - 3_000),
+                script_pubkey: ScriptBuf::from_bytes(vec![0x52]),
+            },
+        ],
+    };
+    let (st, body) = http_post(pad.addr, "/tx", serialize_hex(&tx).as_bytes()).await;
+    assert_eq!(st, 200, "POST /tx: {body}");
+    let (st, body) = http_get(pad.addr, "/mempool/recent").await;
+    assert_eq!(st, 200, "{body}");
+    let rows: Vec<Value> = serde_json::from_str(&body).unwrap();
+    assert_eq!(rows.len(), 1, "{body}");
+    assert_eq!(rows[0]["txid"], tx.compute_txid().to_string(), "{body}");
+    assert_eq!(rows[0]["fee"], 3_000, "{body}");
+    assert_eq!(rows[0]["value"], 50_0000_0000u64, "inputs, not outputs: {body}");
+}
+
+/// Deliberate deviation from electrs: `/mempool/recent` `vsize` is BIP141
+/// vsize, `ceil(weight / 4)`, as Bitcoin Core rounds it. ordpool-electrs
+/// 9267405 rounds down (`src/util/fees.rs:16`, `tx.weight().to_wu() / 4`).
+/// The second tx spends a P2WSH output with a witness, so its weight is not
+/// a multiple of 4.
+#[tokio::test(flavor = "current_thread")]
+async fn mempool_recent_vsize_rounds_up_as_core() {
+    use bitcoin::absolute::LockTime;
+    use bitcoin::consensus::encode::serialize_hex;
+    use bitcoin::hashes::Hash;
+    use bitcoin::transaction::Version as TxVersion;
+    use bitcoin::{Amount, OutPoint, ScriptBuf, Sequence, Transaction, TxIn, TxOut, Witness};
+
+    let (dir, q) = temp_query("mempool-recent-vsize");
+    let q = Arc::new(q);
+    let mp_dir = dir.join("mp");
+    std::fs::create_dir_all(&mp_dir).unwrap();
+    let hub = rbitcoin_net::MempoolHub::open(&mp_dir, Arc::clone(&q)).unwrap();
+    hub.set_relay_enabled(true);
+    let cfg = EsploraConfig::with_network("127.0.0.1:0".parse().unwrap(), Network::Regtest);
+    let handle = run_esplora(cfg, Arc::clone(&q), Some(Arc::clone(&hub)))
+        .await
+        .expect("listen");
+    let mut pad = HttpPad {
+        q,
+        hub,
+        addr: handle.local_addr,
+        cbs: Vec::new(),
+        hashes: Vec::new(),
+        tip_fk: Fk::NULL,
+    };
+    for _ in 0..102u32 {
+        pad.connect(Vec::new());
+    }
+    let witness_script = ScriptBuf::from_bytes(vec![0x51]);
+    let p2wsh = ScriptBuf::new_p2wsh(&witness_script.wscript_hash());
+    let parent = Transaction {
+        version: TxVersion::TWO,
+        lock_time: LockTime::ZERO,
+        input: vec![TxIn {
+            previous_output: OutPoint {
+                txid: bitcoin::Txid::from_byte_array(pad.cbs[1]),
+                vout: 0,
+            },
+            script_sig: ScriptBuf::new(),
+            sequence: Sequence::MAX,
+            witness: Witness::new(),
+        }],
+        output: vec![TxOut {
+            value: Amount::from_sat(50_0000_0000 - 2_000),
+            script_pubkey: p2wsh,
+        }],
+    };
+    let (st, body) = http_post(pad.addr, "/tx", serialize_hex(&parent).as_bytes()).await;
+    assert_eq!(st, 200, "POST /tx parent: {body}");
+    let child = Transaction {
+        version: TxVersion::TWO,
+        lock_time: LockTime::ZERO,
+        input: vec![TxIn {
+            previous_output: OutPoint {
+                txid: parent.compute_txid(),
+                vout: 0,
+            },
+            script_sig: ScriptBuf::new(),
+            sequence: Sequence::MAX,
+            witness: Witness::from_slice(&[witness_script.as_bytes()]),
+        }],
+        output: vec![TxOut {
+            value: Amount::from_sat(50_0000_0000 - 5_000),
+            script_pubkey: ScriptBuf::from_bytes(vec![0x51]),
+        }],
+    };
+    let weight = child.weight().to_wu();
+    assert_ne!(weight % 4, 0, "fixture weight {weight} must not divide by 4");
+    let (st, body) = http_post(pad.addr, "/tx", serialize_hex(&child).as_bytes()).await;
+    assert_eq!(st, 200, "POST /tx child: {body}");
+    let (st, body) = http_get(pad.addr, "/mempool/recent").await;
+    assert_eq!(st, 200, "{body}");
+    let rows: Vec<Value> = serde_json::from_str(&body).unwrap();
+    let row = rows
+        .iter()
+        .find(|r| r["txid"] == child.compute_txid().to_string())
+        .unwrap_or_else(|| panic!("child missing: {body}"));
+    assert_eq!(row["vsize"], weight.div_ceil(4), "ceil(weight/4): {body}");
+    let (st, body) = http_get(pad.addr, "/mempool").await;
+    assert_eq!(st, 200, "{body}");
+    let info: Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(
+        info["vsize"],
+        parent.weight().to_wu().div_ceil(4) + weight.div_ceil(4),
+        "/mempool vsize sums each tx's ceil(weight/4): {body}"
+    );
+}
+
+/// Contract with ordpool-electrs 9267405 on malformed and unknown path
+/// segments: status and plain-text body as electrs answers them.
+/// Address: `Invalid Bitcoin address` / `Address on invalid network` (400,
+/// `src/rest.rs:2026-2050`, `:2113-2118`). Scripthash: `Invalid hex string`
+/// / `Invalid scripthash` (400, `:2064-2071`, `:2101-2106`). Txid and block
+/// hash: `Invalid hex hash` (400, `:2107-2111`). Unknown: `Block not found`,
+/// `tx index out of range`, `Transaction not found`, `Transaction not found
+/// or is unconfirmed` (404, `:794-876`, `:1358-1476`).
+#[tokio::test(flavor = "current_thread")]
+async fn malformed_and_unknown_segments_answer_as_electrs() {
+    let (_dir, q) = temp_query("electrs-error-texts");
+    let q = Arc::new(q);
+    let cfg = EsploraConfig::with_network("127.0.0.1:0".parse().unwrap(), Network::Regtest);
+    let handle = run_esplora(cfg, Arc::clone(&q), None).await.expect("listen");
+    let addr = handle.local_addr;
+    let mut tip = Fk::NULL;
+    let mut last = None;
+    let mut hashes = Vec::new();
+    for h in 0..3u32 {
+        let (header, cb) = coinbase(h, tip, last);
+        tip = q.connect_block(Height(h), &header, &[cb]).unwrap();
+        last = Some(header.hash);
+        hashes.push(header.hash);
+    }
+    let expect = |path: String, st: u16, body: &'static str| (path, st, body);
+    let mut cases = Vec::new();
+    let mainnet = "1A1zP1eP5QGefi2DMPTfTL5SLmv7DivfNa";
+    for suffix in ["", "/utxo", "/txs", "/txs/chain", "/txs/mempool", "/txs/summary"] {
+        cases.push(expect(
+            format!("/address/xyz{suffix}"),
+            400,
+            "Invalid Bitcoin address",
+        ));
+        cases.push(expect(
+            format!("/address/{mainnet}{suffix}"),
+            400,
+            "Address on invalid network",
+        ));
+        cases.push(expect(format!("/scripthash/zz{suffix}"), 400, "Invalid hex string"));
+        cases.push(expect(format!("/scripthash/abc{suffix}"), 400, "Invalid hex string"));
+        cases.push(expect(format!("/scripthash/abcd{suffix}"), 400, "Invalid scripthash"));
+    }
+    let short = "ab".repeat(31);
+    let prefixed = format!("0x{}", "ab".repeat(32));
+    let unknown = "ee".repeat(32);
+    for bad in ["zz", short.as_str(), prefixed.as_str()] {
+        for suffix in [
+            "", "/header", "/raw", "/status", "/txids", "/txid/0", "/txs", "/txs/0",
+        ] {
+            cases.push(expect(format!("/block/{bad}{suffix}"), 400, "Invalid hex hash"));
+        }
+        for suffix in [
+            "", "/hex", "/raw", "/status", "/outspends", "/outspend/0", "/merkle-proof",
+            "/merkleblock-proof",
+        ] {
+            cases.push(expect(format!("/tx/{bad}{suffix}"), 400, "Invalid hex hash"));
+        }
+    }
+    for suffix in ["", "/header", "/raw", "/txids", "/txid/0", "/txs", "/txs/0"] {
+        cases.push(expect(format!("/block/{unknown}{suffix}"), 404, "Block not found"));
+    }
+    let known = block_hash_hex(&hashes[1]);
+    cases.push(expect(
+        format!("/block/{known}/txid/1"),
+        404,
+        "tx index out of range",
+    ));
+    for suffix in ["", "/hex", "/raw", "/outspends"] {
+        cases.push(expect(
+            format!("/tx/{unknown}{suffix}"),
+            404,
+            "Transaction not found",
+        ));
+    }
+    for suffix in ["/merkle-proof", "/merkleblock-proof"] {
+        cases.push(expect(
+            format!("/tx/{unknown}{suffix}"),
+            404,
+            "Transaction not found or is unconfirmed",
+        ));
+    }
+    let mut wrong = Vec::new();
+    for (path, st, body) in &cases {
+        let (got_st, got_body) = http_get(addr, path).await;
+        if (got_st, got_body.as_str()) != (*st, *body) {
+            wrong.push(format!("{path}: {got_st} {got_body:?}, want {st} {body:?}"));
+        }
+    }
+    assert!(wrong.is_empty(), "{} of {}:\n{}", wrong.len(), cases.len(), wrong.join("\n"));
+    handle.shutdown().await;
+}
+
+/// Contract with ordpool-electrs 9267405: `/address/:a/txs`,
+/// `/scripthash/:h/txs` and `POST /scripthashes/txs` answer at most
+/// `max_txs` rows in all, default 50 (`--rest-default-max-mempool-txs`,
+/// `src/config.rs:248-251`): the mempool rows first, then confirmed rows up
+/// to that total (`src/rest.rs:938-1006`, `:1040-1105`). A confirmed cursor
+/// continues with 50 confirmed rows.
+#[tokio::test(flavor = "current_thread")]
+async fn txs_page_is_fifty_rows_in_all_as_electrs() {
+    use bitcoin::absolute::LockTime;
+    use bitcoin::consensus::encode::serialize_hex;
+    use bitcoin::hashes::Hash;
+    use bitcoin::transaction::Version as TxVersion;
+    use bitcoin::{Amount, OutPoint, ScriptBuf, Sequence, Transaction, TxIn, TxOut, Witness};
+
+    let (dir, q) = temp_query("txs-page-fifty");
+    let q = Arc::new(q);
+    let mp_dir = dir.join("mp");
+    std::fs::create_dir_all(&mp_dir).unwrap();
+    let hub = rbitcoin_net::MempoolHub::open(&mp_dir, Arc::clone(&q)).unwrap();
+    hub.set_relay_enabled(true);
+    let cfg = EsploraConfig::with_network("127.0.0.1:0".parse().unwrap(), Network::Regtest);
+    let handle = run_esplora(cfg, Arc::clone(&q), Some(Arc::clone(&hub)))
+        .await
+        .expect("listen");
+    let mut pad = HttpPad {
+        q,
+        hub,
+        addr: handle.local_addr,
+        cbs: Vec::new(),
+        hashes: Vec::new(),
+        tip_fk: Fk::NULL,
+    };
+    for _ in 0..160u32 {
+        pad.connect(Vec::new());
+    }
+    let sh = hex_encode(script_hash(&[0x51]));
+    let one = serde_json::to_vec(&json!([sh])).unwrap();
+    let confirmed = |body: &str| -> (usize, usize) {
+        let rows: Vec<Value> = serde_json::from_str(body).unwrap();
+        let conf = rows
+            .iter()
+            .filter(|r| r["status"]["confirmed"] == true)
+            .count();
+        (rows.len() - conf, conf)
+    };
+
+    let (st, body) = http_get(pad.addr, &format!("/scripthash/{sh}/txs")).await;
+    assert_eq!(st, 200, "{body}");
+    assert_eq!(confirmed(&body), (0, 50), "no mempool: 50 confirmed");
+    let last = txids_of(&body).pop().unwrap();
+    let (st, next) =
+        http_get(pad.addr, &format!("/scripthash/{sh}/txs?after_txid={last}")).await;
+    assert_eq!(st, 200, "{next}");
+    assert_eq!(confirmed(&next), (0, 50), "confirmed cursor: 50 confirmed");
+    let (st, posted) = http_post(pad.addr, "/scripthashes/txs", &one).await;
+    assert_eq!(st, 200, "{posted}");
+    assert_eq!(confirmed(&posted), (0, 50), "POST: 50 confirmed");
+
+    let spend = |i: usize| Transaction {
+        version: TxVersion::TWO,
+        lock_time: LockTime::ZERO,
+        input: vec![TxIn {
+            previous_output: OutPoint {
+                txid: bitcoin::Txid::from_byte_array(pad.cbs[i]),
+                vout: 0,
+            },
+            script_sig: ScriptBuf::new(),
+            sequence: Sequence::MAX,
+            witness: Witness::new(),
+        }],
+        output: vec![TxOut {
+            value: Amount::from_sat(50_0000_0000 - 2_000),
+            script_pubkey: ScriptBuf::from_bytes(vec![0x51]),
+        }],
+    };
+    for i in 0..3 {
+        let (st, body) = http_post(pad.addr, "/tx", serialize_hex(&spend(i)).as_bytes()).await;
+        assert_eq!(st, 200, "POST /tx {i}: {body}");
+    }
+    let (st, body) = http_get(pad.addr, &format!("/scripthash/{sh}/txs")).await;
+    assert_eq!(st, 200, "{body}");
+    assert_eq!(confirmed(&body), (3, 47), "3 mempool, then 47 confirmed");
+    let (st, posted) = http_post(pad.addr, "/scripthashes/txs", &one).await;
+    assert_eq!(st, 200, "{posted}");
+    assert_eq!(confirmed(&posted), (3, 47), "POST: 3 mempool, then 47 confirmed");
+
+    for i in 3..50 {
+        let (st, body) = http_post(pad.addr, "/tx", serialize_hex(&spend(i)).as_bytes()).await;
+        assert_eq!(st, 200, "POST /tx {i}: {body}");
+    }
+    let (st, body) = http_get(pad.addr, &format!("/scripthash/{sh}/txs")).await;
+    assert_eq!(st, 200, "{body}");
+    assert_eq!(confirmed(&body), (50, 0), "50 mempool rows fill the page");
+    let (st, posted) = http_post(pad.addr, "/scripthashes/txs", &one).await;
+    assert_eq!(st, 200, "{posted}");
+    assert_eq!(confirmed(&posted), (50, 0), "POST: 50 mempool rows fill the page");
+}
+
+/// Contract with ordpool-electrs 9267405: confirmed history is newest first
+/// by height, and inside one block by the tx's position in the block,
+/// last first (`TxHistoryKey { confirmed_height, tx_position, .. }`
+/// big-endian, scanned in reverse, `src/new_index/schema.rs:1947-1952`,
+/// and the re-sort `src/rest.rs:990-998`, `:1092-1100`, `:1139-1145`).
+/// Position is the block order Bitcoin Core gives. The txids here sort the
+/// other way round, so a txid tie-break shows. `order=asc` is the exact
+/// reverse, and a cursor continues in that order.
+#[tokio::test(flavor = "current_thread")]
+async fn history_inside_a_block_is_in_block_order_newest_last_first() {
+    let (_dir, q) = temp_query("history-block-order");
+    let q = Arc::new(q);
+    let spk = bitcoin::ScriptBuf::from_bytes(vec![0x52]);
+    let mut tip = Fk::NULL;
+    let mut last = None;
+    // Block 1 holds tags 0x30, 0x10, 0x20 at positions 1 to 3; block 2
+    // holds 0x50, 0x40 at positions 1 and 2.
+    let blocks: [&[u8]; 3] = [&[], &[0x30, 0x10, 0x20], &[0x50, 0x40]];
+    let mut ids: Vec<Vec<String>> = Vec::new();
+    for (h, tags) in blocks.iter().enumerate() {
+        let h = u32::try_from(h).unwrap();
+        let (header, cb) = coinbase(h, tip, last);
+        let mut txs = vec![cb];
+        let mut block_ids = Vec::new();
+        for tag in tags.iter() {
+            let pay = two_script_pay(*tag, spk.clone());
+            block_ids.push(block_hash_hex(&pay.tx.txid));
+            txs.push(pay);
+        }
+        tip = q.connect_block(Height(h), &header, &txs).unwrap();
+        last = Some(header.hash);
+        ids.push(block_ids);
+    }
+    let newest: Vec<String> = ids
+        .iter()
+        .rev()
+        .flat_map(|b| b.iter().rev().cloned())
+        .collect();
+    let cfg = EsploraConfig::with_network("127.0.0.1:0".parse().unwrap(), Network::Regtest);
+    let handle = run_esplora(cfg, Arc::clone(&q), None).await.expect("listen");
+    let addr = handle.local_addr;
+    let sh = hex_encode(script_hash(spk.as_bytes()));
+
+    for path in [
+        format!("/scripthash/{sh}/txs"),
+        format!("/scripthash/{sh}/txs/chain"),
+        format!("/scripthash/{sh}/txs/summary"),
+    ] {
+        let (st, body) = http_get(addr, &path).await;
+        assert_eq!(st, 200, "{path}: {body}");
+        assert_eq!(txids_of(&body), newest, "{path}");
+    }
+    let (st, body) = http_get(addr, &format!("/scripthash/{sh}/txs/summary")).await;
+    assert_eq!(st, 200, "{body}");
+    let rows: Vec<Value> = serde_json::from_str(&body).unwrap();
+    let positions: Vec<u64> = rows
+        .iter()
+        .map(|r| r["tx_position"].as_u64().unwrap())
+        .collect();
+    assert_eq!(positions, vec![2, 1, 3, 2, 1], "{body}");
+    let one = serde_json::to_vec(&json!([sh])).unwrap();
+    let (st, body) = http_post(addr, "/scripthashes/txs", &one).await;
+    assert_eq!(st, 200, "{body}");
+    assert_eq!(txids_of(&body), newest, "POST /scripthashes/txs");
+
+    let oldest: Vec<String> = newest.iter().rev().cloned().collect();
+    let (st, body) = http_get(addr, &format!("/scripthash/{sh}/txs/chain?order=asc")).await;
+    assert_eq!(st, 200, "{body}");
+    assert_eq!(txids_of(&body), oldest, "order=asc");
+
+    // Cursor at block 1's last tx (position 3): the two before it follow.
+    let cursor = &newest[2];
+    let (st, body) = http_get(addr, &format!("/scripthash/{sh}/txs/chain/{cursor}")).await;
+    assert_eq!(st, 200, "{body}");
+    assert_eq!(txids_of(&body), newest[3..].to_vec(), "chain cursor");
+    let (st, body) = http_get(addr, &format!("/scripthash/{sh}/txs?after_txid={cursor}")).await;
+    assert_eq!(st, 200, "{body}");
+    assert_eq!(txids_of(&body), newest[3..].to_vec(), "after_txid");
+    let (st, body) = http_get(
+        addr,
+        &format!("/scripthash/{sh}/txs/chain/{cursor}?order=asc"),
+    )
+    .await;
+    assert_eq!(st, 200, "{body}");
+    assert_eq!(txids_of(&body), oldest[3..].to_vec(), "asc cursor");
+    handle.shutdown().await;
+}
+
+/// Contract with ordpool-electrs 9267405: `/txs/summary` without `max_txs`
+/// answers `--rest-default-max-address-summary-txs` rows, default 5000, and
+/// never more (`src/config.rs:253-257`, `src/rest.rs:1175-1181` for one
+/// script, `:1256-1262` for `POST /scripthashes/txs/summary`). A script
+/// with 60 confirmed txs gets all 60 on the first page, not 25.
+#[tokio::test(flavor = "current_thread")]
+async fn txs_summary_default_page_is_electrs_5000() {
+    assert_eq!(handlers::HISTORY_SUMMARY_MAX_LIMIT, 5000);
+    let (dir, q) = temp_query("txs-summary-5000");
+    let q = Arc::new(q);
+    let mp_dir = dir.join("mp");
+    std::fs::create_dir_all(&mp_dir).unwrap();
+    let hub = rbitcoin_net::MempoolHub::open(&mp_dir, Arc::clone(&q)).unwrap();
+    let cfg = EsploraConfig::with_network("127.0.0.1:0".parse().unwrap(), Network::Regtest);
+    let handle = run_esplora(cfg, Arc::clone(&q), Some(Arc::clone(&hub)))
+        .await
+        .expect("listen");
+    let mut pad = HttpPad {
+        q,
+        hub,
+        addr: handle.local_addr,
+        cbs: Vec::new(),
+        hashes: Vec::new(),
+        tip_fk: Fk::NULL,
+    };
+    for _ in 0..60u32 {
+        pad.connect(Vec::new());
+    }
+    let sh = hex_encode(script_hash(&[0x51]));
+    let newest: Vec<String> = pad.cbs.iter().rev().map(block_hash_hex).collect();
+    let (st, body) = http_get(pad.addr, &format!("/scripthash/{sh}/txs/summary")).await;
+    assert_eq!(st, 200, "{body}");
+    assert_eq!(txids_of(&body), newest, "first page");
+    let cursor = &newest[9];
+    for path in [
+        format!("/scripthash/{sh}/txs/summary/{cursor}"),
+        format!("/scripthash/{sh}/txs/summary?after_txid={cursor}"),
+    ] {
+        let (st, body) = http_get(pad.addr, &path).await;
+        assert_eq!(st, 200, "{body}");
+        assert_eq!(txids_of(&body), newest[10..].to_vec(), "{path}");
+    }
+    let one = serde_json::to_vec(&json!([sh])).unwrap();
+    let (st, body) = http_post(pad.addr, "/scripthashes/txs/summary", &one).await;
+    assert_eq!(st, 200, "{body}");
+    assert_eq!(txids_of(&body), newest, "POST");
     handle.shutdown().await;
     let _ = std::fs::remove_dir_all(&dir);
 }

@@ -1,11 +1,13 @@
 //! Esplora route handlers beyond tip/header/basic tx.
 
 use crate::server::{
-    attach_chain_view, block_hash_hex, json_bytes_reply, json_reply_here, maybe_attach_view,
-    not_found, parse_hash32, parse_scripthash, pin_or_reject, plain_ok, shared_json_response,
-    store_err, stored_tx_listing, tx_body_source, AppState, AsOf, GbtCache, GbtFlightGuard,
-    GbtFlightOutcome, GbtFlightSlot, JoinClient, SharedReply, TxBody, TxidsBuildResult,
-    TxidsFlight, TxidsFlightGuard,
+    attach_chain_view, bad_request, block_hash_hex, block_not_found, block_store_err, hash_or_400,
+    json_bytes_reply, json_reply_here, maybe_attach_view, not_found, parse_hash32,
+    parse_scripthash, pin_or_reject, plain_ok, scripthash_or_400, shared_json_response, store_err,
+    stored_tx_listing, tx_body_source, tx_not_found, tx_store_err, tx_unconfirmed_not_found,
+    tx_unconfirmed_store_err, AppState, AsOf, GbtCache, GbtFlightGuard, GbtFlightOutcome,
+    GbtFlightSlot, JoinClient, SharedReply, TxBody, TxidsBuildResult, TxidsFlight,
+    TxidsFlightGuard,
 };
 use crate::tx_json::{
     build_tx_json, build_tx_json_from_tx, confirmed_status_json_in, history_items_to_tx_json,
@@ -40,6 +42,11 @@ pub const MULTI_ADDRESS_LIMIT: usize = 300;
 /// Esplora mempool history on `/txs` and `/txs/mempool`.
 #[doc(hidden)]
 pub const MEMPOOL_TX_PAGE: usize = 50;
+/// Rows of one `/txs` page in all, mempool first and confirmed after, as
+/// electrs' `max_txs` default (`--rest-default-max-mempool-txs`, 50;
+/// ordpool-electrs 9267405 `src/rest.rs:938-1006`, `src/config.rs:248-251`).
+#[doc(hidden)]
+pub const TXS_PAGE: usize = 50;
 
 #[doc(hidden)]
 pub type JoinBag = HashMap<[u8; 32], Arc<ShJoinSlot>>;
@@ -185,27 +192,29 @@ fn best_chain_window_has_a_hole(query: &Query, height: Height) -> Result<bool, S
 }
 
 pub async fn block_json(State(st): State<AppState>, Path(hash_hex): Path<String>) -> Response {
-    let Ok(hash) = parse_hash32(&hash_hex) else {
-        return not_found();
+    let hash = match hash_or_400(&hash_hex) {
+        Ok(h) => h,
+        Err(r) => return r,
     };
     let q = std::sync::Arc::clone(&st.query);
     spawn_join(move || match block_summary_json(&q, &hash) {
         Ok(v) => json_reply_here(v),
-        Err(e) => store_err(e),
+        Err(e) => block_store_err(e),
     })
     .await
 }
 
 pub async fn block_raw(State(st): State<AppState>, Path(hash_hex): Path<String>) -> Response {
-    let Ok(hash) = parse_hash32(&hash_hex) else {
-        return not_found();
+    let hash = match hash_or_400(&hash_hex) {
+        Ok(h) => h,
+        Err(r) => return r,
     };
     let q = std::sync::Arc::clone(&st.query);
     spawn_join(move || {
         match q.connected_block_header(&hash) {
             Ok(Some(_)) => {}
-            Ok(None) => return not_found(),
-            Err(e) => return store_err(e),
+            Ok(None) => return block_not_found(),
+            Err(e) => return block_store_err(e),
         }
         match q.reconstruct_archived_block(&hash) {
             Ok(Some(block)) => {
@@ -217,8 +226,8 @@ pub async fn block_raw(State(st): State<AppState>, Path(hash_hex): Path<String>)
                 )
                     .into_response()
             }
-            Ok(None) => not_found(),
-            Err(e) => store_err(e),
+            Ok(None) => block_not_found(),
+            Err(e) => block_store_err(e),
         }
     })
     .await
@@ -230,15 +239,16 @@ fn height_below_tip(h: u32, tip: u32) -> bool {
 }
 
 pub async fn block_status(State(st): State<AppState>, Path(hash_hex): Path<String>) -> Response {
-    let Ok(hash) = parse_hash32(&hash_hex) else {
-        return not_found();
+    let hash = match hash_or_400(&hash_hex) {
+        Ok(h) => h,
+        Err(r) => return r,
     };
     let q = std::sync::Arc::clone(&st.query);
     spawn_join(move || {
         let (_, rec) = match q.connected_block_header(&hash) {
             Ok(Some(header)) => header,
-            Ok(None) => return not_found(),
-            Err(e) => return store_err(e),
+            Ok(None) => return block_not_found(),
+            Err(e) => return block_store_err(e),
         };
         match q.published_height_of_hash(&hash) {
             None => match stored_header_height(&q, &rec) {
@@ -247,7 +257,7 @@ pub async fn block_status(State(st): State<AppState>, Path(hash_hex): Path<Strin
                     "height": h.0,
                     "next_best": null,
                 })),
-                Err(e) => store_err(e),
+                Err(e) => block_store_err(e),
             },
             Some(h) => {
                 let next_best = if let Some(tip) = st.query.tip_height() {
@@ -292,15 +302,16 @@ pub async fn block_txid_at(
     Path((hash_hex, index)): Path<(String, u32)>,
 ) -> Response {
     spawn_join(move || {
-        let Ok(hash) = parse_hash32(&hash_hex) else {
-            return not_found();
+        let hash = match hash_or_400(&hash_hex) {
+            Ok(h) => h,
+            Err(r) => return r,
         };
         let (first, count) = match stored_block_tx_span(&st.query, &hash) {
             Ok(span) => span,
-            Err(e) => return store_err(e),
+            Err(e) => return block_store_err(e),
         };
         if index >= count {
-            return not_found();
+            return (StatusCode::NOT_FOUND, "tx index out of range").into_response();
         }
         match st
             .query
@@ -309,7 +320,7 @@ pub async fn block_txid_at(
             .body_txid(Fk(first.0 + u64::from(index)))
         {
             Ok(txid) => plain_ok(block_hash_hex(&txid)),
-            Err(e) => store_err(e),
+            Err(e) => block_store_err(e),
         }
     })
     .await
@@ -360,17 +371,18 @@ pub fn blocks_from(st: &AppState, start: Option<u32>) -> Response {
 
 pub async fn block_txids(State(st): State<AppState>, Path(hash_hex): Path<String>) -> Response {
     spawn_join(move || {
-        let Ok(hash) = parse_hash32(&hash_hex) else {
-            return not_found();
+        let hash = match hash_or_400(&hash_hex) {
+            Ok(h) => h,
+            Err(r) => return r,
         };
         let header_fk = match st.query.connected_block_header(&hash) {
             Ok(Some((fk, _))) => fk,
-            Ok(None) => return not_found(),
-            Err(e) => return store_err(e),
+            Ok(None) => return block_not_found(),
+            Err(e) => return block_store_err(e),
         };
         match st.query.header_txids(header_fk) {
             Ok(ids) => json_reply_here(ids.iter().map(block_hash_hex).collect::<Vec<_>>()),
-            Err(e) => store_err(e),
+            Err(e) => block_store_err(e),
         }
     })
     .await
@@ -419,12 +431,13 @@ pub fn block_txs_impl(st: AppState, hash_hex: &str, start: u32) -> Response {
         )
             .into_response();
     }
-    let Ok(hash) = parse_hash32(hash_hex) else {
-        return not_found();
+    let hash = match hash_or_400(hash_hex) {
+        Ok(h) => h,
+        Err(r) => return r,
     };
     let (first, count) = match stored_block_tx_span(&st.query, &hash) {
         Ok(span) => span,
-        Err(e) => return store_err(e),
+        Err(e) => return block_store_err(e),
     };
     if start >= count {
         return (StatusCode::NOT_FOUND, "start index out of range").into_response();
@@ -435,7 +448,7 @@ pub fn block_txs_impl(st: AppState, hash_hex: &str, start: u32) -> Response {
         let fk = Fk(first.0 + u64::from(index));
         match build_tx_json(&st.query, fk, st.network, None) {
             Ok(v) => out.push(v),
-            Err(e) => return store_err(e),
+            Err(e) => return block_store_err(e),
         }
     }
     json_reply_here(out)
@@ -447,23 +460,24 @@ pub async fn tx_merkle_proof(State(st): State<AppState>, Path(txid_hex): Path<St
 
 #[doc(hidden)]
 pub fn tx_merkle_proof_sync(st: AppState, txid_hex: String) -> Response {
-    let Ok(txid) = parse_hash32(&txid_hex) else {
-        return not_found();
+    let txid = match hash_or_400(&txid_hex) {
+        Ok(h) => h,
+        Err(r) => return r,
     };
     let fk = match st.query.tx_fk_by_txid(&txid) {
         Ok(Some(fk)) => fk,
-        Ok(None) => return not_found(),
-        Err(e) => return store_err(e),
+        Ok(None) => return tx_unconfirmed_not_found(),
+        Err(e) => return tx_unconfirmed_store_err(e),
     };
     let height = match st.query.store().tx_height_get(fk) {
         Ok(Some(h)) => h,
-        Ok(None) => return not_found(),
-        Err(e) => return store_err(e),
+        Ok(None) => return tx_unconfirmed_not_found(),
+        Err(e) => return tx_unconfirmed_store_err(e),
     };
     match st.query.store().is_confirmed_strong(fk) {
         Ok(true) => {}
-        Ok(false) => return not_found(),
-        Err(e) => return store_err(e),
+        Ok(false) => return tx_unconfirmed_not_found(),
+        Err(e) => return tx_unconfirmed_store_err(e),
     }
     match st.query.merkle_proof(Height(height), &txid) {
         Ok(proof) => {
@@ -474,24 +488,25 @@ pub fn tx_merkle_proof_sync(st: AppState, txid_hex: String) -> Response {
                 "pos": proof.pos,
             }))
         }
-        Err(e) => store_err(e),
+        Err(e) => tx_unconfirmed_store_err(e),
     }
 }
 
 /// `GET /tx/:txid/raw` — consensus-encoded transaction bytes.
 pub async fn tx_raw(State(st): State<AppState>, Path(txid_hex): Path<String>) -> Response {
     spawn_join(move || {
-        let Ok(txid) = parse_hash32(&txid_hex) else {
-            return not_found();
+        let txid = match hash_or_400(&txid_hex) {
+            Ok(h) => h,
+            Err(r) => return r,
         };
         let raw = match tx_body_source(&st, &txid) {
             Ok(Some(TxBody::Stored(fk))) => match st.query.tx_wire_bytes(fk) {
                 Ok(raw) => raw,
-                Err(e) => return store_err(e),
+                Err(e) => return tx_store_err(e),
             },
             Ok(Some(TxBody::Mempool(tx))) => bitcoin::consensus::serialize(&tx),
-            Ok(None) => return not_found(),
-            Err(e) => return store_err(e),
+            Ok(None) => return tx_not_found(),
+            Err(e) => return tx_store_err(e),
         };
         (
             StatusCode::OK,
@@ -531,28 +546,29 @@ pub async fn tx_merkleblock_proof(
 
 #[doc(hidden)]
 pub fn tx_merkleblock_proof_sync(st: AppState, txid_hex: String) -> Response {
-    let Ok(txid) = parse_hash32(&txid_hex) else {
-        return not_found();
+    let txid = match hash_or_400(&txid_hex) {
+        Ok(h) => h,
+        Err(r) => return r,
     };
     let fk = match st.query.tx_fk_by_txid(&txid) {
         Ok(Some(fk)) => fk,
-        Ok(None) => return not_found(),
-        Err(e) => return store_err(e),
+        Ok(None) => return tx_unconfirmed_not_found(),
+        Err(e) => return tx_unconfirmed_store_err(e),
     };
     let height = match st.query.store().tx_height_get(fk) {
         Ok(Some(h)) => h,
-        Ok(None) => return not_found(),
-        Err(e) => return store_err(e),
+        Ok(None) => return tx_unconfirmed_not_found(),
+        Err(e) => return tx_unconfirmed_store_err(e),
     };
     match st.query.store().is_confirmed_strong(fk) {
         Ok(true) => {}
-        Ok(false) => return not_found(),
-        Err(e) => return store_err(e),
+        Ok(false) => return tx_unconfirmed_not_found(),
+        Err(e) => return tx_unconfirmed_store_err(e),
     }
     let (header_fk, rec) = match st.query.header_at_height(Height(height)) {
         Ok(Some(block)) => block,
-        Ok(None) => return not_found(),
-        Err(e) => return store_err(e),
+        Ok(None) => return tx_unconfirmed_not_found(),
+        Err(e) => return tx_unconfirmed_store_err(e),
     };
     #[cfg(debug_assertions)]
     if let Some(f) = AFTER_MERKLEBLOCK_BLOCK_READ.with(|h| h.borrow_mut().take()) {
@@ -560,14 +576,14 @@ pub fn tx_merkleblock_proof_sync(st: AppState, txid_hex: String) -> Response {
     }
     let ids = match st.query.header_txids(header_fk) {
         Ok(v) => v,
-        Err(e) => return store_err(e),
+        Err(e) => return tx_unconfirmed_store_err(e),
     };
     if !ids.iter().any(|t| t == &txid) {
-        return not_found();
+        return tx_unconfirmed_not_found();
     }
     let header = match st.query.wire_header_from_record(&rec) {
         Ok(h) => h,
-        Err(e) => return store_err(e),
+        Err(e) => return tx_unconfirmed_store_err(e),
     };
     let txids: Vec<bitcoin::Txid> = ids
         .into_iter()
@@ -789,22 +805,23 @@ pub async fn tx_outspend(
     AsOf(asof): AsOf,
 ) -> Response {
     spawn_join(move || {
-        let Ok(txid) = parse_hash32(&txid_hex) else {
-            return not_found();
+        let txid = match hash_or_400(&txid_hex) {
+            Ok(h) => h,
+            Err(r) => return r,
         };
         let settle0 = settle_unless_asof(st.mempool.as_deref(), asof);
         let in_class_a = match st.query.tx_fk_by_txid(&txid) {
             Ok(Some(fk)) if asof.is_none() => match stored_tx_listing(&st, fk, &txid, settle0) {
                 Ok(listing) => listing != Listing::Gone,
-                Err(e) => return store_err(e),
+                Err(e) => return tx_store_err(e),
             },
             Ok(v) => v.is_some(),
-            Err(e) => return store_err(e),
+            Err(e) => return tx_store_err(e),
         };
         let tid = Txid::from_byte_array(txid);
         let in_mempool = st.mempool.as_ref().is_some_and(|m| m.contains(&tid));
         if !in_class_a && (asof.is_some() || !in_mempool) {
-            return not_found();
+            return tx_not_found();
         }
         let view = match pin_or_reject(&st.query, ChainViewKind::Tip, asof) {
             Ok(v) => v,
@@ -817,7 +834,7 @@ pub async fn tx_outspend(
         };
         match outspend_json(&st.query, mp, &txid, vout, view.as_ref(), settle0) {
             Ok(v) => maybe_attach_view(json_reply_here(v), view),
-            Err(e) => store_err(e),
+            Err(e) => tx_store_err(e),
         }
     })
     .await
@@ -859,34 +876,35 @@ pub async fn tx_outspends(
         Some(Err(_)) => return (StatusCode::BAD_REQUEST, "invalid start_index").into_response(),
     };
     spawn_join(move || {
-        let Ok(txid) = parse_hash32(&txid_hex) else {
-            return not_found();
+        let txid = match hash_or_400(&txid_hex) {
+            Ok(h) => h,
+            Err(r) => return r,
         };
         let settle0 = settle_unless_asof(st.mempool.as_deref(), asof);
         let fk = match st.query.tx_fk_by_txid(&txid) {
             Ok(Some(fk)) if asof.is_none() => match stored_tx_listing(&st, fk, &txid, settle0) {
-                Ok(Listing::Gone) => return not_found(),
+                Ok(Listing::Gone) => return tx_not_found(),
                 Ok(_) => Some(fk),
-                Err(e) => return store_err(e),
+                Err(e) => return tx_store_err(e),
             },
             Ok(v) => v,
-            Err(e) => return store_err(e),
+            Err(e) => return tx_store_err(e),
         };
         let nout = if let Some(fk) = fk {
             match confirmed_output_count(&st.query, fk) {
                 Ok(n) => n,
-                Err(e) => return store_err(e),
+                Err(e) => return tx_store_err(e),
             }
         } else {
             if asof.is_some() {
-                return not_found();
+                return tx_not_found();
             }
             let Some(mp) = st.mempool.as_ref() else {
-                return not_found();
+                return tx_not_found();
             };
             let tid = Txid::from_byte_array(txid);
             let Some(tx) = mp.get_tx(&tid) else {
-                return not_found();
+                return tx_not_found();
             };
             tx.output.len() as u32
         };
@@ -896,7 +914,7 @@ pub async fn tx_outspends(
         };
         let _turn = match outspends_heavy_turn(&st.query, u64::from(end - first)) {
             Ok(t) => t,
-            Err(e) => return store_err(e),
+            Err(e) => return tx_store_err(e),
         };
         let view = match pin_or_reject(&st.query, ChainViewKind::Tip, asof) {
             Ok(v) => v,
@@ -917,7 +935,7 @@ pub async fn tx_outspends(
             view.as_ref(),
             settle0,
         ) {
-            return store_err(e);
+            return tx_store_err(e);
         }
         maybe_attach_view(crate::server::json_bytes_reply(body), view)
     })
@@ -1468,8 +1486,9 @@ pub async fn address_info(
     AsOf(asof): AsOf,
     JoinClient(client): JoinClient,
 ) -> Response {
-    let Ok(sh) = resolve_address_sh(&addr_s, st.network) else {
-        return not_found();
+    let sh = match address_sh_or_400(&addr_s, st.network) {
+        Ok(sh) => sh,
+        Err(r) => return r,
     };
     spawn_join(move || sh_info_reply(&st, &sh, Some(&addr_s), None, asof, client.as_deref())).await
 }
@@ -1480,8 +1499,9 @@ pub async fn scripthash_info(
     AsOf(asof): AsOf,
     JoinClient(client): JoinClient,
 ) -> Response {
-    let Ok(sh) = parse_scripthash(&sh_hex) else {
-        return not_found();
+    let sh = match scripthash_or_400(&sh_hex) {
+        Ok(sh) => sh,
+        Err(r) => return r,
     };
     spawn_join(move || sh_info_reply(&st, &sh, None, Some(&sh_hex), asof, client.as_deref())).await
 }
@@ -1508,9 +1528,9 @@ pub async fn address_utxo(
     AsOf(asof): AsOf,
     JoinClient(client): JoinClient,
 ) -> Response {
-    match resolve_address_sh(&addr_s, st.network) {
+    match address_sh_or_400(&addr_s, st.network) {
         Ok(sh) => utxo_reply(st, sh, asof, client).await,
-        Err(_) => not_found(),
+        Err(r) => r,
     }
 }
 
@@ -1520,8 +1540,9 @@ pub async fn scripthash_utxo(
     AsOf(asof): AsOf,
     JoinClient(client): JoinClient,
 ) -> Response {
-    let Ok(sh) = parse_scripthash(&sh_hex) else {
-        return not_found();
+    let sh = match scripthash_or_400(&sh_hex) {
+        Ok(sh) => sh,
+        Err(r) => return r,
     };
     utxo_reply(st, sh, asof, client).await
 }
@@ -1766,10 +1787,24 @@ fn utxo_pass(
     ))
 }
 
-#[allow(clippy::result_unit_err)] // a bad address is (); the handler maps it to not found
+#[allow(clippy::result_unit_err)] // a bad address is (); the caller decides the answer
 pub fn resolve_address_sh(addr_s: &str, network: Network) -> Result<[u8; 32], ()> {
-    let addr = Address::from_str(addr_s).map_err(|_| ())?;
-    let addr = addr.require_network(network).map_err(|_| ())?;
+    address_sh_or_400(addr_s, network).map_err(|_| ())
+}
+
+/// The scripthash of an `/address/:address` segment, or electrs' 400:
+/// `Invalid Bitcoin address` when it does not parse, `Address on invalid
+/// network` when it is for another network (ordpool-electrs 9267405
+/// `address_to_scripthash`, `src/rest.rs:2026-2050`, and
+/// `From<bitcoin::address::ParseError>`, `:2113-2118`).
+#[allow(clippy::result_large_err)] // axum Response, same as the other handlers
+pub fn address_sh_or_400(addr_s: &str, network: Network) -> Result<[u8; 32], Response> {
+    let Ok(addr) = Address::from_str(addr_s) else {
+        return Err(bad_request("Invalid Bitcoin address"));
+    };
+    let Ok(addr) = addr.require_network(network) else {
+        return Err(bad_request("Address on invalid network"));
+    };
     Ok(script_hash(addr.script_pubkey().as_bytes()))
 }
 
@@ -1915,11 +1950,11 @@ pub async fn address_txs_chain(
         Ok(v) => v,
         Err(r) => return r,
     };
-    match resolve_address_sh(&addr_s, st.network) {
+    match address_sh_or_400(&addr_s, st.network) {
         Ok(sh) => {
             spawn_join(move || chain_page_sh(&st, &sh, None, spec, asof, client.as_deref())).await
         }
-        Err(_) => not_found(),
+        Err(r) => r,
     }
 }
 
@@ -1946,12 +1981,12 @@ pub async fn address_txs_chain_cursor(
     let Ok(after) = parse_hash32(&last) else {
         return after_txid_not_found();
     };
-    match resolve_address_sh(&addr_s, st.network) {
+    match address_sh_or_400(&addr_s, st.network) {
         Ok(sh) => {
             spawn_join(move || chain_page_sh(&st, &sh, Some(after), spec, asof, client.as_deref()))
                 .await
         }
-        Err(_) => not_found(),
+        Err(r) => r,
     }
 }
 
@@ -1968,8 +2003,9 @@ pub async fn scripthash_txs(
         Ok(v) => v,
         Err(r) => return r,
     };
-    let Ok(sh) = parse_scripthash(&sh_hex) else {
-        return not_found();
+    let sh = match scripthash_or_400(&sh_hex) {
+        Ok(sh) => sh,
+        Err(r) => return r,
     };
     let after = match parse_after_txid_query(q) {
         Ok(v) => v,
@@ -1994,11 +2030,11 @@ pub async fn address_txs(
         Ok(v) => v,
         Err(r) => return r,
     };
-    match resolve_address_sh(&addr_s, st.network) {
+    match address_sh_or_400(&addr_s, st.network) {
         Ok(sh) => {
             spawn_join(move || combined_txs(&st, &sh, asof, after, spec, client.as_deref())).await
         }
-        Err(_) => not_found(),
+        Err(r) => r,
     }
 }
 
@@ -2011,8 +2047,9 @@ pub fn chain_page(
     asof: Option<[u8; 32]>,
     client: Option<&str>,
 ) -> Response {
-    let Ok(sh) = parse_scripthash(sh_hex) else {
-        return not_found();
+    let sh = match scripthash_or_400(sh_hex) {
+        Ok(sh) => sh,
+        Err(r) => return r,
     };
     chain_page_sh(st, &sh, after, spec, asof, client)
 }
@@ -2069,12 +2106,12 @@ pub async fn address_txs_summary(
         Ok(v) => v,
         Err(r) => return r,
     };
-    match resolve_address_sh(&addr_s, st.network) {
+    match address_sh_or_400(&addr_s, st.network) {
         Ok(sh) => {
             spawn_join(move || summary_page_sh(&st, &sh, after, spec, asof, client.as_deref()))
                 .await
         }
-        Err(_) => not_found(),
+        Err(r) => r,
     }
 }
 
@@ -2092,14 +2129,14 @@ pub async fn address_txs_summary_cursor(
     let Ok(after) = parse_hash32(&last) else {
         return after_txid_not_found();
     };
-    match resolve_address_sh(&addr_s, st.network) {
+    match address_sh_or_400(&addr_s, st.network) {
         Ok(sh) => {
             spawn_join(move || {
                 summary_page_sh(&st, &sh, Some(after), spec, asof, client.as_deref())
             })
             .await
         }
-        Err(_) => not_found(),
+        Err(r) => r,
     }
 }
 
@@ -2112,8 +2149,9 @@ pub fn summary_page(
     asof: Option<[u8; 32]>,
     client: Option<&str>,
 ) -> Response {
-    let Ok(sh) = parse_scripthash(sh_hex) else {
-        return not_found();
+    let sh = match scripthash_or_400(sh_hex) {
+        Ok(sh) => sh,
+        Err(r) => return r,
     };
     summary_page_sh(st, &sh, after, spec, asof, client)
 }
@@ -2134,6 +2172,9 @@ pub fn summary_page_sh(
             Err(e) => return store_err(e),
         }
     }
+    // electrs: `--rest-default-max-address-summary-txs` rows by default.
+    let mut spec = spec;
+    spec.limit.get_or_insert(HISTORY_SUMMARY_MAX_LIMIT);
     let filter = spec.filter(after);
     let (page, view) = match sh_at_view(
         st,
@@ -2291,6 +2332,14 @@ pub fn combined_txs(
         },
         MempoolPage::Absent => after,
     };
+    let mut spec = spec;
+    if spec.limit.is_none() {
+        let rest = TXS_PAGE.saturating_sub(out.len());
+        if rest == 0 {
+            return json_reply_here(out);
+        }
+        spec.limit = Some(rest);
+    }
     let filter = spec.filter(chain_after);
     let (page, view) = match sh_at_view(
         st,
@@ -2515,7 +2564,37 @@ enum BulkPage<T> {
     Stale,
 }
 
-fn collect_bulk_pages<T>(
+/// A row of a merged multi-script page: its order key and how a second
+/// script's row of the same tx folds into it.
+trait BulkRow {
+    /// Height, fk and txid: newest first in block order, deduplicated by
+    /// txid.
+    fn key(&self) -> (i64, Fk, [u8; 32]);
+    fn merge(&mut self, other: &Self);
+}
+
+impl BulkRow for rbitcoin_query::scripthash::ScriptHashHistoryItem {
+    fn key(&self) -> (i64, Fk, [u8; 32]) {
+        (self.height, self.tx_fk, self.txid)
+    }
+
+    /// The full-tx page keeps the first row.
+    fn merge(&mut self, _: &Self) {}
+}
+
+impl BulkRow for rbitcoin_query::scripthash::ScriptHashTxSummary {
+    fn key(&self) -> (i64, Fk, [u8; 32]) {
+        (self.height, self.tx_fk, self.txid)
+    }
+
+    /// electrs `summary_group` keeps one row per tx and sums its value over
+    /// every posted script (`collate_summaries`).
+    fn merge(&mut self, other: &Self) {
+        self.value = self.value.saturating_add(other.value);
+    }
+}
+
+fn collect_bulk_pages<T: BulkRow>(
     query: &Query,
     scripts: &[[u8; 32]],
     filter: &HistoryFilter,
@@ -2530,11 +2609,10 @@ fn collect_bulk_pages<T>(
         rbitcoin_query::FilteredHistory<T>,
         rbitcoin_query::QueryError,
     >,
-    key: impl Fn(&T) -> (i64, [u8; 32]),
 ) -> Result<BulkPage<Vec<T>>, rbitcoin_query::QueryError> {
     let mut saw_cursor = filter.after_txid.is_none();
-    let mut seen = HashSet::new();
-    let mut rows = Vec::new();
+    let mut seen: HashMap<[u8; 32], usize> = HashMap::new();
+    let mut rows: Vec<T> = Vec::new();
     for sh in scripts {
         let mut slot = bag.remove(sh);
         let page = query_script(query, sh, &mut slot, view);
@@ -2547,8 +2625,12 @@ fn collect_bulk_pages<T>(
             return Ok(BulkPage::CursorMissing);
         };
         for item in items {
-            if seen.insert(key(&item).1) {
-                rows.push(item);
+            match seen.entry(item.key().2) {
+                std::collections::hash_map::Entry::Occupied(at) => rows[*at.get()].merge(&item),
+                std::collections::hash_map::Entry::Vacant(slot) => {
+                    slot.insert(rows.len());
+                    rows.push(item);
+                }
             }
         }
         #[cfg(debug_assertions)]
@@ -2560,10 +2642,14 @@ fn collect_bulk_pages<T>(
     if !saw_cursor {
         return Ok(BulkPage::CursorMissing);
     }
+    // Newest first in block order, as one script's page
+    // (`HistoryOrder::NewestFirst`).
     rows.sort_by(|a, b| {
-        let (ha, ta) = key(a);
-        let (hb, tb) = key(b);
-        hb.cmp(&ha).then_with(|| tb.cmp(&ta))
+        let (ha, fa, ta) = a.key();
+        let (hb, fb, tb) = b.key();
+        hb.cmp(&ha)
+            .then_with(|| fb.0.cmp(&fa.0))
+            .then_with(|| tb.cmp(&ta))
     });
     rows.truncate(filter.limit.unwrap_or(25));
     Ok(BulkPage::Rows(rows))
@@ -2653,7 +2739,13 @@ pub fn multi_txs(
                 (None, Some(id)) if tx_confirmed_at_view(&st.query, &id, view)? => Some(id),
                 _ => None,
             };
-            let filter = multi_page_filter(chain_after, scripts.len());
+            let mut filter = multi_page_filter(chain_after, scripts.len());
+            let mempool_rows = if chain_after.is_none() {
+                mempool.entries.len()
+            } else {
+                0
+            };
+            filter.limit = Some(TXS_PAGE.saturating_sub(mempool_rows));
             let chain_items = match collect_bulk_pages(
                 &st.query,
                 &scripts,
@@ -2661,7 +2753,6 @@ pub fn multi_txs(
                 bag,
                 view,
                 |q, sh, slot, v| q.scripthash_history_filtered_slot_in(sh, &filter, slot, v),
-                |item| (item.height, item.txid),
             )? {
                 BulkPage::Rows(items) => items,
                 BulkPage::CursorMissing => return Ok(BulkPage::CursorMissing),
@@ -2699,7 +2790,8 @@ pub fn multi_summary(
             Err(e) => return store_err(e),
         }
     }
-    let filter = multi_page_filter(after, scripts.len());
+    let mut filter = multi_page_filter(after, scripts.len());
+    filter.limit = Some(HISTORY_SUMMARY_MAX_LIMIT);
     sh_bulk_at_view(
         st,
         client,
@@ -2713,7 +2805,6 @@ pub fn multi_summary(
                 |q, sh, slot, v| {
                     q.scripthash_history_summary_filtered_slot_in(sh, &filter, slot, v)
                 },
-                |item| (item.height, item.txid),
             )? {
                 BulkPage::Rows(items) => items,
                 BulkPage::CursorMissing => return Ok(BulkPage::CursorMissing),
@@ -2801,6 +2892,56 @@ pub async fn post_addresses_txs_summary(
         post_multi_body(
             st.clone(),
             MultiKind::Address,
+            q.clone(),
+            body.clone(),
+            true,
+            client.clone(),
+        )
+    })
+    .await
+}
+
+/// `POST /addresses/txs/summary/:last_seen_txid`: the path cursor of
+/// electrs (ordpool-electrs `9267405` `src/rest.rs:1209-1224`). A query
+/// `after_txid` is not read; an unparseable path cursor is 422 as on the
+/// single-script routes.
+pub async fn post_addresses_txs_summary_cursor(
+    State(st): State<AppState>,
+    JoinClient(client): JoinClient,
+    Path(last): Path<String>,
+    body: Bytes,
+) -> Response {
+    let q = AfterTxidQuery {
+        after_txid: Some(last),
+    };
+    spawn_join(move || {
+        post_multi_body(
+            st.clone(),
+            MultiKind::Address,
+            q.clone(),
+            body.clone(),
+            true,
+            client.clone(),
+        )
+    })
+    .await
+}
+
+/// `POST /scripthashes/txs/summary/:last_seen_txid`, as
+/// [`post_addresses_txs_summary_cursor`].
+pub async fn post_scripthashes_txs_summary_cursor(
+    State(st): State<AppState>,
+    JoinClient(client): JoinClient,
+    Path(last): Path<String>,
+    body: Bytes,
+) -> Response {
+    let q = AfterTxidQuery {
+        after_txid: Some(last),
+    };
+    spawn_join(move || {
+        post_multi_body(
+            st.clone(),
+            MultiKind::Scripthash,
             q.clone(),
             body.clone(),
             true,
@@ -3151,7 +3292,8 @@ pub async fn mempool_recent(State(st): State<AppState>) -> Response {
                 "txid": block_hash_hex(&r.txid.to_byte_array()),
                 "fee": r.fee_sat,
                 "vsize": r.weight.saturating_add(3) / 4,
-                "value": r.value_sat,
+                // electrs: the prevouts' sum, so the outputs plus the fee.
+                "value": r.value_sat.saturating_add(r.fee_sat),
             })
         })
         .collect();
@@ -3192,8 +3334,9 @@ pub async fn scripthash_txs_mempool(
     State(st): State<AppState>,
     Path(sh_hex): Path<String>,
 ) -> Response {
-    let Ok(sh) = parse_scripthash(&sh_hex) else {
-        return not_found();
+    let sh = match scripthash_or_400(&sh_hex) {
+        Ok(sh) => sh,
+        Err(r) => return r,
     };
     spawn_join(move || mempool_txs_for_sh(&st, &sh)).await
 }
@@ -3202,9 +3345,9 @@ pub async fn address_txs_mempool(
     State(st): State<AppState>,
     Path(addr_s): Path<String>,
 ) -> Response {
-    match resolve_address_sh(&addr_s, st.network) {
+    match address_sh_or_400(&addr_s, st.network) {
         Ok(sh) => spawn_join(move || mempool_txs_for_sh(&st, &sh)).await,
-        Err(_) => not_found(),
+        Err(r) => r,
     }
 }
 
@@ -3348,8 +3491,9 @@ pub struct PageParams {
 /// `--rest-max-mempool-page-size` (default 1000).
 pub const HISTORY_TXS_MAX_LIMIT: usize = 1000;
 
-/// Largest `limit` of `/txs/summary`: mempool/electrs' summary length,
-/// `--rest-default-max-address-summary-txs` (default 5000).
+/// Default and largest `limit` of `/txs/summary`: electrs' summary length,
+/// `--rest-default-max-address-summary-txs` (default 5000; ordpool-electrs
+/// `9267405` `src/config.rs:253-257`, `src/rest.rs:1175-1181`, `:1256-1262`).
 pub const HISTORY_SUMMARY_MAX_LIMIT: usize = 5000;
 
 /// Rows (`limit`) and direction of one history page. A cursor is keyset:
@@ -3373,7 +3517,7 @@ impl PageSpec {
             filter.limit = Some(limit);
         }
         if self.asc {
-            filter.order = rbitcoin_query::scripthash::HistoryOrder::HeightAsc;
+            filter.order = rbitcoin_query::scripthash::HistoryOrder::OldestFirst;
         }
         filter.offset = self.offset;
         filter

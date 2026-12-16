@@ -140,7 +140,7 @@ fn after_absent_keeps_older_than_the_cursor_height() {
         after_txid: Some(after),
         order: HistoryOrder::HeightAsc,
         after_absent_keeps_older: true,
-        after_height: Some(10),
+        after_height: Some((10, Fk::NULL)),
         offset: 0,
     };
     let got = apply_history_filter(&items, &f);
@@ -284,7 +284,7 @@ fn history_page_full_sees_after_on_the_unfiltered_join() {
 /// that moves to a lower height when a later wave holds its txid lower,
 /// as the rows of a reorged block do), and filters with and without a
 /// height window, offset 0 and above, with and without a limit, a cursor
-/// in or out of the join, and both orders. Every combination of order,
+/// in or out of the join, and all three orders. Every combination of order,
 /// cursor, offset 0, window and answer is reached.
 #[test]
 fn page_fill_is_history_page_full_of_the_join_so_far() {
@@ -315,7 +315,11 @@ fn page_fill_is_history_page_full_of_the_join_so_far() {
                 txid[0] = next(10) as u8;
                 txid
             }),
-            order: [HistoryOrder::HeightAsc, HistoryOrder::NewestFirst][next(2) as usize],
+            order: [
+                HistoryOrder::HeightAsc,
+                HistoryOrder::NewestFirst,
+                HistoryOrder::OldestFirst,
+            ][next(3) as usize],
             after_absent_keeps_older: next(2) == 0,
             after_height: None,
             offset: next(4) as usize,
@@ -331,7 +335,7 @@ fn page_fill_is_history_page_full_of_the_join_so_far() {
             let rows = history_items_from_joined(&joined[..at], &HistoryFilter::open()).rows;
             assert_eq!(fill.full(), want, "{f:?} {rows:?}");
             seen.insert((
-                f.order == HistoryOrder::HeightAsc,
+                f.order as u8,
                 f.after_txid.is_some(),
                 f.offset == 0,
                 f.from_height > 0 || f.to_height.is_some(),
@@ -339,7 +343,7 @@ fn page_fill_is_history_page_full_of_the_join_so_far() {
             ));
         }
     }
-    assert_eq!(seen.len(), 32, "{seen:?}");
+    assert_eq!(seen.len(), 48, "{seen:?}");
 }
 
 /// Already-filled spenders are left alone. `||` to `&&` would look up a
