@@ -1274,7 +1274,7 @@ fn a_short_newest_page_refuses_a_transaction_past_the_cap_before_its_decode() {
         let (_dir, q) = rbitcoin_query::testutil::tiny_query_labeled("sh-short-page-tx-cap");
         q.set_max_sh_creates(4);
         q.set_spend_index(spend_index);
-        let (paid, other): (&[u8], &[u8]) = (&[0x66], &[0x67]);
+        let (paid, other): (&[u8], &[u8]) = (&[0x93], &[0x67]);
         let mut mixed = pay_outputs(2, 10, other);
         mixed.outputs[0] = OutputRecord::unspent(1, paid.to_vec());
         let tip = outputs_block(&q, None, &[pay_outputs(1, 1, &[0x53])]);

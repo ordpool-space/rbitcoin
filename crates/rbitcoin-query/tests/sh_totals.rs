@@ -10,8 +10,10 @@ mod pass;
 const A: &[u8] = &[0x52];
 const B: &[u8] = &[0x53];
 const C: &[u8] = &[0x54];
-/// `OP_RETURN` push: unspendable, still history of its own script.
-const U: &[u8] = &[0x6a, 0x01, 0x02];
+/// Over 10,000 bytes (`MAX_SCRIPT_SIZE`): unspendable, still history of its
+/// own script. A script electrs leaves out (`OP_RETURN` first) has no history
+/// ([`rbitcoin_query::scripthash::electrs_skips_script`]).
+const U: &[u8] = &[0x51; 10_001];
 
 /// A best chain built one block at a time with `commit_class_a_only` and
 /// `confirm_block`, then the scripthash write-behind drained.

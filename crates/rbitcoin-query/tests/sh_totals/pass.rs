@@ -353,3 +353,30 @@ fn reads_during_the_pass_go_first() {
         );
     }
 }
+
+/// A tracked script electrs leaves out (`OP_RETURN` first,
+/// [`rbitcoin_query::scripthash::electrs_skips_script`]) has a create count
+/// of 0, so neither seed keeps totals for it and its stats stay the empty
+/// join; a spendable script of the same blocks is kept as usual.
+#[test]
+fn a_script_electrs_leaves_out_gets_no_kept_totals() {
+    const R: &[u8] = &[0x6a, 0x01, 0x02];
+    let mut c = Chain::new("sh-totals-skipped-script");
+    let g = c.coinbase(&[(50, A)]);
+    c.q.set_genesis_coinbase_txid(g.tx.txid);
+    c.block(&[g], 0);
+    let cb1 = c.coinbase(&[(50, A), (0, R)]);
+    c.block(&[cb1], 0);
+    let cb2 = c.coinbase(&[(30, A), (0, R)]);
+    c.block(&[cb2], 0);
+    track(&c, 1);
+    c.q.set_sh_totals(true);
+    let (a, r) = (script_hash(A), script_hash(R));
+    assert_eq!(c.q.sh_spend.history_complete(&r), Some(true), "tracked");
+    assert_eq!(c.q.scripthash_create_count(&r).unwrap(), 0);
+    seed_all(&c);
+    let kept = c.q.sh_totals.snapshot();
+    assert_eq!(kept.records.get(&a), Some(&c.lifted(&a)));
+    assert_eq!(kept.records.get(&r), None);
+    assert_eq!(c.joined(&r), ScriptHashChainStats::default());
+}
