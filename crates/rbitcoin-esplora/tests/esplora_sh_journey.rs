@@ -708,6 +708,119 @@ async fn address_page_under_cap_matches_summary() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// The coinbase and header of a second block at `h` on the same parent as
+/// [`coinbase`]'s: another coinbase txid and nonce, so another block hash.
+fn competing_coinbase(h: u32, prev: Fk, parent_hash: [u8; 32]) -> (HeaderRecord, TxApply) {
+    let (mut header, mut cb) = coinbase(h, prev, Some(parent_hash));
+    cb.tx.txid[30] = 0x0b;
+    header.nonce = h + 0x0b00_0000;
+    header.merkle_root = rbitcoin_store::merkle_root_from_txids(&[cb.tx.txid]);
+    header.hash = rbitcoin_store::block_header_hash(
+        header.version,
+        &parent_hash,
+        &header.merkle_root,
+        header.timestamp,
+        header.bits,
+        header.nonce,
+    );
+    (header, cb)
+}
+
+/// Block A at height 4 pays the script in `kept` and in `stale_only`; a
+/// reorg replaces A by block B at height 4 that confirms `kept` again and
+/// pays the script in `fresh`, not in `stale_only`. `chain_stats` count
+/// `kept` once and `stale_only` never, from the uncapped join and from the
+/// kept totals (`--sh-totals`, seeded while A was the tip), and `/txs` lists
+/// each confirmed transaction once.
+#[tokio::test]
+async fn a_replaced_block_leaves_no_output_in_the_chain_stats() {
+    let (addr, spk) = regtest_p2wpkh();
+    let script = script_hash(spk.as_bytes());
+    let (dir, q) = temp_query("esplora-replaced-block-stats");
+    let (h0, cb0) = coinbase(0, Fk::NULL, None);
+    let mut prev = q.connect_block(Height(0), &h0, &[cb0]).unwrap();
+    let mut parent = h0.hash;
+    for (h, tag) in [(1u32, 0x11u8), (2, 0x22), (3, 0x33)] {
+        let (header, cb) = coinbase(h, prev, Some(parent));
+        prev = q
+            .connect_block(Height(h), &header, &[cb, two_script_pay(tag, spk.clone())])
+            .unwrap();
+        parent = header.hash;
+    }
+    let (prev3, parent3) = (prev, parent);
+    let kept = two_script_pay(0x44, spk.clone());
+    let stale_only = two_script_pay(0x55, spk.clone());
+    let fresh = two_script_pay(0x66, spk.clone());
+    let (kept_txid, stale_txid, fresh_txid) = (kept.tx.txid, stale_only.tx.txid, fresh.tx.txid);
+    let (block_a, cb_a) = coinbase(4, prev3, Some(parent3));
+    q.connect_block(Height(4), &block_a, &[cb_a, kept.clone(), stale_only])
+        .unwrap();
+
+    // Kept totals above a cap of 2, seeded with A on the chain.
+    q.set_max_sh_creates(2);
+    q.set_sh_spend_index(true).unwrap();
+    let stop = std::sync::atomic::AtomicBool::new(false);
+    q.sh_spend_activate(rbitcoin_query::sh_spend_backfill::ShSpendBackfillThrottle::default(), &stop)
+        .unwrap()
+        .expect("scan ran");
+    let mut pacer = || -> Box<dyn rbitcoin_query::sh_spend_backfill::ShSpendPacer + '_> {
+        Box::new(rbitcoin_query::sh_spend_backfill::ProcPacer::new(&stop))
+    };
+    q.sh_spend_backfill_round(Default::default(), &mut pacer);
+    q.set_sh_totals(true);
+    assert!(q.sh_totals.queue_seed(&script), "queued");
+    let seeded = q
+        .sh_totals_seed_next(Default::default(), &mut NoPace)
+        .unwrap();
+    assert_eq!(seeded, Some(script));
+    let with_a = q.sh_totals.snapshot().records.get(&script).cloned().expect("kept");
+    assert_eq!(
+        (with_a.tx_count, with_a.funded_txo_count),
+        (5, 5),
+        "A on the chain: blocks 1..=3, kept, stale_only"
+    );
+
+    q.disconnect_tip().unwrap();
+    let (block_b, cb_b) = competing_coinbase(4, prev3, parent3);
+    assert_ne!(block_b.hash, block_a.hash);
+    q.connect_block(Height(4), &block_b, &[cb_b, kept, fresh])
+        .unwrap();
+
+    let q = Arc::new(q);
+    let cfg = EsploraConfig::with_network("127.0.0.1:0".parse().unwrap(), Network::Regtest);
+    let handle = run_esplora(cfg, Arc::clone(&q), None).await.expect("listen");
+    let (st, from_kept) = http_get(handle.local_addr, &format!("/address/{addr}")).await;
+    assert_eq!(st, 200, "{from_kept}");
+    q.set_sh_totals(false);
+    q.set_max_sh_creates(0);
+    let (st, joined) = http_get(handle.local_addr, &format!("/address/{addr}")).await;
+    assert_eq!(st, 200, "{joined}");
+    for (label, body) in [("kept totals", &from_kept), ("join", &joined)] {
+        let stats: Value = serde_json::from_str(body).unwrap();
+        let chain = &stats["chain_stats"];
+        assert_eq!(chain["tx_count"], 5, "{label}: {body}");
+        assert_eq!(chain["funded_txo_count"], 5, "{label}: {body}");
+        assert_eq!(chain["funded_txo_sum"], 5_0000_0000u64, "{label}: {body}");
+        assert_eq!(chain["spent_txo_count"], 0, "{label}: {body}");
+        assert_eq!(chain["spent_txo_sum"], 0, "{label}: {body}");
+    }
+    assert_eq!(from_kept, joined, "same body as the uncapped join");
+
+    let (st, txs_body) = http_get(handle.local_addr, &format!("/address/{addr}/txs")).await;
+    assert_eq!(st, 200, "{txs_body}");
+    let txids = page_txids(&txs_body);
+    assert_eq!(
+        txids.iter().filter(|t| **t == block_hash_hex(&kept_txid)).count(),
+        1,
+        "{txs_body}"
+    );
+    assert!(txids.contains(&block_hash_hex(&fresh_txid)), "{txs_body}");
+    assert!(!txids.contains(&block_hash_hex(&stale_txid)), "{txs_body}");
+    assert_eq!(txids.len(), 5, "{txs_body}");
+    handle.shutdown().await;
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// Above `--max-sh-creates` with a complete spend history, the paged
 /// address and scripthash routes answer from the spend index with the body
 /// the uncapped node gives, page after page. Without the index the same
