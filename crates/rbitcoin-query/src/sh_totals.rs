@@ -18,12 +18,15 @@
 //! subtracts it. A read whose view is a few blocks from the kept height adds
 //! or subtracts those blocks' rows for its one script.
 //!
-//! No read seeds. A read of a script without kept totals queues it
-//! ([`ShTotals`], at most [`SH_TOTALS_SEED_QUEUE`] scripts, each once) and is
-//! refused with [`StoreError::ShTotalsSeeding`]; one background thread seeds
-//! the queue ([`Query::sh_totals_seed_next`]) at the read budget of the
-//! spend-index backfill. A request that gives up therefore leaves no work
-//! running on its behalf beyond the one queued seed.
+//! No read seeds. One background thread ([`Query::sh_totals_seed_next`])
+//! seeds at the read budget of the spend-index backfill, so every script the
+//! spend index tracks above the cap gets its totals without being asked for.
+//! A read of a script without kept totals queues it ([`ShTotals`], at most
+//! [`SH_TOTALS_SEED_QUEUE`] scripts, each once) and is refused with
+//! [`StoreError::ShTotalsSeeding`]; a queued script is seeded before the
+//! tracked ones, and a tracked script's seed yields to it. A request that
+//! gives up therefore leaves no work running on its behalf beyond the one
+//! queued seed.
 
 use super::*;
 use crate::scripthash::{ScriptHashChainStats, ShJoinNeed};
@@ -43,11 +46,13 @@ const SH_TOTALS_MAGIC: &[u8; 8] = b"SHTOTAL1";
 const SH_TOTALS_HEAD_LEN: usize = 8 + 4 + 32 + 4;
 /// Record: scripthash, three `u32` counts, two `i64` sums.
 const SH_TOTALS_RECORD_LEN: usize = 32 + 4 * 3 + 8 * 2;
-/// Scripts the node keeps totals for. Each needs one full join to seed and
-/// the whole set is rewritten at each durable scripthash sync, so the set
-/// stays small. A script asked for while the set is full is refused as
-/// before.
-pub const SH_TOTALS_MAX_KEYS: usize = 4096;
+/// Scripts the node keeps totals for: every script the spend index tracks
+/// fits, as for the kept unspent sets
+/// ([`crate::sh_unspent::SH_UNSPENT_MAX_KEYS`]). A record is
+/// `SH_TOTALS_RECORD_LEN` bytes and the whole set is rewritten at each
+/// durable scripthash sync. A script asked for while the set is full is
+/// refused as one over the cap.
+pub const SH_TOTALS_MAX_KEYS: usize = 65536;
 /// Blocks a read may add to or take from the kept totals to reach its view:
 /// the write-behind lag at the tip and a short `?asof=`. A farther view
 /// takes the join.
@@ -61,6 +66,12 @@ pub const SH_TOTALS_FOLD_WINDOW: usize = 16;
 /// seeded. A read of a script that finds the queue full is refused as one
 /// that queued it, and queues it on a later read.
 pub const SH_TOTALS_SEED_QUEUE: usize = 64;
+/// Least time between two passes over the tracked scripts
+/// ([`Query::sh_totals_queue_tracked`]). A pass takes each tracked script
+/// without kept totals once, so a script whose seed fails is tried again
+/// at most once per this, and a script tracked meanwhile waits at most
+/// this after the pass before it ends.
+pub const SH_TOTALS_PASS_EVERY: Duration = Duration::from_secs(600);
 
 /// One side of a fold over a script's list reads: transaction fks still to
 /// merge, ascending, each once, and where the next list read starts.
@@ -223,6 +234,56 @@ pub struct ShTotals {
     state: RwLock<ShTotalsState>,
     dirty: AtomicBool,
     seeds: SeedQueue<SH_TOTALS_SEED_QUEUE>,
+    tracked: Mutex<TrackedPass>,
+}
+
+/// The tracked scripts the current pass has still to seed, in scripthash
+/// order, and when the pass began.
+#[derive(Default)]
+struct TrackedPass {
+    order: VecDeque<[u8; 32]>,
+    began: Option<std::time::Instant>,
+}
+
+impl TrackedPass {
+    /// The pass has nothing left and [`SH_TOTALS_PASS_EVERY`] has gone by
+    /// since it began.
+    fn due(&self) -> bool {
+        self.order.is_empty()
+            && self
+                .began
+                .is_none_or(|t| t.elapsed() >= SH_TOTALS_PASS_EVERY)
+    }
+}
+
+/// The pacer of a tracked script's seed: cancelled also when a read has
+/// queued another script, so the queued one is seeded first.
+struct YieldToReads<'a> {
+    inner: &'a mut dyn ShSpendPacer,
+    reads: &'a SeedQueue<SH_TOTALS_SEED_QUEUE>,
+    sh: [u8; 32],
+}
+
+impl YieldToReads<'_> {
+    /// The seed stopped for a queued script, not for the caller.
+    fn yielded(&self) -> bool {
+        !self.inner.cancelled() && self.reads.waiting_besides(&self.sh)
+    }
+}
+
+impl ShSpendPacer for YieldToReads<'_> {
+    fn io(&mut self) -> Option<crate::sh_spend_backfill::ProcIo> {
+        self.inner.io()
+    }
+    fn elapsed(&mut self) -> Duration {
+        self.inner.elapsed()
+    }
+    fn sleep(&mut self, d: Duration) {
+        self.inner.sleep(d);
+    }
+    fn cancelled(&self) -> bool {
+        self.inner.cancelled() || self.reads.waiting_besides(&self.sh)
+    }
 }
 
 /// Scripts waiting for a background thread, oldest first, at most `CAP`.
@@ -279,6 +340,11 @@ impl<const CAP: usize> SeedQueue<CAP> {
         !q.order.is_empty()
     }
 
+    /// A script other than `sh` is queued and not yet taken.
+    pub(crate) fn waiting_besides(&self, sh: &[u8; 32]) -> bool {
+        self.lock().order.iter().any(|q| q != sh)
+    }
+
     /// The oldest queued script. It stays a member until [`Self::done`].
     pub(crate) fn take(&self) -> Option<[u8; 32]> {
         self.lock().order.pop_front()
@@ -316,6 +382,10 @@ impl ShTotals {
     /// Wait up to `d` for a queued script. `true` when one is queued.
     pub fn wait_for_seed(&self, d: Duration) -> bool {
         self.seeds.wait(d)
+    }
+
+    fn tracked(&self) -> std::sync::MutexGuard<'_, TrackedPass> {
+        self.tracked.lock().unwrap_or_else(|e| e.into_inner())
     }
 
     /// Height and hash of the kept totals, and the scripts they hold.
@@ -810,20 +880,101 @@ impl Query {
         }
     }
 
-    /// Seed the oldest queued script ([`ShTotals::queue_seed`]). `None`
-    /// with an empty queue. The script leaves the queue whatever the
-    /// outcome; a read that finds it still unkept queues it again.
+    /// Seed the oldest queued script ([`ShTotals::queue_seed`]), or with
+    /// none queued the next tracked script of the pass
+    /// ([`Self::sh_totals_queue_tracked`], begun here when it is due).
+    /// `None` when there is neither. A queued script leaves the queue
+    /// whatever the outcome; a read that finds it still unkept queues it
+    /// again. A tracked script's seed stops when a read queues another
+    /// script, and the script goes back to the front of the pass.
     pub fn sh_totals_seed_next(
         &self,
         throttle: ShSpendBackfillThrottle,
         pacer: &mut dyn ShSpendPacer,
     ) -> Result<Option<[u8; 32]>, QueryError> {
-        let Some(sh) = self.sh_totals.seeds.take() else {
+        if let Some(sh) = self.sh_totals.seeds.take() {
+            let res = self.sh_totals_seed(&sh, throttle, pacer);
+            self.sh_totals.seeds.done(&sh);
+            return res.map(|()| Some(sh));
+        }
+        let Some(sh) = self.sh_totals_next_tracked()? else {
             return Ok(None);
         };
-        let res = self.sh_totals_seed(&sh, throttle, pacer);
-        self.sh_totals.seeds.done(&sh);
+        let mut pacer = YieldToReads {
+            inner: pacer,
+            reads: &self.sh_totals.seeds,
+            sh,
+        };
+        let res = self.sh_totals_seed(&sh, throttle, &mut pacer);
+        if pacer.yielded() && !self.sh_totals.read().records.contains_key(&sh) {
+            self.sh_totals.tracked().order.push_front(sh);
+        }
         res.map(|()| Some(sh))
+    }
+
+    /// The seeder's wait: `true` at once when a script is queued or the
+    /// pass over the tracked scripts has one left or is due, else after
+    /// waiting up to `timeout` for a queued script.
+    pub fn sh_totals_wait(&self, timeout: Duration) -> bool {
+        if self.sh_totals_passes() && {
+            let pass = self.sh_totals.tracked();
+            !pass.order.is_empty() || pass.due()
+        } {
+            return true;
+        }
+        self.sh_totals.wait_for_seed(timeout)
+    }
+
+    /// Kept totals are on and there is a cap to keep them above.
+    fn sh_totals_passes(&self) -> bool {
+        self.sh_totals_enabled() && self.max_sh_creates() > 0
+    }
+
+    /// Begin a pass: every script the spend index tracks with a complete
+    /// history and no kept totals, in scripthash order. The scripts the
+    /// pass holds.
+    pub fn sh_totals_queue_tracked(&self) -> usize {
+        let todo: VecDeque<[u8; 32]> = match self.sh_spend.snapshot() {
+            Some(keys) if self.sh_totals_passes() => {
+                let kept = self.sh_totals.read();
+                let mut todo: Vec<[u8; 32]> = keys
+                    .history_done
+                    .iter()
+                    .filter(|sh| keys.keys.contains_key(*sh) && !kept.records.contains_key(*sh))
+                    .copied()
+                    .collect();
+                todo.sort_unstable();
+                todo.into()
+            }
+            _ => VecDeque::new(),
+        };
+        let mut pass = self.sh_totals.tracked();
+        pass.began = Some(std::time::Instant::now());
+        pass.order = todo;
+        pass.order.len()
+    }
+
+    /// The next script of the pass still without kept totals and above
+    /// `--max-sh-creates`; a script the spend index tracks from a lower
+    /// threshold, at or under the cap now, keeps the join. A pass that is
+    /// due begins here.
+    fn sh_totals_next_tracked(&self) -> Result<Option<[u8; 32]>, QueryError> {
+        if !self.sh_totals_passes() {
+            return Ok(None);
+        }
+        if self.sh_totals.tracked().due() {
+            self.sh_totals_queue_tracked();
+        }
+        loop {
+            let Some(sh) = self.sh_totals.tracked().order.pop_front() else {
+                return Ok(None);
+            };
+            if !self.sh_totals.read().records.contains_key(&sh)
+                && self.scripthash_create_count(&sh)? > self.max_sh_creates()
+            {
+                return Ok(Some(sh));
+            }
+        }
     }
 
     /// Seed the kept totals of `sh`: its chain stats at the pinned

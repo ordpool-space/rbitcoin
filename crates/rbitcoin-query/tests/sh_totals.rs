@@ -315,7 +315,7 @@ fn queued_at_tip(c: &Chain, sh: &[u8; 32]) {
     queued(c, sh, &view);
 }
 
-/// Run the background seed until the queue is empty.
+/// Run the background seed until it has nothing to seed.
 fn seed_queue(c: &Chain) {
     while c
         .q
@@ -835,4 +835,178 @@ fn reads_queue_and_the_seeder_seeds() {
         None,
         "empty queue"
     );
+}
+
+/// With `--sh-totals`, the background seed keeps the totals of every
+/// tracked script above the cap without a read asking for them: the first
+/// read is answered from the kept totals, equal to the lifted join, and
+/// runs no join.
+#[test]
+fn tracked_scripts_are_seeded_without_a_read() {
+    let sh = script_hash(A);
+    let (c, _genesis, _coin) = over_cap_chain("sh-totals-tracked-pass");
+    track(&c, 2);
+    c.q.set_sh_totals(true);
+    seed_queue(&c);
+    let want = c.lifted(&sh);
+    assert_eq!(c.q.sh_totals.snapshot().records.get(&sh), Some(&want));
+    #[cfg(debug_assertions)]
+    assert_eq!(c.posting_loads(|| c.joined(&sh)), (want, 0));
+    #[cfg(not(debug_assertions))]
+    assert_eq!(c.joined(&sh), want);
+}
+
+/// A pacer that reads the stats of `read` the first time the seed asks
+/// whether it is cancelled, so the read queues that script mid-seed.
+struct ReadMidSeed<'a> {
+    q: &'a Query,
+    read: [u8; 32],
+    done: std::cell::Cell<bool>,
+}
+
+impl rbitcoin_query::sh_spend_backfill::ShSpendPacer for ReadMidSeed<'_> {
+    fn io(&mut self) -> Option<rbitcoin_query::sh_spend_backfill::ProcIo> {
+        None
+    }
+    fn elapsed(&mut self) -> std::time::Duration {
+        std::time::Duration::ZERO
+    }
+    fn sleep(&mut self, _: std::time::Duration) {}
+    fn cancelled(&self) -> bool {
+        if !self.done.replace(true) {
+            let err = self.q.scripthash_chain_stats(&self.read).unwrap_err();
+            assert_eq!(err.to_string(), rbitcoin_store::error::SH_TOTALS_SEEDING);
+        }
+        false
+    }
+}
+
+const D: &[u8] = &[0x55];
+
+/// A chain with scripts A and D above the cap of 2, both tracked with a
+/// complete spend history, and kept totals on. Returns the two scripthashes
+/// in the order of the pass.
+fn two_tracked(label: &str) -> (Chain, [u8; 32], [u8; 32]) {
+    let mut c = Chain::new(label);
+    let g = c.coinbase(&[(50, B)]);
+    c.q.set_genesis_coinbase_txid(g.tx.txid);
+    c.block(&[g], 0);
+    for v in 1..=3 {
+        let cb = c.coinbase(&[(10 * v, A), (7 * v, D)]);
+        c.block(&[cb], 0);
+    }
+    track(&c, 2);
+    c.q.set_sh_totals(true);
+    let (a, d) = (script_hash(A), script_hash(D));
+    let (first, second) = if a < d { (a, d) } else { (d, a) };
+    (c, first, second)
+}
+
+/// A read of a tracked script during the pass's seed of another stops that
+/// seed: the read's script is seeded next, then the stopped one from the
+/// start, and both equal the lifted join.
+#[test]
+fn a_read_goes_ahead_of_the_pass() {
+    let (c, first, second) = two_tracked("sh-totals-read-ahead");
+    let mut pacer = ReadMidSeed {
+        q: &c.q,
+        read: second,
+        done: std::cell::Cell::new(false),
+    };
+    let next = |p: &mut dyn rbitcoin_query::sh_spend_backfill::ShSpendPacer| {
+        c.q.sh_totals_seed_next(Default::default(), p).unwrap()
+    };
+    assert_eq!(next(&mut pacer), Some(first));
+    let kept = |sh: &[u8; 32]| c.q.sh_totals.snapshot().records.get(sh).cloned();
+    assert_eq!(kept(&first), None, "the pass's seed yielded");
+    assert_eq!(
+        c.q.sh_totals.seeds_pending(),
+        1,
+        "the read queued its script"
+    );
+    assert_eq!(
+        next(&mut Free(false)),
+        Some(second),
+        "the read's script first"
+    );
+    assert_eq!(kept(&second), Some(c.lifted(&second)));
+    assert_eq!(next(&mut Free(false)), Some(first), "then the yielded one");
+    assert_eq!(kept(&first), Some(c.lifted(&first)));
+    assert_eq!(next(&mut Free(false)), None, "the pass is done");
+}
+
+/// A read of the script the pass is seeding does not stop the seed: the
+/// seed is kept, and the queued read finds it kept.
+#[test]
+fn a_read_of_the_script_being_seeded_keeps_its_seed() {
+    let (c, first, _second) = two_tracked("sh-totals-read-same");
+    let mut pacer = ReadMidSeed {
+        q: &c.q,
+        read: first,
+        done: std::cell::Cell::new(false),
+    };
+    assert_eq!(
+        c.q.sh_totals_seed_next(Default::default(), &mut pacer)
+            .unwrap(),
+        Some(first)
+    );
+    assert_eq!(
+        c.q.sh_totals.snapshot().records.get(&first),
+        Some(&c.lifted(&first)),
+        "kept by the pass"
+    );
+}
+
+/// A pass begins once its last one began [`SH_TOTALS_PASS_EVERY`] ago and
+/// its scripts are seeded: the seeder's wait is ready while the pass has a
+/// script left or is due, and waits once it is done, until a read queues a
+/// script. Off, there is no pass.
+#[test]
+fn the_seeder_waits_between_passes() {
+    use std::time::Duration;
+    let (c, first, second) = two_tracked("sh-totals-pass-wait");
+    assert!(c.q.sh_totals_wait(Duration::ZERO), "the first pass is due");
+    c.q.set_sh_totals(false);
+    assert!(!c.q.sh_totals_wait(Duration::ZERO), "off: no pass");
+    assert_eq!(
+        c.q.sh_totals_seed_next(Default::default(), &mut Free(false))
+            .unwrap(),
+        None
+    );
+    c.q.set_sh_totals(true);
+    assert_eq!(c.q.sh_totals_queue_tracked(), 2);
+    assert_eq!(
+        c.q.sh_totals_seed_next(Default::default(), &mut Free(false))
+            .unwrap(),
+        Some(first)
+    );
+    assert!(c.q.sh_totals_wait(Duration::ZERO), "one script left");
+    seed_queue(&c);
+    assert!(c.q.sh_totals.snapshot().records.contains_key(&second));
+    assert!(!c.q.sh_totals_wait(Duration::ZERO), "done, not yet due");
+    assert_eq!(c.q.sh_totals_queue_tracked(), 0, "nothing left to seed");
+    assert!(c.q.sh_totals.queue_seed(&[9; 32]));
+    assert!(c.q.sh_totals_wait(Duration::ZERO), "a queued script");
+}
+
+/// A tracked script at or under the cap keeps the join: the pass holds it
+/// and leaves it without totals. With no cap (0) there is no pass.
+#[test]
+fn the_pass_leaves_scripts_at_the_cap() {
+    let sh = script_hash(A);
+    let (c, _genesis, _coin) = over_cap_chain("sh-totals-pass-cap");
+    track(&c, 2);
+    c.q.set_max_sh_creates(0);
+    c.q.set_sh_totals(true);
+    assert!(
+        !c.q.sh_totals_wait(std::time::Duration::ZERO),
+        "no cap: no pass"
+    );
+    seed_queue(&c);
+    assert!(c.q.sh_totals.snapshot().records.is_empty(), "no cap");
+    c.q.set_max_sh_creates(3);
+    assert_eq!(c.q.sh_totals_queue_tracked(), 1, "tracked from cap 2");
+    seed_queue(&c);
+    assert!(c.q.sh_totals.snapshot().records.is_empty());
+    assert_eq!(c.joined(&sh), c.lifted(&sh), "the join at the cap");
 }

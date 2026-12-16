@@ -3191,10 +3191,11 @@ pub fn spawn_sh_spend_scan(
 }
 
 /// `--sh-totals`: the one thread that seeds kept totals, at the
-/// backfill's read budget, one queued script at a time until `stop`. Reads
-/// only queue scripts ([`rbitcoin_query::sh_totals::ShTotals::queue_seed`]).
-/// No thread without the flag. A failed seed is logged and the thread
-/// goes on with the next script.
+/// backfill's read budget, one script at a time until `stop`: the scripts
+/// reads queue ([`rbitcoin_query::sh_totals::ShTotals::queue_seed`]) first,
+/// then every tracked script without kept totals ([`Query::sh_totals_wait`]),
+/// so each is seeded without being asked for. No thread without the flag.
+/// A failed seed is logged and the thread goes on with the next script.
 pub fn spawn_sh_totals_seeder(
     query: &Arc<Query>,
     config: &NodeConfig,
@@ -3206,7 +3207,7 @@ pub fn spawn_sh_totals_seeder(
     spawn_seeder(
         Seeder {
             name: "sh-totals",
-            wait: |q, d| q.sh_totals.wait_for_seed(d),
+            wait: Query::sh_totals_wait,
             next: |q, t, p| q.sh_totals_seed_next(t, p),
         },
         query,
