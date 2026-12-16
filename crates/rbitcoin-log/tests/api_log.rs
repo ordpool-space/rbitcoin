@@ -3,13 +3,17 @@ use rbitcoin_log::api_log::{
 };
 use rbitcoin_log::PARAMS_MAX;
 use rbitcoin_log::*;
-use std::sync::Mutex;
 
-static TEST_LOCK: Mutex<()> = Mutex::new(());
+/// `api_call` writes its `api:` line whenever a test elsewhere in this binary
+/// has turned TRACE and `api` on, into that test's debug log or redirected
+/// stderr. Tests that call it share the root log lock.
+fn lock_api_log() -> std::sync::MutexGuard<'static, ()> {
+    crate::root::lock_log_init()
+}
 
 #[test]
 fn api_log_file_records_json_line() {
-    let _g = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let _g = lock_api_log();
     let path = std::env::temp_dir().join(format!(
         "rbitcoin-api-log-{}-{}.jsonl",
         std::process::id(),
@@ -74,7 +78,7 @@ fn api_log_file_records_json_line() {
 
 #[test]
 fn init_api_log_creates_a_missing_parent() {
-    let _g = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let _g = lock_api_log();
     let root = std::env::temp_dir().join(format!(
         "rbitcoin-api-parent-{}-{}",
         std::process::id(),
@@ -93,7 +97,7 @@ fn init_api_log_creates_a_missing_parent() {
 
 #[test]
 fn api_stderr_line_is_trace() {
-    let _g = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let _g = lock_api_log();
     rbitcoin_log::capture_logs(true);
     api_call("electrum", "127.0.0.1:1", "server.ping", "[]", 3, None);
     let logs = rbitcoin_log::take_logs();
@@ -106,7 +110,7 @@ fn api_stderr_line_is_trace() {
 
 #[test]
 fn api_call_redacts_scan_secrets_and_ext_privkeys() {
-    let _g = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let _g = lock_api_log();
     let scan = "ab".repeat(32);
     let xprv = format!("xprv{}", "1".repeat(40));
     let tprv = format!("tprv{}", "A".repeat(20));
@@ -156,7 +160,7 @@ fn api_call_redacts_scan_secrets_and_ext_privkeys() {
 
 #[test]
 fn logged_prefix_redacts_a_straddling_secret_and_drops_one_past_the_cap() {
-    let _g = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let _g = lock_api_log();
     let key = format!("xprv{}", "1".repeat(40));
     let hex_secret = "ab".repeat(32);
     let straddle = format!("{}{key}{}", "a".repeat(PARAMS_MAX - 10), "b".repeat(40));

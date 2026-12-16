@@ -1368,8 +1368,8 @@ impl ChainHub {
     }
 
     /// Send BIP35 `mempool` once to each `--connect` or `--trust-peer` peer
-    /// that relays transactions, after tx relay turns on
-    /// (`--peer-mempool-sync`). Off by default: Core
+    /// that relays transactions, after tx relay turns on and again after a
+    /// relay pause (`--peer-mempool-sync`). Off by default: Core
     /// disconnects a requester that has neither the `mempool` permission
     /// nor our `NODE_BLOOM`.
     pub fn set_peer_mempool_sync(&self, on: bool) {

@@ -499,6 +499,89 @@ async fn mempool_reply_over_the_cap_is_asked_in_announcement_order() {
     );
 }
 
+/// The peer stays live: it answers our pings, only not our getdata.
+fn answer_pings(p: &LivePeer, msgs: &[NetworkMessage], now: u64) {
+    for m in msgs {
+        if let NetworkMessage::Ping(nonce) = m {
+            assert!(p.on_pong(&nonce.to_le_bytes(), now).is_none());
+        }
+    }
+}
+
+/// How a peer answers a getdata in [`reply_asked_in_order_when_unanswered`].
+#[derive(Clone, Copy)]
+enum Unanswered {
+    /// `notfound` for every hash asked (Core: the tx left its pool).
+    NotFound,
+    /// No answer; the request expires after `GETDATA_TX_INTERVAL_SECS`.
+    Expired,
+}
+
+/// The peer we sent `mempool` is the only announcer of its reply. When it
+/// cannot deliver what we asked, each hash completes (Core `MakeCompleted`,
+/// `src/txrequest.cpp:457-478`, v30.2, from `ReceivedResponse` and from expiry in
+/// `SetTimePoint`), its charge against the peer's cap goes with it, and the
+/// backlog is still asked in announcement order.
+async fn reply_asked_in_order_when_unanswered(label: &str, answer: Unanswered) {
+    let (_dir, hub) = sync_hub(label, true);
+    let peers = PeerHub::new();
+    let mut now = T0;
+    peers.set_mock_now(now);
+    let p = connect_peer(&peers, 1);
+    let (out_tx, mut rx) = rbitcoin_net::send_queue::peer_out_channel();
+    let mut follow = PeerFollowState::new();
+    heartbeat(&hub, &out_tx, &mut follow, &p).await;
+    let msgs = drain(&mut rx);
+    assert_eq!(mempool_requests(&msgs), 1);
+    answer_pings(&p, &msgs, now);
+
+    let hashes = reply(2 * MAX_PARENT_ANN_PER_PEER as u32 + 77);
+    on_inv(&hub, &out_tx, &mut follow, Some(&p), &inv(&hashes))
+        .await
+        .unwrap();
+    assert!(!p.disconnect_requested());
+    assert!(!p.mempool_sync.backlog().is_empty());
+
+    let step = match answer {
+        Unanswered::NotFound => 1,
+        Unanswered::Expired => rbitcoin_net::tx_relay::GETDATA_TX_INTERVAL_SECS + 1,
+    };
+    let mut order = Vec::new();
+    for _ in 0..200 {
+        let msgs = drain(&mut rx);
+        answer_pings(&p, &msgs, now);
+        let got = asked(&msgs);
+        if matches!(answer, Unanswered::NotFound) && !got.is_empty() {
+            rbitcoin_net::peer::on_notfound(&hub, Some(&p), &inv(&got));
+        }
+        order.extend(got);
+        if order.len() >= hashes.len() {
+            break;
+        }
+        now += step;
+        peers.set_mock_now(now);
+        heartbeat(&hub, &out_tx, &mut follow, &p).await;
+    }
+    assert!(!p.disconnect_requested());
+    assert_eq!(order.len(), hashes.len(), "every entry is asked once");
+    assert!(
+        order == hashes,
+        "asked in announcement order; first difference at {:?}",
+        order.iter().zip(&hashes).position(|(a, b)| a != b)
+    );
+    assert!(p.mempool_sync.backlog().is_empty());
+}
+
+#[tokio::test]
+async fn notfound_from_the_only_announcer_keeps_the_backlog_moving() {
+    reply_asked_in_order_when_unanswered("mempool-sync-notfound", Unanswered::NotFound).await;
+}
+
+#[tokio::test]
+async fn expired_requests_to_the_only_announcer_keep_the_backlog_moving() {
+    reply_asked_in_order_when_unanswered("mempool-sync-expired", Unanswered::Expired).await;
+}
+
 #[tokio::test]
 async fn inv_over_the_cap_from_a_peer_not_asked_disconnects() {
     let (_dir, hub) = sync_hub("mempool-sync-unsolicited", true);
@@ -556,6 +639,71 @@ async fn reply_backlog_is_capped() {
     );
 }
 
+/// A tx relay pause discards the reply backlog of a peer we sent `mempool`,
+/// and the peer's announcements during the pause are not classified. When
+/// relay is back the session asks once more, so the peer's whole mempool is
+/// announced again.
+#[tokio::test]
+async fn relay_pause_asks_for_the_mempool_again() {
+    let (_dir, hub) = sync_hub("mempool-sync-pause", true);
+    let mp = hub.mempool().unwrap();
+    let peers = PeerHub::new();
+    peers.set_mock_now(T0);
+    let p = connect_peer(&peers, 1);
+    let (out_tx, mut rx) = rbitcoin_net::send_queue::peer_out_channel();
+    let mut follow = PeerFollowState::new();
+    heartbeat(&hub, &out_tx, &mut follow, &p).await;
+    assert_eq!(mempool_requests(&drain(&mut rx)), 1);
+    let hashes = reply(MAX_PARENT_ANN_PER_PEER as u32 + 9);
+    on_inv(&hub, &out_tx, &mut follow, Some(&p), &inv(&hashes))
+        .await
+        .unwrap();
+    assert_eq!(p.mempool_sync.backlog().len(), 9);
+    let _ = drain(&mut rx);
+
+    mp.set_relay_enabled(false);
+    let mut sent = 0;
+    for _ in 0..3 {
+        heartbeat(&hub, &out_tx, &mut follow, &p).await;
+        sent += mempool_requests(&drain(&mut rx));
+    }
+    assert_eq!(sent, 0, "no request while tx relay is off");
+    assert!(p.mempool_sync.backlog().is_empty());
+
+    mp.set_relay_enabled(true);
+    let mut sent = 0;
+    for _ in 0..3 {
+        heartbeat(&hub, &out_tx, &mut follow, &p).await;
+        sent += mempool_requests(&drain(&mut rx));
+    }
+    assert_eq!(sent, 1, "one more request after the pause");
+    assert!(p.mempool_sync.sent());
+    assert!(!p.disconnect_requested());
+}
+
+/// Without a pause the session never asks again.
+#[tokio::test]
+async fn relay_without_a_pause_asks_once() {
+    let (_dir, hub) = sync_hub("mempool-sync-no-pause", true);
+    let peers = PeerHub::new();
+    peers.set_mock_now(T0);
+    let p = connect_peer(&peers, 1);
+    let (out_tx, mut rx) = rbitcoin_net::send_queue::peer_out_channel();
+    let mut follow = PeerFollowState::new();
+    let hashes = reply(MAX_PARENT_ANN_PER_PEER as u32 + 9);
+    let mut sent = 0;
+    for i in 0..5 {
+        heartbeat(&hub, &out_tx, &mut follow, &p).await;
+        sent += mempool_requests(&drain(&mut rx));
+        if i == 0 {
+            on_inv(&hub, &out_tx, &mut follow, Some(&p), &inv(&hashes))
+                .await
+                .unwrap();
+        }
+    }
+    assert_eq!(sent, 1);
+}
+
 #[tokio::test]
 async fn txid_reply_over_the_cap_waits_and_is_asked() {
     let (_dir, hub) = sync_hub("mempool-sync-txid", true);
@@ -602,6 +750,100 @@ async fn txid_reply_over_the_cap_waits_and_is_asked() {
         heartbeat(&hub, &out_tx, &mut follow, &p).await;
     }
     assert!(order == hashes, "every txid asked, in announcement order");
+}
+
+/// A txid inv that arrives while older entries wait in the backlog queues
+/// behind them, though the tracker has room again.
+#[tokio::test]
+async fn txid_inv_behind_a_waiting_backlog_is_asked_in_announcement_order() {
+    let (_dir, hub) = sync_hub("mempool-sync-txid-two-invs", true);
+    let mp = hub.mempool().unwrap();
+    let peers = PeerHub::new();
+    let mut now = T0;
+    peers.set_mock_now(now);
+    let p = connect_txid_peer(&peers, 1);
+    let (out_tx, mut rx) = rbitcoin_net::send_queue::peer_out_channel();
+    let mut follow = PeerFollowState::new();
+    heartbeat(&hub, &out_tx, &mut follow, &p).await;
+    assert_eq!(mempool_requests(&drain(&mut rx)), 1);
+    let txids = |hashes: &[[u8; 32]]| -> Vec<Inventory> {
+        hashes
+            .iter()
+            .map(|h| Inventory::WitnessTransaction(bitcoin::Txid::from_byte_array(*h)))
+            .collect()
+    };
+    let hashes = reply(MAX_PARENT_ANN_PER_PEER as u32 + 40);
+    let (first, second) = hashes.split_at(MAX_PARENT_ANN_PER_PEER + 20);
+    on_inv(&hub, &out_tx, &mut follow, Some(&p), &txids(first))
+        .await
+        .unwrap();
+    assert_eq!(p.mempool_sync.backlog().len(), 20);
+    let mut order = Vec::new();
+    let mut second = Some(second);
+    for _ in 0..1_000 {
+        let got = asked_txids(&drain(&mut rx));
+        for h in &got {
+            mp.resolve_tx_request(
+                &bitcoin::Txid::from_byte_array(*h),
+                &bitcoin::Wtxid::from_byte_array(*h),
+                true,
+            );
+        }
+        order.extend(got);
+        if let Some(rest) = second.take() {
+            on_inv(&hub, &out_tx, &mut follow, Some(&p), &txids(rest))
+                .await
+                .unwrap();
+        }
+        if order.len() >= hashes.len() {
+            break;
+        }
+        now += 1;
+        peers.set_mock_now(now);
+        heartbeat(&hub, &out_tx, &mut follow, &p).await;
+    }
+    assert!(!p.disconnect_requested());
+    assert_eq!(order.len(), hashes.len(), "every entry is asked once");
+    assert!(
+        order == hashes,
+        "asked in announcement order; first difference at {:?}",
+        order.iter().zip(&hashes).position(|(a, b)| a != b)
+    );
+}
+
+/// Only the txid announcements of a peer we sent `mempool` wait for the
+/// blocking pool. A txid peer we did not send it is still disconnected when
+/// it overruns the tracker cap, and a peer we sent it is not asked for
+/// anything while tx relay is off.
+#[tokio::test]
+async fn txid_inv_waits_only_for_a_peer_sent_mempool_while_relay_is_on() {
+    let (_dir, hub) = sync_hub("mempool-sync-txid-scope", true);
+    let peers = PeerHub::new();
+    peers.set_mock_now(T0);
+    let asked_peer = connect_txid_peer(&peers, 1);
+    let other = txid_peer(&peers, 2, PeerConnType::Inbound, true);
+    let (out_tx, mut rx) = rbitcoin_net::send_queue::peer_out_channel();
+    let mut follow = PeerFollowState::new();
+    heartbeat(&hub, &out_tx, &mut follow, &asked_peer).await;
+    assert_eq!(mempool_requests(&drain(&mut rx)), 1);
+    let items: Vec<Inventory> = reply(MAX_PARENT_ANN_PER_PEER as u32 + 1)
+        .iter()
+        .map(|h| Inventory::WitnessTransaction(bitcoin::Txid::from_byte_array(*h)))
+        .collect();
+    let mut other_follow = PeerFollowState::new();
+    on_inv(&hub, &out_tx, &mut other_follow, Some(&other), &items)
+        .await
+        .unwrap();
+    assert!(other.disconnect_requested());
+    assert!(other.mempool_sync.backlog().is_empty());
+    let _ = drain(&mut rx);
+
+    hub.mempool().unwrap().set_relay_enabled(false);
+    on_inv(&hub, &out_tx, &mut follow, Some(&asked_peer), &items[..3])
+        .await
+        .unwrap();
+    assert_eq!(asked_txids(&drain(&mut rx)), Vec::<[u8; 32]>::new());
+    assert!(asked_peer.mempool_sync.backlog().is_empty());
 }
 
 /// Core's default `-maxmempool` of 300 MB holds at most 300,000,000 / 584
@@ -659,6 +901,52 @@ fn backlog_moves_off_the_reactor() {
         asked_last.expect("the heartbeat must not read the store on a Tokio worker"),
         "the backlog entry is asked"
     );
+    assert!(p.mempool_sync.backlog().is_empty());
+}
+
+/// A txid entry can read the store, so the txid announcements of a peer we
+/// sent `mempool` are classified on the blocking pool from the first one on,
+/// including those under the tracker cap, and asked in announcement order.
+#[test]
+fn txid_reply_is_classified_off_the_reactor() {
+    let (_dir, hub) = sync_hub("mempool-sync-txid-off-reactor", true);
+    let hub = hub.into_arc();
+    let peers = PeerHub::new();
+    peers.set_mock_now(T0);
+    let p = connect_txid_peer(&peers, 1);
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .thread_name("tokio-rt-worker")
+        .enable_all()
+        .build()
+        .unwrap();
+    let hashes = reply(3);
+    let task_hub = Arc::clone(&hub);
+    let task_peer = Arc::clone(&p);
+    let task_hashes = hashes.clone();
+    let (got, lookups) = rt.block_on(async move {
+        tokio::spawn(async move {
+            let (out_tx, mut rx) = rbitcoin_net::send_queue::peer_out_channel();
+            let mut follow = PeerFollowState::new();
+            heartbeat(&task_hub, &out_tx, &mut follow, &task_peer).await;
+            assert_eq!(mempool_requests(&drain(&mut rx)), 1);
+            let items: Vec<Inventory> = task_hashes
+                .iter()
+                .map(|h| Inventory::WitnessTransaction(bitcoin::Txid::from_byte_array(*h)))
+                .collect();
+            let _ = task_hub.query.store().sample_reset_tip_txid_lookups();
+            on_inv(&task_hub, &out_tx, &mut follow, Some(&task_peer), &items)
+                .await
+                .unwrap();
+            let lookups = task_hub.query.store().sample_reset_tip_txid_lookups();
+            (asked_txids(&drain(&mut rx)), lookups)
+        })
+        .await
+        .expect("a txid inv must not read the store on a Tokio worker")
+    });
+    assert_eq!(lookups, 3, "one store lookup per txid");
+    assert_eq!(got, hashes, "asked in announcement order");
+    assert!(!p.disconnect_requested());
     assert!(p.mempool_sync.backlog().is_empty());
 }
 

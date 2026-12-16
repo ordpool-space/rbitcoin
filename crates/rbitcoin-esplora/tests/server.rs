@@ -2370,6 +2370,61 @@ fn heavy_json_reply_encode_waits_for_a_script_worker() {
     assert_eq!(bytes.as_ref(), serde_json::to_vec(&body).unwrap());
 }
 
+/// Poll `fut` once with a no-op waker.
+fn poll_once<F: std::future::Future>(fut: std::pin::Pin<&mut F>) -> std::task::Poll<F::Output> {
+    let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+    fut.poll(&mut cx)
+}
+
+/// A `/utxo` body under 4 KiB, here the empty array, encodes on the
+/// handler's thread: it is ready on the first poll without a runtime, so no
+/// heavy-encode job ran, and it takes no reply-budget share.
+#[test]
+fn light_utxo_body_encodes_on_the_handler_thread() {
+    let (_dir, q) = temp_query("esplora-utxo-light");
+    let st = join_only_state(Arc::new(q), Arc::new(Mutex::new(JoinCache::default())));
+    let body = rbitcoin_esplora::tx_json::utxo_list_body(&st.query, Vec::new()).expect("body");
+    let bound = body.len_bound();
+    let resp = json_body_reply(&st, body, bound);
+    let mut pending = Box::pin(ensure_json(resp));
+    let std::task::Poll::Ready(ready) = poll_once(pending.as_mut()) else {
+        panic!("a light /utxo body waited for a heavy encode");
+    };
+    assert_eq!(ready.status(), StatusCode::OK);
+    assert_eq!(st.reply_bytes.available(), ESPLORA_REPLY_BYTES);
+    let mut bytes = Box::pin(axum::body::to_bytes(ready.into_body(), usize::MAX));
+    let std::task::Poll::Ready(bytes) = poll_once(bytes.as_mut()) else {
+        panic!("a light /utxo body is not in the response");
+    };
+    assert_eq!(bytes.expect("utxo body").as_ref(), b"[]");
+}
+
+/// A self-serializing body at 4 KiB encodes through `heavy_encode`: it
+/// holds a reply-budget share until its bytes are dropped, and encodes whole.
+#[test]
+fn heavy_body_reply_encodes_under_a_reply_budget_share() {
+    let (_dir, q) = temp_query("esplora-body-heavy");
+    let st = join_only_state(Arc::new(q), Arc::new(Mutex::new(JoinCache::default())));
+    let body = "a".repeat(rbitcoin_electrum::JSON_CPU_MIN - 2);
+    let bound = body.len() + 2;
+    let resp = json_body_reply(&st, body.clone(), bound);
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .build()
+        .expect("runtime");
+    let ready = rt.block_on(ensure_json(resp));
+    assert_eq!(ready.status(), StatusCode::OK);
+    assert!(
+        st.reply_bytes.available() < ESPLORA_REPLY_BYTES,
+        "a body at 4 KiB encoded without a reply-budget share"
+    );
+    let bytes = rt
+        .block_on(axum::body::to_bytes(ready.into_body(), usize::MAX))
+        .expect("heavy body");
+    assert_eq!(bytes.as_ref(), serde_json::to_vec(&body).unwrap());
+    drop(bytes);
+    assert_eq!(st.reply_bytes.available(), ESPLORA_REPLY_BYTES);
+}
+
 fn queued_join() -> InflightJoin {
     InflightJoin {
         done: Mutex::new(None),

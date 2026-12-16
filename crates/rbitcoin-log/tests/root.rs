@@ -5,7 +5,8 @@ use std::time::UNIX_EPOCH;
 use std::sync::{Mutex, OnceLock};
 
 /// Global log level and categories are process-wide; serialize tests that
-/// call `init*` or change categories (`category.rs` shares this lock).
+/// call `init*`, change categories or write a log line (`category.rs` and
+/// `api_log.rs` share this lock).
 pub(crate) fn lock_log_init() -> std::sync::MutexGuard<'static, ()> {
     static LOCK: OnceLock<Mutex<()>> = OnceLock::new();
     LOCK.get_or_init(|| Mutex::new(()))
@@ -71,6 +72,10 @@ fn timestamp_epoch() {
 
 #[test]
 fn capture_on_keeps_the_buffer_and_off_drops_it() {
+    // Its INFO lines open the debug-log sink. Between another test's
+    // `reset_debug_log` and `set_var` that open finds no path and turns the
+    // sink off, so the other test's file stays empty.
+    let _g = lock_log_init();
     capture_logs(true);
     log_at(Level::Info, format_args!("keep-me"));
     capture_logs(true);

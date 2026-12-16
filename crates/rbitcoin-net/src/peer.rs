@@ -5745,6 +5745,9 @@ struct CollectedInv {
     inv_tx_n: u64,
     parent_capped: bool,
     tx_inv_hex: Option<String>,
+    /// Tx announcements of a peer we sent `mempool`, from its first relayed
+    /// txid entry on. `on_inv` classifies them on the blocking pool.
+    deferred: Vec<crate::mempool_sync::WaitingAnn>,
 }
 
 /// The gate `collect_inv_items` applies to the tx items of one message:
@@ -5852,6 +5855,7 @@ fn collect_inv_items(
     let mut backlog = session
         .filter(|s| s.mempool_sync.sent())
         .map(|s| (s.mempool_sync.backlog(), hub.peer_mempool_backlog_cap()));
+    let mut deferred = Vec::new();
     for item in items {
         match item {
             Inventory::Block(h) | Inventory::WitnessBlock(h) => blocks.push(*h),
@@ -5874,6 +5878,13 @@ fn collect_inv_items(
                     hash: txid.to_byte_array(),
                     wtxid: false,
                 };
+                // A txid entry can read the store, so a peer we sent
+                // `mempool` has it classified on the blocking pool, and every
+                // later entry behind it to keep arrival order.
+                if do_relay && backlog.is_some() {
+                    deferred.push(ann);
+                    continue;
+                }
                 if do_relay && wait_in_backlog(&mut backlog, ann) {
                     continue;
                 }
@@ -5898,6 +5909,10 @@ fn collect_inv_items(
                     hash: wtxid.to_byte_array(),
                     wtxid: true,
                 };
+                if !deferred.is_empty() {
+                    deferred.push(ann);
+                    continue;
+                }
                 if do_relay && wait_in_backlog(&mut backlog, ann) {
                     continue;
                 }
@@ -5917,6 +5932,7 @@ fn collect_inv_items(
         inv_tx_n,
         parent_capped,
         tx_inv_hex,
+        deferred,
     }
 }
 
@@ -6191,7 +6207,13 @@ pub async fn on_inv(
     if let Some(s) = session {
         crate::mempool_sync::note_listed(hub, s, items);
     }
-    let collected = collect_inv_items_job(hub, session, items).await?;
+    let mut collected = collect_inv_items_job(hub, session, items).await?;
+    if let Some(s) = session.filter(|_| !collected.deferred.is_empty()) {
+        let deferred = std::mem::take(&mut collected.deferred);
+        let more = crate::mempool_sync::admit_inv_anns(hub, s, deferred).await?;
+        collected.inv_tx_n = collected.inv_tx_n.saturating_add(more.len() as u64);
+        collected.want.extend(more);
+    }
     if let Some(mp) = hub.mempool() {
         mp.note_inv_tx(collected.inv_tx_n);
         let gd_tx = collected

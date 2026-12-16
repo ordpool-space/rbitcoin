@@ -19,9 +19,9 @@ Worktree, push, and poll:
 `rearden-grok[bot]` on the operator VM also follows
 `~/.config/rbitcoin-grok/HOST.md` (not in this repo).
 
-One gap. Several pulls from current `origin/master`, until the
-invocation budget in [Ship](#ship). Do not stack them. Do not merge
-unless asked.
+One invocation. Classify the batch, then open every killable piece
+from current `origin/master`. Do not stack them. Do not merge unless
+asked.
 
 ## Which lines
 
@@ -100,45 +100,132 @@ git rev-list --count "${base}..FETCH_HEAD"
 The `rev-list` count is how many commits `origin/master` is ahead of
 `new_base`. Do not check `mutants-state` out over the session worktree.
 
-## Disposition
+## Classify
 
-Walk each `MISSED` line in the batch on the current tree. The kill order and the hand-edit proof are in `TESTING.md`. Two batch rules sit on top of that:
+Do this before any edit. Print the counts by class and by file. Ship
+from that list. The kill order and the hand-edit proof are in
+`TESTING.md`.
 
-- **Already gone.** The operator text is not in the file. Record it. No edit.
-- A compile error is not a kill. Do not add `#[mutants::skip]`. A line the suite cannot tell from the original stays `MISSED`. An operator that stays in place is pinned when the restored tree passes and the hand-edited mutant fails.
+A line the merged through pull already closed stays in that class
+while its disposition still holds. Operator text still absent, or the
+named test still on master and the operator text unchanged. Do not
+hand-edit those again.
 
-Group operators one test kills into one slice. Prove each operator.
+Every other line is one class:
+
+- **Already gone.** The operator text is not in the file. No edit.
+- **Delete.** Removing the expression changes no session result.
+- **Pin.** A catalog journey, or a neighborhood unit of a function
+  that journey already enters, fails while the operator is hand-edited
+  and passes once it is restored. When that test is already on master,
+  record its name and do not add another.
+- **Shape.** Step 4 of the kill order. The missed operator is still
+  the same word.
+- **Still open.** The suite cannot tell the mutant from the original.
+  A counter, a log sentence, a private field, or a compile error is
+  this class.
+
+Group operators one test kills into the same class. Prove a new pin
+or a shape with the hand-edit before it is recorded.
 
 ## Ship
 
-An invocation keeps opening pulls until it has killed about 60
-operators, changed about 600 lines (production and tests together),
-or spent about two hours since the cursor report, whichever comes
-first. Waiting on a review or a check watch does not count toward
-the two hours, and it does not delay the next piece. Finish the piece
-already started, then stop. An operator the suite cannot tell from
-the original stays open and does not count toward the 60. When no
-killable line remains, stop below the budget.
+The invocation opens pulls until every delete, new pin, and shape in
+that classification is on a pull. Already gone and still open are
+recorded on the through pull. They are not a reason to stop early, and
+they are not a diff. Do not stop at an operator count or a clock.
 
 Each piece is its own branch, its own `changelog.d/` fragment, and its
 own pull. Base is `master`. Do not edit `CHANGELOG.md`. Do not label
-`core-functional`. Commit the piece on its branch. Then start its
-review-fix loop in the background and, when the budget is not met,
-start the next piece in the session worktree. Do not wait for that
-review. Do not wait for checks.
+`core-functional`. Commit the piece on its branch. Start its review,
+then start the next piece in the session worktree. Do not wait for
+that review. Do not wait for checks.
 
-The review-fix loop is Tokens for Friends DeepSeek 4.1 Flash, model
-`deepseek-v4.1-flash-1017`. The reviewer is read-only. It reads
-`git show <sha>` of the commit, not the session checkout, so the
-next piece can change branches underneath it. It names bugs,
-suggestions, and nits on the diff against `origin/master`. Fix each
-bug. Fix a suggestion or a nit, or reject it in one sentence. Commit
-that and start the next review of the new sha in the background,
-then go back to the piece you were building. Several reviews run at
-once. Do not push a sha while its review is still running, while a
-bug on it is open, or while a suggestion or nit is neither fixed nor
-rejected. A gateway failure is not a reason to push. Do not post
-that review as an approval.
+Ship deletions, then pins, then shapes. Within a class, the next piece
+is the file with the most lines of that class not yet on a pull. A
+later pull that edits a file an open pull already edits still starts
+from master. Rebase it when the earlier pull merges.
+
+A piece is one class and one file. Net added lines are insertions
+minus deletions in `git diff --numstat origin/master...HEAD`, excluding
+`changelog.d/`. The piece stays at or under 500. Keep every operator
+one test kills in that pull. Keep a function in that pull until the
+next function would pass 500. A function that alone would pass 500
+splits at the next neighborhood, and both pulls name the function.
+When the file runs out first, the piece ships at that size.
+
+1. **Deletions.** No new tests. One file.
+2. **Neighborhood tests.** Production stays as it is on master. No
+   skip attributes. Operators a journey already reaches in one
+   function, or in the helpers that function calls, stay together. Do
+   not open a pull for a single operator while that function still has
+   lines this piece can hold under 500.
+3. **One type or shape change** from step 4 of the kill order, applied
+   at every site of that same shape in the file. A private helper that
+   only moves the same operator is not this piece. Do not open those
+   extracts.
+
+Do not mix deletions, new tests, and a type change in one pull.
+
+## Review
+
+The reviewer is OpenCode Go DeepSeek Flash, read-only. List models
+and take the `opencode-go/` row whose name contains `deepseek` and
+`flash` and does not contain `-fast`. A higher `deepseek-v4` flash id
+without `-fast` replaces `opencode-go/deepseek-v4.1-flash`. Do not use
+an `opencode/` row or a `tff/` row. Do not append a variant suffix.
+
+```bash
+~/.opencode/bin/opencode models
+```
+
+It reads `git show <sha>` of the commit, not the session checkout, so
+the next piece can change branches underneath it. Write the prompt to
+a file and include this contract, the piece class, and each operator
+the commit claims to close, with its test name when it has one:
+
+```text
+Do not edit files. Do not post. Do not compile.
+Read `git show <sha>` only.
+Judge the kill contract. Report a bug, or report no bugs.
+One bug is `file:line`, the contract item, the wrong result, and the input.
+No style, naming, formatting, or changelog notes.
+
+1. Pin. The named test fails while this operator is applied and passes
+   once it is restored. A counter, a log sentence, or a private field
+   is not a pin.
+2. Delete. Removing the expression changes no session result. Name the
+   caller-visible result when it does.
+3. Shape. The missed operator is no longer the same word. `|` and `^`
+   on bits that do not overlap, adding or subtracting the top bit, and
+   `&&` and `||` that agree on every reachable outcome are still the
+   same word.
+4. The claimed proof does not build, or it does not fail on the mutant
+   and pass on the restored tree.
+```
+
+```bash
+log=$(mktemp /tmp/rbtc-opencode-XXXXXX.log)
+~/.opencode/bin/opencode run \
+  --standalone \
+  --auto \
+  --model "$model" \
+  --title "mutant kill <sha>" \
+  --format default \
+  --file /tmp/opencode-mutant-review.md \
+  "Review commit <sha> using /tmp/opencode-mutant-review.md. Read git show <sha>. Do not edit files." \
+  >"$log" 2>&1
+```
+
+Strip ANSI and read the last plain paragraph. Do not read the whole
+log. `No findings.` accepts the sha. Fix each bug, commit, and start
+the next review of the new sha in the background, then return to the
+piece you were building. A note outside the contract does not block.
+Several reviews run at once. Check `git status` after it returns.
+`--auto` can write. Discard those writes. Do not push a sha while its
+review is still running or while a bug on it is open. A gateway
+failure is not a reason to push. Do not post that review as an
+approval.
 
 When the loop accepts the sha, push that sha to its branch without
 checking it out over the piece in progress, open the pull, and start
@@ -146,35 +233,7 @@ its check watch. Keep building the piece already in progress. Several
 check watches run at once. The session worktree builds one piece at
 a time. Commit it before switching away to apply a review fix, clear
 `target/dev/debug/incremental` on that switch, and return to the
-piece you left. A later pull that edits a file an open pull already
-edits still starts from master; rebase it when the earlier pull
-merges.
-
-A piece is one pull of that file. Fill it toward about 20
-missed operators. Stop around 200 changed lines, production and tests
-together, when that limit comes first. Keep every operator one test
-kills in that same pull even past 20, until the line limit. Keep every
-operator in a function in that same pull. Take the next functions in
-the file until the piece reaches that size. When the file runs out
-first, the piece ships at that size. The next piece takes the file
-that then has the most lines still open.
-
-1. **Deletions.** Expressions whose removal does not change a session
-   result. No new tests. Group functions from the file until the piece
-   is full.
-2. **Neighborhood tests.** The asserts and units from the kill order.
-   Production stays as it is on master. No skip attributes. Operators
-   a journey already reaches in one function, or in the helpers that
-   function calls, stay together. A piece holds the next such
-   functions from the file until it is full. Do not open a pull for a
-   single operator while its function still has open lines those tests
-   can pin.
-3. **One type or shape change** from step 4 of that order, applied at
-   every site of that same shape in the file. Those sites count
-   toward the 20. A private helper that only moves the same operator
-   is not this piece. Do not open those extracts.
-
-Do not mix deletions, new tests, and a type change in one pull.
+piece you left.
 
 Do not add `#[mutants::skip]`. A miss that no merged pull has recorded
 as deleted, already gone, or pinned stays in the next kill, including
@@ -200,8 +259,7 @@ only its still-open list.
 The test pull names the lines it pins. The deletion pull names the
 lines it deletes. Each type pull names the operator it makes
 unwritable. Each of those pulls also states how many batch lines
-remain open. Still-open lines are not a diff. Two pieces that edit
-the same test file stay independent; the second merge rebases.
+remain open. Still-open lines are not a diff.
 
 Follow ship-pr for the worktree, the push, and
 `./scripts/pr-checks-watch.sh`.

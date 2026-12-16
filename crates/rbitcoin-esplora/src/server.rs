@@ -177,9 +177,9 @@ pub fn json_reply_here(v: impl Serialize) -> Response {
     resp
 }
 
-/// A body that serializes itself, encoded by [`ensure_json`] through
-/// [`heavy_encode`] under a share of [`ESPLORA_REPLY_BYTES`]: no
-/// `serde_json::Value` tree is built.
+/// A body that serializes itself and encodes to at least 4 KiB, encoded by
+/// [`ensure_json`] through [`heavy_encode`] under a share of
+/// [`ESPLORA_REPLY_BYTES`]: no `serde_json::Value` tree is built.
 #[derive(Clone)]
 struct HeavyBody(Arc<std::sync::Mutex<Option<HeavyJob>>>);
 
@@ -266,7 +266,33 @@ pub fn encode_within(v: &impl Serialize, bound: usize) -> Vec<u8> {
     out
 }
 
-/// A reply whose body `v` encodes through [`heavy_encode`] to at most
+/// Collects an encoded body while it stays under
+/// [`rbitcoin_electrum::JSON_CPU_MIN`]; the write that would reach it fails
+/// and sets `full`.
+struct UnderCpuMin {
+    buf: Vec<u8>,
+    full: bool,
+}
+
+impl std::io::Write for UnderCpuMin {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        if self.buf.len().saturating_add(bytes.len()) >= rbitcoin_electrum::JSON_CPU_MIN {
+            self.full = true;
+            return Err(std::io::ErrorKind::OutOfMemory.into());
+        }
+        self.buf.extend_from_slice(bytes);
+        Ok(bytes.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+/// A reply whose body `v` serializes itself. A body under 4 KiB encodes on
+/// this thread, as [`json_reply_here`] does for a light value, so it never
+/// waits for a heavy-encode slot or a reply-budget share; that encode stops
+/// at 4 KiB. A heavier body encodes through [`heavy_encode`] to at most
 /// `bound` bytes, charged to `st`'s reply budget ([`HeavyBody`]).
 #[doc(hidden)]
 pub fn json_body_reply(
@@ -274,6 +300,15 @@ pub fn json_body_reply(
     v: impl Serialize + Send + 'static,
     bound: usize,
 ) -> Response {
+    let mut here = UnderCpuMin {
+        buf: Vec::new(),
+        full: false,
+    };
+    match serde_json::to_writer(&mut here, &v) {
+        Ok(()) => return json_bytes_reply(here.buf),
+        Err(_) if !here.full => return json_bytes_reply(b"{}".to_vec()),
+        Err(_) => {}
+    }
     let encode: EncodeBody = Box::new(move || encode_within(&v, bound));
     let mut resp = Response::builder()
         .header(header::CONTENT_TYPE, "application/json")

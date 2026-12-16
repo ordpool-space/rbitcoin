@@ -2,7 +2,8 @@ Added
 - **`--peer-mempool-sync` asks `--connect` peers for their mempool.** Off
   by default. When set, the node sends BIP35 `mempool` once to each
   `--connect` or `--trust-peer` peer that relays transactions, after tx
-  relay turns on, so transactions the peer announced while this node was down are
+  relay turns on, and once more when tx relay returns after a pause, so
+  transactions the peer announced while this node was down or paused are
   fetched too. A Core peer must grant `whitelist=mempool@<address>` to this
   node, or it disconnects, so addrman, `addnode`-only, block-relay-only, feeler and inbound
   peers are never asked; with neither set the node warns at startup that no peer

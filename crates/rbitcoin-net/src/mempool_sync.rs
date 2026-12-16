@@ -1,7 +1,9 @@
 //! BIP35 `mempool` request to `--connect` peers (`--peer-mempool-sync`).
 //!
 //! Once tx relay is on, the node sends `mempool` once to each `--connect` or
-//! `--trust-peer` peer that relays transactions. Core answers with its
+//! `--trust-peer` peer that relays transactions, and once more after each tx
+//! relay pause the session sees, because the pause discards the reply backlog
+//! and the announcements that arrive meanwhile. Core answers with its
 //! whole mempool as `inv` messages of up to 50,000 entries each, parents
 //! before children. The tx request tracker holds at most
 //! [`MAX_PARENT_ANN_PER_PEER`] announcements per peer. For a peer that was
@@ -77,10 +79,12 @@ const _: () = assert!(std::mem::size_of::<WaitingAnn>() == 33);
 #[derive(Default)]
 pub struct PeerMempoolSync {
     sent: AtomicBool,
-    /// Node seconds of the first `mempool` request on this session (0
-    /// before it).
+    /// Tx relay paused for this session after `sent`: ask again once it is back.
+    resend: AtomicBool,
+    /// Node seconds of the latest `mempool` request on this session (0
+    /// before the first).
     requested_at: AtomicU64,
-    /// The peer has announced a tx since that request.
+    /// The peer has announced a tx since the first request.
     replied: AtomicBool,
     backlog: Mutex<Backlog>,
     liveness: Mutex<Liveness>,
@@ -293,11 +297,28 @@ fn wants_peer_mempool(hub: &ChainHub, s: &LivePeer) -> bool {
         .unwrap_or(false)
 }
 
+/// Whether this session's tx announcements are classified now: our tx relay
+/// is on or the peer has the `relay` permission, and we are not in IBD.
+fn session_relays(hub: &ChainHub, s: &LivePeer) -> bool {
+    hub.mempool()
+        .is_some_and(|mp| mp.relay_enabled() || s.session_relay_perm())
+        && !hub.in_ibd()
+}
+
 /// Send `mempool` to this session once: a `--connect` or `--trust-peer` peer
-/// that relays transactions, while our tx relay is on.
+/// that relays transactions, while our tx relay is on. A pause after that
+/// discards the reply backlog and the announcements sent meanwhile, so the
+/// session asks once more when relay is back.
 pub(crate) fn maybe_queue_mempool_request(hub: &ChainHub, out_tx: &PeerOutTx, s: &LivePeer) {
-    if s.mempool_sync.sent() {
-        return;
+    let sync = &s.mempool_sync;
+    if sync.sent() {
+        if !session_relays(hub, s) {
+            sync.resend.store(true, Ordering::Release);
+            return;
+        }
+        if !sync.resend.load(Ordering::Acquire) {
+            return;
+        }
     }
     if !wants_peer_mempool(hub, s) {
         return;
@@ -309,12 +330,10 @@ pub(crate) fn maybe_queue_mempool_request(hub: &ChainHub, out_tx: &PeerOutTx, s:
     if hub.mempool_refusals().holds_off(s.addr, now) {
         return;
     }
-    if s.mempool_sync.sent.swap(true, Ordering::AcqRel) {
+    if sync.sent.swap(true, Ordering::AcqRel) && !sync.resend.swap(false, Ordering::AcqRel) {
         return;
     }
-    s.mempool_sync
-        .requested_at
-        .store(now.max(1), Ordering::Release);
+    sync.requested_at.store(now.max(1), Ordering::Release);
     if out_tx.send(NetworkMessage::MemPool).is_ok() {
         rbitcoin_log::info!("p2p: mempool request sent to peer={}", s.id);
     }
@@ -326,9 +345,9 @@ pub(crate) fn maybe_queue_mempool_request(hub: &ChainHub, out_tx: &PeerOutTx, s:
 /// requested: a moved entry is not delayed for an overloaded peer the way an
 /// older row was, and would otherwise be asked first.
 ///
-/// A txid entry can read the store (`MempoolHub::try_contains`), so a live
-/// node moves entries on the blocking pool. A stack hub (unit tests) moves
-/// them on the caller.
+/// That check locks the tx request tracker, and a txid entry can read the
+/// store (`MempoolHub::try_contains`), so a live node runs both on the
+/// blocking pool. A stack hub (unit tests) runs them on the caller.
 pub(crate) async fn queue_backlog_getdata(
     hub: &ChainHub,
     s: &LivePeer,
@@ -353,27 +372,12 @@ pub(crate) async fn queue_backlog_getdata(
         if backlog.is_empty() {
             return Ok(());
         }
-        let relay = (mp.relay_enabled() || s.session_relay_perm()) && !hub.in_ibd();
-        if !relay {
+        if !session_relays(hub, s) {
             backlog.queue = VecDeque::new();
             return Ok(());
         }
     }
-    if mp.peer_has_waiting_tx_requests(s.id) {
-        return Ok(());
-    }
-    let owned = hub
-        .shared_arc()
-        .zip(s.peer_hub().and_then(|peers| peers.get(s.id)));
-    let want = match owned {
-        Some((hub, s)) => tokio::task::spawn_blocking(move || {
-            let _region = crate::reactor::BlockingRegion::enter();
-            move_backlog(&hub, &s)
-        })
-        .await
-        .map_err(|_| NetError::Protocol("mempool backlog job join failed"))?,
-        None => move_backlog(hub, s),
-    };
+    let want = off_reactor(hub, s, move_backlog).await?.unwrap_or_default();
     if want.is_empty() {
         return Ok(());
     }
@@ -382,8 +386,29 @@ pub(crate) async fn queue_backlog_getdata(
     Ok(())
 }
 
+/// Classify the tx announcements of one `inv` from a peer we sent `mempool`,
+/// from its first txid entry on, in arrival order: each one waits in the
+/// backlog behind older entries or over the tracker cap, or enters the
+/// tracker. Returns the entries to ask now. A txid entry can read the store,
+/// so a live node runs this on the blocking pool.
+pub(crate) async fn admit_inv_anns(
+    hub: &ChainHub,
+    s: &LivePeer,
+    anns: Vec<WaitingAnn>,
+) -> Result<Vec<Inventory>, NetError> {
+    Ok(off_reactor(hub, s, move |hub, s| admit_anns(hub, s, &anns))
+        .await?
+        .unwrap_or_default())
+}
+
 fn move_backlog(hub: &ChainHub, s: &LivePeer) -> Vec<Inventory> {
     crate::reactor::assert_not_reactor("mempool reply backlog");
+    if hub
+        .mempool()
+        .is_none_or(|mp| mp.peer_has_waiting_tx_requests(s.id))
+    {
+        return Vec::new();
+    }
     let mut backlog = s.mempool_sync.backlog();
     let wtxid_peer_scan = std::cell::OnceCell::new();
     let mut want = Vec::new();
@@ -392,24 +417,7 @@ fn move_backlog(hub: &ChainHub, s: &LivePeer) -> Vec<Inventory> {
             break;
         };
         let mut capped = false;
-        let inv = if ann.wtxid {
-            crate::peer::on_inv_wtxid(
-                hub,
-                Some(s),
-                true,
-                &bitcoin::Wtxid::from_byte_array(ann.hash),
-                &mut capped,
-            )
-        } else {
-            crate::peer::on_inv_txid(
-                hub,
-                Some(s),
-                true,
-                &bitcoin::Txid::from_byte_array(ann.hash),
-                &mut capped,
-                &wtxid_peer_scan,
-            )
-        };
+        let inv = classify(hub, s, ann, &mut capped, &wtxid_peer_scan);
         if capped {
             backlog.queue.push_front(ann);
             break;
@@ -420,6 +428,55 @@ fn move_backlog(hub: &ChainHub, s: &LivePeer) -> Vec<Inventory> {
         backlog.queue = VecDeque::new();
     }
     want
+}
+
+fn admit_anns(hub: &ChainHub, s: &LivePeer, anns: &[WaitingAnn]) -> Vec<Inventory> {
+    crate::reactor::assert_not_reactor("mempool reply inv");
+    let cap = hub.peer_mempool_backlog_cap();
+    let mut backlog = s.mempool_sync.backlog();
+    let wtxid_peer_scan = std::cell::OnceCell::new();
+    let mut want = Vec::new();
+    for &ann in anns {
+        if !backlog.is_empty() {
+            backlog.push(ann, cap);
+            continue;
+        }
+        let mut capped = false;
+        let inv = classify(hub, s, ann, &mut capped, &wtxid_peer_scan);
+        if capped {
+            backlog.push(ann, cap);
+            continue;
+        }
+        want.extend(inv);
+    }
+    want
+}
+
+fn classify(
+    hub: &ChainHub,
+    s: &LivePeer,
+    ann: WaitingAnn,
+    capped: &mut bool,
+    wtxid_peer_scan: &std::cell::OnceCell<bool>,
+) -> Option<Inventory> {
+    if ann.wtxid {
+        crate::peer::on_inv_wtxid(
+            hub,
+            Some(s),
+            true,
+            &bitcoin::Wtxid::from_byte_array(ann.hash),
+            capped,
+        )
+    } else {
+        crate::peer::on_inv_txid(
+            hub,
+            Some(s),
+            true,
+            &bitcoin::Txid::from_byte_array(ann.hash),
+            capped,
+            wtxid_peer_scan,
+        )
+    }
 }
 
 /// This session is the node's only tx source: the one live peer past its
@@ -496,7 +553,7 @@ pub(crate) fn note_listed(hub: &ChainHub, s: &LivePeer, items: &[Inventory]) {
 }
 
 /// The peer of session `s` closed the connection. When that came within
-/// [`LIVENESS_REPLY_WAIT_SECS`] of our first `mempool` request and before
+/// [`LIVENESS_REPLY_WAIT_SECS`] of our latest `mempool` request and before
 /// the peer announced any tx, the peer refused the request: its address
 /// gets no request until the wait [`MempoolRefusals`] sets has passed.
 pub fn note_closed_by_peer(hub: &ChainHub, s: &LivePeer) {
@@ -543,7 +600,7 @@ where
     })
     .await
     .map(Some)
-    .map_err(|_| NetError::Protocol("mempool pool check job join failed"))
+    .map_err(|_| NetError::Protocol("mempool sync job join failed"))
 }
 
 /// Drive the pool check for a session the pool follows ([`follows_peer`]):
