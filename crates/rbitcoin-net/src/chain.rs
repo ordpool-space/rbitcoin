@@ -946,6 +946,9 @@ pub enum ParkAt {
     /// `connect_at` after its hold is taken, before script checks and the
     /// store write.
     ConnectBeforeWrite,
+    /// `connect_at` right after the confirm commit that moved the tip,
+    /// before the connect itself opens its settle window for the strip.
+    ConnectAfterTipMove,
     /// `connect_at` after the store write moved the tip, before the pool
     /// strip.
     ConnectBeforeStrip,
@@ -5402,6 +5405,8 @@ impl ChainHub {
                 }
             })
         });
+        #[cfg(debug_assertions)]
+        self.test_park.at(ParkAt::ConnectAfterTipMove);
         let run = match run {
             Ok(run) => run,
             Err(f) => {

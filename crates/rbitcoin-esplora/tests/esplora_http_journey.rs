@@ -3002,16 +3002,39 @@ impl ChainPad {
 #[cfg(debug_assertions)]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn no_false_unspent_between_the_tip_move_and_the_strip() {
-    let mut pad = ChainPad::open("settle-strip-window").await;
+    reads_between_the_tip_move_and_the_strip(
+        "settle-strip-window",
+        rbitcoin_net::chain::ParkAt::ConnectBeforeStrip,
+    )
+    .await;
+}
+
+/// The same reads parked directly after the confirm commit that moved the
+/// tip, before the connect's own `open()` ahead of the strip. Only the
+/// tip-move hook inside the commit has opened the window here, so this pins
+/// that it fires: without it a fresh read joins the new tip with the
+/// unstripped pool.
+#[cfg(debug_assertions)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn no_false_unspent_right_after_the_tip_move() {
+    reads_between_the_tip_move_and_the_strip(
+        "settle-after-tip-move",
+        rbitcoin_net::chain::ParkAt::ConnectAfterTipMove,
+    )
+    .await;
+}
+
+#[cfg(debug_assertions)]
+async fn reads_between_the_tip_move_and_the_strip(label: &str, at: rbitcoin_net::chain::ParkAt) {
+    let mut pad = ChainPad::open(label).await;
     let (block, spend) = pad.pooled_respend_block();
     let fund = display_txid(pad.fund.compute_txid());
     let spent_by = display_txid(spend.compute_txid());
     let sh = pad.funded_sh();
     pad.mp.set_settle_wait_max(Duration::ZERO);
-    let connect = pad.connect_parked(block, rbitcoin_net::chain::ParkAt::ConnectBeforeStrip);
+    let connect = pad.connect_parked(block, at);
     assert_eq!(pad.chain.tip_height(), Some(103), "the tip moved");
     assert!(pad.mp.contains(&spend.compute_txid()), "the pool is not stripped");
-    assert_eq!(pad.mp.pool_settle_gen() % 2, 1, "the window is open");
 
     // The block's spend is confirmed at the new tip, so the outspend may
     // answer it. It must never say unspent.
@@ -3043,6 +3066,7 @@ async fn no_false_unspent_between_the_tip_move_and_the_strip() {
         let r = pad.electrum_call(id, method, json!([esh])).await;
         assert_eq!(r["error"]["message"], "chain view moved", "{method}: {r}");
     }
+    assert_eq!(pad.mp.pool_settle_gen() % 2, 1, "the window is open");
 
     connect.release();
     pad.close().await;
