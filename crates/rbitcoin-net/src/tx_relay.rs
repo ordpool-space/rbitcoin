@@ -151,10 +151,10 @@ pub async fn sample_template_prev_for_build(mp: Option<Arc<MempoolHub>>) -> Temp
 }
 
 tokio::task_local! {
-    /// Walk queue on the async admit task. An `off_pool` thread cannot see it,
-    /// so publish records txids only after that join. A mutex keeps the admit
-    /// future `Send`: a `RefCell` guard is not.
-    static ASYNC_PROMOTE_NOTES: std::sync::Mutex<Option<Vec<Txid>>>;
+    /// The walk on the async admit task: its backlog, whose `parents` a
+    /// nested admit notes its txid into. An `off_pool` thread cannot see it,
+    /// so publish records txids only after that join. A mutex keeps the admit future `Send`: a `RefCell` guard is not.
+    static ASYNC_PROMOTE_NOTES: SharedBacklog;
 }
 
 #[path = "parent_req.rs"]
@@ -1261,6 +1261,140 @@ impl Drop for PromoteIfDropped {
     }
 }
 
+/// What an async promotion walk still owes: parents whose orphans it has
+/// not taken yet, oldest first, and orphans it took that are neither
+/// admitted nor parked again, the one being admitted first.
+///
+/// The walk, the nested admits that note a parent into it, and its
+/// [`PromoteOwner`] share it. Every read and edit runs in an
+/// `rbtc-off-pool` job ([`lock_walk`]), so a job queued before the walk was
+/// dropped still lands here and no Tokio worker waits on its lock.
+struct PromoteBacklog {
+    parents: VecDeque<Txid>,
+    taken: VecDeque<rbitcoin_mempool::OrphanSnapshot>,
+}
+
+type SharedBacklog = Arc<Mutex<PromoteBacklog>>;
+
+/// Lock a walk's backlog. Only `rbtc-off-pool` jobs and the thread
+/// [`finish_detached`] starts take it, never a Tokio worker.
+fn lock_walk(backlog: &SharedBacklog) -> std::sync::MutexGuard<'_, PromoteBacklog> {
+    crate::reactor::assert_not_reactor("promote backlog lock");
+    backlog.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// How often the rest of one promotion walk is resumed after the walk or a
+/// resumed run of it was dropped. A fault that a second run does not hit
+/// again costs one resume. An orphan whose admit panics every time stops
+/// the walk after these, and what it still owes is logged at WARN.
+const PROMOTE_RESUMES: u8 = 2;
+
+/// Owns an async promotion walk's backlog until the walk ends. Dropped
+/// before that (the walk's future was dropped, its runtime shut down, or it
+/// unwound), it runs the rest of the walk through [`finish_detached`]: each
+/// orphan the walk took is admitted or parked again, and each noted parent
+/// still has its orphans promoted. That run has an owner of its own with
+/// one resume fewer. With no resume left, or no thread or runtime for the
+/// run, the orphans it took are dropped and their takes retired
+/// ([`retire_takes`]).
+struct PromoteOwner {
+    hub: Arc<MempoolHub>,
+    /// The parent the walk started from, for the log.
+    root: Txid,
+    backlog: Option<SharedBacklog>,
+    /// The walk's store budget, so the rest of it stays budgeted.
+    reads: Option<crate::reactor::ArmedReads>,
+    /// Resumes left for this walk.
+    resumes: u8,
+}
+
+impl PromoteOwner {
+    /// The walk owes nothing more.
+    fn finish(mut self) {
+        self.backlog = None;
+    }
+}
+
+impl Drop for PromoteOwner {
+    fn drop(&mut self) {
+        let Some(backlog) = self.backlog.take() else {
+            return;
+        };
+        let root = self.root;
+        if self.resumes == 0 {
+            rbitcoin_log::warn!(
+                "mempool: orphan promotion after a dropped admit stopped, its taken orphans are dropped (parent {root})"
+            );
+            retire_takes(&self.hub, backlog);
+            return;
+        }
+        let hub = Arc::clone(&self.hub);
+        let resumes = self.resumes - 1;
+        // Retires the takes if no thread or runtime runs the rest.
+        let unstarted = Unstarted {
+            hub: Arc::clone(&self.hub),
+            backlog: Some(Arc::clone(&backlog)),
+        };
+        // The rest reads the backlog only in `rbtc-off-pool` jobs, which
+        // queue after every job of the dropped walk: its takes and removals
+        // are in the backlog by then, and an orphan whose commit was queued
+        // is in the pool.
+        let work = async move {
+            unstarted.start();
+            let owner = PromoteOwner {
+                hub: Arc::clone(&hub),
+                root,
+                backlog: Some(Arc::clone(&backlog)),
+                reads: Some(crate::reactor::ArmedReads::capture()),
+                resumes,
+            };
+            hub.drain_promote_backlog(backlog).await;
+            owner.finish();
+        };
+        finish_detached(Arc::clone(&self.hub), self.root, self.reads.take(), work);
+    }
+}
+
+/// Forget the take records of the orphans `backlog` still holds, which
+/// nothing admits or parks again any more, in a job queued on
+/// `rbtc-off-pool` after every job of the walk. Only the walk's own
+/// generations go, so a newer take of the same orphan stays open.
+fn retire_takes(hub: &Arc<MempoolHub>, backlog: SharedBacklog) {
+    let hub = Arc::clone(hub);
+    crate::reactor::queue_off_pool(move || {
+        let gens: Vec<u64> = lock_walk(&backlog)
+            .taken
+            .drain(..)
+            .map(|c| c.taken_gen)
+            .collect();
+        for gen in gens {
+            hub.forget_taken_orphan(gen);
+        }
+    });
+}
+
+/// The backlog of a resumed walk until its work starts. Dropped before
+/// that (no thread or runtime for the work), it retires the takes.
+struct Unstarted {
+    hub: Arc<MempoolHub>,
+    backlog: Option<SharedBacklog>,
+}
+
+impl Unstarted {
+    /// The work runs: its own [`PromoteOwner`] owns the backlog now.
+    fn start(mut self) {
+        self.backlog = None;
+    }
+}
+
+impl Drop for Unstarted {
+    fn drop(&mut self) {
+        if let Some(backlog) = self.backlog.take() {
+            retire_takes(&self.hub, backlog);
+        }
+    }
+}
+
 /// Run `work`, a promotion a dropped async call still owes, to its end on a
 /// thread of its own. `parent` names it in the log.
 ///
@@ -1793,6 +1927,20 @@ pub struct MempoolHub {
     #[cfg(debug_assertions)]
     #[doc(hidden)]
     pub commit_parked: Mutex<Option<Txid>>,
+    /// Test latch. The take job of an async promotion walk parks after it
+    /// pops a parent in this set and before it takes that parent's orphans,
+    /// until the parent leaves the set.
+    #[cfg(debug_assertions)]
+    #[doc(hidden)]
+    pub pause_in_take_job: TxidLatch,
+    /// The parent parked on [`Self::pause_in_take_job`], if one is.
+    #[cfg(debug_assertions)]
+    #[doc(hidden)]
+    pub take_job_parked: Mutex<Option<Txid>>,
+    /// Backlog reads a promotion walk has queued on `rbtc-off-pool`.
+    #[cfg(debug_assertions)]
+    #[doc(hidden)]
+    pub walk_backlog_reads: AtomicU64,
     /// Test latch. A local broadcast parks after its admit and before it
     /// checks whether the admit's mark still holds the tx.
     #[cfg(debug_assertions)]
@@ -2396,6 +2544,12 @@ impl MempoolHub {
             pause_in_commit_job: TxidLatch::default(),
             #[cfg(debug_assertions)]
             commit_parked: Mutex::new(None),
+            #[cfg(debug_assertions)]
+            pause_in_take_job: TxidLatch::default(),
+            #[cfg(debug_assertions)]
+            take_job_parked: Mutex::new(None),
+            #[cfg(debug_assertions)]
+            walk_backlog_reads: AtomicU64::new(0),
             #[cfg(debug_assertions)]
             pause_after_broadcast_admit: AtomicBool::new(false),
             #[cfg(debug_assertions)]
@@ -4346,6 +4500,7 @@ impl MempoolHub {
             stages,
             lock_us,
             t0,
+            0,
         );
         match committed.result {
             Ok(r) => {
@@ -4366,7 +4521,10 @@ impl MempoolHub {
     }
 
     /// Recheck coins and commit. Does not publish, restore, or promote.
-    /// The caller already ran scripts for `tx`.
+    /// The caller already ran scripts for `tx`. A promoted orphan passes
+    /// the generation of its take as `taken_gen` (others pass 0); one with a
+    /// parent [`Self::held_parents`] names is parked again under that parent
+    /// instead of committing.
     #[doc(hidden)]
     #[allow(clippy::too_many_arguments)] // stage inputs stay unbundled
     pub fn commit_sampled(
@@ -4379,6 +4537,7 @@ impl MempoolHub {
         mut stages: rbitcoin_mempool::AcceptStageUs,
         mut lock_us: u64,
         t0: Instant,
+        taken_gen: u64,
     ) -> (CommitOutcome, u64) {
         let sample = self.sample_chain_coins(tx, utxo);
         let body = Arc::new(tx.clone());
@@ -4386,8 +4545,18 @@ impl MempoolHub {
             let t_lock = Instant::now();
             let mut g = self.lock_write();
             g.last_accept_stages = stages;
-            let committed = self.commit_rechecked(&mut g, body, prep, utxo, admit, &sample);
-            self.note_committed(&mut g, tx, origin, &committed.result);
+            let held = if taken_gen == 0 {
+                BTreeSet::new()
+            } else {
+                self.held_parents(&g, tx)
+            };
+            let committed = if held.is_empty() {
+                let committed = self.commit_rechecked(&mut g, body, prep, utxo, admit, &sample);
+                self.note_committed(&mut g, tx, origin, &committed.result);
+                committed
+            } else {
+                CommitOutcome::err(g.park_announced(tx, held, taken_gen))
+            };
             if let Some(admit) = admit {
                 Self::hold_committed(&mut g, admit, &committed.result);
             }
@@ -4866,6 +5035,9 @@ impl MempoolHub {
     /// their txid; script verify stays on `rbtc-scripts-*` and takes a store
     /// permit only around its coin reads.
     ///
+    /// A [`PromoteOwner`] owns the walk's backlog, so a walk dropped part
+    /// way still admits every orphan it took.
+    ///
     /// Boxed because the orphan admit calls this again.
     #[doc(hidden)]
     pub fn promote_orphans_async<'a>(
@@ -4873,68 +5045,115 @@ impl MempoolHub {
         parent: Txid,
     ) -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send + 'a>> {
         Box::pin(async move {
-            let nested = ASYNC_PROMOTE_NOTES
-                .try_with(|slot| {
-                    let mut notes = slot.lock().expect("promote notes");
-                    if let Some(notes) = notes.as_mut() {
-                        notes.push(parent);
-                        true
-                    } else {
-                        false
-                    }
-                })
-                .unwrap_or(false);
-            if nested {
-                return;
-            }
-            ASYNC_PROMOTE_NOTES
-                .scope(std::sync::Mutex::new(Some(vec![parent])), async {
-                    loop {
-                        let batch = ASYNC_PROMOTE_NOTES.with(|slot| {
-                            slot.lock()
-                                .expect("promote notes")
-                                .as_mut()
-                                .map(std::mem::take)
-                                .unwrap_or_default()
-                        });
-                        if batch.is_empty() {
-                            break;
-                        }
-                        for id in batch {
-                            let hub = Arc::clone(self);
-                            let kids = crate::reactor::off_pool(move || {
-                                let mut g = hub.lock_write();
-                                g.take_orphan_children(id)
-                            })
-                            .await;
-                            for child in kids {
-                                let wtxid = child.tx.compute_wtxid();
-                                let gen = child.taken_gen;
-                                let from = child
-                                    .announcers
-                                    .iter()
-                                    .copied()
-                                    .find(|&peer| self.tx_from_trusted(Some(peer)));
-                                let txid = child.tx.compute_txid();
-                                let result = self
-                                    .accept_with_utxo_async(
-                                        child.tx,
-                                        TxOrigin::Relay(from),
-                                        AcceptPath::Relay,
-                                        gen,
-                                        None,
-                                    )
-                                    .await;
-                                log_promote_failure(&txid, &wtxid, &result);
-                                let hub = Arc::clone(self);
-                                crate::reactor::off_pool(move || hub.forget_taken_orphan(gen))
-                                    .await;
-                            }
-                        }
-                    }
+            if let Ok(owed) = ASYNC_PROMOTE_NOTES.try_with(Arc::clone) {
+                crate::reactor::off_pool(move || {
+                    lock_walk(&owed).parents.push_back(parent);
                 })
                 .await;
+                return;
+            }
+            let backlog = Arc::new(Mutex::new(PromoteBacklog {
+                parents: VecDeque::from([parent]),
+                taken: VecDeque::new(),
+            }));
+            let owner = PromoteOwner {
+                hub: Arc::clone(self),
+                root: parent,
+                backlog: Some(Arc::clone(&backlog)),
+                reads: Some(crate::reactor::ArmedReads::capture()),
+                resumes: PROMOTE_RESUMES,
+            };
+            self.drain_promote_backlog(backlog).await;
+            owner.finish();
         })
+    }
+
+    /// Admit every orphan `backlog` owes, taking each noted parent's orphans
+    /// in turn, with `backlog` as this task's walk so nested admits note
+    /// into it.
+    ///
+    /// An orphan stays first in `taken` until the job that forgets its take
+    /// removes it, so a walk dropped during its admit still owes it. An
+    /// orphan with a parent in the pool that has no relay rows yet (a
+    /// member of an admit that has not published it) is parked again under
+    /// that parent instead, so it is never published ahead of it; that
+    /// parent's promotion takes it again. Every
+    /// access to `backlog` runs on `rbtc-off-pool`, so a Tokio worker never
+    /// waits on its lock.
+    async fn drain_promote_backlog(self: &Arc<Self>, backlog: SharedBacklog) {
+        ASYNC_PROMOTE_NOTES
+            .scope(Arc::clone(&backlog), async {
+                loop {
+                    let hub = Arc::clone(self);
+                    let owed = Arc::clone(&backlog);
+                    #[cfg(debug_assertions)]
+                    self.walk_backlog_reads.fetch_add(1, Ordering::Release);
+                    let next = crate::reactor::off_pool(move || loop {
+                        let mut walk = lock_walk(&owed);
+                        if let Some(child) = walk.taken.front() {
+                            return Some((
+                                child.tx.clone(),
+                                child.announcers.clone(),
+                                child.taken_gen,
+                            ));
+                        }
+                        let id = walk.parents.pop_front()?;
+                        drop(walk);
+                        hub.park_in_take_job(&id);
+                        let kids = hub.lock_write().take_orphan_children(id);
+                        lock_walk(&owed).taken.extend(kids);
+                    })
+                    .await;
+                    let Some((tx, announcers, gen)) = next else {
+                        break;
+                    };
+                    let wtxid = tx.compute_wtxid();
+                    let txid = tx.compute_txid();
+                    let from = announcers
+                        .iter()
+                        .copied()
+                        .find(|&peer| self.tx_from_trusted(Some(peer)));
+                    let result = self
+                        .accept_with_utxo_async(
+                            tx,
+                            TxOrigin::Relay(from),
+                            AcceptPath::Relay,
+                            gen,
+                            None,
+                        )
+                        .await;
+                    log_promote_failure(&txid, &wtxid, &result);
+                    let hub = Arc::clone(self);
+                    let owed = Arc::clone(&backlog);
+                    crate::reactor::off_pool(move || {
+                        hub.forget_taken_orphan(gen);
+                        let mut owed = lock_walk(&owed);
+                        if owed.taken.front().is_some_and(|c| c.taken_gen == gen) {
+                            owed.taken.pop_front();
+                        }
+                    })
+                    .await;
+                }
+            })
+            .await;
+    }
+
+    /// The parents of `tx` that an unsettled admit holds in the pool without
+    /// relay rows, read under the write lock `g` of `tx`'s commit.
+    ///
+    /// A promoted orphan with such a parent is parked again under it instead
+    /// of committing: that parent is published, then promoted, or it leaves
+    /// the pool, and its promotion takes orphans under the same write lock,
+    /// so the parked orphan is in the orphanage when that promotion runs. A
+    /// settled parent without relay rows (a reorg re-admit, which promotes
+    /// before it inserts the rows) does not hold the orphan back: its
+    /// promotion already ran.
+    fn held_parents(&self, g: &ActiveMempool, tx: &Transaction) -> BTreeSet<Txid> {
+        tx.input
+            .iter()
+            .map(|i| i.previous_output.txid)
+            .filter(|p| g.graph.contains(p) && g.is_tentative(p) && !self.relay_indexed(p))
+            .collect()
     }
 
     /// Accept without holding a Tokio blocking thread across script verify.
@@ -5187,6 +5406,7 @@ impl MempoolHub {
                 stages,
                 lock_us,
                 t0,
+                taken_gen,
             );
             drop(permit);
             if let Ok(r) = &committed.result {
@@ -7362,6 +7582,27 @@ impl MempoolHub {
         }
         #[cfg(not(debug_assertions))]
         let _ = txid;
+    }
+
+    /// [`Self::pause_in_take_job`], on `rbtc-off-pool`. Returns at once
+    /// unless a test armed it for `parent`.
+    fn park_in_take_job(&self, parent: &Txid) {
+        #[cfg(debug_assertions)]
+        if self.pause_in_take_job.armed_for(parent) {
+            let parked = |id: Option<Txid>| {
+                *self
+                    .take_job_parked
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner()) = id;
+            };
+            parked(Some(*parent));
+            while self.pause_in_take_job.armed_for(parent) {
+                std::thread::yield_now();
+            }
+            parked(None);
+        }
+        #[cfg(not(debug_assertions))]
+        let _ = parent;
     }
 
     /// [`Self::pause_after_broadcast_admit`]. Returns at once unless a test
