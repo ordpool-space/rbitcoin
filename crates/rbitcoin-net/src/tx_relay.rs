@@ -2651,6 +2651,11 @@ impl MempoolHub {
         q.iter().rev().take(ESPLORA_RECENT).cloned().collect()
     }
 
+    /// Wall time all compactions of this pool have taken, in nanoseconds.
+    pub(crate) fn compact_wall_ns(&self) -> u64 {
+        self.lock_read().compact_stats().wall_ns
+    }
+
     /// Compact durable mempool files (reclaim DEAD slots / body holes).
     pub fn compact(&self) -> Result<(u32, usize), String> {
         self.lock_write()

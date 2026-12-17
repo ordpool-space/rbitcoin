@@ -5433,7 +5433,9 @@ impl ChainHub {
         #[cfg(debug_assertions)]
         self.test_park.at(ParkAt::ConnectBeforeStrip);
         let t_mp = std::time::Instant::now();
+        let mut mp_compact_ns = 0u64;
         if let Some(mp) = self.mempool() {
+            let compact_before = mp.compact_wall_ns();
             mp.clear_recent_rejects();
             if mp.relay_enabled() {
                 mp.note_recent_confirmed(&block.txdata);
@@ -5441,6 +5443,7 @@ impl ChainHub {
             let ids = Self::strip_txids_from_pres(&pres);
             let spent = spent_outpoints(&block.txdata);
             let n = mp.remove_for_block_spent(&ids, &spent);
+            mp_compact_ns = mp.compact_wall_ns().saturating_sub(compact_before);
             rbitcoin_log::debug!(Mempool, "removed {n} confirmed tx(s) @ height {height}");
             // Disconnect committed the fork point. Keep committing the
             // connected block, or the drop publishes that ancestor and a
@@ -5474,6 +5477,7 @@ impl ChainHub {
             tx_count,
             wall_ns,
             mp_strip_ns,
+            mp_compact_ns,
             pres_ns,
         );
         // Record the stripped tip before the announcement, so a builder that
@@ -6444,12 +6448,15 @@ pub struct SlowConnect {
     pub sh_collect_ns: u64,
     /// The pool strip.
     pub strip_ns: u64,
+    /// Pool compaction inside the strip. Part of `strip_ns`.
+    pub compact_ns: u64,
 }
 
 /// The info line for a connect of at least [`SLOW_CONNECT_LOG`], `None`
 /// below it. One line per block, no per-transaction fields. Fields are
 /// milliseconds; `other_ms` is the rest of `total_ms` (lookup, load, the
-/// mempool intersect, waits).
+/// mempool intersect, waits). `compact_ms` is the part of `strip_ms` the
+/// pool spent compacting its files, so it is not added again.
 pub fn slow_connect_line(c: &SlowConnect) -> Option<String> {
     if c.total_ns < SLOW_CONNECT_LOG.as_nanos() as u64 {
         return None;
@@ -6462,7 +6469,7 @@ pub fn slow_connect_line(c: &SlowConnect) -> Option<String> {
         .saturating_add(c.strip_ns);
     Some(format!(
         "tip: slow connect height={} hash={} total_ms={} script_ms={} write_ms={} \
-         sh_collect_ms={} strip_ms={} other_ms={}",
+         sh_collect_ms={} strip_ms={} compact_ms={} other_ms={}",
         c.height,
         c.hash,
         ms(c.total_ns),
@@ -6470,6 +6477,7 @@ pub fn slow_connect_line(c: &SlowConnect) -> Option<String> {
         ms(c.write_ns),
         ms(c.sh_collect_ns),
         ms(c.strip_ns),
+        ms(c.compact_ns),
         ms(c.total_ns.saturating_sub(named)),
     ))
 }
@@ -6498,6 +6506,7 @@ fn log_tip_accept_and_slow(
     tx_count: usize,
     wall_ns: u64,
     mp_strip_ns: u64,
+    mp_compact_ns: u64,
     pres_ns: u64,
 ) {
     let w = query.confirm_stats().take_window();
@@ -6510,6 +6519,7 @@ fn log_tip_accept_and_slow(
         write_ns: w.write_wall_ns.saturating_sub(w.sh_collect_ns),
         sh_collect_ns: w.sh_collect_ns,
         strip_ns: mp_strip_ns,
+        compact_ns: mp_compact_ns,
     };
     if let Some(line) = slow_connect_line(&slow) {
         info!("{line}");
