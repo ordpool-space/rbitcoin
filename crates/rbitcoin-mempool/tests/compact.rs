@@ -120,6 +120,25 @@ fn ids(txs: &[&Transaction]) -> Vec<Txid> {
     txs.iter().map(|t| t.compute_txid()).collect()
 }
 
+/// Replace the singles funded by coins `1..5` until their dead bodies weigh
+/// as much as the live pool. The replacement that gets there does not
+/// compact; the next accept does.
+/// `fee` is the last replacement fee paid; each round pays more.
+fn replace_until_compaction_due(mp: &mut ActiveMempool, utxos: &MapUtxoProvider, fee: &mut u64) {
+    let before = mp.compact_stats();
+    while !mp.store.body_compaction_due().unwrap() {
+        *fee += FEE_SAT;
+        for i in 1..5u32 {
+            mp.accept_tx(&spend(chain_op(i), COIN_SAT, 1, *fee), utxos, TIP_OK)
+                .expect("replacement");
+            if mp.store.body_compaction_due().unwrap() {
+                break;
+            }
+        }
+    }
+    assert_eq!(mp.compact_stats(), before, "no compaction yet");
+}
+
 /// A compact's wall time is counted, so a slow one can be named.
 #[cfg(debug_assertions)]
 #[test]
@@ -281,22 +300,8 @@ fn an_accept_that_compacts_renumbers_the_graph() {
     let utxos = chain_coins(shapes.len() as u32);
     let mut mp = ActiveMempool::open_or_create(dir.path()).unwrap();
     let g = admit(&mut mp, &utxos, &shapes[..5]);
-    // Replace the singles until their dead bodies weigh as much as the live
-    // pool. The replacement that gets there does not compact; the next
-    // accept does.
+    replace_until_compaction_due(&mut mp, &utxos, &mut FEE_SAT.clone());
     let before = mp.compact_stats();
-    let mut fee = FEE_SAT;
-    while !mp.store.body_compaction_due().unwrap() {
-        fee += FEE_SAT;
-        for i in 1..5u32 {
-            mp.accept_tx(&spend(chain_op(i), COIN_SAT, 1, fee), &utxos, TIP_OK)
-                .expect("replacement");
-            if mp.store.body_compaction_due().unwrap() {
-                break;
-            }
-        }
-    }
-    assert_eq!(mp.compact_stats(), before, "no compaction yet");
     admit_one(&mut mp, &utxos, 5);
     let after = mp.compact_stats();
     assert_eq!(after.runs, before.runs + 1, "the accept compacted");
@@ -473,4 +478,66 @@ fn a_compact_killed_mid_remap_reopens_the_live_set() {
     std::mem::forget(mp);
     let disk = live_set(&ActiveMempool::open_or_create(dir.path()).unwrap());
     assert_eq!(disk, ram);
+}
+
+/// The line exists only at or past the bound, and its field order is fixed
+/// for greps.
+#[test]
+fn slow_accept_compact_line_starts_at_the_bound() {
+    use rbitcoin_mempool::accept::{slow_accept_compact_line, SLOW_ACCEPT_COMPACT_LOG};
+    let bound = SLOW_ACCEPT_COMPACT_LOG.as_nanos() as u64;
+    assert_eq!(slow_accept_compact_line(bound - 1, 9, false), None);
+    assert_eq!(
+        slow_accept_compact_line(bound, 99_000, false).as_deref(),
+        Some("mempool: slow compact on accept ms=3000 live=99000 rebuilt=false")
+    );
+    assert_eq!(
+        slow_accept_compact_line(bound + 1_500_000, 7, true).as_deref(),
+        Some("mempool: slow compact on accept ms=3001 live=7 rebuilt=true")
+    );
+}
+
+/// An accept that compacts first holds the pool write lock for that time.
+/// A compaction past the bound logs one info line; a quick one logs none.
+/// The slow case sleeps past the bound (a debug delay in the compaction).
+#[cfg(debug_assertions)]
+#[test]
+fn a_slow_compaction_on_accept_logs_one_info_line() {
+    use rbitcoin_mempool::accept::SLOW_ACCEPT_COMPACT_LOG;
+    let slow_lines = || -> Vec<(rbitcoin_log::Level, String)> {
+        rbitcoin_log::take_logs()
+            .into_iter()
+            .filter(|(_, line)| line.contains("slow compact on accept"))
+            .collect()
+    };
+    let dir = tmp_dir();
+    let utxos = chain_coins(7);
+    let mut mp = ActiveMempool::open_or_create(dir.path()).unwrap();
+    let mut shapes = vec![Shape::Chain(2)];
+    shapes.extend(std::iter::repeat_n(Shape::Chain(1), 4));
+    admit(&mut mp, &utxos, &shapes);
+    rbitcoin_log::capture_logs(true);
+
+    let mut fee = FEE_SAT;
+    replace_until_compaction_due(&mut mp, &utxos, &mut fee);
+    admit_one(&mut mp, &utxos, 5);
+    assert_eq!(mp.compact_stats().runs, 1);
+    assert_eq!(slow_lines(), vec![], "a quick compaction");
+
+    replace_until_compaction_due(&mut mp, &utxos, &mut fee);
+    rbitcoin_mempool::store::delay_next_mempool_compact(dir.path(), SLOW_ACCEPT_COMPACT_LOG);
+    admit_one(&mut mp, &utxos, 6);
+    let lines = slow_lines();
+    rbitcoin_log::capture_logs(false);
+    assert_eq!(mp.compact_stats().runs, 2);
+    assert_eq!(lines.len(), 1, "{lines:?}");
+    let (level, line) = &lines[0];
+    assert_eq!(*level, rbitcoin_log::Level::Info);
+    // The compaction ran before the accepted tx joined the pool.
+    let live = mp.graph.len() - 1;
+    assert!(
+        line.starts_with("mempool: slow compact on accept ms=3")
+            && line.ends_with(&format!(" live={live} rebuilt=false")),
+        "{line}"
+    );
 }

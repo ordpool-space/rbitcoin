@@ -1,3 +1,11 @@
+Added
+
+- **A slow compaction on the accept path logs at info.** An accept that
+  compacts the pool before it appends holds the pool write lock for the
+  whole compaction. One that takes at least 3 s logs
+  `mempool: slow compact on accept ms= live= rebuilt=`. Faster ones log
+  nothing.
+
 Fixed
 
 - **A mempool compaction renumbers the pool graph instead of rebuilding it.**

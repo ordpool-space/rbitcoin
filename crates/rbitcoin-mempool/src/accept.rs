@@ -789,6 +789,26 @@ pub struct IngestedLive {
     pub trust_kept: HashSet<Txid>,
 }
 
+/// An accept that compacts the pool first holds the pool write lock for the
+/// whole compaction, and reads wait on it. One this slow logs at info
+/// ([`slow_accept_compact_line`]).
+#[doc(hidden)]
+pub const SLOW_ACCEPT_COMPACT_LOG: std::time::Duration = std::time::Duration::from_secs(3);
+
+/// The info line for a compaction an accept ran, `None` under
+/// [`SLOW_ACCEPT_COMPACT_LOG`]. `live` is the pool size after it, `rebuilt`
+/// whether it fell back to reloading the graph from disk.
+#[doc(hidden)]
+pub fn slow_accept_compact_line(wall_ns: u64, live: usize, rebuilt: bool) -> Option<String> {
+    if wall_ns < SLOW_ACCEPT_COMPACT_LOG.as_nanos() as u64 {
+        return None;
+    }
+    Some(format!(
+        "mempool: slow compact on accept ms={} live={live} rebuilt={rebuilt}",
+        wall_ns / 1_000_000
+    ))
+}
+
 /// Compactions a pool ran since open, and their summed wall time.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 #[doc(hidden)]
@@ -1865,7 +1885,16 @@ impl ActiveMempool {
         // new payload. Reclaim the dead bytes before this admit appends, while
         // no slot from this commit is live yet.
         if self.store.body_compaction_due()? {
+            let before = self.compact_stats;
             let _ = self.maybe_compact()?;
+            let line = slow_accept_compact_line(
+                self.compact_stats.wall_ns - before.wall_ns,
+                self.graph.len(),
+                self.compact_stats.rebuilds > before.rebuilds,
+            );
+            if let Some(line) = line {
+                rbitcoin_log::info!("{line}");
+            }
         }
         let committed = self.insert_after_script(&body, prep, trim);
         if let Ok(r) = &committed {
