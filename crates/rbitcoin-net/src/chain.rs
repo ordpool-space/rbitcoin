@@ -963,6 +963,11 @@ pub enum ParkAt {
     /// `connect_at` after its hold is taken, before script checks and the
     /// store write.
     ConnectBeforeWrite,
+    /// `connect_at` right after the confirm commit that moved the tip,
+    /// before the connect itself opens its settle window for the strip. A
+    /// connect whose commit did not move the tip (a rejected block, or a
+    /// retry of an already confirmed one) does not stop here.
+    ConnectAfterTipMove,
     /// `connect_at` after the store write moved the tip, before the pool
     /// strip.
     ConnectBeforeStrip,
@@ -975,6 +980,9 @@ pub enum ParkAt {
     /// `disconnect_to` after the store dropped the blocks, before their
     /// transactions are offered back to the pool.
     DisconnectBeforeReaccept,
+    /// `accept_branch_restore` before it disconnects what a failed branch
+    /// connected.
+    BranchBeforeRestore,
 }
 
 /// Test latch on [`ChainHub::test_park`]. Armed for one [`ParkAt`], the
@@ -986,6 +994,13 @@ pub enum ParkAt {
 pub struct ParkLatch {
     state: std::sync::Mutex<ParkState>,
     moved: std::sync::Condvar,
+    /// The next connect whose commit moved the tip fails right after it,
+    /// as a store fault there would.
+    fault_after_tip_move: std::sync::atomic::AtomicBool,
+    /// The next batch strip cannot read back its first block, as a store
+    /// fault there would.
+    fault_strip_read: std::sync::atomic::AtomicBool,
+    strip_read_faults: std::sync::atomic::AtomicU64,
 }
 
 /// Each arm has its own number. A parked thread waits only while its own
@@ -1030,6 +1045,33 @@ impl ParkLatch {
             .wait_timeout_while(state, max, |s| !s.parked_on_armed())
             .unwrap_or_else(|e| e.into_inner());
         state.parked_on_armed()
+    }
+
+    /// Fail the next connect right after its commit moves the tip.
+    pub fn fail_next_after_tip_move(&self) {
+        self.fault_after_tip_move.store(true, Ordering::SeqCst);
+    }
+
+    fn take_fault_after_tip_move(&self) -> bool {
+        self.fault_after_tip_move.swap(false, Ordering::SeqCst)
+    }
+
+    /// Fail the next batch strip's read of a confirmed block.
+    pub fn fail_next_strip_read(&self) {
+        self.fault_strip_read.store(true, Ordering::SeqCst);
+    }
+
+    fn take_fault_strip_read(&self) -> bool {
+        let fail = self.fault_strip_read.swap(false, Ordering::SeqCst);
+        if fail {
+            self.strip_read_faults.fetch_add(1, Ordering::SeqCst);
+        }
+        fail
+    }
+
+    /// How many strip reads [`Self::fail_next_strip_read`] has failed.
+    pub fn strip_read_faults(&self) -> u64 {
+        self.strip_read_faults.load(Ordering::SeqCst)
     }
 
     /// Let the parked thread go on and disarm.
@@ -3194,15 +3236,22 @@ impl ChainHub {
             mp.clear_recent_rejects();
             let mut stripped: Option<[u8; 32]> = None;
             let mut fee_heights = Vec::new();
+            let mut stopped_short = false;
             // Catch-up can still write blocks after maintenance starts.
             // Strip those too. Reconstructing before the latch would pace
             // IBD on the pool. Recently-confirmed filtering stays with relay.
             if mp.pool_maintained() {
                 for &(height, hash) in need_meta {
                     fee_heights.push(height);
-                    let Ok(Some(block)) =
-                        self.query.reconstruct_block_by_hash(&hash.to_byte_array())
-                    else {
+                    let read = self.query.reconstruct_block_by_hash(&hash.to_byte_array());
+                    #[cfg(debug_assertions)]
+                    let read = if self.test_park.take_fault_strip_read() {
+                        Ok(None)
+                    } else {
+                        read
+                    };
+                    let Ok(Some(block)) = read else {
+                        stopped_short = true;
                         break;
                     };
                     if mp.relay_enabled() {
@@ -3213,6 +3262,29 @@ impl ChainHub {
                     let n = mp.remove_for_block_spent(&ids, &spent);
                     rbitcoin_log::debug!(Mempool, "removed {n} confirmed tx(s) @ {hash}");
                     stripped = Some(hash.to_byte_array());
+                }
+            }
+            // A block that cannot be read back cannot be stripped by its
+            // txids. Check the whole pool against the chain instead, so no
+            // read after the window joins the new tip with a confirmed or
+            // conflicting pool transaction.
+            // Once that check is done the pool matches the batch's tip, so
+            // templates move there as after a full strip.
+            if stopped_short {
+                // The check finds confirmed transactions by txid. Every
+                // caller strips after its write returned, and a write
+                // returns only after its `tx.head` drain joined, so the
+                // lookup sees every create the batch connected.
+                debug_assert!(
+                    self.query.head_covers_fence(),
+                    "the pool check ran before the batch's tx.head drain"
+                );
+                match mp.purge_confirmed() {
+                    Ok(_) => stripped = need_meta.last().map(|&(_, hash)| hash.to_byte_array()),
+                    Err(()) => rbitcoin_log::warn!(
+                        "mempool: a confirmed block could not be read back for the pool strip, \
+                         and the pool could not be checked against the chain"
+                    ),
                 }
             }
             if let Some(hash) = stripped {
@@ -4626,6 +4698,8 @@ impl ChainHub {
         let Some(fh) = fork_height else {
             return Ok(());
         };
+        #[cfg(debug_assertions)]
+        self.test_park.at(ParkAt::BranchBeforeRestore);
         if let Some(hold) = reorg.hold.as_mut() {
             hold.hold_reads();
         }
@@ -5385,6 +5459,24 @@ impl ChainHub {
             .map(|_| ())
     }
 
+    /// The `ConnectAfterTipMove` step and the fault a test can arm there. Up
+    /// to that point only the tip-move hook opens the window, so a connect
+    /// whose commit did not move the tip neither stops nor fails there.
+    #[cfg(debug_assertions)]
+    fn after_tip_move_test_steps(
+        &self,
+        window: Option<&std::rc::Rc<crate::tx_relay::SettleWindow>>,
+    ) -> Result<(), NetError> {
+        if !window.is_some_and(|w| w.is_open()) {
+            return Ok(());
+        }
+        self.test_park.at(ParkAt::ConnectAfterTipMove);
+        if self.test_park.take_fault_after_tip_move() {
+            return Err(NetError::store("injected fault after the tip move"));
+        }
+        Ok(())
+    }
+
     /// [`Self::connect_at`] with an optional equal-work sibling to race.
     /// Returns whether the preferred `block` is the one that connected.
     #[doc(hidden)]
@@ -5495,6 +5587,8 @@ impl ChainHub {
                 }
             })
         });
+        #[cfg(debug_assertions)]
+        self.after_tip_move_test_steps(settle_window.as_ref())?;
         let run = match run {
             Ok(run) => run,
             Err(f) => {

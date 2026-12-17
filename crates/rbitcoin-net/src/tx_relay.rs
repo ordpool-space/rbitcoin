@@ -1850,6 +1850,10 @@ pub struct MempoolHub {
     /// Odd while a [`TemplateHold`] is out: templates must not read the tip
     /// before its pool strip is recorded.
     template_mark: AtomicU64,
+    /// Debug builds: [`Self::connect_hold`]s out, for the query's check that
+    /// a connect moves the tip only with API reads held.
+    #[cfg(debug_assertions)]
+    connect_holds: AtomicU32,
     /// The API reads' settle generation. Odd while the pool may not match the
     /// tip: for a whole disconnect or reorg, and for a connect from its tip
     /// move to the end of its pool strip ([`SettleWindow`]).
@@ -2016,6 +2020,9 @@ pub struct TemplateHold<'a> {
     updates_at_enter: u64,
     /// This thread already holds the mark. Drop does not publish.
     pub(crate) nested: bool,
+    /// Debug builds: the hub's connect-hold count, for a connect hold.
+    #[cfg(debug_assertions)]
+    connect: Option<&'a AtomicU32>,
 }
 
 impl TemplateHold<'_> {
@@ -2060,6 +2067,10 @@ impl Drop for TemplateHold<'_> {
         }
         if let Some(reads) = self.reads {
             reads.leave();
+        }
+        #[cfg(debug_assertions)]
+        if let Some(connect) = self.connect {
+            connect.fetch_sub(1, Ordering::SeqCst);
         }
         // After the publish, so a re-entrant hold sees this one and does not
         // lock `template_prev` again.
@@ -2306,6 +2317,14 @@ impl SettleWindow {
     /// that never opened does not call it.
     pub fn on_close(&self, f: impl FnOnce(Duration) + 'static) {
         *self.on_close.borrow_mut() = Some(Box::new(f));
+    }
+
+    /// Whether this window was opened: by the tip-move hook when its
+    /// connect's commit moved the tip, or by the connect before its strip.
+    #[cfg(debug_assertions)]
+    #[doc(hidden)]
+    pub fn is_open(&self) -> bool {
+        self.open.get()
     }
 }
 
@@ -2581,6 +2600,8 @@ impl MempoolHub {
             template_prev_waiters: AtomicUsize::new(0),
             template_commit: Mutex::new(None),
             template_mark: AtomicU64::new(0),
+            #[cfg(debug_assertions)]
+            connect_holds: AtomicU32::new(0),
             pool_settle: SettleGate::new(),
             min_live_accept_at: AtomicU64::new(u64::MAX),
             tip_ctx: Mutex::new(None),
@@ -2612,7 +2633,18 @@ impl MempoolHub {
         hub.reindex_live_scripthashes()
             .map_err(|e| format!("mempool open: scripthash index: {e}"))?;
         hub.publish_fee_floor();
-        Ok(Arc::new(hub))
+        let hub = Arc::new(hub);
+        #[cfg(debug_assertions)]
+        {
+            let weak = Arc::downgrade(&hub);
+            hub.query.set_tip_move_reads_held(Some(Arc::new(move || {
+                weak.upgrade().is_none_or(|hub| {
+                    hub.connect_holds.load(Ordering::SeqCst) == 0
+                        || !hub.pool_settle_gen().is_multiple_of(2)
+                })
+            })));
+        }
+        Ok(hub)
     }
 
     /// Output + spent-input Electrum scripthashes for a live (or just-accepted) tx.
@@ -3496,7 +3528,7 @@ impl MempoolHub {
     }
 
     #[allow(clippy::result_unit_err)] // a store fault is (); maintenance stays unpublished
-    fn purge_confirmed(&self) -> Result<usize, ()> {
+    pub(crate) fn purge_confirmed(&self) -> Result<usize, ()> {
         let live: Vec<Txid> = {
             let g = self.lock_read();
             g.graph.iter().map(|(t, _)| *t).collect()
@@ -7938,6 +7970,13 @@ impl MempoolHub {
                 &self.pool_settle
             })
         };
+        #[cfg(debug_assertions)]
+        let enter_connect = || {
+            (!reads).then(|| {
+                self.connect_holds.fetch_add(1, Ordering::SeqCst);
+                &self.connect_holds
+            })
+        };
         // Same thread already holds `template_prev`. Locking again deadlocks,
         // and a second publish would wake a one-shot wait on an intermediate tip.
         if TEMPLATE_HOLD_DEPTH.with(|depth| depth.get()) > 0 {
@@ -7952,6 +7991,8 @@ impl MempoolHub {
                 commit: &self.template_commit,
                 updates_at_enter: 0,
                 nested: true,
+                #[cfg(debug_assertions)]
+                connect: enter_connect(),
             };
         }
         let slot = self.template_prev.lock().unwrap();
@@ -7969,6 +8010,8 @@ impl MempoolHub {
             commit: &self.template_commit,
             updates_at_enter,
             nested: false,
+            #[cfg(debug_assertions)]
+            connect: enter_connect(),
         }
     }
 

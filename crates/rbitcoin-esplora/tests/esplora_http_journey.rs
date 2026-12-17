@@ -3212,16 +3212,39 @@ impl ChainPad {
 #[cfg(debug_assertions)]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn no_false_unspent_between_the_tip_move_and_the_strip() {
-    let mut pad = ChainPad::open("settle-strip-window").await;
+    reads_between_the_tip_move_and_the_strip(
+        "settle-strip-window",
+        rbitcoin_net::chain::ParkAt::ConnectBeforeStrip,
+    )
+    .await;
+}
+
+/// The same reads parked directly after the confirm commit that moved the
+/// tip, before the connect's own `open()` ahead of the strip. Only the
+/// tip-move hook inside the commit has opened the window here, so this pins
+/// that it fires: without it a fresh read joins the new tip with the
+/// unstripped pool.
+#[cfg(debug_assertions)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn no_false_unspent_right_after_the_tip_move() {
+    reads_between_the_tip_move_and_the_strip(
+        "settle-after-tip-move",
+        rbitcoin_net::chain::ParkAt::ConnectAfterTipMove,
+    )
+    .await;
+}
+
+#[cfg(debug_assertions)]
+async fn reads_between_the_tip_move_and_the_strip(label: &str, at: rbitcoin_net::chain::ParkAt) {
+    let mut pad = ChainPad::open(label).await;
     let (block, spend) = pad.pooled_respend_block();
     let fund = display_txid(pad.fund.compute_txid());
     let spent_by = display_txid(spend.compute_txid());
     let sh = pad.funded_sh();
     pad.mp.set_settle_wait_max(Duration::ZERO);
-    let connect = pad.connect_parked(block, rbitcoin_net::chain::ParkAt::ConnectBeforeStrip);
+    let connect = pad.connect_parked(block, at);
     assert_eq!(pad.chain.tip_height(), Some(103), "the tip moved");
     assert!(pad.mp.contains(&spend.compute_txid()), "the pool is not stripped");
-    assert_eq!(pad.mp.pool_settle_gen() % 2, 1, "the window is open");
 
     // The block's spend is confirmed at the new tip, so the outspend may
     // answer it. It must never say unspent.
@@ -3231,8 +3254,12 @@ async fn no_false_unspent_between_the_tip_move_and_the_strip() {
     ] {
         let (st, body) = http_get(pad.addr, &path).await;
         assert_eq!(st, 200, "{path}: {body}");
-        assert!(!body.contains(r#""spent":false"#), "{path}: {body}");
-        assert!(body.contains(&spent_by), "{path}: {body}");
+        let v: Value = serde_json::from_str(&body).unwrap();
+        let slot = if v.is_array() { &v[0] } else { &v };
+        assert_eq!(slot["spent"], true, "{path}: {body}");
+        assert_eq!(slot["txid"], spent_by, "{path}: {body}");
+        assert_eq!(slot["status"]["confirmed"], true, "{path}: {body}");
+        assert_eq!(slot["status"]["block_height"], 103, "{path}: {body}");
     }
     // Listing the funded script would join the new tip's coin with the
     // pooled copy of its transaction.
@@ -3253,6 +3280,7 @@ async fn no_false_unspent_between_the_tip_move_and_the_strip() {
         let r = pad.electrum_call(id, method, json!([esh])).await;
         assert_eq!(r["error"]["message"], "chain view moved", "{method}: {r}");
     }
+    assert_eq!(pad.mp.pool_settle_gen() % 2, 1, "the window is open");
 
     connect.release();
     pad.close().await;
@@ -3490,5 +3518,114 @@ async fn a_branch_that_only_extends_the_tip_does_not_hold_reads_while_it_validat
     assert_eq!((st, body.as_str()), (200, r#"{"spent":false}"#));
     connect.release();
     assert_eq!(pad.chain.tip_height(), Some(103), "the branch connected");
+    pad.close().await;
+}
+
+/// A block that fails validation never moves the tip, so it does not stop
+/// at the step that follows a tip move: the connect returns its error.
+#[cfg(debug_assertions)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_rejected_block_does_not_stop_after_a_tip_move() {
+    use bitcoin::hashes::Hash;
+    let pad = ChainPad::open("settle-rejected-no-tip-move").await;
+    let missing = bitcoin::OutPoint {
+        txid: bitcoin::Txid::from_byte_array([0x5a; 32]),
+        vout: 0,
+    };
+    let block = ChainPad::next_block(
+        &pad.chain,
+        vec![op_true_spend(missing, 1_0000, &[0x51])],
+    );
+    pad.chain
+        .test_park
+        .arm(rbitcoin_net::chain::ParkAt::ConnectAfterTipMove);
+    let chain = Arc::clone(&pad.chain);
+    let connect = std::thread::spawn(move || chain.accept_block(block));
+    let t0 = Instant::now();
+    while !connect.is_finished() && t0.elapsed() < Duration::from_secs(10) {
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    let returned = connect.is_finished();
+    pad.chain.test_park.release();
+    let result = connect.join().expect("the connect thread");
+    assert!(returned, "the rejected block stopped after a tip move it never made");
+    assert!(result.is_err(), "the block spends a missing coin: {result:?}");
+    assert_eq!(pad.chain.tip_height(), Some(102), "the tip did not move");
+    pad.close().await;
+}
+
+/// A branch block that fails after its tip move leaves the branch to undo
+/// it. Reads stay held from that tip move until the restore has put the
+/// pool back, so no read joins the moved tip with the unstripped pool.
+#[cfg(debug_assertions)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_branch_block_failing_after_its_tip_move_keeps_reads_held_for_the_restore() {
+    let pad = ChainPad::open("settle-branch-fault").await;
+    let (block, _spend) = pad.pooled_respend_block();
+    let sh = pad.funded_sh();
+    pad.mp.set_settle_wait_max(Duration::ZERO);
+    pad.chain.test_park.fail_next_after_tip_move();
+    let chain = Arc::clone(&pad.chain);
+    let connect = pad.park(rbitcoin_net::chain::ParkAt::BranchBeforeRestore, move || {
+        let err = chain
+            .accept_branch(&[Arc::new(block)])
+            .expect_err("the injected fault");
+        assert!(err.is_local_fault(), "{err}");
+    });
+    let (st, raw, body) = http_get_raw(pad.addr, &format!("/scripthash/{sh}/utxo")).await;
+    assert_eq!((st, body.as_str()), (503, "chain view moved"), "{raw}");
+    connect.release();
+    assert_eq!(pad.chain.tip_height(), Some(102), "the restore put the old tip back");
+    pad.close().await;
+}
+
+/// A batch strip that cannot read a confirmed block back still leaves no
+/// confirmed or conflicting transaction in the pool when it lets reads go
+/// on: the pool is checked against the chain instead.
+#[cfg(debug_assertions)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_strip_that_cannot_read_its_block_still_clears_the_pool() {
+    let pad = ChainPad::open("settle-strip-read-fault").await;
+    let (block, spend) = pad.pooled_respend_block();
+    let block_hash = bitcoin::hashes::Hash::to_byte_array(block.block_hash());
+    let fund = display_txid(pad.fund.compute_txid());
+    let spent_by = display_txid(spend.compute_txid());
+    let sh = pad.funded_sh();
+    pad.mp.set_settle_wait_max(Duration::ZERO);
+    pad.chain.test_park.fail_next_strip_read();
+    let chain = Arc::clone(&pad.chain);
+    let confirm = pad.park(
+        rbitcoin_net::chain::ParkAt::ConfirmBeforeFeeHistory,
+        move || {
+            let height = Height(chain.tip_height().unwrap() + 1);
+            let loaded = chain
+                .confirm_wire_load_phase(&[(height, block)])
+                .expect("load")
+                .expect("contiguous");
+            let scripted =
+                rbitcoin_query::confirm_scripts_phase(loaded.batch).expect("scripts");
+            chain.confirm_write(scripted.batch).expect("write");
+        },
+    );
+    assert!(!pad.mp.contains(&spend.compute_txid()), "the confirmed tx left the pool");
+    let (st, body) = http_get(pad.addr, &format!("/scripthash/{sh}/utxo")).await;
+    assert_eq!(st, 200, "{body}");
+    let utxo: Value = serde_json::from_str(&body).unwrap();
+    let rows = utxo.as_array().unwrap();
+    assert_eq!(rows.len(), 1, "one coin, listed once: {body}");
+    assert_eq!(rows[0]["txid"], spent_by, "{body}");
+    assert_eq!(rows[0]["status"]["confirmed"], true, "{body}");
+    let (st, body) = http_get(pad.addr, &format!("/tx/{fund}/outspend/0")).await;
+    assert_eq!(st, 200, "{body}");
+    let slot: Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(slot["spent"], true, "{body}");
+    confirm.release();
+    assert_eq!(pad.chain.test_park.strip_read_faults(), 1, "the strip read failed");
+    // Read after the release: the parked confirm holds the template mark.
+    assert_eq!(
+        pad.mp.template_prev(),
+        Some(block_hash),
+        "templates build on the batch's tip"
+    );
     pad.close().await;
 }

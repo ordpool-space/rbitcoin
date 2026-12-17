@@ -842,6 +842,12 @@ pub struct Query {
     /// Test hook: the next IBD tip flush thread fails to start.
     #[cfg(debug_assertions)]
     pub tip_flush_spawn_fail: std::sync::atomic::AtomicBool,
+    /// Debug check behind `Query::assert_tip_move_reads_held`, registered by
+    /// the mempool: true when no block connect hold is out or API reads are
+    /// held.
+    #[cfg(debug_assertions)]
+    #[doc(hidden)]
+    pub tip_move_reads_held: Mutex<Option<connect::TipMoveReadsHeld>>,
     /// Confirm / archive / load window meters (`ibd: perf`). One instance per Query.
     pub confirm_stats: Arc<ConfirmStats>,
     /// Tip height of last in-process io_uring recover (`u32::MAX` = none).
@@ -1249,6 +1255,8 @@ impl Query {
             tip_flush_hold: Arc::new(rbitcoin_store::TipFlushHold::new(false)),
             #[cfg(debug_assertions)]
             tip_flush_spawn_fail: std::sync::atomic::AtomicBool::new(false),
+            #[cfg(debug_assertions)]
+            tip_move_reads_held: Mutex::new(None),
             confirm_stats: Arc::new(ConfirmStats::default()),
             uring_recover_tip: AtomicU32::new(u32::MAX),
             pruneheight: AtomicU32::new(ph),
