@@ -3035,12 +3035,32 @@ pub fn fee_estimates_sync(st: &AppState) -> Response {
         .as_ref()
         .map(|m| m.fee_estimates_btc_per_kb())
         .unwrap_or_default();
-    match fee_estimates_from(&pairs) {
+    fee_estimates_response(&pairs, st.network)
+}
+
+/// `Cache-Control` on a 200 `/fee-estimates`: electrs' `TTL_SHORT`
+/// (mempool/electrs `e55bd2a` and Blockstream/electrs `a5e1bd6`, `src/rest.rs`).
+const FEE_ESTIMATES_CACHE_CONTROL: &str = "public, max-age=10";
+
+/// Esplora `/fee-estimates` answer for the estimator's `(target, BTC/kvB)`
+/// pairs. A 200, `{}` included, carries [`FEE_ESTIMATES_CACHE_CONTROL`] as
+/// electrs sends it; the mainnet 503 carries no `Cache-Control`, like
+/// electrs' error answers, so no cache keeps it.
+#[doc(hidden)]
+pub fn fee_estimates_response(pairs: &[(u32, f64)], network: Network) -> Response {
+    let mut resp = match fee_estimates_from(pairs) {
         Some(v) => json_reply_here(v),
         // LDK aborts startup on a failed fee update and must not be handed an invented rate.
-        None if st.network != Network::Bitcoin => json_reply_here(json!({})),
-        None => (StatusCode::SERVICE_UNAVAILABLE, "fee estimates unavailable").into_response(),
-    }
+        None if network != Network::Bitcoin => json_reply_here(json!({})),
+        None => {
+            return (StatusCode::SERVICE_UNAVAILABLE, "fee estimates unavailable").into_response()
+        }
+    };
+    resp.headers_mut().insert(
+        header::CACHE_CONTROL,
+        HeaderValue::from_static(FEE_ESTIMATES_CACHE_CONTROL),
+    );
+    resp
 }
 
 /// Encoded byte length of a JSON array of `count` 64-char hex txids.

@@ -1,5 +1,8 @@
+use axum::http::{header, StatusCode};
+use bitcoin::Network;
 use rbitcoin_esplora::handlers::{
-    block_summary_json, fee_estimates_from, outspend_json, sort_txs_newest_first, summaries_json,
+    block_summary_json, fee_estimates_from, fee_estimates_response, outspend_json,
+    sort_txs_newest_first, summaries_json,
 };
 use rbitcoin_primitives::Fk;
 use rbitcoin_primitives::Height;
@@ -62,6 +65,56 @@ fn fee_routes_keep_the_estimator_resolution() {
     assert_eq!(est["1"], json!(1.234));
     assert_eq!(est["3"], json!(0.987));
     assert_eq!(est["144"], json!(0.101));
+}
+
+fn cache_control(resp: &axum::response::Response) -> Option<&str> {
+    resp.headers()
+        .get(header::CACHE_CONTROL)
+        .and_then(|v| v.to_str().ok())
+}
+
+#[test]
+fn fee_estimates_cache_control_follows_electrs() {
+    let warm = [(1, 0.000_012_34), (6, 0.000_003_1)];
+    let all = [
+        Network::Bitcoin,
+        Network::Testnet,
+        Network::Testnet4,
+        Network::Signet,
+        Network::Regtest,
+    ];
+    // An estimate is a 200 with electrs' TTL_SHORT on every network.
+    for network in all {
+        let resp = fee_estimates_response(&warm, network);
+        assert_eq!(resp.status(), StatusCode::OK, "{network}");
+        assert_eq!(
+            cache_control(&resp),
+            Some("public, max-age=10"),
+            "{network}"
+        );
+    }
+    // No estimate: `{}` off mainnet keeps the 200's header, as electrs' empty map does.
+    let cold = [(1, -1.0), (6, -1.0)];
+    for network in [
+        Network::Testnet,
+        Network::Testnet4,
+        Network::Signet,
+        Network::Regtest,
+    ] {
+        let resp = fee_estimates_response(&cold, network);
+        assert_eq!(resp.status(), StatusCode::OK, "{network}");
+        assert_eq!(
+            cache_control(&resp),
+            Some("public, max-age=10"),
+            "{network}"
+        );
+    }
+    // Mainnet without an estimate is a 503 without freshness, so no cache keeps it.
+    for pairs in [&cold[..], &[]] {
+        let resp = fee_estimates_response(pairs, Network::Bitcoin);
+        assert_eq!(resp.status(), StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(cache_control(&resp), None);
+    }
 }
 
 #[test]

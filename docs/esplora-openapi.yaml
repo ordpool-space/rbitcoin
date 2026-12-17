@@ -940,7 +940,7 @@ paths:
     get:
       tags: [mempool]
       summary: Fee estimates by confirmation target
-      description: Keys are confirmation targets in blocks; values are sat/vB. Targets without an estimate are left out.
+      description: Keys are confirmation targets in blocks; values are sat/vB. Targets without an estimate are left out. A 200 carries `Cache-Control public, max-age=10`, as electrs; the 503 carries none.
       responses:
         "200":
           description: Estimates

@@ -1856,7 +1856,7 @@ async fn remaining_routes_fixture() {
 
     // No mempool, no estimate. Regtest returns an empty map so a client can
     // apply its own fallback. It must not invent a sat/vB.
-    let (st, body) = http_get(addr, "/fee-estimates").await;
+    let (st, raw, body) = http_get_raw(addr, "/fee-estimates").await;
     assert_eq!(st, 200, "{body}");
     let estimates: Value = serde_json::from_str(&body).expect("fee-estimates json");
     assert_eq!(
@@ -1864,14 +1864,22 @@ async fn remaining_routes_fixture() {
         json!({}),
         "an empty estimator must not invent a target: {body}"
     );
+    // electrs sends every 200 here, `{}` included, with TTL_SHORT.
+    assert_eq!(
+        header_value(&raw, "cache-control").as_deref(),
+        Some("public, max-age=10"),
+        "{raw}"
+    );
 
     let main_cfg = EsploraConfig::with_network("127.0.0.1:0".parse().unwrap(), Network::Bitcoin);
     let main_handle = run_esplora(main_cfg, Arc::clone(&q), None)
         .await
         .expect("mainnet listen");
-    let (st, body) = http_get(main_handle.local_addr, "/fee-estimates").await;
+    let (st, raw, body) = http_get_raw(main_handle.local_addr, "/fee-estimates").await;
     assert_eq!(st, 503, "{body}");
     assert!(body.contains("fee estimates unavailable"), "{body}");
+    // A 503 carries no freshness, so no cache keeps it.
+    assert_eq!(header_value(&raw, "cache-control"), None, "{raw}");
 
     // mempool.space's tiers are its backend's /api/v1 surface, not Esplora's.
     for path in ["/fees/recommended", "/v1/fees/recommended"] {

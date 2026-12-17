@@ -1005,6 +1005,7 @@ A single reply larger than 64 MiB takes the whole budget so one still goes out a
 `/fee-estimates` is sat/vB at the estimator's 1 sat/kvB resolution, each at least `mempoolminfee`.
 A target without an estimate is left out.
 When none has one, mainnet is **503** `fee estimates unavailable` and every other network is **200** `{}`.
+A 200, `{}` included, carries `Cache-Control: public, max-age=10`, as mempool/electrs `e55bd2a` and Blockstream/electrs `a5e1bd6` send every `/fee-estimates` answer (`TTL_SHORT`, `src/rest.rs`); the mainnet 503 carries no `Cache-Control`, like electrs' error answers, so no cache keeps it.
 mempool.space `/api/v1/fees/recommended` is its backend's surface, not served here (**404**).
 Deliberate deviation (rule 3, reason: rbitcoin is the node and has no bitcoind to ask): ordpool-electrs `9267405` has no `/fee-estimates` (**404**, removed in `01fd173`), and ordpool does not expose the route publicly; mempool/electrs `e55bd2a` and Blockstream/electrs `a5e1bd6` answer it from bitcoind `estimatesmartfee` (`src/rest.rs:1788`, `:1764`). The values here come from rbitcoin's own estimator, pinned by the `/fee-estimates` cases in `crates/rbitcoin-esplora/tests/server.rs`. Under rule 0 they are to be checked against Bitcoin Core's `estimatesmartfee`; that comparison is a follow-up and not done yet.
 

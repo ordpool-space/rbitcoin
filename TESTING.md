@@ -968,8 +968,9 @@ Merkleblock-proof.
 `/tx/:id/status` + full JSON (`unknown` OP_TRUE type, coinbase vin) and missing-tx 404s.
 OP_TRUE scripthash info/summary/utxo/`txs/chain` cursor and combined `/txs`.
 
-No-hub regtest `/fee-estimates` is 200 `{}` and `POST /tx` without a hub is 503.
-No-hub mainnet `/fee-estimates` is 503 in `remaining_routes_fixture`.
+No-hub regtest `/fee-estimates` is 200 `{}` with `Cache-Control: public, max-age=10`, and `POST /tx` without a hub is 503.
+No-hub mainnet `/fee-estimates` is 503 without `Cache-Control` in `remaining_routes_fixture`.
+`fee_estimates_cache_control_follows_electrs` pins that header on every network: on each 200, never on the mainnet 503.
 Header bytes match the wire header.
 
 `tx_status_json` matches the status route.
