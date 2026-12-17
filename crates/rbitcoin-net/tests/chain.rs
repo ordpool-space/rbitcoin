@@ -8694,6 +8694,78 @@ fn a_slow_connect_logs_its_phases_and_a_quick_one_does_not() {
         field("other_ms") >= SLOW_CONNECT_LOG.as_millis() as u64,
         "the park: {line}"
     );
+    assert_eq!(field("compact_ms"), 0, "no pool, no compaction: {line}");
+}
+
+/// A strip that compacts the pool names the compaction's wall time in
+/// `compact_ms`, inside `strip_ms`. The compaction is held past the bound
+/// by the store's test delay, so the connect is slow because of it.
+#[cfg(debug_assertions)]
+#[test]
+fn a_slow_compaction_in_the_strip_shows_as_compact_ms() {
+    use std::time::Duration;
+    let (dir, hub) = tmp_hub();
+    let hub = hub.into_arc();
+    hub.ensure_genesis().unwrap();
+    let mp_dir = dir.path().join("mp");
+    let mp =
+        rbitcoin_net::tx_relay::MempoolHub::open(mp_dir.clone(), Arc::clone(&hub.query)).unwrap();
+    assert!(hub.attach_mempool(Arc::clone(&mp)).is_ok());
+    let gen = hub.tip_hash().unwrap();
+    let now = hub.clock.now_secs() as u32;
+    hub.accept_block(mine(gen, now, 1)).unwrap();
+    hub.confirm_empty_regtest(100).unwrap();
+    assert!(mp.pool_maintained());
+    let spend = mature_spend_tx(&hub, 1);
+    let txid = spend.compute_txid();
+    mp.admit(&spend).expect("mature coinbase spend");
+    let prev = hub.tip_hash().unwrap();
+    let time = hub.tip_header().unwrap().time.saturating_add(1);
+    let height = hub.tip_height().unwrap().saturating_add(1);
+    let block = rbitcoin_consensus::mine_regtest_paying(
+        prev,
+        time,
+        height,
+        ScriptBuf::from_bytes(vec![0x51]),
+        vec![spend],
+    );
+    // The strip leaves one dead row and no live one, so it compacts.
+    let delay = SLOW_CONNECT_LOG + Duration::from_millis(100);
+    rbitcoin_mempool::store::delay_next_mempool_compact(&mp_dir, delay);
+    let slow = slow_connect_lines(Arc::clone(&hub), block);
+    assert!(!mp.contains(&txid));
+    assert_eq!(mp.lock_read().compact_stats().runs, 1);
+    assert_eq!(slow.len(), 1, "{slow:?}");
+    let line = &slow[0];
+    let field = |name: &str| -> u64 {
+        let at = line
+            .find(&format!(" {name}="))
+            .unwrap_or_else(|| panic!("{name}: {line}"));
+        line[at + name.len() + 2..]
+            .split(' ')
+            .next()
+            .unwrap()
+            .parse()
+            .unwrap()
+    };
+    let compact = field("compact_ms");
+    assert!(compact >= delay.as_millis() as u64, "{line}");
+    assert!(field("strip_ms") >= compact, "{line}");
+    let total = field("total_ms");
+    let named: u64 = [
+        "script_ms",
+        "write_ms",
+        "sh_collect_ms",
+        "strip_ms",
+        "other_ms",
+    ]
+    .iter()
+    .map(|p| field(p))
+    .sum();
+    assert!(
+        named <= total && total - named <= 5,
+        "compact_ms is inside strip_ms: {line}"
+    );
 }
 
 /// The line only exists at or past the bound, and its field order is fixed
@@ -8709,13 +8781,15 @@ fn slow_connect_line_starts_at_the_bound() {
         write_ns: 1_500_000_000,
         sh_collect_ns: 200_000_000,
         strip_ns: 100_000_000,
+        compact_ns: 60_000_000,
     };
     assert_eq!(slow_connect_line(&c(bound - 1)), None);
     assert_eq!(
         slow_connect_line(&c(bound)).as_deref(),
         Some(
             "tip: slow connect height=7 hash=0000000000000000000000000000000000000000000000000000000000000000 \
-             total_ms=3000 script_ms=1000 write_ms=1500 sh_collect_ms=200 strip_ms=100 other_ms=200"
+             total_ms=3000 script_ms=1000 write_ms=1500 sh_collect_ms=200 strip_ms=100 \
+             compact_ms=60 other_ms=200"
         )
     );
 }
