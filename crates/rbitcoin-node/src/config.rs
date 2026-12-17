@@ -50,7 +50,7 @@ pub fn parse_btc_to_sat(s: &str) -> Result<u64, &'static str> {
     };
     let mut frac = frac_s.to_string();
     // One digit at a time. An empty pop ends the walk, so a short fraction
-    // cannot spin, and `>=` drops the eighth digit.
+    // cannot spin, and `>` keeps the eighth digit.
     while frac.len() > 8 && frac.pop().is_some() {}
     while frac.len() < 8 {
         frac.push('0');
