@@ -65,6 +65,33 @@ where
     }
 }
 
+#[cfg(debug_assertions)]
+thread_local! {
+    /// Set while this thread holds the mempool write lock of a 1p1c
+    /// publication ([`PoolWriteMark`]), so a store read there asserts.
+    static HOLDS_PUBLISH_WRITE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Marks this thread as holding the mempool write lock of a 1p1c
+/// publication until dropped. Debug builds only.
+#[cfg(debug_assertions)]
+struct PoolWriteMark;
+
+#[cfg(debug_assertions)]
+impl PoolWriteMark {
+    fn set() -> Self {
+        HOLDS_PUBLISH_WRITE.with(|h| h.set(true));
+        PoolWriteMark
+    }
+}
+
+#[cfg(debug_assertions)]
+impl Drop for PoolWriteMark {
+    fn drop(&mut self) {
+        HOLDS_PUBLISH_WRITE.with(|h| h.set(false));
+    }
+}
+
 thread_local! {
     /// `None` locks [`MempoolHub::template_prev`]. `Some` is a sample taken
     /// before the store-read permit: `Some(None)` is a pool with no stripped tip.
@@ -1261,6 +1288,145 @@ impl Drop for PromoteIfDropped {
     }
 }
 
+/// An async 1p1c pair, from the moment its parent's commit is about to be
+/// queued until the pair is published or taken back. [`Self::disarm`]
+/// hands it back to the call. Dropped armed (the call's future was
+/// dropped, its runtime shut down, or it unwound), it finishes the pair: a
+/// job queued on `rbtc-off-pool` at the drop, after every commit job the
+/// call queued and before the admit settles, takes the parent back if the
+/// child did not commit, publishes the parent if a concurrent spender keeps
+/// it, and publishes both if the child committed. The rest (conflicts put
+/// back, orphans promoted) runs through [`finish_detached`]. A child is
+/// never left published over a parent with no relay rows.
+struct PairOwner {
+    hub: Arc<MempoolHub>,
+    armed: bool,
+    parent: Transaction,
+    child: Transaction,
+    /// The parent's commit, set inside its job.
+    parent_commit: Arc<std::sync::OnceLock<CommitOutcome>>,
+    /// The child's commit, set inside its job.
+    child_commit: Arc<std::sync::OnceLock<CommitOutcome>>,
+    /// Whether the job that indexes the pair found a member trimmed, set
+    /// inside that job.
+    trimmed: Arc<std::sync::OnceLock<bool>>,
+    /// The call's store budget, so the rest of the pair stays budgeted.
+    reads: Option<crate::reactor::ArmedReads>,
+}
+
+/// Where a committed 1p1c member stands after the trim, decided under the
+/// write lock of [`MempoolHub::publish_pair_after_trim`] from the pool, the
+/// recent blocks and a tip lookup read before that lock.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum TrimmedMember {
+    /// In the pool and in no recent block: it gets relay rows.
+    Live,
+    /// In a recent block (even while the block has not removed it from the
+    /// pool yet) or on the confirmed tip.
+    Confirmed,
+    /// Neither in the pool nor confirmed: the trim took it.
+    Gone,
+    /// Not in the pool, and whether it confirmed cannot be read (the tip
+    /// lookup failed, or the tx index is off).
+    Unknown,
+}
+
+/// One committed member of a 1p1c pair.
+struct PairPart<'a> {
+    tx: &'a Transaction,
+    res: &'a AcceptResult,
+    prevouts: &'a [TxOut],
+}
+
+/// The parent half of a 1p1c pair, committed.
+struct CommittedParent {
+    parent: Transaction,
+    child: Transaction,
+    parent_res: AcceptResult,
+    prevouts_p: Vec<TxOut>,
+}
+
+impl PairOwner {
+    /// Armed on the current task's store budget.
+    fn arm(hub: &Arc<MempoolHub>, parent: &Transaction, child: &Transaction) -> Self {
+        Self {
+            hub: Arc::clone(hub),
+            armed: true,
+            parent: parent.clone(),
+            child: child.clone(),
+            parent_commit: Arc::default(),
+            child_commit: Arc::default(),
+            trimmed: Arc::default(),
+            reads: Some(crate::reactor::ArmedReads::capture()),
+        }
+    }
+
+    /// The call finishes the pair itself from here.
+    fn disarm(&mut self) {
+        self.armed = false;
+    }
+}
+
+impl Drop for PairOwner {
+    fn drop(&mut self) {
+        if !self.armed {
+            return;
+        }
+        let parent = self.parent.compute_txid();
+        let (done, rest) = tokio::sync::oneshot::channel();
+        let hub = Arc::clone(&self.hub);
+        let parent_tx = self.parent.clone();
+        let child_tx = self.child.clone();
+        let parent_commit = Arc::clone(&self.parent_commit);
+        let child_commit = Arc::clone(&self.child_commit);
+        let trimmed = Arc::clone(&self.trimmed);
+        crate::reactor::queue_off_pool(move || {
+            let left = hub.settle_dropped_pair(
+                parent_tx,
+                child_tx,
+                parent_commit.get(),
+                child_commit.get(),
+                trimmed.get().copied(),
+            );
+            let _ = done.send(left);
+        });
+        let hub = Arc::clone(&self.hub);
+        let work = async move {
+            if let Ok(left) = rest.await {
+                hub.finish_dropped_pair(left).await;
+            }
+        };
+        finish_detached(Arc::clone(&self.hub), parent, self.reads.take(), work);
+    }
+}
+
+/// What a dropped 1p1c pair still owes after its `rbtc-off-pool` job.
+enum DroppedPair {
+    /// Nothing is owed: the parent's commit never ran, or a kept parent
+    /// left the pool before it was published.
+    Nothing,
+    /// The parent left the pool, or its commit failed. The conflicts it
+    /// replaced, or its failed commit undid, go back.
+    ParentGone(Vec<Transaction>),
+    /// A concurrent spender keeps the parent, which is published. Its
+    /// orphans are owed.
+    ParentKept(Txid),
+    /// Both committed (`results`: the parent's, then the child's).
+    /// `trimmed`: the trim took a member, so the pair is taken back;
+    /// otherwise the members still in the pool are published and the
+    /// orphans of both are owed.
+    Committed {
+        trimmed: bool,
+        results: Box<[AcceptResult; 2]>,
+    },
+    /// The child's commit failed. The parent goes as on the call's own
+    /// failure path.
+    ChildFailed {
+        pair: Box<CommittedParent>,
+        outcome: Box<CommitOutcome>,
+    },
+}
+
 /// What an async promotion walk still owes: parents whose orphans it has
 /// not taken yet, oldest first, and orphans it took that are neither
 /// admitted nor parked again, the one being admitted first.
@@ -1395,8 +1561,9 @@ impl Drop for Unstarted {
     }
 }
 
-/// Run `work`, a promotion a dropped async call still owes, to its end on a
-/// thread of its own. `parent` names it in the log.
+/// Run `work`, what a dropped async call still owes (an orphan promotion
+/// or the rest of a 1p1c pair), to its end on a thread of its own. `parent`
+/// names it in the log.
 ///
 /// The thread runs `work` on a one-task runtime, so scripts verify on the
 /// script pool as on the normal path, never on `rbtc-off-pool`, the thread
@@ -1423,7 +1590,7 @@ fn finish_detached(
                 Ok(runtime) => runtime,
                 Err(e) => {
                     rbitcoin_log::warn!(
-                        "mempool: no runtime for orphan promotion (parent {parent}): {e}"
+                        "mempool: no runtime for the work of a dropped admit (tx {parent}): {e}"
                     );
                     return;
                 }
@@ -1433,9 +1600,7 @@ fn finish_detached(
                 None => runtime.block_on(work),
             }));
             if run.is_err() {
-                rbitcoin_log::warn!(
-                    "mempool: orphan promotion after a dropped admit panicked (parent {parent})"
-                );
+                rbitcoin_log::warn!("mempool: the work of a dropped admit panicked (tx {parent})");
                 #[cfg(debug_assertions)]
                 hub.orphan_promote_panics.fetch_add(1, Ordering::Release);
             }
@@ -1443,7 +1608,9 @@ fn finish_detached(
             drop(hub);
         });
     if let Err(e) = spawned {
-        rbitcoin_log::warn!("mempool: no thread for orphan promotion (parent {parent}): {e}");
+        rbitcoin_log::warn!(
+            "mempool: no thread for the work of a dropped admit (tx {parent}): {e}"
+        );
     }
 }
 
@@ -1805,6 +1972,20 @@ pub struct MempoolHub {
     /// ([`Self::set_after_tip_txid_read`]). Production leaves it empty.
     #[cfg(debug_assertions)]
     after_tip_txid_read: Mutex<Option<crate::chain::TestHook>>,
+    /// Test hooks of [`Self::publish_pair_after_trim`] and
+    /// [`Self::publish_kept_parent`] ([`Self::set_pair_check_hooks`]): the
+    /// first runs once before the check, the second once after it, under
+    /// the check's write lock. The third runs once after a lookup round of
+    /// [`Self::publish_pair_after_trim`], before its write lock
+    /// ([`Self::set_pair_lookup_hook`]).
+    /// Production leaves them empty.
+    #[cfg(debug_assertions)]
+    pair_check_hooks: Mutex<[Option<crate::chain::TestHook>; 3]>,
+    /// Test switch: the confirmed-tip lookup of `publish_pair_after_trim`
+    /// fails.
+    #[cfg(debug_assertions)]
+    #[doc(hidden)]
+    pub fail_pair_tip_lookup: AtomicBool,
     /// Test hook. Runs once when a parent that failed on fee looks for its
     /// waiting child ([`Self::set_before_waiting_spender`]). Production
     /// leaves it empty.
@@ -1906,8 +2087,8 @@ pub struct MempoolHub {
     #[cfg(debug_assertions)]
     #[doc(hidden)]
     pub lone_parent_parked: AtomicBool,
-    /// Panics caught in the promotion a dropped admit leaves behind, each
-    /// also logged at WARN.
+    /// Panics caught in the work a dropped admit leaves behind
+    /// (`finish_detached`), each also logged at WARN.
     #[cfg(debug_assertions)]
     #[doc(hidden)]
     pub orphan_promote_panics: AtomicU64,
@@ -1916,9 +2097,9 @@ pub struct MempoolHub {
     #[cfg(debug_assertions)]
     #[doc(hidden)]
     pub pause_before_commit: TxidLatch,
-    /// Test latch. An async admit of a txid in this set parks on its commit
-    /// job, after the commit and before its publication, until the txid
-    /// leaves the set.
+    /// Test latch. An async admit of a txid in this set, or a member of an
+    /// async 1p1c pair, parks on its commit job, after the commit and before
+    /// its publication, until the txid leaves the set.
     #[cfg(debug_assertions)]
     #[doc(hidden)]
     pub pause_in_commit_job: TxidLatch,
@@ -2092,6 +2273,7 @@ impl SampledCoins {
 
 /// One commit after the script checks, plus what a failure already removed.
 #[doc(hidden)]
+#[derive(Clone)]
 pub struct CommitOutcome {
     pub result: Result<AcceptResult, AcceptError>,
     pub failed_evict: Vec<Txid>,
@@ -2477,6 +2659,10 @@ impl MempoolHub {
             recent_confirmed: Mutex::new(RecentConfirmed::new()),
             #[cfg(debug_assertions)]
             after_tip_txid_read: Mutex::new(None),
+            #[cfg(debug_assertions)]
+            pair_check_hooks: Mutex::new([None, None, None]),
+            #[cfg(debug_assertions)]
+            fail_pair_tip_lookup: AtomicBool::new(false),
             #[cfg(debug_assertions)]
             before_waiting_spender: Mutex::new(None),
             #[cfg(debug_assertions)]
@@ -3863,6 +4049,46 @@ impl MempoolHub {
         confirmed
     }
 
+    /// Run `before` once before the next check of a 1p1c pair's
+    /// publication (after the trim, or of a kept parent), and `after` once
+    /// after it, under that check's write lock.
+    #[cfg(debug_assertions)]
+    #[doc(hidden)]
+    pub fn set_pair_check_hooks(
+        &self,
+        before: impl FnOnce() + Send + 'static,
+        after: impl FnOnce() + Send + 'static,
+    ) {
+        let mut hooks = self
+            .pair_check_hooks
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        hooks[0] = Some(Box::new(before));
+        hooks[1] = Some(Box::new(after));
+    }
+
+    /// Run `hook` once after the next tip lookup round of a 1p1c pair's
+    /// post-trim publication, before it takes the write lock.
+    #[cfg(debug_assertions)]
+    #[doc(hidden)]
+    pub fn set_pair_lookup_hook(&self, hook: impl FnOnce() + Send + 'static) {
+        self.pair_check_hooks
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())[2] = Some(Box::new(hook));
+    }
+
+    #[cfg(debug_assertions)]
+    fn run_pair_check_hook(&self, at: usize) {
+        let hook = self
+            .pair_check_hooks
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())[at]
+            .take();
+        if let Some(hook) = hook {
+            hook();
+        }
+    }
+
     /// Run `hook` once, right after the next store read in
     /// [`Self::try_contains`].
     #[cfg(debug_assertions)]
@@ -4745,10 +4971,11 @@ impl MempoolHub {
     /// Drop the 1p1c parent. Does not put its conflicts back. Callers that
     /// still hold a store permit across this use [`Self::restore_replaced_async`]
     /// afterwards. A parent a concurrent spender kept is left in place, and
-    /// its trust marks and replacement rows stay with it.
-    fn unlink_1p1c_parent(&self, parent: &AcceptResult) {
+    /// its trust marks and replacement rows stay with it. Returns whether the
+    /// parent was removed.
+    fn unlink_1p1c_parent(&self, parent: &AcceptResult) -> bool {
         let mut gone = parent.evicted.clone();
-        {
+        let spent = {
             let mut g = self.lock_write();
             let spent = g
                 .graph
@@ -4762,8 +4989,10 @@ impl MempoolHub {
                 gone.extend(g.remove_txid_tree(&parent.txid, Removal::Undo));
                 g.forget_admits(std::slice::from_ref(parent));
             }
-        }
+            spent
+        };
         self.unindex_evicted(&gone);
+        !spent
     }
 
     /// Roll the package back, restoring replaced conflicts with scripts
@@ -5005,6 +5234,14 @@ impl MempoolHub {
     /// Relay index for one committed tx. Fee-flow metering is separate so a
     /// pair can be one chunk sample.
     fn index_for_relay(&self, tx: &Transaction, r: &AcceptResult, prevouts: &[TxOut]) {
+        self.unindex_displaced(r);
+        self.insert_relay_rows(tx, r, prevouts);
+        self.announce_indexed(tx, r);
+    }
+
+    /// Drop the relay rows of the txs a committed admit replaced or
+    /// evicted.
+    fn unindex_displaced(&self, r: &AcceptResult) {
         for old in &r.replaced {
             self.unindex_txid(old);
         }
@@ -5013,12 +5250,21 @@ impl MempoolHub {
             "a successful admit is not in its own eviction set"
         );
         self.unindex_evicted(&r.evicted);
+    }
+
+    /// Relay, recent and scripthash rows of a committed tx. Takes only leaf
+    /// locks, so it may run under the mempool write lock.
+    fn insert_relay_rows(&self, tx: &Transaction, r: &AcceptResult, prevouts: &[TxOut]) {
         let seq = self.next_relay_seq.fetch_add(1, Ordering::Relaxed);
         let w = tx.compute_wtxid();
         self.insert_relay_maps(r.txid, w, seq, r.accept_secs);
         self.reorg_servable.lock().unwrap().remove(&w);
         self.push_recent(tx, r);
         self.index_txid(r.txid, tx, prevouts);
+    }
+
+    /// Announce a tx whose relay rows are in.
+    fn announce_indexed(&self, tx: &Transaction, r: &AcceptResult) {
         let shs = self
             .sh_index
             .lock()
@@ -5725,34 +5971,43 @@ impl MempoolHub {
         Ok(out)
     }
 
-    /// Index a committed 1p1c pair, or put its conflicts back when trim drops one.
-    async fn publish_1p1c(
+    /// Index a committed 1p1c pair after the trim. Returns whether the trim
+    /// took a member, in which case nothing is indexed.
+    fn index_1p1c(
+        &self,
+        pair: &CommittedParent,
+        child_res: &AcceptResult,
+        prevouts_c: &[TxOut],
+    ) -> bool {
+        self.trim_over_budget();
+        let Some(published) = self.publish_pair_after_trim([
+            PairPart {
+                tx: &pair.parent,
+                res: &pair.parent_res,
+                prevouts: &pair.prevouts_p,
+            },
+            PairPart {
+                tx: &pair.child,
+                res: child_res,
+                prevouts: prevouts_c,
+            },
+        ]) else {
+            return true;
+        };
+        self.note_published_chunk_fees(&published);
+        let _ = self.expire_stale();
+        self.publish_fee_floor();
+        false
+    }
+
+    /// A committed 1p1c pair after [`Self::index_1p1c`]: take it back if the
+    /// trim took a member, otherwise promote the orphans of both.
+    async fn finish_1p1c(
         self: &Arc<Self>,
-        parent: Transaction,
-        child: Transaction,
+        trimmed: bool,
         parent_res: AcceptResult,
         child_res: AcceptResult,
-        prevouts_p: Vec<TxOut>,
-        prevouts_c: Vec<TxOut>,
     ) -> Option<AcceptResult> {
-        let hub = Arc::clone(self);
-        let parent_id = parent_res.txid;
-        let child_id = child_res.txid;
-        let parent_pub_res = parent_res.clone();
-        let child_pub_res = child_res.clone();
-        let trimmed = crate::reactor::off_pool(move || {
-            hub.trim_over_budget();
-            if !hub.try_contains(&parent_id) || !hub.try_contains(&child_id) {
-                return true;
-            }
-            hub.index_for_relay(&parent, &parent_pub_res, &prevouts_p);
-            hub.index_for_relay(&child, &child_pub_res, &prevouts_c);
-            hub.note_published_chunk_fees(&[parent_id, child_id]);
-            let _ = hub.expire_stale();
-            hub.publish_fee_floor();
-            false
-        })
-        .await;
         if trimmed {
             let hub = Arc::clone(self);
             let victims = crate::reactor::off_pool(move || {
@@ -5764,9 +6019,347 @@ impl MempoolHub {
             crate::reactor::off_pool(move || hub.publish_fee_floor()).await;
             return None;
         }
-        self.promote_orphans_async(parent_id).await;
-        self.promote_orphans_async(child_id).await;
+        self.promote_orphans_async(parent_res.txid).await;
+        self.promote_orphans_async(child_res.txid).await;
         Some(child_res)
+    }
+
+    /// A 1p1c child whose commit failed after its parent committed: put the
+    /// child's own conflicts back, then take the parent back
+    /// ([`Self::after_parent_unlink`]). `before_unlink` runs once the
+    /// parent's removal is the next step.
+    async fn pair_child_failed(
+        self: &Arc<Self>,
+        parent: &Transaction,
+        child: &Transaction,
+        outcome: CommitOutcome,
+        parent_res: AcceptResult,
+        prevouts_p: &[TxOut],
+        before_unlink: impl FnOnce(),
+    ) {
+        let CommitOutcome {
+            result,
+            failed_evict,
+            undone,
+            ..
+        } = outcome;
+        let hub = Arc::clone(self);
+        let child_f = child.clone();
+        // Put the child's own conflicts back before dropping the
+        // parent. A spender of the parent that this commit evicted
+        // is what keeps the parent in. The sync arm does this too.
+        crate::reactor::off_pool(move || {
+            if let Err(e) = &result {
+                hub.note_if_accept_failure(&child_f, e);
+            }
+            hub.unindex_evicted(&failed_evict);
+        })
+        .await;
+        self.restore_replaced_async(undone).await;
+        before_unlink();
+        let hub = Arc::clone(self);
+        let unlinked = parent_res.clone();
+        let removed = crate::reactor::off_pool(move || hub.unlink_1p1c_parent(&unlinked)).await;
+        self.after_parent_unlink(removed, parent, &parent_res, prevouts_p)
+            .await;
+        let hub = Arc::clone(self);
+        crate::reactor::off_pool(move || hub.publish_fee_floor()).await;
+    }
+
+    /// After a 1p1c parent's take-back. `removed`: it left the pool, and the
+    /// conflicts it replaced go back. Otherwise a concurrent spender keeps
+    /// it: it is published if it is still in the pool, its orphans are
+    /// promoted, and its conflicts stay out, since it still replaces them.
+    async fn after_parent_unlink(
+        self: &Arc<Self>,
+        removed: bool,
+        parent: &Transaction,
+        parent_res: &AcceptResult,
+        prevouts_p: &[TxOut],
+    ) {
+        if removed {
+            self.restore_replaced_async(parent_res.replaced_txs.clone())
+                .await;
+            return;
+        }
+        let hub = Arc::clone(self);
+        let (parent_f, res_f, prevouts_f) =
+            (parent.clone(), parent_res.clone(), prevouts_p.to_vec());
+        let published = crate::reactor::off_pool(move || {
+            hub.publish_kept_parent(&parent_f, &res_f, &prevouts_f)
+        })
+        .await;
+        if published {
+            self.promote_orphans_async(parent_res.txid).await;
+        }
+    }
+
+    /// Publish a 1p1c parent a concurrent spender keeps, if it is still in
+    /// the pool and in no recent block. Returns whether it was published.
+    /// The check and the relay rows share one write lock, so a block cannot
+    /// remove the parent between them. Off the reactor.
+    fn publish_kept_parent(
+        &self,
+        parent: &Transaction,
+        parent_res: &AcceptResult,
+        prevouts_p: &[TxOut],
+    ) -> bool {
+        #[cfg(debug_assertions)]
+        self.run_pair_check_hook(0);
+        let published = {
+            let g = self.lock_write();
+            #[cfg(debug_assertions)]
+            let _mark = PoolWriteMark::set();
+            let live =
+                g.graph.contains(&parent_res.txid) && !self.recent_block_has(&parent_res.txid);
+            #[cfg(debug_assertions)]
+            self.run_pair_check_hook(1);
+            if live {
+                self.insert_relay_rows(parent, parent_res, prevouts_p);
+            }
+            live
+        };
+        self.unindex_displaced(parent_res);
+        if published {
+            self.announce_indexed(parent, parent_res);
+            self.note_published_chunk_fees(std::slice::from_ref(&parent_res.txid));
+        }
+        published
+    }
+
+    /// Publish a committed 1p1c pair after the trim. `None` when the trim
+    /// took a member ([`TrimmedMember::Gone`]); nothing is indexed then.
+    /// Otherwise the txids that got relay rows: the [`TrimmedMember::Live`]
+    /// members.
+    ///
+    /// A member out of the pool has its tip looked up with the mempool
+    /// lock released, since no store read runs under the write lock. The
+    /// write lock is then taken and every member checked again; a member
+    /// that left the pool after the lookup round sends the check back to
+    /// look it up. So does a tip that moved after the lookups
+    /// ([`Self::tip_identity`]): a member read as gone may be in the new
+    /// tip, whose block has not reached the recent blocks yet. The final check and the relay rows share that write
+    /// lock, so a block cannot remove a member between them; a block that
+    /// removes a published member afterwards also removes its rows. A
+    /// member whose confirmation cannot be read ([`TrimmedMember::Unknown`])
+    /// gets no rows and does not take the pair back, so a failed lookup
+    /// never unlinks a live member. Off the reactor.
+    fn publish_pair_after_trim(&self, parts: [PairPart<'_>; 2]) -> Option<Vec<Txid>> {
+        #[cfg(debug_assertions)]
+        self.run_pair_check_hook(0);
+        let mut tip: [Option<TrimmedMember>; 2] = [None, None];
+        let mut read_at = self.tip_identity();
+        let states = loop {
+            let out = {
+                let g = self.lock_read();
+                parts.each_ref().map(|p| !g.graph.contains(&p.res.txid))
+            };
+            for ((p, out), tip) in parts.iter().zip(out).zip(tip.iter_mut()) {
+                if out && tip.is_none() {
+                    *tip = Some(self.tip_state(&p.res.txid));
+                }
+            }
+            #[cfg(debug_assertions)]
+            self.run_pair_check_hook(2);
+            let g = self.lock_write();
+            #[cfg(debug_assertions)]
+            let _mark = PoolWriteMark::set();
+            let now = self.tip_identity();
+            if now != read_at {
+                tip = [None, None];
+                read_at = now;
+                continue;
+            }
+            let checked: [Option<TrimmedMember>; 2] =
+                std::array::from_fn(|i| self.member_after_trim(&g, &parts[i].res.txid, tip[i]));
+            let [Some(a), Some(b)] = checked else {
+                continue;
+            };
+            let states = [a, b];
+            if states.contains(&TrimmedMember::Gone) {
+                return None;
+            }
+            #[cfg(debug_assertions)]
+            self.run_pair_check_hook(1);
+            for (p, state) in parts.iter().zip(states) {
+                if state == TrimmedMember::Live {
+                    self.insert_relay_rows(p.tx, p.res, p.prevouts);
+                }
+            }
+            break states;
+        };
+        let mut published = Vec::with_capacity(2);
+        for (p, state) in parts.iter().zip(states) {
+            self.unindex_displaced(p.res);
+            if state == TrimmedMember::Live {
+                self.announce_indexed(p.tx, p.res);
+                published.push(p.res.txid);
+            }
+        }
+        Some(published)
+    }
+
+    /// Where `txid`, a committed 1p1c member, stands after the trim. `g` is
+    /// the caller's write lock, `tip` the member's [`Self::tip_state`] read
+    /// before it. `None` when the member is out of the pool and was not
+    /// looked up: it left after the lookup round.
+    fn member_after_trim(
+        &self,
+        g: &ActiveMempool,
+        txid: &Txid,
+        tip: Option<TrimmedMember>,
+    ) -> Option<TrimmedMember> {
+        if self.recent_block_has(txid) {
+            return Some(TrimmedMember::Confirmed);
+        }
+        if g.graph.contains(txid) {
+            return Some(TrimmedMember::Live);
+        }
+        tip
+    }
+
+    /// What the confirmed tip says about `txid`, a 1p1c member out of the
+    /// pool: [`TrimmedMember::Confirmed`] if it holds it,
+    /// [`TrimmedMember::Gone`] if it does not, [`TrimmedMember::Unknown`] if
+    /// the lookup fails (logged at WARN) or the tx index is off, which
+    /// answers "not found" for every txid. A store read, so never under the
+    /// mempool write lock.
+    fn tip_state(&self, txid: &Txid) -> TrimmedMember {
+        if !self.query.tx_index_enabled() {
+            return TrimmedMember::Unknown;
+        }
+        match self.tip_has_txid(txid) {
+            Ok(true) => TrimmedMember::Confirmed,
+            Ok(false) => TrimmedMember::Gone,
+            Err(e) => {
+                rbitcoin_log::warn!(
+                    "mempool: 1p1c member {txid} left the pool and its confirmation could not be read, the pair is kept: {e}"
+                );
+                TrimmedMember::Unknown
+            }
+        }
+    }
+
+    /// The published confirmed tip, from two atomics and no store read:
+    /// its height (the length of `confirmed`) and the disconnect
+    /// generation, which a disconnect bumps. A connect raises the height
+    /// and a disconnect bumps the generation, so any tip change since an
+    /// earlier read changes the pair.
+    fn tip_identity(&self) -> (Option<u32>, u64) {
+        (
+            self.query.tip_height().map(|h| h.0),
+            self.query.disconnect_gen.load(Ordering::Acquire),
+        )
+    }
+
+    /// Whether a recent block holds `txid`. Blocks on the recent-block
+    /// lock, a leaf lock, so off the reactor.
+    fn recent_block_has(&self, txid: &Txid) -> bool {
+        self.recent_confirmed
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .contains_txid(txid)
+    }
+
+    /// Whether the confirmed tip holds `txid`, through the tx index.
+    fn tip_has_txid(&self, txid: &Txid) -> Result<bool, rbitcoin_query::QueryError> {
+        #[cfg(debug_assertions)]
+        assert!(
+            !HOLDS_PUBLISH_WRITE.with(std::cell::Cell::get),
+            "tip lookup under the mempool write lock"
+        );
+        #[cfg(debug_assertions)]
+        if self.fail_pair_tip_lookup.load(Ordering::Acquire) {
+            return Err(rbitcoin_query::QueryError::Corrupt(
+                "injected tip lookup failure",
+            ));
+        }
+        Ok(self
+            .query
+            .tx_fk_by_txid_tip(&txid.to_byte_array())?
+            .is_some())
+    }
+
+    /// The part of a dropped 1p1c pair that must run before its admit
+    /// settles, in a job queued after every commit job the call queued.
+    /// `parent_commit` and `child` are the commits that ran, `trimmed` the
+    /// index job's verdict if it ran.
+    fn settle_dropped_pair(
+        &self,
+        parent: Transaction,
+        child_tx: Transaction,
+        parent_commit: Option<&CommitOutcome>,
+        child: Option<&CommitOutcome>,
+        trimmed: Option<bool>,
+    ) -> DroppedPair {
+        let Some(parent_commit) = parent_commit else {
+            return DroppedPair::Nothing;
+        };
+        let parent_res = match &parent_commit.result {
+            Ok(r) => r.clone(),
+            Err(e) => {
+                self.note_if_accept_failure(&parent, e);
+                self.unindex_evicted(&parent_commit.failed_evict);
+                return DroppedPair::ParentGone(parent_commit.undone.clone());
+            }
+        };
+        let pair = CommittedParent {
+            parent,
+            child: child_tx,
+            parent_res,
+            prevouts_p: parent_commit.prevouts.clone(),
+        };
+        let Some(commit) = child else {
+            if self.unlink_1p1c_parent(&pair.parent_res) {
+                return DroppedPair::ParentGone(pair.parent_res.replaced_txs);
+            }
+            if !self.publish_kept_parent(&pair.parent, &pair.parent_res, &pair.prevouts_p) {
+                return DroppedPair::Nothing;
+            }
+            return DroppedPair::ParentKept(pair.parent_res.txid);
+        };
+        match &commit.result {
+            Ok(child_res) => DroppedPair::Committed {
+                trimmed: trimmed
+                    .unwrap_or_else(|| self.index_1p1c(&pair, child_res, &commit.prevouts)),
+                results: Box::new([pair.parent_res, child_res.clone()]),
+            },
+            Err(_) => DroppedPair::ChildFailed {
+                pair: Box::new(pair),
+                outcome: Box::new(commit.clone()),
+            },
+        }
+    }
+
+    /// The rest of a dropped 1p1c pair, after [`Self::settle_dropped_pair`].
+    async fn finish_dropped_pair(self: &Arc<Self>, left: DroppedPair) {
+        match left {
+            DroppedPair::Nothing => {}
+            DroppedPair::ParentKept(parent) => {
+                let hub = Arc::clone(self);
+                crate::reactor::off_pool(move || hub.publish_fee_floor()).await;
+                self.promote_orphans_async(parent).await;
+            }
+            DroppedPair::ParentGone(replaced) => {
+                self.restore_replaced_async(replaced).await;
+                let hub = Arc::clone(self);
+                crate::reactor::off_pool(move || hub.publish_fee_floor()).await;
+            }
+            DroppedPair::Committed { trimmed, results } => {
+                let [parent_res, child_res] = *results;
+                self.finish_1p1c(trimmed, parent_res, child_res).await;
+            }
+            DroppedPair::ChildFailed { pair, outcome } => {
+                let CommittedParent {
+                    parent,
+                    child,
+                    parent_res,
+                    prevouts_p,
+                } = *pair;
+                self.pair_child_failed(&parent, &child, *outcome, parent_res, &prevouts_p, || ())
+                    .await;
+            }
+        }
     }
 
     async fn admit_1p1c_work(
@@ -5865,8 +6458,12 @@ impl MempoolHub {
                 return Ok(None);
             }
         };
+        // Takes the parent back, or publishes it or the pair, if this future
+        // is dropped before the pair is done.
+        let mut pair = PairOwner::arm(self, &parent, child);
         let hub = Arc::clone(self);
         let parent_c = Arc::new(parent.clone());
+        let parent_slot = Arc::clone(&pair.parent_commit);
         let (parent_commit, floor) = crate::reactor::off_pool_budgeted(move || {
             let utxo = hub.utxo_provider();
             let sample = hub.sample_chain_coins(&parent_c, &utxo);
@@ -5882,12 +6479,18 @@ impl MempoolHub {
             );
             hub.note_committed(&mut g, &parent_c, origin.pair_parent(), &committed.result);
             Self::hold_committed(&mut g, admit, &committed.result);
+            drop(g);
+            let _ = parent_slot.set(committed.clone());
+            if let Ok(r) = &committed.result {
+                hub.park_in_commit_job(&r.txid);
+            }
             (committed, floor)
         })
         .await;
         let (parent_res, prevouts_p) = match parent_commit.result {
             Ok(r) => (r, parent_commit.prevouts),
             Err(e) => {
+                pair.disarm();
                 let hub = Arc::clone(self);
                 let failed = parent_commit.failed_evict;
                 let undone = parent_commit.undone;
@@ -5923,15 +6526,17 @@ impl MempoolHub {
                 let hub = Arc::clone(self);
                 let stages_f = stages;
                 let lock_f = lock_us;
-                let replaced = parent_res.replaced_txs.clone();
+                let unlinked = parent_res.clone();
                 let child_f = child.clone();
-                crate::reactor::off_pool(move || {
+                pair.disarm();
+                let removed = crate::reactor::off_pool(move || {
                     hub.note_if_accept_failure(&child_f, &e);
                     hub.meter_accept_stages(lock_f, stages_f);
-                    hub.unlink_1p1c_parent(&parent_res);
+                    hub.unlink_1p1c_parent(&unlinked)
                 })
                 .await;
-                self.restore_replaced_async(replaced).await;
+                self.after_parent_unlink(removed, &parent, &parent_res, &prevouts_p)
+                    .await;
                 return Ok(None);
             }
         };
@@ -5940,18 +6545,21 @@ impl MempoolHub {
                 let hub = Arc::clone(self);
                 let stages_f = stages;
                 let lock_f = lock_us;
-                let replaced = parent_res.replaced_txs.clone();
-                crate::reactor::off_pool(move || {
+                let unlinked = parent_res.clone();
+                pair.disarm();
+                let removed = crate::reactor::off_pool(move || {
                     hub.meter_accept_stages(lock_f, stages_f);
-                    hub.unlink_1p1c_parent(&parent_res);
+                    hub.unlink_1p1c_parent(&unlinked)
                 })
                 .await;
-                self.restore_replaced_async(replaced).await;
+                self.after_parent_unlink(removed, &parent, &parent_res, &prevouts_p)
+                    .await;
                 return Err(AcceptError::Policy(crate::broadcast_reject::MAX_FEE_REASON));
             }
         }
         let hub = Arc::clone(self);
         let child_c = Arc::new(child.clone());
+        let child_slot = Arc::clone(&pair.child_commit);
         let child_commit = crate::reactor::off_pool_budgeted(move || {
             let utxo = hub.utxo_provider();
             let sample = hub.sample_chain_coins(&child_c, &utxo);
@@ -5966,40 +6574,51 @@ impl MempoolHub {
             );
             hub.note_committed(&mut g, &child_c, origin, &committed.result);
             Self::hold_committed(&mut g, admit, &committed.result);
+            drop(g);
+            let _ = child_slot.set(committed.clone());
+            if let Ok(r) = &committed.result {
+                hub.park_in_commit_job(&r.txid);
+            }
             committed
         })
         .await;
         let hub = Arc::clone(self);
         crate::reactor::off_pool(move || hub.meter_accept_stages(lock_us, stages)).await;
         match child_commit.result {
-            Ok(r) => {
-                let parent_pub = parent;
-                let child_pub = child.clone();
-                let prevouts_c = child_commit.prevouts;
-                Ok(self
-                    .publish_1p1c(parent_pub, child_pub, parent_res, r, prevouts_p, prevouts_c)
-                    .await)
-            }
-            Err(e) => {
+            Ok(child_res) => {
                 let hub = Arc::clone(self);
-                let failed = child_commit.failed_evict;
-                let undone = child_commit.undone;
-                let replaced = parent_res.replaced_txs.clone();
-                let child_f = child.clone();
-                // Put the child's own conflicts back before dropping the
-                // parent. A spender of the parent that this commit evicted
-                // is what keeps the parent in. The sync arm does this too.
-                crate::reactor::off_pool(move || {
-                    hub.note_if_accept_failure(&child_f, &e);
-                    hub.unindex_evicted(&failed);
+                let indexed = Arc::clone(&pair.trimmed);
+                let pair_c = CommittedParent {
+                    parent,
+                    child: child.clone(),
+                    parent_res: parent_res.clone(),
+                    prevouts_p,
+                };
+                let child_c = child_res.clone();
+                let prevouts_c = child_commit.prevouts;
+                let trimmed = crate::reactor::off_pool(move || {
+                    let trimmed = hub.index_1p1c(&pair_c, &child_c, &prevouts_c);
+                    let _ = indexed.set(trimmed);
+                    trimmed
                 })
                 .await;
-                self.restore_replaced_async(undone).await;
-                let hub = Arc::clone(self);
-                crate::reactor::off_pool(move || hub.unlink_1p1c_parent(&parent_res)).await;
-                self.restore_replaced_async(replaced).await;
-                let hub = Arc::clone(self);
-                crate::reactor::off_pool(move || hub.publish_fee_floor()).await;
+                if trimmed {
+                    pair.disarm();
+                }
+                let published = self.finish_1p1c(trimmed, parent_res, child_res).await;
+                pair.disarm();
+                Ok(published)
+            }
+            Err(_) => {
+                self.pair_child_failed(
+                    &parent,
+                    child,
+                    child_commit,
+                    parent_res,
+                    &prevouts_p,
+                    || pair.disarm(),
+                )
+                .await;
                 Ok(None)
             }
         }
