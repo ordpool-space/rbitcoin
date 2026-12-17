@@ -1,0 +1,14 @@
+Fixed
+
+- **A dropped async admit leaves less half done.** When an admit's task
+  is dropped (runtime shutdown, a panic) after its commit was queued, the
+  committed tx still gets its relay and scripthash rows and its
+  announcement, because they run in the commit's own job. The orphans the
+  admit owed, and the orphans a dropped promotion walk had taken, are
+  handed to a run on a thread of its own that attempts to admit them or
+  park them again. A promotion walk run this way is resumed a bounded
+  number of times if it panics. Any such run is skipped, logged at WARN,
+  if no thread or runtime can be started for it. A promotion walk does
+  not commit an orphan ahead of a parent that an unfinished admit holds
+  in the pool without relay rows: the orphan waits in the orphanage until
+  that parent is published.
