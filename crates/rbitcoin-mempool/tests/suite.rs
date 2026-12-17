@@ -1,4 +1,5 @@
 mod accept;
+mod compact;
 mod error;
 mod fee_analog;
 mod fee_est;

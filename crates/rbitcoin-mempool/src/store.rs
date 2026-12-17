@@ -843,6 +843,18 @@ impl Mempool {
         Ok(())
     }
 
+    /// Sleep for a delay [`delay_next_mempool_compact`] armed for this pool.
+    #[cfg(debug_assertions)]
+    pub(crate) fn testing_compact_delay(&self) {
+        let mut armed = COMPACT_DELAY.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(i) = armed.iter().position(|(p, _)| *p == self.dir) else {
+            return;
+        };
+        let (_, by) = armed.remove(i);
+        drop(armed);
+        std::thread::sleep(by);
+    }
+
     /// True if at least one FREE or DEAD slot can be reused.
     pub fn has_free_slot(&self) -> bool {
         self.find_free_slot().is_some()
@@ -1627,6 +1639,21 @@ fn sigop_sync_fails(dir: &Path) -> bool {
         .unwrap_or_else(|e| e.into_inner())
         .iter()
         .any(|p| p == dir)
+}
+
+#[cfg(debug_assertions)]
+static COMPACT_DELAY: std::sync::Mutex<Vec<(PathBuf, std::time::Duration)>> =
+    std::sync::Mutex::new(Vec::new());
+
+/// The next compact of the pool in `dir` sleeps `by` after its store
+/// rewrite, so a test can make that compact slow.
+#[cfg(debug_assertions)]
+#[doc(hidden)]
+pub fn delay_next_mempool_compact(dir: &Path, by: std::time::Duration) {
+    COMPACT_DELAY
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .push((dir.to_path_buf(), by));
 }
 
 #[cfg(debug_assertions)]

@@ -789,6 +789,16 @@ pub struct IngestedLive {
     pub trust_kept: HashSet<Txid>,
 }
 
+/// Compactions a pool ran since open, and their summed wall time.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[doc(hidden)]
+pub struct CompactStats {
+    /// Calls to [`ActiveMempool::compact`], including failed ones.
+    pub runs: u64,
+    /// Wall time of those calls, in nanoseconds.
+    pub wall_ns: u64,
+}
+
 /// Mempool with RAM TxGraph layered on durable store.
 pub struct ActiveMempool {
     pub store: Mempool,
@@ -846,6 +856,7 @@ pub struct ActiveMempool {
     /// admits that hold each one. See [`Self::is_tentative`].
     tentative: std::collections::HashMap<Txid, Vec<u64>>,
     sequence: PoolSequence,
+    compact_stats: CompactStats,
 }
 
 impl ActiveMempool {
@@ -1071,6 +1082,7 @@ impl ActiveMempool {
             enforce_bip54: false,
             tentative: std::collections::HashMap::new(),
             sequence: PoolSequence::default(),
+            compact_stats: CompactStats::default(),
         })
     }
 
@@ -1207,9 +1219,29 @@ impl ActiveMempool {
         self.store.persist_due()
     }
 
+    /// Compactions since open. A strip or an accept that compacts holds the
+    /// pool write lock for that time.
+    #[doc(hidden)]
+    pub fn compact_stats(&self) -> CompactStats {
+        self.compact_stats
+    }
+
     /// Compact durable storage (drop DEAD holes) and rebuild RAM graph.
     pub fn compact(&mut self) -> Result<(u32, usize), MempoolError> {
+        let started = Instant::now();
+        let compacted = self.compact_and_rebuild();
+        self.compact_stats.runs += 1;
+        self.compact_stats.wall_ns = self
+            .compact_stats
+            .wall_ns
+            .saturating_add(started.elapsed().as_nanos() as u64);
+        compacted
+    }
+
+    fn compact_and_rebuild(&mut self) -> Result<(u32, usize), MempoolError> {
         let compacted = self.store.compact();
+        #[cfg(debug_assertions)]
+        self.store.testing_compact_delay();
         // The store adopts its packed images before the last fallible steps
         // (reopen and meta). Rebuild from the slots it now reports on either
         // outcome; an earlier failure reloads the unchanged image. Returning
