@@ -73,6 +73,7 @@ fn spend(op: OutPoint, value: u64, outs: u64, fee: u64) -> Transaction {
 #[derive(Clone, Copy)]
 enum Shape {
     Chain(u64),
+    Tree(u64),
 }
 
 /// Admit one cluster per shape, cluster `i` funded by chain coin `i`.
@@ -96,6 +97,15 @@ fn admit(
                     );
                     members.push(tx);
                 }
+            }
+            Shape::Tree(children) => {
+                let root = spend(root_op, COIN_SAT, children, FEE_SAT);
+                for vout in 0..children {
+                    let op = OutPoint::new(root.compute_txid(), vout as u32);
+                    let value = root.output[vout as usize].value.to_sat();
+                    members.push(spend(op, value, 1, FEE_SAT));
+                }
+                members.insert(0, root);
             }
         }
         for tx in &members {
@@ -130,4 +140,306 @@ fn compact_stats_count_each_run_and_its_wall_time() {
         after.wall_ns - before.wall_ns >= delay.as_nanos() as u64,
         "{before:?} -> {after:?}"
     );
+}
+
+/// Confirm `txs` in a block that also spends `double_spent`, as the strip
+/// after a connect does.
+fn connect(mp: &mut ActiveMempool, txs: &[&Transaction], double_spent: &[OutPoint]) {
+    let mut spent: Vec<OutPoint> = txs
+        .iter()
+        .flat_map(|t| t.input.iter().map(|i| i.previous_output))
+        .collect();
+    spent.extend_from_slice(double_spent);
+    mp.remove_block_txids(&ids(txs), &spent).unwrap();
+}
+
+/// Each graph entry's slot is a LIVE row naming it, and the slot table holds
+/// no other LIVE row. A removal marks `entry.slot` DEAD on disk.
+fn assert_in_step(mp: &ActiveMempool) {
+    for (txid, e) in mp.graph.iter() {
+        assert_eq!(
+            mp.store.live_txid_at(e.slot),
+            Some(*txid),
+            "slot {} of {txid}",
+            e.slot
+        );
+    }
+    let (_, live_rows, _) = mp.store.slot_stats();
+    assert_eq!(live_rows as usize, mp.graph.len(), "live rows vs graph");
+    assert_eq!(mp.store.live_count() as usize, mp.graph.len());
+}
+
+fn live_set(mp: &ActiveMempool) -> Vec<Txid> {
+    let mut v: Vec<Txid> = mp.graph.iter().map(|(t, _)| *t).collect();
+    v.sort();
+    v
+}
+
+/// Flush, reopen, and return what the reopened pool holds.
+fn reopened(mut mp: ActiveMempool, dir: &std::path::Path) -> Vec<Txid> {
+    mp.flush().unwrap();
+    drop(mp);
+    live_set(&ActiveMempool::open_or_create(dir).unwrap())
+}
+
+fn warn_lines() -> Vec<String> {
+    rbitcoin_log::take_logs()
+        .into_iter()
+        .filter(|(level, _)| *level == rbitcoin_log::Level::Warn)
+        .map(|(_, line)| line)
+        .collect()
+}
+
+/// A compact renumbers slots under a live graph. A strip after it marks the
+/// renumbered slots DEAD, so the slot each entry names has to be its own row:
+/// after more strips, conflicts included, a reopen loads exactly the pool
+/// that was in RAM, and nothing confirmed or conflicted comes back.
+#[test]
+fn compaction_keeps_ram_and_disk_in_step() {
+    let dir = tmp_dir();
+    let mut shapes = vec![
+        Shape::Chain(5),
+        Shape::Chain(4),
+        Shape::Tree(4),
+        Shape::Tree(3),
+    ];
+    shapes.extend(std::iter::repeat_n(Shape::Chain(1), 6));
+    let utxos = chain_coins(shapes.len() as u32);
+    let mut mp = ActiveMempool::open_or_create(dir.path()).unwrap();
+    let g = admit(&mut mp, &utxos, &shapes);
+
+    let first: Vec<&Transaction> = [&g[0][0], &g[0][1], &g[4][0], &g[5][0]]
+        .into_iter()
+        .chain(g[2].iter())
+        .collect();
+    connect(&mut mp, &first, &[]);
+    let rebuilds = mp.compact_stats().rebuilds;
+    mp.compact().unwrap();
+    assert_eq!(mp.compact_stats().rebuilds, rebuilds, "renumbered in place");
+    assert_in_step(&mp);
+
+    // The second block confirms a chain root, a tree root and a single, and
+    // double-spends the output chain 0's third member spends (taking its
+    // two descendants) and the coin of single 9.
+    let double = [OutPoint::new(g[0][1].compute_txid(), 0), chain_op(9)];
+    connect(&mut mp, &[&g[1][0], &g[3][0], &g[6][0]], &double);
+    assert_in_step(&mp);
+
+    let gone: Vec<Txid> = ids(&first)
+        .into_iter()
+        .chain(ids(&[&g[1][0], &g[3][0], &g[6][0], &g[9][0]]))
+        .chain(ids(&[&g[0][2], &g[0][3], &g[0][4]]))
+        .collect();
+    let ram = live_set(&mp);
+    let admitted: usize = g.iter().map(Vec::len).sum();
+    assert_eq!(ram.len(), admitted - gone.len());
+    let disk = reopened(mp, dir.path());
+    assert_eq!(disk, ram, "a reopen loads the pool that was in RAM");
+    assert!(
+        gone.iter().all(|t| !disk.contains(t)),
+        "a removed tx came back"
+    );
+}
+
+/// The strip after a block calls the same compaction. It renumbers there too.
+#[test]
+fn a_strip_that_compacts_renumbers_the_graph() {
+    let dir = tmp_dir();
+    let shapes = [
+        Shape::Chain(4),
+        Shape::Tree(3),
+        Shape::Chain(1),
+        Shape::Chain(1),
+    ];
+    let utxos = chain_coins(shapes.len() as u32);
+    let mut mp = ActiveMempool::open_or_create(dir.path()).unwrap();
+    let g = admit(&mut mp, &utxos, &shapes);
+    let before = mp.compact_stats();
+    // Five of ten rows die: dead slots catch up with live ones.
+    connect(
+        &mut mp,
+        &[&g[0][0], &g[0][1], &g[1][0], &g[2][0], &g[3][0]],
+        &[],
+    );
+    let after = mp.compact_stats();
+    assert_eq!(after.runs, before.runs + 1, "the strip compacted");
+    assert_eq!(after.rebuilds, before.rebuilds, "renumbered in place");
+    assert_in_step(&mp);
+    connect(&mut mp, &[&g[0][2], &g[1][1]], &[]);
+    assert_in_step(&mp);
+    let ram = live_set(&mp);
+    assert_eq!(reopened(mp, dir.path()), ram);
+}
+
+/// An accept compacts before it appends when dead body bytes have caught up
+/// with live ones. Replacements leave those bytes; the next accept renumbers.
+#[test]
+fn an_accept_that_compacts_renumbers_the_graph() {
+    let dir = tmp_dir();
+    let mut shapes = vec![Shape::Chain(3)];
+    shapes.extend(std::iter::repeat_n(Shape::Chain(1), 5));
+    let utxos = chain_coins(shapes.len() as u32);
+    let mut mp = ActiveMempool::open_or_create(dir.path()).unwrap();
+    let g = admit(&mut mp, &utxos, &shapes[..5]);
+    // Replace the singles until their dead bodies weigh as much as the live
+    // pool. The replacement that gets there does not compact; the next
+    // accept does.
+    let before = mp.compact_stats();
+    let mut fee = FEE_SAT;
+    while !mp.store.body_compaction_due().unwrap() {
+        fee += FEE_SAT;
+        for i in 1..5u32 {
+            mp.accept_tx(&spend(chain_op(i), COIN_SAT, 1, fee), &utxos, TIP_OK)
+                .expect("replacement");
+            if mp.store.body_compaction_due().unwrap() {
+                break;
+            }
+        }
+    }
+    assert_eq!(mp.compact_stats(), before, "no compaction yet");
+    admit_one(&mut mp, &utxos, 5);
+    let after = mp.compact_stats();
+    assert_eq!(after.runs, before.runs + 1, "the accept compacted");
+    assert_eq!(after.rebuilds, before.rebuilds, "renumbered in place");
+    assert_in_step(&mp);
+    connect(&mut mp, &[&g[0][0]], &[]);
+    assert_in_step(&mp);
+    let ram = live_set(&mp);
+    assert_eq!(ram.len(), 2 + 4 + 1);
+    assert_eq!(reopened(mp, dir.path()), ram);
+}
+
+fn admit_one(mp: &mut ActiveMempool, utxos: &MapUtxoProvider, coin: u32) -> Transaction {
+    let tx = spend(chain_op(coin), COIN_SAT, 1, FEE_SAT);
+    mp.accept_tx(&tx, utxos, TIP_OK).expect("admit");
+    tx
+}
+
+/// Store rows the graph does not hold cannot be renumbered. The compact
+/// reloads the graph from disk and says so at warn.
+#[test]
+fn a_compact_whose_rows_are_not_the_graph_rebuilds_it() {
+    let dir = tmp_dir();
+    let utxos = chain_coins(6);
+    let mut mp = ActiveMempool::open_or_create(dir.path()).unwrap();
+    let g = admit(
+        &mut mp,
+        &utxos,
+        &[Shape::Chain(2), Shape::Chain(1), Shape::Chain(1)],
+    );
+    let disk_only = |mp: &mut ActiveMempool, coin: u32| {
+        let tx = spend(chain_op(coin), COIN_SAT, 1, FEE_SAT);
+        let (txid, wtxid) = (tx.compute_txid(), tx.compute_wtxid());
+        let weight = tx.weight().to_wu();
+        mp.store
+            .append_live_tx(&tx, &txid, &wtxid, FEE_SAT, weight, 0, 0, &[])
+            .unwrap();
+        txid
+    };
+
+    // One more live row than graph entries.
+    let extra = disk_only(&mut mp, 3);
+    connect(&mut mp, &[&g[1][0]], &[]);
+    rbitcoin_log::capture_logs(true);
+    let before = mp.compact_stats();
+    mp.compact().unwrap();
+    let warned = warn_lines();
+    assert_eq!(mp.compact_stats().rebuilds, before.rebuilds + 1);
+    assert!(
+        warned
+            .iter()
+            .any(|l| l.contains("compact rebuilds the pool graph from disk")
+                && l.contains("live rows")),
+        "{warned:?}"
+    );
+    assert!(mp.graph.contains(&extra), "the rebuild loads the row");
+    assert_in_step(&mp);
+
+    // As many live rows as entries, but not the same txids.
+    let only_ram = g[2][0].compute_txid();
+    let slot = mp.graph.get(&only_ram).unwrap().slot;
+    mp.store.mark_slot_dead(slot).unwrap();
+    let other = disk_only(&mut mp, 4);
+    assert_eq!(mp.store.slot_stats().1 as usize, mp.graph.len());
+    let before = mp.compact_stats();
+    mp.compact().unwrap();
+    let warned = warn_lines();
+    rbitcoin_log::capture_logs(false);
+    assert_eq!(mp.compact_stats().rebuilds, before.rebuilds + 1);
+    assert!(
+        warned.iter().any(|l| l.contains("is not in the graph")),
+        "{warned:?}"
+    );
+    assert!(mp.graph.contains(&other) && !mp.graph.contains(&only_ram));
+    assert_in_step(&mp);
+    let ram = live_set(&mp);
+    assert_eq!(reopened(mp, dir.path()), ram);
+}
+
+/// A store compaction that fails after it adopted the packed slot table
+/// leaves rows where the old graph does not look. The compact reloads the
+/// graph from those slots and says so at warn.
+#[test]
+fn a_failed_store_compaction_rebuilds_the_graph() {
+    let dir = tmp_dir();
+    let shapes = [
+        Shape::Chain(3),
+        Shape::Tree(2),
+        Shape::Chain(1),
+        Shape::Chain(1),
+    ];
+    let utxos = chain_coins(shapes.len() as u32);
+    let mut mp = ActiveMempool::open_or_create(dir.path()).unwrap();
+    let g = admit(&mut mp, &utxos, &shapes);
+    mp.flush().unwrap();
+    connect(&mut mp, &[&g[0][0], &g[2][0]], &[]);
+
+    // A directory at `slots` fails the second rename, after the body rename
+    // and after the store took the packed table.
+    let slots = dir.path().join("slots");
+    std::fs::remove_file(&slots).unwrap();
+    std::fs::create_dir(&slots).unwrap();
+    rbitcoin_log::capture_logs(true);
+    let before = mp.compact_stats();
+    assert!(mp.compact().is_err());
+    let warned = warn_lines();
+    rbitcoin_log::capture_logs(false);
+    assert_eq!(mp.compact_stats().rebuilds, before.rebuilds + 1);
+    assert!(
+        warned
+            .iter()
+            .any(|l| l.contains("compact rebuilds the pool graph from disk")
+                && l.contains("store compaction failed")),
+        "{warned:?}"
+    );
+    assert_in_step(&mp);
+
+    connect(&mut mp, &[&g[0][1], &g[1][0]], &[]);
+    std::fs::remove_dir(&slots).unwrap();
+    let ram = live_set(&mp);
+    assert_eq!(reopened(mp, dir.path()), ram);
+}
+
+/// The renumbering is RAM only: the packed store is on disk before it starts.
+/// A process killed halfway through reopens to exactly the pool it held.
+#[cfg(debug_assertions)]
+#[test]
+fn a_compact_killed_mid_remap_reopens_the_live_set() {
+    let dir = tmp_dir();
+    let mut shapes = vec![Shape::Chain(4), Shape::Tree(3)];
+    shapes.extend(std::iter::repeat_n(Shape::Chain(1), 4));
+    let utxos = chain_coins(shapes.len() as u32);
+    let mut mp = ActiveMempool::open_or_create(dir.path()).unwrap();
+    let g = admit(&mut mp, &utxos, &shapes);
+    mp.flush().unwrap();
+    connect(&mut mp, &[&g[0][0], &g[2][0]], &[]);
+    let ram = live_set(&mp);
+
+    rbitcoin_mempool::store::interrupt_next_mempool_remap(dir.path());
+    let killed = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| mp.compact()));
+    assert!(killed.is_err(), "the armed remap panics");
+    // The process dies here: nothing flushes on the way out.
+    std::mem::forget(mp);
+    let disk = live_set(&ActiveMempool::open_or_create(dir.path()).unwrap());
+    assert_eq!(disk, ram);
 }

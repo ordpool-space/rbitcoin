@@ -414,6 +414,13 @@ impl TxGraph {
         }
     }
 
+    /// Point a live entry at the slot its row moved to.
+    pub fn set_slot(&mut self, txid: &Txid, slot: u32) {
+        if let Some(e) = self.entries.get_mut(txid) {
+            e.slot = slot;
+        }
+    }
+
     pub fn contains(&self, txid: &Txid) -> bool {
         self.entries.contains_key(txid)
     }
