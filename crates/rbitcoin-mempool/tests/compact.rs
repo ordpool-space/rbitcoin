@@ -420,6 +420,37 @@ fn a_failed_store_compaction_rebuilds_the_graph() {
     assert_eq!(reopened(mp, dir.path()), ram);
 }
 
+/// The rebuild a failed compaction falls back to builds its graph with the
+/// pool's cluster limits and sigop knobs already set, and ranks the same
+/// clusters the same way the graph it replaces did.
+#[test]
+fn a_rebuild_keeps_the_pool_knobs_and_its_index() {
+    let dir = tmp_dir();
+    let shapes = [Shape::Chain(3), Shape::Tree(3), Shape::Chain(1)];
+    let utxos = chain_coins(shapes.len() as u32);
+    let mut mp = ActiveMempool::open_or_create(dir.path()).unwrap();
+    mp.set_cluster_limits(Some(40), Some(80));
+    mp.set_bytes_per_sigop(7);
+    mp.set_block_reserved_sigops(12);
+    admit(&mut mp, &utxos, &shapes);
+    let index = mp.graph.worst_chunks.clone();
+    let rates = mp.graph.worst_rep_rate.clone();
+
+    let slots = dir.path().join("slots");
+    std::fs::remove_file(&slots).unwrap();
+    std::fs::create_dir(&slots).unwrap();
+    let before = mp.compact_stats();
+    assert!(mp.compact().is_err());
+    assert_eq!(mp.compact_stats().rebuilds, before.rebuilds + 1);
+    assert_eq!(mp.graph.cluster_count_limit(), 40);
+    assert_eq!(mp.graph.cluster_vsize_limit(), 80_000);
+    assert_eq!(mp.graph.bytes_per_sigop(), 7);
+    assert_eq!(mp.graph.block_reserved_sigops(), 12);
+    assert_eq!(mp.graph.worst_chunks, index);
+    assert_eq!(mp.graph.worst_rep_rate, rates);
+    std::fs::remove_dir(&slots).unwrap();
+}
+
 /// The renumbering is RAM only: the packed store is on disk before it starts.
 /// A process killed halfway through reopens to exactly the pool it held.
 #[cfg(debug_assertions)]

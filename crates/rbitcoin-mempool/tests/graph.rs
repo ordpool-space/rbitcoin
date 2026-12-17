@@ -4,7 +4,7 @@ use bitcoin::transaction::Version;
 use bitcoin::{Amount, ScriptBuf, Sequence, TxIn, TxOut, Witness};
 use bitcoin::{OutPoint, Transaction, Txid};
 use rbitcoin_mempool::graph::*;
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 fn txid_n(n: u8) -> Txid {
     Txid::from_byte_array([n; 32])
@@ -1103,4 +1103,107 @@ fn empty_graph_reports_the_cluster_weight_cap() {
     g.insert(entry_for(&tx, 1, 0), &tx);
     assert!(!g.is_empty());
     assert!(g.total_weight() > 1);
+}
+
+/// Two chains, a parent with three children, and two singles. Fees and sigop
+/// costs vary, so `-bytespersigop` moves the worst chunks.
+fn sigop_forest() -> Vec<(TxEntry, Transaction)> {
+    let mut out = Vec::new();
+    let mut push = |tx: Transaction, fee: u64, sigops: u64| {
+        let mut e = entry_for(&tx, fee, out.len() as u32);
+        e.sigop_cost = sigops;
+        let id = e.txid;
+        out.push((e, tx));
+        id
+    };
+    for (c, len) in [(0u8, 4u8), (1, 3)] {
+        let mut prev = (txid_n(0xe0 + c), 0);
+        for k in 0..len {
+            let tx = make_tx(Some(prev), 1, 10 * c + k);
+            let fee = 300 + 700 * u64::from((k + c) % 3);
+            prev = (push(tx, fee, u64::from(k % 2) * 60), 0);
+        }
+    }
+    let parent = push(make_tx(Some((txid_n(0xe5), 0)), 3, 40), 200, 0);
+    for vout in 0..3u8 {
+        let tx = make_tx(Some((parent, u32::from(vout))), 1, 41 + vout);
+        push(tx, 900 + 500 * u64::from(vout), u64::from(vout) * 40);
+    }
+    push(make_tx(Some((txid_n(0xe6), 0)), 1, 50), 450, 80);
+    push(make_tx(Some((txid_n(0xe7), 0)), 1, 51), 2_000, 0);
+    out
+}
+
+type IndexView = (
+    BTreeMap<(u64, Txid), Chunk>,
+    BTreeMap<Txid, u64>,
+    Vec<Chunk>,
+);
+
+/// The cluster index and the chunks a template reads. Chunks of equal
+/// feerate keep the entry map's order, so the chunk list compares as a set.
+fn index_view(g: &TxGraph) -> IndexView {
+    let mut chunks = g.mining_chunks_best_first().to_vec();
+    chunks.sort_by(|a, b| a.txids.cmp(&b.txids));
+    (
+        g.worst_chunks.clone(),
+        g.worst_rep_rate.iter().map(|(k, v)| (*k, *v)).collect(),
+        chunks,
+    )
+}
+
+/// The reference index: one insert at a time, each re-indexing its cluster.
+fn inserted_one_by_one(items: &[(TxEntry, Transaction)], bytes_per_sigop: u64) -> TxGraph {
+    let mut g = TxGraph::new();
+    g.set_bytes_per_sigop(bytes_per_sigop);
+    for (e, tx) in items {
+        g.insert(e.clone(), tx);
+    }
+    g
+}
+
+/// A rebuild links every entry first and linearizes each cluster once. Its
+/// index is the one inserting the same entries one by one leaves.
+#[test]
+fn rebuild_indexes_each_cluster_as_inserts_do() {
+    let items = sigop_forest();
+    for bps in [DEFAULT_BYTES_PER_SIGOP, 0, 400] {
+        let mut g = TxGraph::new();
+        g.set_bytes_per_sigop(bps);
+        g.rebuild_from(
+            items
+                .iter()
+                .map(|(e, tx)| (e.clone(), std::sync::Arc::new(tx.clone())))
+                .collect(),
+        );
+        assert_eq!(g.worst_rep_rate.len(), 5, "one index entry per cluster");
+        assert_eq!(g.cluster_index_runs(), 5, "each cluster linearized once");
+        assert_eq!(
+            index_view(&g),
+            index_view(&inserted_one_by_one(&items, bps)),
+            "bytes_per_sigop {bps}"
+        );
+    }
+}
+
+/// A new `-bytespersigop` re-ranks every cluster; the same value changes
+/// nothing.
+#[test]
+fn a_new_bytes_per_sigop_reranks_every_cluster() {
+    let items = sigop_forest();
+    let mut g = inserted_one_by_one(&items, DEFAULT_BYTES_PER_SIGOP);
+    let default_view = index_view(&g);
+    let runs = g.cluster_index_runs();
+    g.set_bytes_per_sigop(DEFAULT_BYTES_PER_SIGOP);
+    assert_eq!(index_view(&g), default_view);
+    assert_eq!(
+        g.cluster_index_runs(),
+        runs,
+        "the same value indexes nothing"
+    );
+    g.set_bytes_per_sigop(400);
+    assert_eq!(g.cluster_index_runs(), runs + 5, "each cluster once");
+    let reranked = index_view(&g);
+    assert_ne!(reranked, default_view, "the fixture must move a chunk");
+    assert_eq!(reranked, index_view(&inserted_one_by_one(&items, 400)));
 }

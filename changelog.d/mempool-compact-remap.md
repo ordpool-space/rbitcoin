@@ -9,3 +9,12 @@ Fixed
   its new slot. When the store rewrite fails, or its live rows are not the
   graph's entries, it falls back to the full rebuild and logs a `mempool:
   compact rebuilds the pool graph from disk` warning with the reason.
+
+Changed
+
+- **A pool rebuild linearizes each cluster once.** Opening the pool, and a
+  compaction that falls back to the full rebuild, link every transaction
+  first and then index each cluster once, instead of re-linearizing a
+  cluster on every insert into it. A configured `-bytespersigop` re-ranks
+  each cluster once at start, not once per member, and a value equal to the
+  current one re-ranks nothing.

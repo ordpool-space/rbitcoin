@@ -819,9 +819,6 @@ pub struct ActiveMempool {
     /// Stage µs for the most recent top-level [`Self::accept_tx`] / package member
     /// (includes nested orphan promote for that accept). Sampled by MempoolHub.
     pub last_accept_stages: AcceptStageUs,
-    /// Overlay from `-limitclustercount` / `-limitclustersize` (re-applied after compact).
-    pub cluster_count_overlay: Option<u32>,
-    pub cluster_size_kvb_overlay: Option<u32>,
     /// Core `-minrelaytxfee` in sat/kvB (default Libre 100).
     pub min_relay_sat_kvb: u64,
     /// Highest evicted chunk feerate (sat/kvB). Decays toward min relay when not full.
@@ -973,12 +970,6 @@ impl ActiveMempool {
 
     /// Overlay Core `-limitclustercount` / `-limitclustersize`.
     pub fn set_cluster_limits(&mut self, count: Option<u32>, size_kvb: Option<u32>) {
-        if count.is_some() {
-            self.cluster_count_overlay = count;
-        }
-        if size_kvb.is_some() {
-            self.cluster_size_kvb_overlay = size_kvb;
-        }
         self.graph.set_cluster_limits(count, size_kvb);
     }
 
@@ -1058,7 +1049,7 @@ impl ActiveMempool {
             store.abandon_live()?;
         }
         let loaded = store.load_live_txs()?;
-        let ingested = Self::ingest_loaded(loaded, |_| (0, 0));
+        let ingested = Self::ingest_loaded(loaded, |_| (0, 0), TxGraph::new());
         store.set_live_count(ingested.graph.len() as u32);
         Ok(Self {
             store,
@@ -1068,8 +1059,6 @@ impl ActiveMempool {
             max_weight,
             orphanage: Orphanage::new(),
             last_accept_stages: AcceptStageUs::default(),
-            cluster_count_overlay: None,
-            cluster_size_kvb_overlay: None,
             min_relay_sat_kvb: rbitcoin_consensus::policy::MIN_RELAY_FEE_RATE_SAT_PER_KVB,
             rolling_min_sat_kvb: rbitcoin_consensus::policy::MIN_RELAY_FEE_RATE_SAT_PER_KVB,
             rolling_updated_ms: unix_ms(),
@@ -1304,16 +1293,7 @@ impl ActiveMempool {
         // The same entries in new slots: each keeps the sequence its insert
         // took and its height.
         let kept = |txid: &Txid| self.graph.get(txid).map_or((0, 0), |e| (e.seq, e.height));
-        let mut ingested = Self::ingest_loaded(loaded, kept);
-        ingested
-            .graph
-            .set_cluster_limits(self.cluster_count_overlay, self.cluster_size_kvb_overlay);
-        ingested
-            .graph
-            .set_bytes_per_sigop(self.graph.bytes_per_sigop());
-        ingested
-            .graph
-            .set_block_reserved_sigops(self.graph.block_reserved_sigops());
+        let mut ingested = Self::ingest_loaded(loaded, kept, self.graph.empty_like());
         // A rollback puts a dead victim's mark back, then restores victims one
         // at a time. A compact between two restores cannot see that DEAD slot,
         // so keep the pending marks beside the ones rebuilt from LIVE rows.
@@ -1344,12 +1324,13 @@ impl ActiveMempool {
 
     #[doc(hidden)]
     /// `kept` gives each entry the sequence its insert took and its height:
-    /// 0 at open, the live entry's own across a compact.
+    /// 0 at open, the live entry's own across a compact. `graph` is empty and
+    /// already carries the cluster limits and sigop knobs the index ranks on.
     pub fn ingest_loaded(
         loaded: Vec<crate::store::LiveTx>,
         kept: impl Fn(&Txid) -> (u64, u32),
+        mut graph: TxGraph,
     ) -> IngestedLive {
-        let mut graph = TxGraph::new();
         let mut bodies = std::collections::HashMap::new();
         let mut vin_aux = std::collections::HashMap::new();
         let mut items = Vec::with_capacity(loaded.len());
