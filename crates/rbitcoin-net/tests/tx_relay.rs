@@ -11077,6 +11077,133 @@ fn unwinding_and_dropped_lone_parent_calls_promote_parked_children() {
     assert_eq!(hub.orphan_count(), 0);
 }
 
+/// Clears a test latch on every exit, so a failed assert does not leave a
+/// job parked on `rbtc-off-pool` for the rest of the suite.
+struct ClearOnDrop<'a>(&'a TxidLatch);
+
+impl Drop for ClearOnDrop<'_> {
+    fn drop(&mut self) {
+        self.0.clear();
+    }
+}
+
+/// Arm `latch` ([`MempoolHub::pause_before_commit`] or
+/// [`MempoolHub::pause_in_commit_job`]) for `txids`, poll `admit` until `parked` names the one that parked, and
+/// drop `admit` there, as a runtime shutdown or a panic in the admit task
+/// drops it. The latch is cleared after the drop. Returns the parked txid.
+fn drop_parked_admit(
+    latch: &TxidLatch,
+    parked: &Mutex<Option<Txid>>,
+    admit: impl std::future::Future<Output = Result<rbitcoin_mempool::AcceptResult, AcceptError>>,
+    txids: &[Txid],
+) -> Txid {
+    let _clear = ClearOnDrop(latch);
+    latch.arm(txids.iter().copied());
+    let mut admit = Box::pin(admit);
+    block_on(async {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            let ready = std::future::poll_fn(|cx| {
+                std::task::Poll::Ready(std::future::Future::poll(admit.as_mut(), cx).is_ready())
+            })
+            .await;
+            assert!(!ready, "the admit finished before it was dropped");
+            if let Some(txid) = *parked.lock().unwrap() {
+                break txid;
+            }
+            assert!(Instant::now() < deadline, "no admit parked");
+            tokio::task::yield_now().await;
+        }
+    })
+}
+
+/// Wait until `done` holds, or fail with `what`.
+fn wait_until(what: &str, done: impl Fn() -> bool) {
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while !done() {
+        assert!(Instant::now() < deadline, "{what}");
+        std::thread::sleep(Duration::from_millis(1));
+    }
+}
+
+/// An async admit reads an unarmed `pause_before_commit` without its lock:
+/// with the lock held elsewhere, the admit still finishes.
+#[test]
+fn unarmed_commit_latch_takes_no_lock_on_the_admit_task() {
+    let (_store, q, cbs) = pad_cbs(3);
+    let hub = Arc::new(MempoolHub::open(tmp(), Arc::clone(&q)).unwrap());
+    hub.set_relay_enabled(true);
+    let tx = spend_true(cbs[0], 10_000, ScriptBuf::from_bytes(vec![0x51]));
+    let txid = tx.compute_txid();
+    // The admit runs on a thread of its own, so an admit that waits on the
+    // latch fails at this thread's deadline instead of hanging the suite.
+    let held = hub.pause_before_commit.hold();
+    let (done, finished) = std::sync::mpsc::channel();
+    let hub_a = Arc::clone(&hub);
+    let admit = std::thread::spawn(move || {
+        let r = block_on(hub_a.accept_tx_from_work(tx, TxOrigin::Relay(None), None));
+        let _ = done.send(r.is_ok());
+    });
+    let entered = finished.recv_timeout(Duration::from_secs(10));
+    drop(held);
+    admit.join().expect("the admit thread");
+    assert_eq!(entered, Ok(true), "the admit waited on the unarmed latch");
+    assert!(hub.contains(&txid));
+}
+
+/// An async admit dropped while its commit job runs still publishes the tx
+/// that job commits: the relay and scripthash indexes hold it.
+#[test]
+fn admit_dropped_in_its_commit_job_publishes_the_tx() {
+    let (_store, q, cbs) = pad_cbs(3);
+    let hub = Arc::new(MempoolHub::open(tmp(), Arc::clone(&q)).unwrap());
+    hub.set_relay_enabled(true);
+    let tx = spend_true(cbs[0], 10_000, ScriptBuf::from_bytes(vec![0x51]));
+    let txid = tx.compute_txid();
+
+    let admit = hub.accept_tx_from_work(tx, TxOrigin::Relay(None), None);
+    assert_eq!(
+        drop_parked_admit(&hub.pause_in_commit_job, &hub.commit_parked, admit, &[txid]),
+        txid
+    );
+    block_on(rbitcoin_net::reactor::off_pool(|| ()));
+
+    assert!(hub.contains(&txid));
+    assert!(
+        hub.relay_indexed(&txid),
+        "the committed tx is relay indexed"
+    );
+    assert!(
+        hub.sh_index.lock().unwrap().by_tx.contains_key(&txid),
+        "the committed tx is scripthash indexed"
+    );
+}
+
+/// An async admit dropped while its commit job runs still promotes the
+/// orphans of the tx that job commits.
+#[test]
+fn admit_dropped_in_its_commit_job_promotes_the_orphans_of_the_tx() {
+    let (_store, q, cbs) = pad_cbs(3);
+    let hub = Arc::new(MempoolHub::open(tmp(), Arc::clone(&q)).unwrap());
+    hub.set_relay_enabled(true);
+    let parent = spend_true(cbs[0], 10_000, ScriptBuf::from_bytes(vec![0x51]));
+    let pid = parent.compute_txid();
+    let child = spend_vout(OutPoint::new(pid, 0), 50_0000_0000 - 20_000);
+    let child_id = child.compute_txid();
+    let err = from_peer(&hub, &child, 8, false).expect_err("orphan");
+    assert!(matches!(err, AcceptError::Orphaned { .. }), "{err:?}");
+
+    let admit = hub.accept_tx_from_work(parent, TxOrigin::Relay(None), None);
+    assert_eq!(
+        drop_parked_admit(&hub.pause_in_commit_job, &hub.commit_parked, admit, &[pid]),
+        pid
+    );
+
+    wait_until("the orphan was not promoted", || hub.contains(&child_id));
+    assert!(hub.contains(&pid));
+    assert_eq!(hub.orphan_count(), 0);
+}
+
 /// A lifted parent that fails its lone admit leaves the child's parked copy
 /// as it was: the original announcer still owns it, so that peer's
 /// disconnect drops it.

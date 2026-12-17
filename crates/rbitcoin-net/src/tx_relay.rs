@@ -1267,79 +1267,120 @@ pub struct AdmitSpec {
 ///
 /// [`Self::finish`] releases it and promotes the parent's orphans. Dropped
 /// unfinished (the call's future was dropped, its runtime shut down, or it
-/// unwound), it releases the hold and runs that promotion on a thread of
-/// its own, because a drop cannot await: a parked copy of the child then
-/// still enters once its parent is in the pool or confirmed.
-///
-/// The thread runs [`MempoolHub::promote_orphans_async`] on a one-task
-/// runtime, so scripts verify on the script pool as on the normal path,
-/// never on `rbtc-off-pool`, the thread every commit waits on. The node
-/// keeps no runtime handle to spawn on, and the runtime current at the drop
-/// may be the one shutting down (a cancelled task drops its future during
-/// shutdown), where a spawned task never runs. A drop here is rare, so a
-/// short-lived thread costs little. A panic in the promotion is caught and
-/// logged at WARN. The promotion runs under the call's store budget
-/// ([`crate::with_store_budget`]), as it would on the call's own task.
+/// unwound), it releases the hold, and then its [`PromoteIfDropped`] runs
+/// that promotion: a parked copy of the child still enters once its parent
+/// is in the pool or confirmed. Fields drop in order, so the hold is gone
+/// before the promotion is queued.
 struct LoneParentHold {
-    hub: Arc<MempoolHub>,
-    parent: Txid,
-    /// The parent's outputs the held child spends.
-    spends: Vec<OutPoint>,
-    /// The call's store budget, so the promotion's reads stay budgeted.
-    reads: Option<crate::reactor::ArmedReads>,
-    hold: Option<rbitcoin_mempool::OrphanHold>,
+    hold: rbitcoin_mempool::OrphanHold,
+    promote: PromoteIfDropped,
 }
 
 impl LoneParentHold {
-    async fn finish(mut self) {
-        drop(self.hold.take());
-        self.hub.promote_orphans_async(self.parent).await;
+    async fn finish(self) {
+        let LoneParentHold { hold, promote } = self;
+        drop(hold);
+        let (hub, parent) = promote.disarm();
+        hub.promote_orphans_async(parent).await;
     }
 }
 
-impl Drop for LoneParentHold {
+/// The promotion of `parent`'s orphans that an async call owes once
+/// `parent` is in the pool. [`Self::disarm`] hands it back to the call.
+/// Dropped armed (the call's future was dropped, its runtime shut down, or
+/// it unwound), it runs [`promote_if_parent_available`] through
+/// [`finish_detached`], because a drop cannot await.
+struct PromoteIfDropped {
+    hub: Arc<MempoolHub>,
+    parent: Txid,
+    /// Outputs of `parent` whose confirmation also promotes.
+    spends: Vec<OutPoint>,
+    /// The call's store budget, so the promotion's reads stay budgeted.
+    reads: Option<crate::reactor::ArmedReads>,
+    armed: bool,
+}
+
+impl PromoteIfDropped {
+    /// Armed on the current task's store budget.
+    fn arm(hub: &Arc<MempoolHub>, parent: Txid, spends: Vec<OutPoint>) -> Self {
+        Self {
+            hub: Arc::clone(hub),
+            parent,
+            spends,
+            reads: Some(crate::reactor::ArmedReads::capture()),
+            armed: true,
+        }
+    }
+
+    /// The caller promotes `parent` itself.
+    fn disarm(mut self) -> (Arc<MempoolHub>, Txid) {
+        self.armed = false;
+        (Arc::clone(&self.hub), self.parent)
+    }
+}
+
+impl Drop for PromoteIfDropped {
     fn drop(&mut self) {
-        let Some(hold) = self.hold.take() else {
+        if !self.armed {
             return;
-        };
-        drop(hold);
+        }
         let hub = Arc::clone(&self.hub);
         let parent = self.parent;
         let spends = std::mem::take(&mut self.spends);
-        let reads = self.reads.take();
-        let spawned = std::thread::Builder::new()
-            .name("rbtc-orphan-promote".into())
-            .spawn(move || {
-                let runtime = match tokio::runtime::Builder::new_current_thread()
-                    .enable_all()
-                    .build()
-                {
-                    Ok(runtime) => runtime,
-                    Err(e) => {
-                        rbitcoin_log::warn!(
-                            "mempool: no runtime for orphan promotion (parent {parent}): {e}"
-                        );
-                        return;
-                    }
-                };
-                let run = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                    let promote = promote_if_parent_available(Arc::clone(&hub), parent, spends);
-                    match reads {
-                        Some(reads) => runtime.block_on(reads.arm(promote)),
-                        None => runtime.block_on(promote),
-                    }
-                }));
-                if run.is_err() {
+        let work = promote_if_parent_available(Arc::clone(&hub), parent, spends);
+        finish_detached(hub, parent, self.reads.take(), work);
+    }
+}
+
+/// Run `work`, a promotion a dropped async call still owes, to its end on a
+/// thread of its own. `parent` names it in the log.
+///
+/// The thread runs `work` on a one-task runtime, so scripts verify on the
+/// script pool as on the normal path, never on `rbtc-off-pool`, the thread
+/// every commit waits on. The node keeps no runtime handle to spawn on, and
+/// the runtime current at the drop may be the one shutting down (a
+/// cancelled task drops its future during shutdown), where a spawned task
+/// never runs. A drop here is rare, so a short-lived thread costs little. A
+/// panic in `work` is caught and logged at WARN. `work` runs under the
+/// call's store budget ([`crate::with_store_budget`]), as it would on the
+/// call's own task.
+fn finish_detached(
+    hub: Arc<MempoolHub>,
+    parent: Txid,
+    reads: Option<crate::reactor::ArmedReads>,
+    work: impl std::future::Future<Output = ()> + Send + 'static,
+) {
+    let spawned = std::thread::Builder::new()
+        .name("rbtc-orphan-promote".into())
+        .spawn(move || {
+            let runtime = match tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+            {
+                Ok(runtime) => runtime,
+                Err(e) => {
                     rbitcoin_log::warn!(
-                        "mempool: orphan promotion after a dropped admit panicked (parent {parent})"
+                        "mempool: no runtime for orphan promotion (parent {parent}): {e}"
                     );
-                    #[cfg(debug_assertions)]
-                    hub.orphan_promote_panics.fetch_add(1, Ordering::Release);
+                    return;
                 }
-            });
-        if let Err(e) = spawned {
-            rbitcoin_log::warn!("mempool: no thread for orphan promotion (parent {parent}): {e}");
-        }
+            };
+            let run = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| match reads {
+                Some(reads) => runtime.block_on(reads.arm(work)),
+                None => runtime.block_on(work),
+            }));
+            if run.is_err() {
+                rbitcoin_log::warn!(
+                    "mempool: orphan promotion after a dropped admit panicked (parent {parent})"
+                );
+                #[cfg(debug_assertions)]
+                hub.orphan_promote_panics.fetch_add(1, Ordering::Release);
+            }
+            #[cfg(not(debug_assertions))]
+            drop(hub);
+        });
+    if let Err(e) = spawned {
+        rbitcoin_log::warn!("mempool: no thread for orphan promotion (parent {parent}): {e}");
     }
 }
 
@@ -1659,6 +1700,57 @@ pub struct Unbroadcast {
     early: HashSet<Txid>,
 }
 
+/// A debug-only test latch: the txids a test armed it for. An atomic says
+/// whether any are armed, so an unarmed check takes no lock.
+#[cfg(debug_assertions)]
+#[doc(hidden)]
+#[derive(Default)]
+pub struct TxidLatch {
+    armed: AtomicBool,
+    txids: Mutex<HashSet<Txid>>,
+}
+
+#[cfg(debug_assertions)]
+impl TxidLatch {
+    /// Arm the latch for `txids`.
+    pub fn arm(&self, txids: impl IntoIterator<Item = Txid>) {
+        let mut set = self.txids.lock().unwrap_or_else(|e| e.into_inner());
+        set.extend(txids);
+        self.armed.store(!set.is_empty(), Ordering::Release);
+    }
+
+    /// Release every txid.
+    pub fn clear(&self) {
+        let mut set = self.txids.lock().unwrap_or_else(|e| e.into_inner());
+        set.clear();
+        self.armed.store(false, Ordering::Release);
+    }
+
+    /// Hold the latch's lock, as a test that checks an unarmed latch is
+    /// read without it.
+    pub fn hold(&self) -> std::sync::MutexGuard<'_, HashSet<Txid>> {
+        self.txids.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Whether the latch is armed for `txid`. Off the reactor only.
+    fn armed_for(&self, txid: &Txid) -> bool {
+        crate::reactor::assert_not_reactor("commit latch lock");
+        self.armed.load(Ordering::Acquire)
+            && self
+                .txids
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .contains(txid)
+    }
+
+    /// [`Self::armed_for`] from a task: an armed latch is read with
+    /// `try_lock`, yielding while its mutex is busy.
+    async fn armed_for_async(&self, txid: &Txid) -> bool {
+        self.armed.load(Ordering::Acquire)
+            && MempoolHub::with_latch_async(&self.txids, |set| set.contains(txid)).await
+    }
+}
+
 /// Shared mempool + relay gate used by peer sessions and tip confirm.
 pub struct MempoolHub {
     pub inner: RwLock<ActiveMempool>,
@@ -1791,11 +1883,27 @@ pub struct MempoolHub {
     #[cfg(debug_assertions)]
     #[doc(hidden)]
     pub lone_parent_parked: AtomicBool,
-    /// Panics caught in the promotion a dropped lone-parent call leaves
-    /// behind, each also logged at WARN.
+    /// Panics caught in the promotion a dropped admit leaves behind, each
+    /// also logged at WARN.
     #[cfg(debug_assertions)]
     #[doc(hidden)]
     pub orphan_promote_panics: AtomicU64,
+    /// Test latch. An async admit of a txid in this set parks before it
+    /// queues its commit job, until the txid leaves the set.
+    #[cfg(debug_assertions)]
+    #[doc(hidden)]
+    pub pause_before_commit: TxidLatch,
+    /// Test latch. An async admit of a txid in this set parks on its commit
+    /// job, after the commit and before its publication, until the txid
+    /// leaves the set.
+    #[cfg(debug_assertions)]
+    #[doc(hidden)]
+    pub pause_in_commit_job: TxidLatch,
+    /// The txid parked on [`Self::pause_before_commit`] or
+    /// [`Self::pause_in_commit_job`], if one is.
+    #[cfg(debug_assertions)]
+    #[doc(hidden)]
+    pub commit_parked: Mutex<Option<Txid>>,
     /// Test latch. A local broadcast parks after its admit and before it
     /// checks whether the admit's mark still holds the tx.
     #[cfg(debug_assertions)]
@@ -2393,6 +2501,12 @@ impl MempoolHub {
             lone_parent_parked: AtomicBool::new(false),
             #[cfg(debug_assertions)]
             orphan_promote_panics: AtomicU64::new(0),
+            #[cfg(debug_assertions)]
+            pause_before_commit: TxidLatch::default(),
+            #[cfg(debug_assertions)]
+            pause_in_commit_job: TxidLatch::default(),
+            #[cfg(debug_assertions)]
+            commit_parked: Mutex::new(None),
             #[cfg(debug_assertions)]
             pause_after_broadcast_admit: AtomicBool::new(false),
             #[cfg(debug_assertions)]
@@ -3735,11 +3849,8 @@ impl MempoolHub {
         let hub = Arc::clone(self);
         let hold = crate::reactor::off_pool(move || hub.lock_read().orphanage.hold(wtxid)).await;
         LoneParentHold {
-            hub: Arc::clone(self),
-            parent,
-            spends: spends_of(child, parent),
-            reads: Some(crate::reactor::ArmedReads::capture()),
-            hold: Some(hold),
+            hold,
+            promote: PromoteIfDropped::arm(self, parent, spends_of(child, parent)),
         }
     }
 
@@ -5690,15 +5801,28 @@ impl MempoolHub {
                 .await;
             }
         }
+        // Promotes the tx's orphans if this future is dropped once the commit
+        // is queued: dropping the awaiter does not cancel that job.
+        let promote = PromoteIfDropped::arm(self, prep.txid, Vec::new());
+        self.park_before_commit(&prep.txid).await;
         let hub = Arc::clone(self);
-        let tx_c = tx;
-        // The permit covers the coin re-read only. Promotion runs after it
-        // drops, so an orphan's scripts do not hold the store budget.
-        let (committed, us, tx_c) = crate::reactor::off_pool_budgeted(move || {
+        let permit = crate::reactor::acquire_armed_store_budget().await;
+        // The permit covers the coin re-read only. Publication runs in the
+        // same job, so a commit is never left unpublished, and promotion
+        // runs after it, so an orphan's scripts do not hold the store budget.
+        let (committed, us) = crate::reactor::off_pool(move || {
             let utxo = hub.utxo_provider();
             let (committed, us) =
-                hub.commit_sampled(&tx_c, prep, &utxo, origin, path, stages, lock_us, t0);
-            (committed, us, tx_c)
+                hub.commit_sampled(&tx, prep, &utxo, origin, path, stages, lock_us, t0);
+            drop(permit);
+            if let Ok(r) = &committed.result {
+                hub.park_in_commit_job(&r.txid);
+                hub.meter_accept_wall(us, true);
+                hub.publish_indexed(&tx, r, &committed.prevouts);
+                let _ = hub.expire_stale();
+                hub.publish_fee_floor();
+            }
+            (committed, us)
         })
         .await;
         match committed.result {
@@ -5706,22 +5830,12 @@ impl MempoolHub {
                 if path.tentative().is_some() {
                     self.park_after_tentative_commit().await;
                 }
-                let prevouts = committed.prevouts;
-                let txid = r.txid;
-                let hub = Arc::clone(self);
-                let tx_pub = tx_c;
-                let result = r.clone();
-                crate::reactor::off_pool(move || {
-                    hub.meter_accept_wall(us, true);
-                    hub.publish_indexed(&tx_pub, &result, &prevouts);
-                    let _ = hub.expire_stale();
-                    hub.publish_fee_floor();
-                })
-                .await;
+                let (_, txid) = promote.disarm();
                 self.promote_orphans_async(txid).await;
                 Ok(r)
             }
             Err(e) => {
+                promote.disarm();
                 let hub = Arc::clone(self);
                 let failed = committed.failed_evict;
                 let undone = committed.undone;
@@ -7982,6 +8096,62 @@ impl MempoolHub {
         }
         #[cfg(not(debug_assertions))]
         let _ = after;
+    }
+
+    /// Report `txid` as parked on a commit latch, or none. Off the reactor
+    /// only.
+    #[cfg(debug_assertions)]
+    fn note_commit_parked(&self, txid: Option<Txid>) {
+        crate::reactor::assert_not_reactor("commit latch lock");
+        *self.commit_parked.lock().unwrap_or_else(|e| e.into_inner()) = txid;
+    }
+
+    /// Run `f` on a test latch's value from a task. It takes the mutex with
+    /// `try_lock` and yields while the mutex is busy, so a Tokio worker never
+    /// waits on it.
+    #[cfg(debug_assertions)]
+    async fn with_latch_async<T, R>(latch: &Mutex<T>, mut f: impl FnMut(&mut T) -> R) -> R {
+        loop {
+            let done = match latch.try_lock() {
+                Ok(mut value) => Some(f(&mut value)),
+                Err(std::sync::TryLockError::Poisoned(e)) => Some(f(&mut e.into_inner())),
+                Err(std::sync::TryLockError::WouldBlock) => None,
+            };
+            if let Some(r) = done {
+                return r;
+            }
+            tokio::task::yield_now().await;
+        }
+    }
+
+    /// [`Self::pause_before_commit`], on the admit's task. Returns at once
+    /// unless a test armed it for `txid`.
+    async fn park_before_commit(&self, txid: &Txid) {
+        #[cfg(debug_assertions)]
+        if self.pause_before_commit.armed_for_async(txid).await {
+            Self::with_latch_async(&self.commit_parked, |p| *p = Some(*txid)).await;
+            while self.pause_before_commit.armed_for_async(txid).await {
+                tokio::task::yield_now().await;
+            }
+            Self::with_latch_async(&self.commit_parked, |p| *p = None).await;
+        }
+        #[cfg(not(debug_assertions))]
+        let _ = txid;
+    }
+
+    /// [`Self::pause_in_commit_job`], on `rbtc-off-pool`. Returns at once
+    /// unless a test armed it for `txid`.
+    fn park_in_commit_job(&self, txid: &Txid) {
+        #[cfg(debug_assertions)]
+        if self.pause_in_commit_job.armed_for(txid) {
+            self.note_commit_parked(Some(*txid));
+            while self.pause_in_commit_job.armed_for(txid) {
+                std::thread::yield_now();
+            }
+            self.note_commit_parked(None);
+        }
+        #[cfg(not(debug_assertions))]
+        let _ = txid;
     }
 
     /// [`Self::pause_after_broadcast_admit`]. Returns at once unless a test
