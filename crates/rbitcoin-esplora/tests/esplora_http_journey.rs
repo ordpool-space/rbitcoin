@@ -3705,3 +3705,88 @@ async fn a_read_in_the_strip_window_waits_for_the_stripped_pool() {
     assert_eq!(slot["status"]["confirmed"], true, "{body}");
     pad.close().await;
 }
+
+/// A pool compaction renumbers the slots each pooled tx's row sits in, and a
+/// later strip marks the confirmed tx's slot DEAD on disk. After a restart a
+/// pooled spender is still there: outspend names it rather than
+/// `{"spent":false}`, and `/utxo` lists its output once.
+#[tokio::test(flavor = "current_thread")]
+async fn a_compacted_pool_keeps_its_spenders_across_a_restart() {
+    use bitcoin::hashes::Hash;
+    use bitcoin::{Amount, OutPoint, ScriptBuf, Sequence, Transaction, TxIn, TxOut, Witness};
+    let (dir, mut pad, handle) = reorg_pad("compact-restart").await;
+    for _ in 0..4 {
+        pad.connect(Vec::new());
+    }
+    // Slots follow admission: `first` holds slot 0 and confirms before the
+    // compaction, so every survivor moves.
+    let first = spend_tx(&pad, 0);
+    let moved = spend_tx(&pad, 1);
+    let parent = spend_tx(&pad, 2);
+    let child = Transaction {
+        version: bitcoin::transaction::Version::TWO,
+        lock_time: bitcoin::absolute::LockTime::ZERO,
+        input: vec![TxIn {
+            previous_output: OutPoint::new(parent.compute_txid(), 0),
+            script_sig: ScriptBuf::new(),
+            sequence: Sequence::ENABLE_RBF_NO_LOCKTIME,
+            witness: Witness::new(),
+        }],
+        output: vec![TxOut {
+            value: Amount::from_sat(20_0000_0000 - 2_000),
+            script_pubkey: ScriptBuf::from_bytes(vec![0x51]),
+        }],
+    };
+    let last = spend_tx(&pad, 3);
+    for tx in [&first, &moved, &parent, &child, &last] {
+        pad.hub.admit(tx).expect("admit");
+    }
+    let strip = |pad: &mut HttpPad, tx: &Transaction, cb: usize| {
+        pad.connect(vec![stored_spend(tx, pad.cbs[cb])]);
+        let spent: Vec<OutPoint> = tx.input.iter().map(|i| i.previous_output).collect();
+        assert_eq!(pad.hub.remove_for_block_spent(&[tx.compute_txid()], &spent), 1);
+    };
+    strip(&mut pad, &first, 0);
+    pad.hub.compact().unwrap();
+    let stats = pad.hub.lock_read().compact_stats();
+    assert_eq!((stats.runs, stats.rebuilds), (1, 0), "renumbered in place");
+    strip(&mut pad, &moved, 1);
+    pad.hub.flush().unwrap();
+
+    // Restart: a new pool over the same files, a new listener.
+    handle.shutdown().await;
+    let q = Arc::clone(&pad.q);
+    pad.hub = rbitcoin_net::MempoolHub::open(dir.join("mp"), Arc::clone(&q)).unwrap();
+    pad.hub.set_relay_enabled(true);
+    let cfg = EsploraConfig::with_network("127.0.0.1:0".parse().unwrap(), Network::Regtest);
+    let handle = run_esplora(cfg, q, Some(Arc::clone(&pad.hub)))
+        .await
+        .expect("listen");
+    let addr = handle.local_addr;
+    assert_eq!(pad.hub.live_count(), 3);
+
+    let txid = |tx: &Transaction| display_txid(tx.compute_txid());
+    let cb2 = display_txid(bitcoin::Txid::from_byte_array(pad.cbs[2]));
+    for (coin, spender) in [(cb2, &parent), (txid(&parent), &child)] {
+        let (st, body) = http_get(addr, &format!("/tx/{coin}/outspend/0")).await;
+        assert_eq!(st, 200, "{coin}: {body}");
+        let v: Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(v["spent"], true, "{coin}: {body}");
+        assert_eq!(v["txid"], txid(spender), "{coin}: {body}");
+    }
+    let sh = hex_encode(script_hash(&[0x51]));
+    let (st, body) = http_get(addr, &format!("/scripthash/{sh}/utxo")).await;
+    assert_eq!(st, 200, "{body}");
+    let rows: Vec<Value> = serde_json::from_str(&body).unwrap();
+    let listed = |tx: &Transaction, vout: u32| {
+        rows.iter()
+            .filter(|r| r["txid"] == txid(tx) && r["vout"] == vout)
+            .count()
+    };
+    assert_eq!(listed(&child, 0), 1, "{body}");
+    assert_eq!(listed(&parent, 1), 1, "{body}");
+    assert_eq!(listed(&parent, 0), 0, "spent in the pool: {body}");
+
+    handle.shutdown().await;
+    let _ = std::fs::remove_dir_all(&dir);
+}
