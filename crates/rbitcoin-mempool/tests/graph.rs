@@ -1207,3 +1207,115 @@ fn a_new_bytes_per_sigop_reranks_every_cluster() {
     assert_ne!(reranked, default_view, "the fixture must move a chunk");
     assert_eq!(reranked, index_view(&inserted_one_by_one(&items, 400)));
 }
+
+/// Clusters of every shape the strip meets: singles, chains, a parent with
+/// children, and a chain whose middle member has two children. Returned in
+/// parent-first order with each cluster's members.
+fn strip_forest() -> (Vec<(TxEntry, Transaction)>, Vec<Vec<usize>>) {
+    let mut out: Vec<(TxEntry, Transaction)> = Vec::new();
+    let mut clusters = Vec::new();
+    let push = |out: &mut Vec<(TxEntry, Transaction)>, tx: Transaction, fee: u64| {
+        let e = entry_for(&tx, fee, out.len() as u32);
+        let id = e.txid;
+        out.push((e, tx));
+        (id, out.len() - 1)
+    };
+    let mut seed = 0u8;
+    let mut next_seed = || {
+        seed = seed.wrapping_add(1);
+        seed
+    };
+    for c in 0..12u8 {
+        let mut members = Vec::new();
+        let root_in = (txid_n(0xa0 + c), 0);
+        let fee = |k: u8| 200 + 600 * u64::from((k + c) % 5);
+        match c % 4 {
+            0 => {
+                let s = next_seed();
+                members.push(push(&mut out, make_tx(Some(root_in), 1, s), fee(0)).1);
+            }
+            1 => {
+                let mut prev = root_in;
+                for k in 0..(3 + c % 5) {
+                    let s = next_seed();
+                    let (id, i) = push(&mut out, make_tx(Some(prev), 1, s), fee(k));
+                    members.push(i);
+                    prev = (id, 0);
+                }
+            }
+            2 => {
+                let s = next_seed();
+                let (p, i) = push(&mut out, make_tx(Some(root_in), 4, s), fee(0));
+                members.push(i);
+                for v in 0..4u8 {
+                    let s = next_seed();
+                    let tx = make_tx(Some((p, u32::from(v))), 1, s);
+                    members.push(push(&mut out, tx, fee(v + 1)).1);
+                }
+            }
+            _ => {
+                let s = next_seed();
+                let (a, i) = push(&mut out, make_tx(Some(root_in), 1, s), fee(0));
+                members.push(i);
+                let s = next_seed();
+                let (b, i) = push(&mut out, make_tx(Some((a, 0)), 2, s), fee(1));
+                members.push(i);
+                for v in 0..2u8 {
+                    let s = next_seed();
+                    let tx = make_tx(Some((b, u32::from(v))), 1, s);
+                    members.push(push(&mut out, tx, fee(v + 2)).1);
+                }
+            }
+        }
+        clusters.push(members);
+    }
+    (out, clusters)
+}
+
+/// One batch of removals re-indexes each cluster it touched once. After
+/// stripping parent-first prefixes, whole clusters, sibling leaves and
+/// middle members, the index and the best-first chunks equal those of a
+/// graph that inserted only the survivors.
+#[test]
+fn a_removal_batch_leaves_the_index_a_fresh_graph_has() {
+    let (items, clusters) = strip_forest();
+    let mut g = inserted_one_by_one(&items, DEFAULT_BYTES_PER_SIGOP);
+    let mut gone = BTreeSet::new();
+    let mut batch = RemovalBatch::default();
+    let runs = g.cluster_index_runs();
+    for (c, members) in clusters.iter().enumerate() {
+        let take: &[usize] = match (c % 3, c % 4) {
+            (0, _) => members,
+            (1, _) => &members[..members.len().div_ceil(2)],
+            // Two leaves of one parent: the parent is touched twice.
+            (_, 2) => &members[members.len() - 2..],
+            // A middle member splits what is left of its cluster in two.
+            _ => &members[members.len() / 2..members.len() / 2 + 1],
+        };
+        for &i in take {
+            let (e, tx) = &items[i];
+            assert!(g.remove_deferred(&e.txid, tx, &mut batch).is_some());
+            gone.insert(e.txid);
+        }
+    }
+    g.finish_removals(batch);
+    let survivors: Vec<(TxEntry, Transaction)> = items
+        .iter()
+        .filter(|(e, _)| !gone.contains(&e.txid))
+        .map(|(e, tx)| {
+            let mut e = e.clone();
+            e.parents.clear();
+            e.children.clear();
+            (e, tx.clone())
+        })
+        .collect();
+    assert!(survivors.len() < items.len() && !survivors.is_empty());
+    let fresh = inserted_one_by_one(&survivors, DEFAULT_BYTES_PER_SIGOP);
+    assert_eq!(index_view(&g), index_view(&fresh));
+    // Every cluster lost a member, so each surviving cluster (a split one
+    // counts twice) is linearized exactly once.
+    assert_eq!(
+        g.cluster_index_runs() - runs,
+        fresh.worst_rep_rate.len() as u64
+    );
+}

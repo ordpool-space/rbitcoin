@@ -2,7 +2,8 @@
 
 use crate::error::MempoolError;
 use crate::graph::{
-    sigops_adjusted_weight, SelectBudget, Selected, TxEntry, TxGraph, MAX_BLOCK_SIGOPS_COST,
+    sigops_adjusted_weight, RemovalBatch, SelectBudget, Selected, TxEntry, TxGraph,
+    MAX_BLOCK_SIGOPS_COST,
 };
 use crate::orphanage::{OrphanSnapshot, Orphanage};
 use crate::packed::VinAux;
@@ -2948,6 +2949,19 @@ impl ActiveMempool {
     /// Drop one live tx from the graph and `pwrite` its slot DEAD. No `fdatasync`.
     #[doc(hidden)]
     pub fn unlink_txid(&mut self, txid: &Txid, removal: Removal) -> Result<(), AcceptError> {
+        let mut batch = RemovalBatch::default();
+        let unlinked = self.unlink_deferred(txid, removal, &mut batch);
+        self.graph.finish_removals(batch);
+        unlinked
+    }
+
+    /// [`Self::unlink_txid`] that leaves the cluster re-index to `batch`.
+    fn unlink_deferred(
+        &mut self,
+        txid: &Txid,
+        removal: Removal,
+        batch: &mut RemovalBatch,
+    ) -> Result<(), AcceptError> {
         let entry = self
             .graph
             .get(txid)
@@ -2960,7 +2974,7 @@ impl ActiveMempool {
             .ok_or(AcceptError::Durable("body missing".into()))?;
         self.remember_extra_compact(&tx);
         self.store.mark_slot_dead(entry.slot)?;
-        self.graph.remove(txid, &tx);
+        self.graph.remove_deferred(txid, &tx, batch);
         self.sequence.note_removed(*txid, entry.seq, removal);
         self.bodies.remove(txid);
         self.vin_aux.remove(txid);
@@ -3049,13 +3063,19 @@ impl ActiveMempool {
         removal: Removal,
     ) -> Result<usize, AcceptError> {
         let mut n = 0usize;
+        let mut batch = RemovalBatch::default();
+        let mut unlinked = Ok(());
         for txid in txids {
             if self.graph.contains(txid) {
-                self.unlink_txid(txid, removal)?;
+                unlinked = self.unlink_deferred(txid, removal, &mut batch);
+                if unlinked.is_err() {
+                    break;
+                }
                 n += 1;
             }
         }
-        Ok(n)
+        self.graph.finish_removals(batch);
+        unlinked.map(|()| n)
     }
 
     /// Confirmed ids plus live txs that spend `spent`, then one death sync.
@@ -3119,11 +3139,13 @@ impl ActiveMempool {
         }
         let set = self.graph.conflict_set(&direct);
         let mut out = Vec::new();
+        let mut batch = RemovalBatch::default();
         for id in set {
-            if self.unlink_txid(&id, removal).is_ok() {
+            if self.unlink_deferred(&id, removal, &mut batch).is_ok() {
                 out.push(id);
             }
         }
+        self.graph.finish_removals(batch);
         out
     }
 

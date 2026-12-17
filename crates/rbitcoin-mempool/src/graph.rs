@@ -212,6 +212,18 @@ pub struct MempoolGraphStats {
     pub descendantfees: u64,
 }
 
+/// Removals whose clusters are re-indexed together
+/// ([`TxGraph::remove_deferred`], [`TxGraph::finish_removals`]).
+#[derive(Debug, Default)]
+pub struct RemovalBatch {
+    /// Members of clusters whose index entry a removal already dropped.
+    walked: BTreeSet<Txid>,
+    /// Parents and children of removed entries.
+    touched: Vec<Txid>,
+    /// Entries this batch removed.
+    removed: Vec<Txid>,
+}
+
 /// Live-set graph. Proportional to mempool size, not file size.
 #[derive(Debug)]
 pub struct TxGraph {
@@ -759,17 +771,31 @@ impl TxGraph {
 
     /// Remove a tx and unlink edges. Returns the removed entry if present.
     pub fn remove(&mut self, txid: &Txid, tx: &Transaction) -> Option<TxEntry> {
+        let mut batch = RemovalBatch::default();
+        let e = self.remove_deferred(txid, tx, &mut batch);
+        self.finish_removals(batch);
+        e
+    }
+
+    /// [`Self::remove`] without re-indexing what is left of the cluster.
+    /// [`Self::finish_removals`] re-indexes every cluster the batch touched,
+    /// each once; the cluster index is stale until then.
+    pub fn remove_deferred(
+        &mut self,
+        txid: &Txid,
+        tx: &Transaction,
+        batch: &mut RemovalBatch,
+    ) -> Option<TxEntry> {
         self.invalidate_chunk_cache();
-        let old_rep = self.cluster_rep(txid);
-        let neighbors: Vec<Txid> = self
-            .entries
-            .get(txid)
-            .map(|e| e.parents.iter().chain(e.children.iter()).copied().collect())
-            .unwrap_or_default();
-        if let Some(r) = old_rep {
-            self.drop_cluster_index(r);
+        // A cluster an earlier removal in this batch walked has no index
+        // entry left, and nothing re-indexed it since.
+        if !batch.walked.contains(txid) {
+            if let Some(rep) = self.component_rep(*txid, &mut batch.walked) {
+                self.drop_cluster_index(rep);
+            }
         }
         let e = self.entries.remove(txid)?;
+        batch.removed.push(*txid);
         self.total_weight = self.total_weight.saturating_sub(e.weight);
         if self.by_wtxid.get(&e.wtxid) == Some(txid) {
             self.by_wtxid.remove(&e.wtxid);
@@ -798,15 +824,55 @@ impl TxGraph {
                 vout: vout as u32,
             });
         }
-        for n in neighbors {
-            if self.entries.contains_key(&n) {
-                if let Some(r) = self.cluster_rep(&n) {
-                    self.drop_cluster_index(r);
-                }
-                self.index_cluster_of(&n);
-            }
-        }
+        batch
+            .touched
+            .extend(e.parents.iter().chain(e.children.iter()).copied());
         Some(e)
+    }
+
+    /// Index each surviving cluster a batch of removals touched, once.
+    pub fn finish_removals(&mut self, batch: RemovalBatch) {
+        let mut seen = BTreeSet::new();
+        for n in &batch.touched {
+            if !self.entries.contains_key(n) || seen.contains(n) {
+                continue;
+            }
+            self.component_rep(*n, &mut seen);
+            self.index_cluster_of(n);
+        }
+        #[cfg(debug_assertions)]
+        self.assert_removals_indexed(&batch);
+    }
+
+    /// Each touched surviving cluster has one index entry, the worst chunk
+    /// a fresh linearization gives, and no removed txid keys an entry.
+    #[cfg(debug_assertions)]
+    fn assert_removals_indexed(&self, batch: &RemovalBatch) {
+        for t in &batch.removed {
+            assert!(
+                !self.worst_rep_rate.contains_key(t),
+                "removed {t} still indexed"
+            );
+        }
+        let mut seen = BTreeSet::new();
+        for n in &batch.touched {
+            if !self.entries.contains_key(n) || seen.contains(n) {
+                continue;
+            }
+            let Some(rep) = self.component_rep(*n, &mut seen) else {
+                continue;
+            };
+            let worst = self.cluster_of(&rep).and_then(|c| {
+                c.chunks
+                    .into_iter()
+                    .min_by_key(|ch| ch.fee_rate_sat_per_kvb())
+            });
+            let indexed = self
+                .worst_rep_rate
+                .get(&rep)
+                .and_then(|rate| self.worst_chunks.get(&(*rate, rep)));
+            assert_eq!(indexed, worst.as_ref(), "cluster {rep} after removals");
+        }
     }
 
     /// Membership walk from `start`. Marks every visited tx in `seen`.

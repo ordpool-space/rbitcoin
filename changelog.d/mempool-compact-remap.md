@@ -26,3 +26,9 @@ Changed
   cluster on every insert into it. A configured `-bytespersigop` re-ranks
   each cluster once at start, not once per member, and a value equal to the
   current one re-ranks nothing.
+- **A block strip re-indexes each touched cluster once.** Removing a
+  block's transactions and their conflicts re-linearized what was left of a
+  cluster after every single removal, so confirming a chain from the parent
+  down re-linearized the rest of the chain once per member. The strip now
+  unlinks every listed transaction first and then indexes each surviving
+  cluster it touched once.

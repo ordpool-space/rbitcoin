@@ -188,6 +188,27 @@ fn assert_in_step(mp: &ActiveMempool) {
     assert_eq!(mp.store.live_count() as usize, mp.graph.len());
 }
 
+/// The pool's cluster index equals the one a graph that inserted only the
+/// live entries, one at a time, has. Chunks of equal feerate keep the entry
+/// map's order, so the chunk list compares as a set.
+fn assert_index_fresh(mp: &ActiveMempool) {
+    let mut fresh = rbitcoin_mempool::graph::TxGraph::new();
+    for (txid, e) in mp.graph.iter() {
+        let mut e = e.clone();
+        e.parents.clear();
+        e.children.clear();
+        fresh.insert(e, &mp.bodies[txid]);
+    }
+    assert_eq!(mp.graph.worst_chunks, fresh.worst_chunks);
+    assert_eq!(mp.graph.worst_rep_rate, fresh.worst_rep_rate);
+    let chunks = |g: &rbitcoin_mempool::graph::TxGraph| {
+        let mut c = g.mining_chunks_best_first().to_vec();
+        c.sort_by(|a, b| a.txids.cmp(&b.txids));
+        c
+    };
+    assert_eq!(chunks(&mp.graph), chunks(&fresh));
+}
+
 fn live_set(mp: &ActiveMempool) -> Vec<Txid> {
     let mut v: Vec<Txid> = mp.graph.iter().map(|(t, _)| *t).collect();
     v.sort();
@@ -243,6 +264,7 @@ fn compaction_keeps_ram_and_disk_in_step() {
     let double = [OutPoint::new(g[0][1].compute_txid(), 0), chain_op(9)];
     connect(&mut mp, &[&g[1][0], &g[3][0], &g[6][0]], &double);
     assert_in_step(&mp);
+    assert_index_fresh(&mp);
 
     let gone: Vec<Txid> = ids(&first)
         .into_iter()
