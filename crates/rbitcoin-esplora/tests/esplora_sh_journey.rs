@@ -469,6 +469,65 @@ async fn multi_summary_sums_a_shared_tx_over_the_scripts() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// mempool/electrs `e55bd2a` serves `POST /addresses/txs/summary/:last_seen_txid`
+/// and `POST /scripthashes/txs/summary/:last_seen_txid` (`src/rest.rs:1234-1309`).
+/// The path cursor gives the page `?after_txid=` gives. The segment is read
+/// with `parse().ok()` (`:1280`): a segment that is not a txid is the first
+/// page, a txid the store does not know is 422, and a query `after_txid` is
+/// not read on these routes.
+#[tokio::test]
+async fn multi_summary_takes_the_path_cursor_as_electrs() {
+    let (addr_a, spk_a) = regtest_p2wpkh();
+    let (addr_b, spk_b) = regtest_p2wpkh_sk(9);
+    let sh_a = hex_encode(script_hash(spk_a.as_bytes()));
+    let sh_b = hex_encode(script_hash(spk_b.as_bytes()));
+    let (dir, q) = temp_query("multi-summary-path-cursor");
+    let (h0, cb0) = coinbase(0, Fk::NULL, None);
+    let mut prev = q.connect_block(Height(0), &h0, &[cb0]).unwrap();
+    let mut parent = h0.hash;
+    let mut ids = Vec::new();
+    for (h, spk) in [(1u32, &spk_a), (2, &spk_b), (3, &spk_a)] {
+        let (header, cb) = coinbase(h, prev, Some(parent));
+        let pay = pay_height(h, spk.clone());
+        ids.push(block_hash_hex(&pay.tx.txid));
+        prev = q.connect_block(Height(h), &header, &[cb, pay]).unwrap();
+        parent = header.hash;
+    }
+    ids.reverse();
+    let cfg = EsploraConfig::with_network("127.0.0.1:0".parse().unwrap(), Network::Regtest);
+    let handle = run_esplora(cfg, Arc::new(q), None).await.expect("listen");
+    let unknown = "ff".repeat(32);
+    for (path, body) in [
+        ("/addresses/txs/summary", json!([addr_a, addr_b])),
+        ("/scripthashes/txs/summary", json!([sh_a, sh_b])),
+    ] {
+        let body = serde_json::to_vec(&body).unwrap();
+        let (st, resp) = http_post(handle.local_addr, path, &body).await;
+        assert_eq!(st, 200, "{path}: {resp}");
+        assert_eq!(txids_of(&resp), ids, "{path}");
+        let query = format!("{path}?after_txid={}", ids[1]);
+        let (st, resp) = http_post(handle.local_addr, &query, &body).await;
+        assert_eq!(st, 200, "{query}: {resp}");
+        assert_eq!(txids_of(&resp), ids[2..].to_vec(), "{query}");
+        let cursor = format!("{path}/{}", ids[1]);
+        let (st, resp) = http_post(handle.local_addr, &cursor, &body).await;
+        assert_eq!(st, 200, "{cursor}: {resp}");
+        assert_eq!(txids_of(&resp), ids[2..].to_vec(), "{cursor}");
+        let cursor = format!("{path}/{}", ids[0]);
+        let (st, resp) = http_post(handle.local_addr, &cursor, &body).await;
+        assert_eq!(st, 200, "{cursor}: {resp}");
+        assert_eq!(txids_of(&resp), ids[1..].to_vec(), "{cursor}");
+        let not_a_txid = format!("{path}/zz?after_txid={}", ids[1]);
+        let (st, resp) = http_post(handle.local_addr, &not_a_txid, &body).await;
+        assert_eq!(st, 200, "{not_a_txid}: {resp}");
+        assert_eq!(txids_of(&resp), ids, "{not_a_txid}");
+        let (st, resp) = http_post(handle.local_addr, &format!("{path}/{unknown}"), &body).await;
+        assert_eq!((st, resp.as_str()), (422, "after_txid not found"), "{path}/unknown");
+    }
+    handle.shutdown().await;
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 async fn untrusted_header_is_ignored(q: Arc<Query>, sh1: [u8; 32]) {
     let h1hex = hex_encode(sh1);
     let public = Arc::new(Mutex::new(JoinCache::default()));

@@ -2531,6 +2531,60 @@ pub async fn post_addresses_txs_summary(
     .await
 }
 
+/// The cursor of a `POST …/txs/summary/:last_seen_txid` page. mempool/electrs
+/// `e55bd2a` reads the segment with `parse().ok()` (`src/rest.rs:1280`), so
+/// a segment that is not a txid is the first page and an unknown txid is
+/// 422. A query `after_txid` is not read on these routes.
+fn path_cursor_query(last: String) -> AfterTxidQuery {
+    AfterTxidQuery {
+        after_txid: parse_hash32(&last).is_ok().then_some(last),
+    }
+}
+
+/// `POST /addresses/txs/summary/:last_seen_txid`: the merged summary page
+/// after `last_seen_txid`, as mempool/electrs (`src/rest.rs:1234-1309`).
+pub async fn post_addresses_txs_summary_cursor(
+    State(st): State<AppState>,
+    JoinClient(client): JoinClient,
+    Path(last): Path<String>,
+    body: Bytes,
+) -> Response {
+    let q = path_cursor_query(last);
+    spawn_join(move || {
+        post_multi_body(
+            st.clone(),
+            MultiKind::Address,
+            q.clone(),
+            body.clone(),
+            true,
+            client.clone(),
+        )
+    })
+    .await
+}
+
+/// `POST /scripthashes/txs/summary/:last_seen_txid`, as
+/// [`post_addresses_txs_summary_cursor`].
+pub async fn post_scripthashes_txs_summary_cursor(
+    State(st): State<AppState>,
+    JoinClient(client): JoinClient,
+    Path(last): Path<String>,
+    body: Bytes,
+) -> Response {
+    let q = path_cursor_query(last);
+    spawn_join(move || {
+        post_multi_body(
+            st.clone(),
+            MultiKind::Scripthash,
+            q.clone(),
+            body.clone(),
+            true,
+            client.clone(),
+        )
+    })
+    .await
+}
+
 pub async fn post_scripthashes_txs_summary(
     State(st): State<AppState>,
     JoinClient(client): JoinClient,

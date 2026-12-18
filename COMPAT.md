@@ -815,7 +815,7 @@ The error is for a longer hold or one that starts during the read.
 **Not** in Blockstream Esplora [`API.md`](https://github.com/Blockstream/esplora/blob/master/API.md).
 The row is compact `{txid, value, height, time, tx_position}` like mempool.space `/address/:addr/txs/summary`.
 It is confirmed only (25/page, newest first, including a multi-script post of that same merged page).
-The path cursor is `/:last_seen_txid`, and mempool.space `?after_txid=` works (unknown → **422**).
+The path cursor is `/:last_seen_txid`, and mempool.space `?after_txid=` works (unknown → **422**). A multi-script post takes the path cursor as `POST /addresses/txs/summary/:last_seen_txid` and `POST /scripthashes/txs/summary/:last_seen_txid`, as mempool/electrs `e55bd2a` (`src/rest.rs:1234-1309`): it gives the page `?after_txid=` gives, a segment that is not a txid gives the first page (mempool/electrs reads it with `parse().ok()`, `:1280`), and a query `after_txid` is not read there.
 `value` is net sats for that script in that tx (funded − spent). A multi-script post has one row per tx, its `value` summed over every posted script, as mempool/electrs `e55bd2a` `summary_group` collates the rows of all posted scripts by txid (`collate_summaries`, `src/new_index/schema.rs:657-754`).
 `time` is the confirming header timestamp (`0` if the header is missing).
 `tx_position` is that tx's index in the block.
