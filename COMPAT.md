@@ -816,7 +816,7 @@ The error is for a longer hold or one that starts during the read.
 The row is compact `{txid, value, height, time, tx_position}` like mempool.space `/address/:addr/txs/summary`.
 It is confirmed only (25/page, newest first, including a multi-script post of that same merged page).
 The path cursor is `/:last_seen_txid`, and mempool.space `?after_txid=` works (unknown → **422**).
-`value` is net sats for that script in that tx (funded − spent).
+`value` is net sats for that script in that tx (funded − spent). A multi-script post has one row per tx, its `value` summed over every posted script, as mempool/electrs `e55bd2a` `summary_group` collates the rows of all posted scripts by txid (`collate_summaries`, `src/new_index/schema.rs:657-754`).
 `time` is the confirming header timestamp (`0` if the header is missing).
 `tx_position` is that tx's index in the block.
 Mempool rows stay on `/txs` and `/txs/mempool`.

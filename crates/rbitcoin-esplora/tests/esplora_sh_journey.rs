@@ -358,13 +358,21 @@ async fn multi_shared_confirmed_tx_rebuilds_once() {
         assert_eq!(q.store().txs.sample_reset_outputs_decoded(), 20);
     }
 
+    // One row per tx, its value summed over all 20 scripts, as
+    // mempool/electrs `summary_group`.
     let rows = post_wallet_rows(&app, "/scripthashes/txs/summary", &body, None).await;
+    assert_eq!(row_txids(&rows), vec![new_id.as_str(), old_id.as_str()]);
+    assert_eq!(rows[0]["value"], 333_000 + 19 * 444_000);
+    assert_eq!(rows[1]["value"], 111_000 + 19 * 222_000);
+    let rows = post_wallet_rows(&app, "/scripthashes/txs/summary", &body, Some(&new_id)).await;
+    assert_eq!(row_txids(&rows), vec![old_id.as_str()]);
+    assert_eq!(rows[0]["value"], 111_000 + 19 * 222_000);
+    // The first script posted alone keeps its own value.
+    let first = serde_json::to_vec(&shs[..1]).unwrap();
+    let rows = post_wallet_rows(&app, "/scripthashes/txs/summary", &first, None).await;
     assert_eq!(row_txids(&rows), vec![new_id.as_str(), old_id.as_str()]);
     assert_eq!(rows[0]["value"], 333_000);
     assert_eq!(rows[1]["value"], 111_000);
-    let rows = post_wallet_rows(&app, "/scripthashes/txs/summary", &body, Some(&new_id)).await;
-    assert_eq!(row_txids(&rows), vec![old_id.as_str()]);
-    assert_eq!(rows[0]["value"], 111_000);
 
     let _ = std::fs::remove_dir_all(&dir);
 }
@@ -402,6 +410,61 @@ async fn multi_page_same_height_follows_internal_txid() {
         assert_eq!(row_txids(&rows), ids.iter().map(String::as_str).collect::<Vec<_>>(), "{path}");
         let rows = post_wallet_rows(&app, path, &body, Some(&ids[2])).await;
         assert!(row_txids(&rows).is_empty(), "{path} page 2: {rows:?}");
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// mempool/electrs `e55bd2a` `summary_group` collates the history rows of
+/// every posted script by txid and sums funding minus spending over all of
+/// them (`collate_summaries`, `src/new_index/schema.rs:657-754`). A tx that
+/// spends 5 BTC of A and pays 3 BTC to B and 1 BTC back to A is one row
+/// worth -1 BTC on `POST /scripthashes/txs/summary [A, B]`; the 5 BTC
+/// funding of A is one row worth 5 BTC. Each script posted alone keeps its
+/// own net value.
+#[tokio::test]
+async fn multi_summary_sums_a_shared_tx_over_the_scripts() {
+    let (_a, spk_a) = regtest_p2wpkh();
+    let (_b, spk_b) = regtest_p2wpkh_sk(9);
+    let sh_a = hex_encode(script_hash(spk_a.as_bytes()));
+    let sh_b = hex_encode(script_hash(spk_b.as_bytes()));
+    let (dir, q) = temp_query("multi-summary-sum");
+    let (h0, cb0) = coinbase(0, Fk::NULL, None);
+    let mut fund = same_height_pay(0x31, 0x00, spk_a.clone());
+    fund.outputs = vec![OutputRecord::unspent(5_0000_0000, spk_a.to_bytes())];
+    let fund_txid = fund.tx.txid;
+    let prev = q.connect_block(Height(0), &h0, &[cb0, fund]).unwrap();
+    let fund_fk = q.block_tx_fks(Height(0)).unwrap()[1];
+    let mut spend = same_height_pay(0x32, 0x00, spk_a.clone());
+    spend.inputs[0].prev_txid = fund_txid;
+    spend.inputs[0].parent = rbitcoin_store::InputParent::Prevout {
+        create_fk: fund_fk,
+        vout: 0,
+    };
+    spend.outputs = vec![
+        OutputRecord::unspent(3_0000_0000, spk_b.to_bytes()),
+        OutputRecord::unspent(1_0000_0000, spk_a.to_bytes()),
+    ];
+    spend.tx.output_count = 2;
+    let spend_txid = spend.tx.txid;
+    let (h1, cb1) = coinbase(1, prev, Some(h0.hash));
+    q.connect_block(Height(1), &h1, &[cb1, spend]).unwrap();
+    let app = app_with_join(Arc::new(q), Arc::new(Mutex::new(JoinCache::default())), true);
+    let ids = [spend_txid, fund_txid].map(|id| block_hash_hex(&id));
+
+    let both = serde_json::to_vec(&json!([sh_a, sh_b])).unwrap();
+    let rows = post_wallet_rows(&app, "/scripthashes/txs/summary", &both, None).await;
+    assert_eq!(row_txids(&rows), vec![ids[0].as_str(), ids[1].as_str()]);
+    assert_eq!(rows[0]["value"], -1_0000_0000, "{rows:?}");
+    assert_eq!(rows[1]["value"], 5_0000_0000, "{rows:?}");
+    let rows = post_wallet_rows(&app, "/scripthashes/txs/summary", &both, Some(&ids[0])).await;
+    assert_eq!(row_txids(&rows), vec![ids[1].as_str()]);
+    assert_eq!(rows[0]["value"], 5_0000_0000, "{rows:?}");
+
+    for (sh, net) in [(&sh_a, -4_0000_0000i64), (&sh_b, 3_0000_0000)] {
+        let one = serde_json::to_vec(&json!([sh])).unwrap();
+        let rows = post_wallet_rows(&app, "/scripthashes/txs/summary", &one, None).await;
+        assert_eq!(rows[0]["txid"], ids[0].as_str(), "{rows:?}");
+        assert_eq!(rows[0]["value"], net, "{sh}: {rows:?}");
     }
     let _ = std::fs::remove_dir_all(&dir);
 }
