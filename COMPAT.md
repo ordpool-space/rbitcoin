@@ -720,6 +720,31 @@ Unstamped stale summaries return **404** without reconstructing witnesses.
 JSON `bits` is the compact-target **u32** (Esplora schema, not Core hex).
 `size` / `weight` are BIP144 total size and BIP141 weight (witness included).
 
+### Errors on malformed and unknown path segments
+
+Status and plain-text body follow mempool/electrs `e55bd2a` (rule 2, `src/rest.rs`):
+
+| Segment | Answer | mempool/electrs `e55bd2a` |
+|---|---|---|
+| txid or block hash that is not 64 hex digits (a `0x` prefix included) | **400** `Invalid hex hash` | `From<HexToArrayError>`, `:2170-2174` |
+| `/scripthash/:hash` not hex of even length | **400** `Invalid hex string` | `From<FromHexError>`, `:2164-2169` |
+| `/scripthash/:hash` not 32 bytes | **400** `Invalid scripthash` | `parse_scripthash`, `:2126-2133` |
+| `/address/:address` that does not parse | **400** `Invalid Bitcoin address` | `From<address::ParseError>`, `:2175-2180` |
+| `/address/:address` of another network | **400** `Address on invalid network` | `address_to_scripthash`, `:2088-2124` |
+| unknown block on `/block/:hash` and its `/header`, `/raw`, `/txids`, `/txid/:i`, `/txs[/:start]` | **404** `Block not found` | `:837-916` |
+| `/block/:hash/txid/:i` past the last tx | **404** `tx index out of range` | `:906` |
+| unknown txid on `/tx/:txid` and its `/hex`, `/raw`, `/outspends` | **404** `Transaction not found` | `:1375`, `:1419`, `:1493` |
+| unknown or unconfirmed txid on `/merkle-proof`, `/merkleblock-proof` | **404** `Transaction not found or is unconfirmed` | `:1445`, `:1461` |
+
+These hold on every `/address/:address` and `/scripthash/:hash` route (stats, `/utxo`, `/txs`, `/txs/chain[/:last_seen_txid]`, `/txs/mempool`, `/txs/summary[/:last_seen_txid]`) and on every `/block/:hash` and `/tx/:txid` route above, `/status` included for a malformed segment. The address or scripthash is read before a path cursor, so a bad one answers its 400 whatever the cursor is; electrs drops an unparseable cursor (`:1159`, `:1203`). Blockstream/electrs `a5e1bd6` words three of these differently (`Invalid hex string` for a hash, `Invalid scripthash` for any bad scripthash, the parser's own text for an address); mempool/electrs has every one of these routes, so rule 3 does not apply. `/internal/*`, `/block/:hash/txs/summary`, `/tx/:txid/out/:vout`, the `?asof=` parameter, a malformed path cursor and unknown paths keep **404** `Not Found`.
+
+Rows that win over mempool/electrs:
+
+- An address is checked against the node's network as Bitcoin Core checks it (rule 1): a `tb1` address on regtest is **400** `Address on invalid network`, as Core's `validateaddress` finds it invalid there. mempool/electrs accepts an address of any test network on testnet, testnet4, signet and regtest (`:2096-2107`); Blockstream/electrs `a5e1bd6` checks the one network (`is_valid_for_network`, `src/rest.rs:2043-2063`).
+- An unknown `/tx/:txid/outspend/:vout` is **404** `Transaction not found` and an unknown `/block/:hash/status` is **404** `Block not found`. mempool/electrs answers 200 for both, an unspent outspend (`:1474-1488`) and a status that is not in the best chain (`get_block_status`, `src/new_index/schema.rs:1307-1324`), which a client cannot tell from an output or block the server has. The 404 follows the Tx and Block rows: an object the node does not hold is **404**.
+
+All of these are pinned by `malformed_and_unknown_segments_answer_as_electrs` in `crates/rbitcoin-esplora/tests/esplora_http_journey.rs`.
+
 ### Tx
 
 This row covers `/tx/:txid` full JSON, `/hex`, `/raw`, `/status`, Electrum `/merkle-proof`, BIP37 `/merkleblock-proof`, and `/outspend(s)`.
@@ -831,7 +856,7 @@ It has one row per tx in block order, coinbase first: a JSON **array** `[txid, f
 `fee` is sats (coinbase `0`).
 `weight` is BIP141 weight units (not sigop-adjusted).
 `value` is the sum of that tx's outputs in sats.
-Malformed, unknown, and header-only hashes are **404** like `/txids`.
+Malformed, unknown, and header-only hashes are **404** `Not Found`.
 Stale blocks disconnected by this process are readable.
 It uses the same live-tip stamp.
 It reads stamped `txstat` plus `txout` values, so a `--prune-seqsigwit` block still answers.

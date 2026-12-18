@@ -973,13 +973,22 @@ async fn pin_esplora_script_classes(esplora_addr: SocketAddr, txid: &str) {
     let (st, body) = http_get(esplora_addr, &format!("/address/{addr}")).await;
     assert_eq!(st, 200, "GET /address p2wpkh: {body}");
     let (st, body) = http_get(esplora_addr, "/address/not-an-address").await;
-    assert_eq!(st, 404, "bad address: {body}");
+    // electrs: 400 with the parse error's text.
+    assert_eq!(
+        (st, body.as_str()),
+        (400, "Invalid Bitcoin address"),
+        "bad address"
+    );
     let (st, body) = http_get(
         esplora_addr,
         "/address/bc1qw508d6qejxtdg4y5r3zarvary0c5xw7kv8f3t4",
     )
     .await;
-    assert_eq!(st, 404, "mainnet address on regtest: {body}");
+    assert_eq!(
+        (st, body.as_str()),
+        (400, "Address on invalid network"),
+        "mainnet address on regtest"
+    );
 }
 
 async fn pin_esplora_tx_json_unknown_coinbase(esplora_addr: SocketAddr, cb_txid: &str) {
