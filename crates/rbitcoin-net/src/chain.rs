@@ -1021,6 +1021,8 @@ pub struct ChainHub {
     pub prefill_compact: AtomicBool,
     /// See [`Self::set_peer_mempool_sync`].
     peer_mempool_sync: AtomicBool,
+    /// See [`Self::mempool_refusals`].
+    mempool_refusals: crate::mempool_sync::MempoolRefusals,
     /// See [`Self::set_peer_mempool_max_mb`].
     peer_mempool_max_mb: AtomicU64,
     /// See [`Self::set_rpc_wait_tip_idle`].
@@ -1251,6 +1253,7 @@ impl ChainHub {
             max_tip_age_secs: AtomicU64::new(DEFAULT_MAX_TIP_AGE_SECS),
             prefill_compact: AtomicBool::new(false),
             peer_mempool_sync: AtomicBool::new(false),
+            mempool_refusals: Default::default(),
             peer_mempool_max_mb: AtomicU64::new(crate::mempool_sync::CORE_DEFAULT_MAX_MEMPOOL_MB),
             rpc_wait_tip_idle: AtomicBool::new(false),
             ibd_tip_readers: Default::default(),
@@ -1375,6 +1378,13 @@ impl ChainHub {
 
     pub(crate) fn peer_mempool_sync(&self) -> bool {
         self.peer_mempool_sync.load(Ordering::Relaxed)
+    }
+
+    /// Addresses that closed the connection on our `mempool` request, and
+    /// when each is asked again.
+    #[doc(hidden)]
+    pub fn mempool_refusals(&self) -> &crate::mempool_sync::MempoolRefusals {
+        &self.mempool_refusals
     }
 
     /// The peers' `-maxmempool` in MB (`--peer-mempool-max-mb`). It sets how

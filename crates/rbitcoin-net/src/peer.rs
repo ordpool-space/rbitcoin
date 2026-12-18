@@ -462,6 +462,8 @@ struct QueuedDecode {
     rx: DecodeRx,
     n: usize,
     heavy: bool,
+    /// The writer had taken a `mempool` request when this frame was read.
+    after_request: bool,
 }
 
 struct DecodeQueue {
@@ -497,6 +499,10 @@ impl DecodeQueue {
         self.q.front().is_some_and(|item| item.heavy)
     }
 
+    fn front_after_request(&self) -> bool {
+        self.q.front().is_some_and(|item| item.after_request)
+    }
+
     fn account(&mut self, n: usize, heavy: bool) {
         if heavy {
             self.heavy_frames = self.heavy_frames.saturating_add(1);
@@ -517,10 +523,12 @@ impl DecodeQueue {
         self.cheap_frames = self.cheap_frames.saturating_sub(1);
     }
 
-    fn pop_front(&mut self) -> Option<DecodeRx> {
+    /// The front frame, and whether it was read after the writer took a
+    /// `mempool` request.
+    fn pop_front(&mut self) -> Option<(DecodeRx, bool)> {
         let item = self.q.pop_front()?;
         self.release(item.n, item.heavy);
-        Some(item.rx)
+        Some((item.rx, item.after_request))
     }
 
     /// Put a decoded frame back at the front. The caller already counted
@@ -530,10 +538,16 @@ impl DecodeQueue {
         msg: Result<RawNetworkMessage, NetError>,
         n: usize,
         heavy: bool,
+        after_request: bool,
     ) {
         let (tx, rx) = tokio::sync::oneshot::channel();
         let _ = tx.send(msg);
-        self.q.push_front(QueuedDecode { rx, n, heavy });
+        self.q.push_front(QueuedDecode {
+            rx,
+            n,
+            heavy,
+            after_request,
+        });
         self.account(n, heavy);
     }
 
@@ -549,7 +563,13 @@ impl DecodeQueue {
         heavy: bool,
         session: Option<&crate::peers::LivePeer>,
     ) -> bool {
-        self.q.push_back(QueuedDecode { rx, n, heavy });
+        let after_request = session.is_some_and(|s| s.mempool_sync.requested());
+        self.q.push_back(QueuedDecode {
+            rx,
+            n,
+            heavy,
+            after_request,
+        });
         self.account(n, heavy);
         #[cfg(debug_assertions)]
         if let Some(session) = session {
@@ -2734,6 +2754,14 @@ pub async fn peer_session_with(
     // a decode permit, so the heartbeat still times out a writer that never
     // drains.
     let mut hold_front = false;
+    // When the session saw a socket the peer closed: a read error, the
+    // writer task exiting on a write error, or a send or a wait for serve
+    // room on the channel of that writer. Each is read before draining
+    // queued frames (`mempool_sync::peer_close_at`): a disconnect we asked
+    // for also ends in a socket error, and only one we did not ask for is
+    // the peer's. It holds the address off from new `mempool` requests until
+    // the session end below has decided on a refusal.
+    let mut peer_closed_at: Option<crate::mempool_sync::PeerClose> = None;
     let result = async {
         // Drop tips already sitting in the receiver so catch-up and the
         // loop do not both announce them. A later block still arrives here.
@@ -2808,12 +2836,13 @@ pub async fn peer_session_with(
                 }), if front_waiting => {
                     let n = decode_q.front_len();
                     let heavy = decode_q.front_heavy();
+                    let after_request = decode_q.front_after_request();
                     let _ = decode_q.pop_front();
                     if over_budget
                         && matches!(&decoded, Ok(Ok(msg)) if !queued_msg_is_block_body(msg))
                     {
                         if let Ok(msg) = decoded {
-                            decode_q.push_front_ready(msg, n, heavy);
+                            decode_q.push_front_ready(msg, n, heavy, after_request);
                             hold_front = true;
                             continue;
                         }
@@ -2823,7 +2852,10 @@ pub async fn peer_session_with(
                         requested_since: &mut requested_since,
                         peer: &peer_s,
                     };
-                    apply_ready_decode(
+                    if let Some(s) = session.as_deref() {
+                        s.mempool_sync.set_applying_early_frame(!after_request);
+                    }
+                    let applied = apply_ready_decode(
                         decoded,
                         &mut slot,
                         hub.as_ref(),
@@ -2831,10 +2863,16 @@ pub async fn peer_session_with(
                         follow,
                         session.as_deref(),
                     )
-                    .await?;
+                    .await;
+                    if let Some(s) = session.as_deref() {
+                        s.mempool_sync.set_applying_early_frame(false);
+                    }
+                    applied?;
                 }
                 writer_done = &mut writer_task.0 => {
                     let _ = writer_done;
+                    peer_closed_at =
+                        crate::mempool_sync::peer_close_at(&hub, session.as_deref());
                     apply_queued_decodes(
                         &mut decode_q,
                         hub.as_ref(),
@@ -2870,6 +2908,8 @@ pub async fn peer_session_with(
                         // Any socket Io means the peer is gone — exit cleanly so
                         // unregister runs inside the Core disconnect_nodes 5s wait.
                         Err(NetError::Io(_)) => {
+                            peer_closed_at =
+                                crate::mempool_sync::peer_close_at(&hub, session.as_deref());
                             apply_queued_decodes(
                                 &mut decode_q,
                                 hub.as_ref(),
@@ -3225,6 +3265,12 @@ pub async fn peer_session_with(
                     }
                 }, if tail_pending => {
                     if !room {
+                        // No room: a disconnect we asked for, or the writer
+                        // closed its channel.
+                        if out_tx.is_closed() {
+                            peer_closed_at =
+                                crate::mempool_sync::peer_close_at(&hub, session.as_deref());
+                        }
                         apply_queued_decodes(
                             &mut decode_q,
                             hub.as_ref(),
@@ -3264,6 +3310,9 @@ pub async fn peer_session_with(
         }
         other => other,
     };
+    if matches!(&result, Err(e) if out_tx.is_closed_err(e)) {
+        peer_closed_at = crate::mempool_sync::peer_close_at(&hub, session.as_deref());
+    }
 
     // A `?` in the loop leaves frames that were already read. Apply them
     // before dropping the follow state releases their asks.
@@ -3289,6 +3338,10 @@ pub async fn peer_session_with(
         writer_task.0.abort();
         let _ = (&mut writer_task.0).await;
     }
+    if let (Some(s), Some(close)) = (session.as_deref(), &peer_closed_at) {
+        crate::mempool_sync::note_closed_by_peer(hub.as_ref(), s, close.at);
+    }
+    drop(peer_closed_at);
     match &result {
         Ok(()) => rbitcoin_log::debug!(P2p, "session {peer_s} closed"),
         Err(e) => rbitcoin_log::warn!("p2p: session {peer_s} ended: {e}"),
@@ -4158,7 +4211,10 @@ async fn apply_queued_decodes(
         s.request_disconnect();
     }
     let mut first_err: Option<NetError> = None;
-    while let Some(rx) = decode_q.pop_front() {
+    while let Some((rx, after_request)) = decode_q.pop_front() {
+        if let Some(s) = session {
+            s.mempool_sync.set_applying_early_frame(!after_request);
+        }
         let decoded = match rx.await {
             Ok(r) => r,
             Err(_) => {
@@ -4168,8 +4224,16 @@ async fn apply_queued_decodes(
                 continue;
             }
         };
-        if matches!(&decoded, Ok(msg) if !queued_msg_is_block_body(msg)) {
-            continue;
+        if let Ok(msg) = &decoded {
+            if !queued_msg_is_block_body(msg) {
+                // Its tx entries, read after the writer took our
+                // `mempool` request, still show that the peer answered it;
+                // nothing is asked for them.
+                if let (NetworkMessage::Inv(items), Some(s)) = (msg.payload(), session) {
+                    crate::mempool_sync::note_tx_announced(hub, s, items);
+                }
+                continue;
+            }
         }
         let n_req = follow.requested_blocks.len();
         if let Err(e) = apply_decoded_peer_msg(decoded, hub, out_tx, follow, session).await {
@@ -4182,6 +4246,9 @@ async fn apply_queued_decodes(
             rbitcoin_log::warn!("{}", misbehavior_disconnect_log(peer_s, follow.ban_score));
             first_err = Some(threshold_disconnect(session));
         }
+    }
+    if let Some(s) = session {
+        s.mempool_sync.set_applying_early_frame(false);
     }
     match first_err {
         Some(e) => Err(e),
@@ -6183,6 +6250,9 @@ pub async fn on_inv(
     if items.len() > MAX_INV_SIZE {
         misbehaving(&mut follow.ban_score, session);
         return Ok(());
+    }
+    if let Some(s) = session {
+        crate::mempool_sync::note_tx_announced(hub, s, items);
     }
     let mut collected = collect_inv_items_job(hub, session, items).await?;
     if let Some(s) = session.filter(|_| !collected.deferred.is_empty()) {

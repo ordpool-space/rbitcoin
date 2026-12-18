@@ -2280,3 +2280,160 @@ async fn ban_added_during_dial_blocks_session_publication() {
     far_side.abort();
     gate.abort();
 }
+
+/// Accept one dial on `fake` and answer the handshake as a v30.2 node.
+async fn fake_accept(
+    fake: &TcpListener,
+) -> (
+    rbitcoin_net::v2::V2Reader,
+    rbitcoin_net::v2::V2Writer,
+    std::net::TcpStream,
+) {
+    let (stream, from) = fake.accept().await.unwrap();
+    let (_v, reader, writer, _counters, tcp) = rbitcoin_net::peer::connect_and_handshake_timed(
+        Duration::from_secs(10),
+        stream,
+        Magic::REGTEST,
+        fake.local_addr().unwrap(),
+        from,
+        0,
+        true,
+        "/Satoshi:30.2.0/",
+        rbitcoin_net::peer::HandshakePolicy::plain(),
+        rbitcoin_net::CountersHandle::detached(),
+    )
+    .await
+    .expect("fake peer handshake");
+    (reader, writer, tcp)
+}
+
+/// One frame from the node under test, as the fake peer reads it.
+async fn fake_peer_next(
+    reader: &mut rbitcoin_net::v2::V2Reader,
+) -> bitcoin::p2p::message::NetworkMessage {
+    let frame = tokio::time::timeout(
+        Duration::from_secs(30),
+        rbitcoin_net::v2::read_v2_frame(reader, Magic::REGTEST),
+    )
+    .await
+    .expect("a frame from the node")
+    .expect("frame decrypts");
+    rbitcoin_net::msg_decode::decode_framed_offload(frame)
+        .await
+        .unwrap()
+        .into_payload()
+}
+
+/// Core closes the connection on `mempool` when it neither advertises
+/// `NODE_BLOOM` nor grants the `mempool` permission
+/// (`src/net_processing.cpp:4704-4715`, v30.2). Through the real session
+/// path (the `--connect` redial, handshake, heartbeat, socket close), the close records the
+/// refusal for the peer's address; the next session gets no `mempool`
+/// request while the wait runs and gets it once the wait has passed.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn peer_that_closes_on_mempool_is_backed_off() {
+    use bitcoin::p2p::message::NetworkMessage;
+    use rbitcoin_net::mempool_sync::MEMPOOL_REFUSAL_FIRST_WAIT_SECS;
+    use rbitcoin_net::socks::Dialer;
+    use rbitcoin_net::tx_relay::MempoolHub;
+
+    let fake = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let fake_addr = fake.local_addr().unwrap();
+    let (dir, query) = rbitcoin_query::testutil::tiny_query_labeled("mempool-refusal-seam");
+    let cli = P2PNode::start_with_dialer(
+        "127.0.0.1:0".parse().unwrap(),
+        query,
+        ChainParams::regtest(),
+        Milestone::NONE,
+        "/rbitcoin:cli/".into(),
+        rbitcoin_net::DEFAULT_MAX_INBOUND,
+        Dialer::Direct,
+        rbitcoin_net::REDIAL_INTERVAL_TEST,
+    )
+    .await
+    .expect("node");
+    let mp = Arc::new(MempoolHub::open(dir.path().join("mp"), Arc::clone(&cli.hub.query)).unwrap());
+    mp.set_relay_enabled(true);
+    let t0 = 1_700_000_000u64;
+    mp.mock_now.store(t0, Ordering::Relaxed);
+    assert!(cli.hub.attach_mempool(Arc::clone(&mp)).is_ok());
+    let mp = Arc::clone(cli.hub.mempool().unwrap());
+    cli.peers.attach_mempool(&mp);
+    cli.hub.set_peer_mempool_sync(true);
+    let target = rbitcoin_net::NetAddr::from_socket(fake_addr);
+    cli.peers.set_connect_addrs(vec![target]);
+
+    // First session, dialled by the node's own `--connect` redial: the
+    // peer closes the socket on `mempool`.
+    let (mut reader, writer, tcp) = fake_accept(&fake).await;
+    while !matches!(fake_peer_next(&mut reader).await, NetworkMessage::MemPool) {}
+    let _ = tcp.shutdown(std::net::Shutdown::Both);
+    drop((reader, writer, tcp));
+    tokio::time::timeout(Duration::from_secs(30), async {
+        while cli.hub.mempool_refusals().snapshot(t0).is_empty() {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("the session ends on the close");
+    assert_eq!(
+        cli.hub.mempool_refusals().snapshot(t0),
+        vec![(target, MEMPOOL_REFUSAL_FIRST_WAIT_SECS)],
+        "the close is recorded as a refusal"
+    );
+
+    // Second session inside the wait. A heartbeat makes the request
+    // decision first and queues the interval ping last; the interval ping
+    // falls due once the peer clock passes 120 s after the answered one. A
+    // pong to a ping the fake sends after that ping follows anything the
+    // heartbeat queued.
+    mp.mock_now
+        .store(t0 + MEMPOOL_REFUSAL_FIRST_WAIT_SECS / 2, Ordering::Relaxed);
+    let peer_t0 = 1_800_000_000u64;
+    cli.peers.set_mock_now(peer_t0);
+    let (mut reader, mut writer, tcp) = fake_accept(&fake).await;
+    for step in 0..2 {
+        loop {
+            match fake_peer_next(&mut reader).await {
+                NetworkMessage::MemPool => panic!("asked inside the wait"),
+                NetworkMessage::Ping(n) => {
+                    rbitcoin_net::v2::write_v2_msg(&mut writer, NetworkMessage::Pong(n))
+                        .await
+                        .unwrap();
+                    break;
+                }
+                _ => {}
+            }
+        }
+        if step == 0 {
+            cli.peers.set_mock_now(peer_t0 + 121);
+        }
+    }
+    rbitcoin_net::v2::write_v2_msg(&mut writer, NetworkMessage::Ping(7))
+        .await
+        .unwrap();
+    loop {
+        match fake_peer_next(&mut reader).await {
+            NetworkMessage::MemPool => panic!("asked inside the wait"),
+            NetworkMessage::Pong(7) => break,
+            _ => {}
+        }
+    }
+
+    // The wait has passed: the live session asks.
+    mp.mock_now
+        .store(t0 + MEMPOOL_REFUSAL_FIRST_WAIT_SECS, Ordering::Relaxed);
+    loop {
+        match fake_peer_next(&mut reader).await {
+            NetworkMessage::MemPool => break,
+            NetworkMessage::Ping(n) => {
+                rbitcoin_net::v2::write_v2_msg(&mut writer, NetworkMessage::Pong(n))
+                    .await
+                    .unwrap()
+            }
+            _ => {}
+        }
+    }
+    drop((reader, writer, tcp));
+    cli.shutdown().await;
+}
