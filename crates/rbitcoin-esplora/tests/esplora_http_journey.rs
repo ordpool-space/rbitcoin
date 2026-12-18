@@ -136,6 +136,31 @@ async fn wallet_pages_after_txid(addr: SocketAddr, sh1: &str) {
     foreign_chain_cursor_is_not_this_page(addr, sh1, &t1, &t3).await;
 }
 
+/// The confirmed rows of a `/txs` page with no mempool row on it: the
+/// `/txs/chain` page after `cursor` and the one after that, up to
+/// [`handlers::TXS_PAGE`] rows, since `/txs` is 50 rows in all and
+/// `/txs/chain` is 25.
+async fn chain_rows_of_a_txs_page(addr: SocketAddr, sh: &str, cursor: Option<&str>) -> Vec<Value> {
+    let mut rows: Vec<Value> = Vec::new();
+    let mut at = cursor.map(str::to_string);
+    while rows.len() < handlers::TXS_PAGE {
+        let path = match &at {
+            Some(c) => format!("/scripthash/{sh}/txs/chain/{c}"),
+            None => format!("/scripthash/{sh}/txs/chain"),
+        };
+        let (st, body) = http_get(addr, &path).await;
+        assert_eq!(st, 200, "{path}: {body}");
+        let page: Vec<Value> = serde_json::from_str(&body).unwrap();
+        let Some(last) = page.last() else {
+            break;
+        };
+        at = Some(last["txid"].as_str().unwrap().to_string());
+        rows.extend(page);
+    }
+    rows.truncate(handlers::TXS_PAGE);
+    rows
+}
+
 /// Combined `/txs` with a confirmed cursor is the chain page: the mempool tx
 /// stays off the body. A mempool cursor keeps only the mempool tail, then
 /// that same confirmed page. An unknown cursor stays 422.
@@ -144,26 +169,24 @@ async fn chain_cursor_matches_chain_page(pad: &HttpPad, mempool_tx: &bitcoin::Tr
     let mem_hex = display_txid(mempool_tx.compute_txid());
     let confirmed = block_hash_hex(pad.cbs.last().expect("tip coinbase"));
 
-    let (st, chain) = http_get(
-        pad.addr,
-        &format!("/scripthash/{sh}/txs/chain/{confirmed}"),
-    )
-    .await;
-    assert_eq!(st, 200, "{chain}");
+    let chain = chain_rows_of_a_txs_page(pad.addr, &sh, Some(&confirmed)).await;
     let (st, combined) = http_get(
         pad.addr,
         &format!("/scripthash/{sh}/txs?after_txid={confirmed}"),
     )
     .await;
     assert_eq!(st, 200, "{combined}");
-    assert_eq!(combined, chain, "confirmed cursor is the chain page");
+    assert_eq!(
+        serde_json::from_str::<Vec<Value>>(&combined).unwrap(),
+        chain,
+        "confirmed cursor is the chain page"
+    );
     assert!(
         !combined.contains(&mem_hex),
         "mempool tx on a confirmed cursor: {combined}"
     );
 
-    let (st, first_chain) = http_get(pad.addr, &format!("/scripthash/{sh}/txs/chain")).await;
-    assert_eq!(st, 200, "{first_chain}");
+    let first_chain = chain_rows_of_a_txs_page(pad.addr, &sh, None).await;
     let (st, after_mem) = http_get(
         pad.addr,
         &format!("/scripthash/{sh}/txs?after_txid={mem_hex}"),
@@ -171,7 +194,8 @@ async fn chain_cursor_matches_chain_page(pad: &HttpPad, mempool_tx: &bitcoin::Tr
     .await;
     assert_eq!(st, 200, "{after_mem}");
     assert_eq!(
-        after_mem, first_chain,
+        serde_json::from_str::<Vec<Value>>(&after_mem).unwrap(),
+        first_chain,
         "one mempool tx leaves an empty tail, then the confirmed page"
     );
     assert!(!after_mem.contains(&mem_hex), "{after_mem}");
@@ -715,13 +739,13 @@ async fn mempool_cursor_past_the_page_is_the_confirmed_page() {
     }
     admitted.sort_unstable();
     let past = block_hash_hex(admitted.last().unwrap());
-    let (st, chain) = http_get(pad.addr, &format!("/scripthash/{sh}/txs/chain")).await;
-    assert_eq!(st, 200, "{chain}");
+    let chain = chain_rows_of_a_txs_page(pad.addr, &sh, None).await;
     let (st, combined) =
         http_get(pad.addr, &format!("/scripthash/{sh}/txs?after_txid={past}")).await;
     assert_eq!(st, 200, "{combined}");
     assert_eq!(
-        combined, chain,
+        serde_json::from_str::<Vec<Value>>(&combined).unwrap(),
+        chain,
         "a mempool cursor past the page is the confirmed page"
     );
     let body = serde_json::to_vec(&json!([sh])).unwrap();
@@ -753,8 +777,7 @@ async fn mempool_cursor_past_the_page_is_the_confirmed_page() {
     let tail_ids = txids_of(&tail);
     assert!(!tail_ids.iter().any(|id| id == &first), "{tail}");
     let mid = block_hash_hex(&pad.cbs[80]);
-    let (st, chain) = http_get(pad.addr, &format!("/scripthash/{sh}/txs/chain/{mid}")).await;
-    assert_eq!(st, 200, "{chain}");
+    let chain = chain_rows_of_a_txs_page(pad.addr, &sh, Some(&mid)).await;
     let (st, posted) = http_post(
         pad.addr,
         &format!("/scripthashes/txs?after_txid={mid}"),
@@ -762,7 +785,11 @@ async fn mempool_cursor_past_the_page_is_the_confirmed_page() {
     )
     .await;
     assert_eq!(st, 200, "{posted}");
-    assert_eq!(posted, chain, "a chain cursor drops the mempool page");
+    assert_eq!(
+        serde_json::from_str::<Vec<Value>>(&posted).unwrap(),
+        chain,
+        "a chain cursor drops the mempool page"
+    );
     let foreign = hex_encode(script_hash(&[0x00]));
     let (st, missing) = http_post(
         pad.addr,
@@ -995,13 +1022,12 @@ async fn multi_mempool_dedups_skips_and_caps_before_json_build() {
     #[cfg(debug_assertions)]
     assert_eq!(pad.q.store().txs.sample_reset_body_decodes(), 0);
 
-    // Mixed 61 mempool + 2 confirmed rows across three scripts.
+    // Mixed 61 mempool + 2 confirmed rows across three scripts: 50 mempool
+    // rows fill the 50-row page, so no confirmed row follows.
     let mut mixed_mp = distinct_mp.clone();
     mixed_mp.push(shared_mp_id.clone());
     mixed_mp.sort_by(|a, b| b.cmp(a));
-    let mut expected_mixed = mixed_mp[..handlers::MEMPOOL_TX_PAGE].to_vec();
-    expected_mixed.push(c_new_id.clone());
-    expected_mixed.push(c_old_id.clone());
+    let expected_mixed = mixed_mp[..handlers::MEMPOOL_TX_PAGE].to_vec();
     let mixed_body = serde_json::to_vec(&json!([&sh_a, &sh_b, &shared_shs[0]])).unwrap();
     let (st, resp) = http_post(pad.addr, "/scripthashes/txs", &mixed_body).await;
     assert_eq!(st, 200, "{resp}");
@@ -1009,8 +1035,8 @@ async fn multi_mempool_dedups_skips_and_caps_before_json_build() {
     #[cfg(debug_assertions)]
     assert_eq!(
         pad.q.store().txs.sample_reset_body_decodes(),
-        handlers::MEMPOOL_TX_PAGE as u64 + 2,
-        "mixed page must build only 50 mempool + 2 confirmed txs"
+        handlers::MEMPOOL_TX_PAGE as u64,
+        "mixed page must build only the 50 mempool txs"
     );
 
     let (st, resp) = http_post(
@@ -2711,6 +2737,107 @@ async fn txs_summary_page_is_electrs_5000() {
     assert_eq!(st, 200, "{body}");
     assert_eq!(txids_of(&body).len(), 50, "POST cursor rows");
     assert_eq!(txids_of(&body), newest[10..].to_vec(), "POST cursor");
+    handle.shutdown().await;
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// mempool/electrs `e55bd2a` answers `/address/:a/txs`, `/scripthash/:h/txs`
+/// and `POST /scripthashes/txs` with at most `max_txs` rows in all, default
+/// `--rest-default-max-mempool-txs` 50 (`src/config.rs:253-257`): the
+/// mempool rows first, then confirmed rows up to that total
+/// (`src/rest.rs:1011-1020` for one script, `:1110-1119` for the post). A
+/// confirmed cursor continues with 50 confirmed rows, and 50 mempool rows
+/// leave no confirmed row.
+#[tokio::test(flavor = "current_thread")]
+async fn txs_page_is_fifty_rows_in_all_as_electrs() {
+    use bitcoin::absolute::LockTime;
+    use bitcoin::consensus::encode::serialize_hex;
+    use bitcoin::hashes::Hash;
+    use bitcoin::transaction::Version as TxVersion;
+    use bitcoin::{Amount, OutPoint, ScriptBuf, Sequence, Transaction, TxIn, TxOut, Witness};
+
+    let (dir, q) = temp_query("txs-page-fifty");
+    let q = Arc::new(q);
+    let mp_dir = dir.join("mp");
+    std::fs::create_dir_all(&mp_dir).unwrap();
+    let hub = rbitcoin_net::MempoolHub::open(&mp_dir, Arc::clone(&q)).unwrap();
+    hub.set_relay_enabled(true);
+    let cfg = EsploraConfig::with_network("127.0.0.1:0".parse().unwrap(), Network::Regtest);
+    let handle = run_esplora(cfg, Arc::clone(&q), Some(Arc::clone(&hub)))
+        .await
+        .expect("listen");
+    let mut pad = HttpPad {
+        q,
+        hub,
+        addr: handle.local_addr,
+        cbs: Vec::new(),
+        hashes: Vec::new(),
+        tip_fk: Fk::NULL,
+    };
+    for _ in 0..160u32 {
+        pad.connect(Vec::new());
+    }
+    let sh = hex_encode(script_hash(&[0x51]));
+    let one = serde_json::to_vec(&json!([sh])).unwrap();
+    let confirmed = |body: &str| -> (usize, usize) {
+        let rows: Vec<Value> = serde_json::from_str(body).unwrap();
+        let conf = rows
+            .iter()
+            .filter(|r| r["status"]["confirmed"] == true)
+            .count();
+        (rows.len() - conf, conf)
+    };
+
+    let (st, body) = http_get(pad.addr, &format!("/scripthash/{sh}/txs")).await;
+    assert_eq!(st, 200, "{body}");
+    assert_eq!(confirmed(&body), (0, 50), "no mempool: 50 confirmed");
+    let last = txids_of(&body).pop().unwrap();
+    let (st, next) =
+        http_get(pad.addr, &format!("/scripthash/{sh}/txs?after_txid={last}")).await;
+    assert_eq!(st, 200, "{next}");
+    assert_eq!(confirmed(&next), (0, 50), "confirmed cursor: 50 confirmed");
+    let (st, posted) = http_post(pad.addr, "/scripthashes/txs", &one).await;
+    assert_eq!(st, 200, "{posted}");
+    assert_eq!(confirmed(&posted), (0, 50), "POST: 50 confirmed");
+
+    let spend = |i: usize| Transaction {
+        version: TxVersion::TWO,
+        lock_time: LockTime::ZERO,
+        input: vec![TxIn {
+            previous_output: OutPoint {
+                txid: bitcoin::Txid::from_byte_array(pad.cbs[i]),
+                vout: 0,
+            },
+            script_sig: ScriptBuf::new(),
+            sequence: Sequence::MAX,
+            witness: Witness::new(),
+        }],
+        output: vec![TxOut {
+            value: Amount::from_sat(50_0000_0000 - 2_000),
+            script_pubkey: ScriptBuf::from_bytes(vec![0x51]),
+        }],
+    };
+    for i in 0..3 {
+        let (st, body) = http_post(pad.addr, "/tx", serialize_hex(&spend(i)).as_bytes()).await;
+        assert_eq!(st, 200, "POST /tx {i}: {body}");
+    }
+    let (st, body) = http_get(pad.addr, &format!("/scripthash/{sh}/txs")).await;
+    assert_eq!(st, 200, "{body}");
+    assert_eq!(confirmed(&body), (3, 47), "3 mempool, then 47 confirmed");
+    let (st, posted) = http_post(pad.addr, "/scripthashes/txs", &one).await;
+    assert_eq!(st, 200, "{posted}");
+    assert_eq!(confirmed(&posted), (3, 47), "POST: 3 mempool, then 47 confirmed");
+
+    for i in 3..50 {
+        let (st, body) = http_post(pad.addr, "/tx", serialize_hex(&spend(i)).as_bytes()).await;
+        assert_eq!(st, 200, "POST /tx {i}: {body}");
+    }
+    let (st, body) = http_get(pad.addr, &format!("/scripthash/{sh}/txs")).await;
+    assert_eq!(st, 200, "{body}");
+    assert_eq!(confirmed(&body), (50, 0), "50 mempool rows fill the page");
+    let (st, posted) = http_post(pad.addr, "/scripthashes/txs", &one).await;
+    assert_eq!(st, 200, "{posted}");
+    assert_eq!(confirmed(&posted), (50, 0), "POST: 50 mempool rows fill the page");
     handle.shutdown().await;
     let _ = std::fs::remove_dir_all(&dir);
 }

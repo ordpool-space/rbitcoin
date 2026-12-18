@@ -46,6 +46,13 @@ pub const MEMPOOL_TX_PAGE: usize = 50;
 /// `:1281-1282`).
 #[doc(hidden)]
 pub const SUMMARY_TX_PAGE: usize = 5000;
+/// Rows of one `/txs` page in all, mempool rows first and confirmed rows
+/// after them up to that total: mempool/electrs `e55bd2a` `max_txs`, whose
+/// default is `--rest-default-max-mempool-txs`, 50 (`src/config.rs:253-257`,
+/// read at `src/rest.rs:978` for one script and `:1077` for
+/// `POST /scripthashes/txs`).
+#[doc(hidden)]
+pub const TXS_PAGE: usize = 50;
 
 #[doc(hidden)]
 pub type JoinBag = HashMap<[u8; 32], Arc<ShJoinSlot>>;
@@ -1988,7 +1995,14 @@ pub fn combined_txs(
         },
         MempoolPage::Absent => after,
     };
-    let filter = HistoryFilter::esplora_chain_page(chain_after);
+    // mempool/electrs fills the page with confirmed rows up to `TXS_PAGE` in
+    // all, and reads no chain once the mempool rows fill it.
+    let rest = TXS_PAGE.saturating_sub(out.len());
+    if rest == 0 {
+        return json_reply_here(out);
+    }
+    let mut filter = HistoryFilter::esplora_chain_page(chain_after);
+    filter.limit = Some(rest);
     let (page, view) = match sh_at_view(
         st,
         sh,
@@ -2383,7 +2397,18 @@ pub fn multi_txs(
                 (None, Some(id)) if tx_confirmed_at_view(&st.query, &id, view)? => Some(id),
                 _ => None,
             };
-            let filter = multi_page_filter(chain_after, scripts.len());
+            let mut rows = if chain_after.is_none() {
+                build_multi_mempool_rows(st, &mempool.entries, Some(view))?
+            } else {
+                Vec::new()
+            };
+            // Confirmed rows up to `TXS_PAGE` in all, as for one script.
+            let rest = TXS_PAGE.saturating_sub(rows.len());
+            if rest == 0 {
+                return Ok(BulkPage::Rows(rows));
+            }
+            let mut filter = multi_page_filter(chain_after, scripts.len());
+            filter.limit = Some(rest);
             let chain_items = match collect_bulk_pages(
                 &st.query,
                 &scripts,
@@ -2395,11 +2420,6 @@ pub fn multi_txs(
                 BulkPage::Rows(items) => items,
                 BulkPage::CursorMissing => return Ok(BulkPage::CursorMissing),
                 BulkPage::Stale => return Ok(BulkPage::Stale),
-            };
-            let mut rows = if chain_after.is_none() {
-                build_multi_mempool_rows(st, &mempool.entries, Some(view))?
-            } else {
-                Vec::new()
             };
             let chain = history_items_to_tx_json(&st.query, &chain_items, st.network, view)?;
             rows.extend(chain);

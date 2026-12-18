@@ -189,10 +189,10 @@ fn row_txids(rows: &[Value]) -> Vec<&str> {
 }
 
 /// Script A has 30 creates, all newer than script B's 30. The merged `/txs`
-/// page is 25. The second page is A's remainder plus the front of B, and the
-/// third page is the rest of B. The merged `/txs/summary` page is 5000, so it
-/// holds all 60, and a cursor continues in the merged order. One script over the create cap still returns 200
-/// and leaves the wallet join slot empty.
+/// page is 50 rows: all of A and the front of B, then the rest of B. The
+/// merged `/txs/summary` page is 5000, so it holds all 60, and a cursor
+/// continues in the merged order. One script over the create cap still
+/// returns 200 and leaves the wallet join slot empty.
 #[tokio::test]
 async fn multi_page_is_one_newest_window_per_script() {
     let (_a, spk_a) = regtest_p2wpkh();
@@ -220,10 +220,10 @@ async fn multi_page_is_one_newest_window_per_script() {
     }
     let a_new: Vec<&str> = newer.iter().rev().map(String::as_str).collect();
     let b_new: Vec<&str> = older.iter().rev().map(String::as_str).collect();
-    let page1: Vec<&str> = a_new[..25].to_vec();
-    let mut page2: Vec<&str> = a_new[25..].to_vec();
-    page2.extend_from_slice(&b_new[..20]);
-    let page3: Vec<&str> = b_new[20..].to_vec();
+    let mut all: Vec<&str> = a_new.clone();
+    all.extend_from_slice(&b_new);
+    let page1: Vec<&str> = all[..50].to_vec();
+    let page2: Vec<&str> = all[50..].to_vec();
 
     q.set_max_sh_creates(100);
     let q = Arc::new(q);
@@ -238,40 +238,32 @@ async fn multi_page_is_one_newest_window_per_script() {
     #[cfg(debug_assertions)]
     assert_eq!(
         q.store().txs.sample_reset_body_decodes(),
-        25,
-        "page 1 must reconstruct only the 25 surviving confirmed txs"
+        50,
+        "page 1 must reconstruct only the 50 surviving confirmed txs"
     );
     assert_eq!(cache.lock().unwrap().bulk_len("wallet"), 0);
-    let rows = post_wallet_rows(&app, "/scripthashes/txs", &body, Some(page1[24])).await;
+    let rows = post_wallet_rows(&app, "/scripthashes/txs", &body, Some(page1[49])).await;
     assert_eq!(row_txids(&rows), page2);
     #[cfg(debug_assertions)]
     assert_eq!(
         q.store().txs.sample_reset_body_decodes(),
-        25,
-        "page 2 must reconstruct only the 25 surviving confirmed txs"
+        10,
+        "page 2 must reconstruct only the 10 surviving confirmed txs"
     );
     assert_eq!(cache.lock().unwrap().bulk_len("wallet"), 0);
-    let rows = post_wallet_rows(&app, "/scripthashes/txs", &body, Some(page2[24])).await;
-    assert_eq!(row_txids(&rows), page3);
-    #[cfg(debug_assertions)]
-    assert_eq!(
-        q.store().txs.sample_reset_body_decodes(),
-        10,
-        "page 3 must reconstruct only the 10 surviving confirmed txs"
-    );
+    let rows = post_wallet_rows(&app, "/scripthashes/txs", &body, Some(page2[9])).await;
+    assert!(row_txids(&rows).is_empty(), "{rows:?}");
 
     // `/txs/summary` pages are 5000 rows: all 60 in the merged order, and
     // from a cursor the rest of that order.
-    let mut all: Vec<&str> = a_new.clone();
-    all.extend_from_slice(&b_new);
     let rows = post_wallet_rows(&app, "/scripthashes/txs/summary", &body, None).await;
     assert_eq!(row_txids(&rows), all);
     assert!(rows.iter().all(|v| v["value"] == 1_0000_0000));
-    let rows = post_wallet_rows(&app, "/scripthashes/txs/summary", &body, Some(page1[24])).await;
+    let rows = post_wallet_rows(&app, "/scripthashes/txs/summary", &body, Some(all[24])).await;
     assert_eq!(row_txids(&rows), all[25..].to_vec());
     assert!(rows.iter().all(|v| v["value"] == 1_0000_0000));
-    let rows = post_wallet_rows(&app, "/scripthashes/txs/summary", &body, Some(page2[24])).await;
-    assert_eq!(row_txids(&rows), page3);
+    let rows = post_wallet_rows(&app, "/scripthashes/txs/summary", &body, Some(all[49])).await;
+    assert_eq!(row_txids(&rows), page2);
     let _ = std::fs::remove_dir_all(&dir);
 }
 
