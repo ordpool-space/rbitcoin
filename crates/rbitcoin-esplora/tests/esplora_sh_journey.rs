@@ -995,3 +995,186 @@ async fn transaction_past_the_output_cap_is_503() {
     handle.shutdown().await;
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// A regtest P2WPKH script paid at height 1 by a two-output and a
+/// one-output transaction, and at height 2 by a one-output transaction.
+fn three_creates_over_two_heights(
+    name: &str,
+) -> (
+    rbitcoin_query::testutil::TempDir,
+    Query,
+    String,
+    bitcoin::ScriptBuf,
+    [u8; 32],
+) {
+    let (addr, spk) = regtest_p2wpkh();
+    let (dir, q) = temp_query(name);
+    let (h0, cb0) = coinbase(0, Fk::NULL, None);
+    let fk0 = q.connect_block(Height(0), &h0, &[cb0]).unwrap();
+    let (h1, cb1) = coinbase(1, fk0, Some(h0.hash));
+    let fk1 = q
+        .connect_block(
+            Height(1),
+            &h1,
+            &[
+                cb1,
+                pay_outputs(0x51, 2, spk.as_bytes()),
+                pay_outputs(0x52, 1, spk.as_bytes()),
+            ],
+        )
+        .unwrap();
+    let (h2, cb2) = coinbase(2, fk1, Some(h1.hash));
+    q.connect_block(Height(2), &h2, &[cb2, pay_outputs(0x53, 1, spk.as_bytes())])
+        .unwrap();
+    (dir, q, addr, spk, h2.hash)
+}
+
+/// `/utxo` lists confirmed rows as Electrum `listunspent` does: height
+/// ascending, then output index. electrs gives no order (a `HashMap`), so
+/// COMPAT records this order as rbitcoin's own and not a deviation.
+#[tokio::test]
+async fn utxo_rows_are_in_listunspent_order() {
+    let (dir, q, addr, spk, _) = three_creates_over_two_heights("esplora-utxo-order");
+    let sh = hex_encode(script_hash(spk.as_bytes()));
+    let cfg = EsploraConfig::with_network("127.0.0.1:0".parse().unwrap(), Network::Regtest);
+    let handle = run_esplora(cfg, Arc::new(q), None).await.expect("listen");
+    for path in [format!("/address/{addr}/utxo"), format!("/scripthash/{sh}/utxo")] {
+        let (st, body) = http_get(handle.local_addr, &path).await;
+        assert_eq!(st, 200, "{path}: {body}");
+        let rows: Value = serde_json::from_str(&body).unwrap();
+        let order: Vec<(u64, u64)> = rows
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|r| {
+                (
+                    r["status"]["block_height"].as_u64().unwrap(),
+                    r["vout"].as_u64().unwrap(),
+                )
+            })
+            .collect();
+        assert_eq!(order, [(1, 0), (1, 0), (1, 1), (2, 0)], "{path}: {body}");
+    }
+    handle.shutdown().await;
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// The member names of every JSON object in `body`, in the order they are
+/// written. Reads the text itself, so it sees the order whatever map type
+/// `serde_json` was built with.
+fn json_object_keys(body: &str) -> Vec<Vec<String>> {
+    let b = body.as_bytes();
+    let mut done = Vec::new();
+    // Per open container: Some(keys) for an object, None for an array.
+    let mut stack: Vec<Option<Vec<String>>> = Vec::new();
+    let mut expect_key = false;
+    let mut i = 0;
+    while i < b.len() {
+        match b[i] {
+            b'{' => {
+                stack.push(Some(Vec::new()));
+                expect_key = true;
+            }
+            b'[' => {
+                stack.push(None);
+                expect_key = false;
+            }
+            b'}' | b']' => {
+                if let Some(Some(keys)) = stack.pop() {
+                    done.push(keys);
+                }
+                expect_key = false;
+            }
+            b',' => expect_key = matches!(stack.last(), Some(Some(_))),
+            b'"' => {
+                let start = i + 1;
+                i += 1;
+                while b[i] != b'"' {
+                    i += if b[i] == b'\\' { 2 } else { 1 };
+                }
+                if expect_key {
+                    if let Some(Some(keys)) = stack.last_mut() {
+                        keys.push(body[start..i].to_string());
+                    }
+                    expect_key = false;
+                }
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    done
+}
+
+/// Every JSON object is written with its member names in alphabetical
+/// order, where electrs writes its struct field order. COMPAT accepts this
+/// order: member order carries no meaning (RFC 8259 section 4).
+#[tokio::test]
+async fn json_object_keys_are_in_alphabetical_order() {
+    let (dir, q, addr, spk, tip) = three_creates_over_two_heights("esplora-key-order");
+    let sh = hex_encode(script_hash(spk.as_bytes()));
+    let paid = block_hash_hex(&pay_outputs(0x53, 1, spk.as_bytes()).tx.txid);
+    let cfg = EsploraConfig::with_network("127.0.0.1:0".parse().unwrap(), Network::Regtest);
+    let handle = run_esplora(cfg, Arc::new(q), None).await.expect("listen");
+    let tip = block_hash_hex(&tip);
+    let mut objects = 0;
+    for path in [
+        format!("/address/{addr}"),
+        format!("/scripthash/{sh}/utxo"),
+        format!("/scripthash/{sh}/txs"),
+        format!("/scripthash/{sh}/txs/summary"),
+        format!("/block/{tip}"),
+        format!("/block/{tip}/status"),
+        format!("/tx/{paid}"),
+        format!("/tx/{paid}/status"),
+        format!("/tx/{paid}/outspends"),
+        "/blocks".to_string(),
+    ] {
+        let (st, body) = http_get(handle.local_addr, &path).await;
+        assert_eq!(st, 200, "{path}: {body}");
+        for keys in json_object_keys(&body) {
+            let mut sorted = keys.clone();
+            sorted.sort();
+            assert_eq!(keys, sorted, "{path}: {body}");
+            objects += 1;
+        }
+    }
+    assert!(objects > 20, "{objects} objects");
+    handle.shutdown().await;
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A path cursor that is not 64 hex digits is 422 `after_txid not found`,
+/// the answer for a well-formed cursor the script's history does not hold.
+/// mempool/electrs and Blockstream/electrs drop such a cursor and answer
+/// the first page, which a client cannot tell from a real first page.
+#[tokio::test]
+async fn bad_path_cursors_are_422() {
+    let (dir, q, addr, spk, _) = three_creates_over_two_heights("esplora-cursor-shape");
+    let sh = hex_encode(script_hash(spk.as_bytes()));
+    let own = block_hash_hex(&pay_outputs(0x53, 1, spk.as_bytes()).tx.txid);
+    let cfg = EsploraConfig::with_network("127.0.0.1:0".parse().unwrap(), Network::Regtest);
+    let handle = run_esplora(cfg, Arc::new(q), None).await.expect("listen");
+    let prefixed = format!("0x{own}");
+    let foreign = "ee".repeat(32);
+    for bad in ["zz", "00", &"g".repeat(64), &prefixed, &foreign] {
+        for r in [
+            format!("/address/{addr}/txs/chain/{bad}"),
+            format!("/scripthash/{sh}/txs/chain/{bad}"),
+            format!("/address/{addr}/txs/summary/{bad}"),
+            format!("/scripthash/{sh}/txs/summary/{bad}"),
+        ] {
+            let (st, body) = http_get(handle.local_addr, &r).await;
+            assert_eq!((st, body.as_str()), (422, "after_txid not found"), "{r}");
+        }
+    }
+    for r in [
+        format!("/address/{addr}/txs/chain/{own}"),
+        format!("/scripthash/{sh}/txs/summary/{own}"),
+    ] {
+        let (st, body) = http_get(handle.local_addr, &r).await;
+        assert_eq!(st, 200, "{r}: {body}");
+    }
+    handle.shutdown().await;
+    let _ = std::fs::remove_dir_all(&dir);
+}

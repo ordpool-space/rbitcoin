@@ -1691,8 +1691,8 @@ pub async fn scripthash_txs_chain_cursor(
         Ok(sh) => sh,
         Err(r) => return r,
     };
-    let Ok(after) = parse_hash32(&last) else {
-        return not_found();
+    let Ok(after) = hash_or_400(&last) else {
+        return after_txid_not_found();
     };
     spawn_join(move || chain_page_sh(&st, &sh, Some(after), asof, client.as_deref())).await
 }
@@ -1719,8 +1719,8 @@ pub async fn address_txs_chain_cursor(
         Ok(sh) => sh,
         Err(r) => return r,
     };
-    let Ok(after) = parse_hash32(&last) else {
-        return not_found();
+    let Ok(after) = hash_or_400(&last) else {
+        return after_txid_not_found();
     };
     spawn_join(move || chain_page_sh(&st, &sh, Some(after), asof, client.as_deref())).await
 }
@@ -1800,8 +1800,8 @@ pub async fn scripthash_txs_summary_cursor(
         Ok(sh) => sh,
         Err(r) => return r,
     };
-    let Ok(after) = parse_hash32(&last) else {
-        return not_found();
+    let Ok(after) = hash_or_400(&last) else {
+        return after_txid_not_found();
     };
     spawn_join(move || summary_page_sh(&st, &sh, Some(after), asof, client.as_deref())).await
 }
@@ -1835,8 +1835,8 @@ pub async fn address_txs_summary_cursor(
         Ok(sh) => sh,
         Err(r) => return r,
     };
-    let Ok(after) = parse_hash32(&last) else {
-        return not_found();
+    let Ok(after) = hash_or_400(&last) else {
+        return after_txid_not_found();
     };
     spawn_join(move || summary_page_sh(&st, &sh, Some(after), asof, client.as_deref())).await
 }

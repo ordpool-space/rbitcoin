@@ -23,8 +23,9 @@ info:
     txid is **404** `Transaction not found` (`Transaction not found or is
     unconfirmed` on the merkle proofs), an unknown block **404** `Block not
     found`. `/internal/*`, `/block/{hash}/txs/summary`,
-    `/tx/{txid}/out/{vout}`, `?asof=` and a path cursor keep **404** `Not
-    Found` for a malformed hash.
+    `/tx/{txid}/out/{vout}` and `?asof=` keep **404** `Not Found` for a
+    malformed hash. A path cursor that is not 64 hex digits is **422**
+    `after_txid not found`.
 
     ## Stored block reads
     Hash-addressed block routes admit active blocks and blocks disconnected
@@ -651,7 +652,7 @@ paths:
     get:
       tags: [addresses]
       summary: Next 25 confirmed txs after `last_seen_txid`
-      description: A well-formed txid that is not in this script's confirmed history is 422 `after_txid not found`. A bad address is 400; 404 is a malformed cursor or a bad `asof`.
+      description: A well-formed txid that is not in this script's confirmed history is 422 `after_txid not found`. A bad address is 400, a malformed cursor 422; 404 is a bad `asof`.
       parameters:
         - { $ref: "#/components/parameters/Address" }
         - { $ref: "#/components/parameters/LastSeenTxid" }
@@ -678,7 +679,7 @@ paths:
     get:
       tags: [addresses]
       summary: Next 25 confirmed txs after `last_seen_txid`
-      description: A well-formed txid that is not in this script's confirmed history is 422 `after_txid not found`. A bad scripthash is 400; 404 is a malformed cursor or a bad `asof`.
+      description: A well-formed txid that is not in this script's confirmed history is 422 `after_txid not found`. A bad scripthash is 400, a malformed cursor 422; 404 is a bad `asof`.
       parameters:
         - { $ref: "#/components/parameters/Scripthash" }
         - { $ref: "#/components/parameters/LastSeenTxid" }
@@ -1349,7 +1350,7 @@ components:
       content: { text/plain: { schema: { type: string } } }
     AsOfNotFound:
       description: |
-        A malformed path cursor, or an `asof` block that is malformed, unknown, off the best chain, or ahead of the scripthash index.
+        An `asof` block that is malformed, unknown, off the best chain, or ahead of the scripthash index.
         A valid address or scripthash with no history is 200 (zero stats, or an empty array), not 404.
       headers: { X-Powered-By: { $ref: "#/components/headers/PoweredBy" } }
       content: { text/plain: { schema: { type: string } } }
@@ -1363,7 +1364,7 @@ components:
       content: { text/plain: { schema: { type: string } } }
     AfterTxidNotFound:
       description: |
-        Body is `after_txid not found` when a query `after_txid` or a path `last_seen_txid` is well-formed but not in that history.
+        Body is `after_txid not found` when a query `after_txid` or a path `last_seen_txid` is not in that history, and when a path `last_seen_txid` is not 64 hex digits.
         On POST, more than 300 scripts is `body too long` with this same status.
       headers: { X-Powered-By: { $ref: "#/components/headers/PoweredBy" } }
       content: { text/plain: { schema: { type: string } } }

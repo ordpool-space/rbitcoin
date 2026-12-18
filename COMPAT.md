@@ -720,6 +720,10 @@ Unstamped stale summaries return **404** without reconstructing witnesses.
 JSON `bits` is the compact-target **u32** (Esplora schema, not Core hex).
 `size` / `weight` are BIP144 total size and BIP141 weight (witness included).
 
+### JSON object key order
+
+Every JSON object is written with its member names in alphabetical order (`serde_json` without `preserve_order`); mempool/electrs writes them in its struct field order. Member order carries no meaning (RFC 8259 section 4) and a parser that reads by name sees the same document, so this order is kept and is no deviation to fix. A client must not depend on the order of an object's members. `json_object_keys_are_in_alphabetical_order` pins the order rbitcoin writes.
+
 ### Errors on malformed and unknown path segments
 
 Status and plain-text body follow mempool/electrs `e55bd2a` (rule 2, `src/rest.rs`):
@@ -736,7 +740,7 @@ Status and plain-text body follow mempool/electrs `e55bd2a` (rule 2, `src/rest.r
 | unknown txid on `/tx/:txid` and its `/hex`, `/raw`, `/outspends` | **404** `Transaction not found` | `:1375`, `:1419`, `:1493` |
 | unknown or unconfirmed txid on `/merkle-proof`, `/merkleblock-proof` | **404** `Transaction not found or is unconfirmed` | `:1445`, `:1461` |
 
-These hold on every `/address/:address` and `/scripthash/:hash` route (stats, `/utxo`, `/txs`, `/txs/chain[/:last_seen_txid]`, `/txs/mempool`, `/txs/summary[/:last_seen_txid]`) and on every `/block/:hash` and `/tx/:txid` route above, `/status` included for a malformed segment. The address or scripthash is read before a path cursor, so a bad one answers its 400 whatever the cursor is; electrs drops an unparseable cursor (`:1159`, `:1203`). Blockstream/electrs `a5e1bd6` words three of these differently (`Invalid hex string` for a hash, `Invalid scripthash` for any bad scripthash, the parser's own text for an address); mempool/electrs has every one of these routes, so rule 3 does not apply. `/internal/*`, `/block/:hash/txs/summary`, `/tx/:txid/out/:vout`, the `?asof=` parameter, a malformed path cursor and unknown paths keep **404** `Not Found`.
+These hold on every `/address/:address` and `/scripthash/:hash` route (stats, `/utxo`, `/txs`, `/txs/chain[/:last_seen_txid]`, `/txs/mempool`, `/txs/summary[/:last_seen_txid]`) and on every `/block/:hash` and `/tx/:txid` route above, `/status` included for a malformed segment. The address or scripthash is read before a path cursor, so a bad one answers its 400 whatever the cursor is; electrs drops an unparseable cursor (`:1159`, `:1203`). Blockstream/electrs `a5e1bd6` words three of these differently (`Invalid hex string` for a hash, `Invalid scripthash` for any bad scripthash, the parser's own text for an address); mempool/electrs has every one of these routes, so rule 3 does not apply. `/internal/*`, `/block/:hash/txs/summary`, `/tx/:txid/out/:vout`, the `?asof=` parameter and unknown paths keep **404** `Not Found`. A malformed path cursor is **422** (Address / scripthash row).
 
 Rows that win over mempool/electrs:
 
@@ -815,9 +819,11 @@ No `--sh-index`.
 `:hash` and `POST /scripthashes/*` entries are `sha256(scriptPubKey)` hex in digest order, as electrs reads them (Electrum's scripthash is the same bytes reversed).
 This row covers stats + `/utxo` + `/txs` + `/txs/mempool` + `/txs/chain[/:last_seen_txid]` + `/txs/summary[/:last_seen_txid]` (dialect; next row).
 `/utxo` matches Electrum listunspent (mempool funding + drop mempool-spent confirmed).
+Its confirmed rows are in listunspent order, height ascending, then output index (pinned by `utxo_rows_are_in_listunspent_order`), and the mempool rows follow them. mempool/electrs `e55bd2a` gives no order: it lists the confirmed outputs from a `HashMap` and appends the mempool ones (`src/new_index/schema.rs:107`, `:952-953`; `src/new_index/query.rs:107-116`), so a client cannot rely on any order there and this one is no deviation.
 `/txs` and `/txs/mempool` use full Esplora tx JSON for mempool-only rows (wire from the hub).
 `?after_txid=` on `/txs` and `/txs/summary` skips through that tx (mempool then chain).
 Unknown or unparseable → **422** `after_txid not found`.
+So is a path cursor (`/txs/chain/:last_seen_txid`, `/txs/summary/:last_seen_txid`) that is not 64 hex digits, a `0x` prefix included, pinned by `bad_path_cursors_are_422`. This row wins over mempool/electrs `e55bd2a` (`src/rest.rs:1159`, `:1203`) and Blockstream/electrs `a5e1bd6` (`src/rest.rs:1464`, `/txs/chain` only), which drop such a cursor and answer the first page: a client cannot tell that page from the one it asked for, and a cursor that cannot be read must not return rows the client did not ask for.
 A mempool-only cursor past the first 50 mempool rows returns the confirmed page.
 `POST /addresses/txs` and `POST /scripthashes/txs` (and `/txs/summary`) take a JSON array (max **300**; over → **422** `body too long`).
 Unique scripts join once per request and merge newest-first into one page of 25 confirmed rows (mempool rows stay in front on `/txs`, up to 50 per page merged from each script's first 50; continuing through mempool rows beyond 50 requires passing the 50th mempool txid as `?after_txid=`, since a confirmed cursor advances only the confirmed page).
@@ -878,6 +884,7 @@ A target without an estimate is left out.
 When none has one, mainnet is **503** `fee estimates unavailable` and every other network is **200** `{}`.
 A 200, `{}` included, carries `Cache-Control: public, max-age=10`, as mempool/electrs `e55bd2a` and Blockstream/electrs `a5e1bd6` send every `/fee-estimates` answer (`TTL_SHORT`, `src/rest.rs`); the mainnet 503 carries no `Cache-Control`, like electrs' error answers; whether an intermediary stores it is left to that intermediary's policy.
 mempool.space `/api/v1/fees/recommended` is its backend's surface, not served here (**404**).
+The values are the node's own `estimatesmartfee` (the Fee row, rule 1): mempool/electrs `e55bd2a` and Blockstream/electrs `a5e1bd6` pass their bitcoind's `estimatesmartfee` through (`src/rest.rs:1788`, `:1764`; `estimate_fee_map`, `src/new_index/query.rs:213-233`, `:303-346`), and rbitcoin is that node, so there is no other daemon to ask. Where rbitcoin's estimate differs from Core's, the Fee row records it. `esplora_broadcast_visible_in_rpc_and_electrum` (`crates/rbitcoin-test/tests/cross_surface.rs`) pins `/fee-estimates` to the RPC and Electrum estimates.
 
 ### `/mempool/removed`
 
