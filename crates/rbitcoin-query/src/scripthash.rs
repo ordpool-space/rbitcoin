@@ -296,6 +296,8 @@ pub const NEWEST_TAIL_CHUNK: usize = 256;
 pub struct NewestPageScan {
     pub high: u32,
     pub strict: bool,
+    /// The cursor's fk when `strict`: its place inside `high`.
+    pub after_fk: Option<Fk>,
 }
 
 #[doc(hidden)]
@@ -372,7 +374,10 @@ pub enum HistoryOrder {
     /// Electrum: ascending height.
     #[default]
     HeightAsc,
-    /// Esplora chain pages: newest first (height desc, then txid desc for stability).
+    /// Esplora chain pages: newest first, height desc, then block position
+    /// desc (the tx fk, which follows the block's tx order), then txid desc,
+    /// as electrs orders `TxHistoryKey { confirmed_height, tx_position }` in
+    /// reverse.
     NewestFirst,
 }
 
@@ -398,10 +403,10 @@ pub struct HistoryFilter {
     /// stays set so the caller can see this scripthash did not contain it.
     /// Single-address pages leave this false.
     pub after_absent_keeps_older: bool,
-    /// Confirmed height of `after_txid`. The newest-page walk fills this
-    /// when `after_absent_keeps_older` is set. `None` keeps every row the
-    /// walk already bounded.
-    pub after_height: Option<i64>,
+    /// Confirmed height and fk of `after_txid`. The newest-page walk fills
+    /// this when `after_absent_keeps_older` is set. `None` keeps every row
+    /// the walk already bounded.
+    pub after_height: Option<(i64, Fk)>,
 }
 
 impl Default for HistoryFilter {
@@ -493,7 +498,12 @@ pub fn apply_history_filter(
             out.sort_by(|a, b| a.height.cmp(&b.height).then_with(|| a.txid.cmp(&b.txid)));
         }
         HistoryOrder::NewestFirst => {
-            out.sort_by(|a, b| b.height.cmp(&a.height).then_with(|| b.txid.cmp(&a.txid)));
+            out.sort_by(|a, b| {
+                b.height
+                    .cmp(&a.height)
+                    .then_with(|| b.tx_fk.0.cmp(&a.tx_fk.0))
+                    .then_with(|| b.txid.cmp(&a.txid))
+            });
         }
     }
 
@@ -506,8 +516,18 @@ pub fn apply_history_filter(
             // so a merged page can still use them. `cursor_missing` tells
             // the caller the cursor itself was absent.
             cursor_missing = true;
-            if let Some(high) = filter.after_height {
-                out.retain(|i| i.height < high || (i.height == high && i.txid < after));
+            if let Some((high, at)) = filter.after_height {
+                // Same height: older is the lower sort key of `filter.order`.
+                let by_fk = filter.order == HistoryOrder::NewestFirst;
+                out.retain(|i| {
+                    i.height < high
+                        || (i.height == high
+                            && if by_fk {
+                                i.tx_fk.0 < at.0
+                            } else {
+                                i.txid < after
+                            })
+                });
             }
         } else {
             // Not this history. Empty, not the first page: a wallet that
@@ -1817,6 +1837,7 @@ impl Query {
             return Ok(Some(NewestPageScan {
                 high,
                 strict: false,
+                after_fk: None,
             }));
         };
         let Some((fk, h)) = self.store.get_fk_by_txid_tip_height(&txid)? else {
@@ -1836,6 +1857,7 @@ impl Query {
         Ok(Some(NewestPageScan {
             high: h,
             strict: true,
+            after_fk: Some(fk),
         }))
     }
 
@@ -2368,8 +2390,8 @@ impl Query {
             });
         }
         let mut applied = filter.clone();
-        if applied.after_absent_keeps_older && scan.strict {
-            applied.after_height = Some(i64::from(scan.high));
+        if applied.after_absent_keeps_older {
+            applied.after_height = scan.after_fk.map(|fk| (i64::from(scan.high), fk));
         }
         let filtered = apply_history_filter(&items, &applied);
         let rows = filtered

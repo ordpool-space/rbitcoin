@@ -137,7 +137,7 @@ fn after_absent_keeps_older_than_the_cursor_height() {
         after_txid: Some(after),
         order: HistoryOrder::HeightAsc,
         after_absent_keeps_older: true,
-        after_height: Some(10),
+        after_height: Some((10, Fk::NULL)),
     };
     let got = apply_history_filter(&items, &f);
     assert!(got.cursor_missing);

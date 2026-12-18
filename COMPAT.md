@@ -792,6 +792,7 @@ This row covers stats + `/utxo` + `/txs` + `/txs/mempool` + `/txs/chain[/:last_s
 `/utxo` matches Electrum listunspent (mempool funding + drop mempool-spent confirmed).
 `/txs` and `/txs/mempool` use full Esplora tx JSON for mempool-only rows (wire from the hub).
 `?after_txid=` on `/txs` and `/txs/summary` skips through that tx (mempool then chain).
+Confirmed rows on `/txs`, `/txs/chain`, `/txs/summary` and the multi-script posts are newest first by height, and inside one block by the tx's position in the block, last first, as mempool/electrs `e55bd2a` (`TxHistoryKey { confirmed_height, tx_position }` big-endian, `src/new_index/schema.rs:1916-1922`, scanned in reverse; the `/txs` page re-sorted by height and `tx_position` at `src/rest.rs:1026-1033` and `:1125-1132`). A cursor continues in that order, and on a multi-script post a cursor of one script keeps the other scripts' rows of its block that come before it in the block.
 `/txs` answers at most 50 rows in all, its mempool rows first and confirmed rows after them up to that total, as mempool/electrs `e55bd2a` answers its `max_txs` default (`--rest-default-max-mempool-txs` 50, `src/config.rs:253-257`, `src/rest.rs:1011-1020`): 50 mempool rows leave no confirmed row, and a confirmed cursor gives 50 confirmed rows. Blockstream/electrs `a5e1bd6` answers up to 50 mempool rows plus 25 confirmed rows (`src/rest.rs:1428-1436`). `/txs/chain` stays 25 rows.
 Unknown or unparseable → **422** `after_txid not found`.
 A mempool-only cursor past the first 50 mempool rows returns the confirmed page.
