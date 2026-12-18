@@ -40,6 +40,12 @@ pub const MULTI_ADDRESS_LIMIT: usize = 300;
 /// Esplora mempool history on `/txs` and `/txs/mempool`.
 #[doc(hidden)]
 pub const MEMPOOL_TX_PAGE: usize = 50;
+/// Rows of one `/txs/summary` page, single-script and merged: mempool/electrs
+/// `e55bd2a` `--rest-default-max-address-summary-txs`, default 5000
+/// (`src/config.rs:259-263`, read at `src/rest.rs:1205-1206` and
+/// `:1281-1282`).
+#[doc(hidden)]
+pub const SUMMARY_TX_PAGE: usize = 5000;
 
 #[doc(hidden)]
 pub type JoinBag = HashMap<[u8; 32], Arc<ShJoinSlot>>;
@@ -1831,7 +1837,8 @@ pub fn summary_page_sh(
             Err(e) => return store_err(e),
         }
     }
-    let filter = HistoryFilter::esplora_chain_page(after);
+    let mut filter = HistoryFilter::esplora_chain_page(after);
+    filter.limit = Some(SUMMARY_TX_PAGE);
     let (page, view) = match sh_at_view(
         st,
         sh,
@@ -2421,7 +2428,8 @@ pub fn multi_summary(
             Err(e) => return store_err(e),
         }
     }
-    let filter = multi_page_filter(after, scripts.len());
+    let mut filter = multi_page_filter(after, scripts.len());
+    filter.limit = Some(SUMMARY_TX_PAGE);
     sh_bulk_at_view(
         st,
         client,

@@ -188,9 +188,10 @@ fn row_txids(rows: &[Value]) -> Vec<&str> {
     rows.iter().filter_map(|v| v["txid"].as_str()).collect()
 }
 
-/// Script A has 30 creates, all newer than script B's 30. The merged page is
-/// 25. The second page is A's remainder plus the front of B, and the third
-/// page is the rest of B. One script over the create cap still returns 200
+/// Script A has 30 creates, all newer than script B's 30. The merged `/txs`
+/// page is 25. The second page is A's remainder plus the front of B, and the
+/// third page is the rest of B. The merged `/txs/summary` page is 5000, so it
+/// holds all 60, and a cursor continues in the merged order. One script over the create cap still returns 200
 /// and leaves the wallet join slot empty.
 #[tokio::test]
 async fn multi_page_is_one_newest_window_per_script() {
@@ -259,11 +260,15 @@ async fn multi_page_is_one_newest_window_per_script() {
         "page 3 must reconstruct only the 10 surviving confirmed txs"
     );
 
+    // `/txs/summary` pages are 5000 rows: all 60 in the merged order, and
+    // from a cursor the rest of that order.
+    let mut all: Vec<&str> = a_new.clone();
+    all.extend_from_slice(&b_new);
     let rows = post_wallet_rows(&app, "/scripthashes/txs/summary", &body, None).await;
-    assert_eq!(row_txids(&rows), page1);
+    assert_eq!(row_txids(&rows), all);
     assert!(rows.iter().all(|v| v["value"] == 1_0000_0000));
     let rows = post_wallet_rows(&app, "/scripthashes/txs/summary", &body, Some(page1[24])).await;
-    assert_eq!(row_txids(&rows), page2);
+    assert_eq!(row_txids(&rows), all[25..].to_vec());
     assert!(rows.iter().all(|v| v["value"] == 1_0000_0000));
     let rows = post_wallet_rows(&app, "/scripthashes/txs/summary", &body, Some(page2[24])).await;
     assert_eq!(row_txids(&rows), page3);

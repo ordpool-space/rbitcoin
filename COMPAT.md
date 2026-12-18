@@ -795,8 +795,8 @@ This row covers stats + `/utxo` + `/txs` + `/txs/mempool` + `/txs/chain[/:last_s
 Unknown or unparseable → **422** `after_txid not found`.
 A mempool-only cursor past the first 50 mempool rows returns the confirmed page.
 `POST /addresses/txs` and `POST /scripthashes/txs` (and `/txs/summary`) take a JSON array (max **300**; over → **422** `body too long`).
-Unique scripts join once per request and merge newest-first into one page of 25 confirmed rows (mempool rows stay in front on `/txs`, up to 50 per page merged from each script's first 50; continuing through mempool rows beyond 50 requires passing the 50th mempool txid as `?after_txid=`, since a confirmed cursor advances only the confirmed page).
-A later page walks past each script's first 25.
+Unique scripts join once per request and merge newest-first into one page of 25 confirmed rows on `/txs` and 5000 on `/txs/summary` (mempool rows stay in front on `/txs`, up to 50 per page merged from each script's first 50; continuing through mempool rows beyond 50 requires passing the 50th mempool txid as `?after_txid=`, since a confirmed cursor advances only the confirmed page).
+A later page walks past each script's first page.
 Unix/loopback `X-Rbitcoin-Client`: last-1 GET join + last-bulk POST (16 MiB packed/client), 30s idle, 256 clients, singleflight on the same `(client, sh)`.
 Public TCP ignores the header (stack-local join).
 Concurrent different GET scripts replace last-1.
@@ -814,7 +814,7 @@ The error is for a longer hold or one that starts during the read.
 
 **Not** in Blockstream Esplora [`API.md`](https://github.com/Blockstream/esplora/blob/master/API.md).
 The row is compact `{txid, value, height, time, tx_position}` like mempool.space `/address/:addr/txs/summary`.
-It is confirmed only (25/page, newest first, including a multi-script post of that same merged page).
+It is confirmed only (5000/page, newest first, including a multi-script post of that same merged page), as mempool/electrs `e55bd2a` answers its `--rest-default-max-address-summary-txs` default (`src/config.rs:259-263`, read at `src/rest.rs:1205-1206` and `:1281-1282`).
 The path cursor is `/:last_seen_txid`, and mempool.space `?after_txid=` works (unknown → **422**). A multi-script post takes the path cursor as `POST /addresses/txs/summary/:last_seen_txid` and `POST /scripthashes/txs/summary/:last_seen_txid`, as mempool/electrs `e55bd2a` (`src/rest.rs:1234-1309`): it gives the page `?after_txid=` gives, a segment that is not a txid gives the first page (mempool/electrs reads it with `parse().ok()`, `:1280`), and a query `after_txid` is not read there.
 `value` is net sats for that script in that tx (funded − spent). A multi-script post has one row per tx, its `value` summed over every posted script, as mempool/electrs `e55bd2a` `summary_group` collates the rows of all posted scripts by txid (`collate_summaries`, `src/new_index/schema.rs:657-754`).
 `time` is the confirming header timestamp (`0` if the header is missing).
