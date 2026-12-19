@@ -8779,8 +8779,9 @@ fn entry_height_is_the_commit_tip_across_a_block() {
 
 /// A package that fails takes back its parent and every spender of it. A
 /// `sendrawtransaction` of a spender that lands while the parent is held
-/// answers after the package: here the parent comes back from the extra
-/// pool as 1p1c, so both are in the pool.
+/// answers after the package settles: once the failed package rolls the
+/// 0-fee parent back, the spender sees missing inputs (`-25`) and neither
+/// transaction enters the pool.
 #[test]
 fn sendraw_of_a_spender_of_a_held_parent_answers_after_the_package() {
     let (ctx, _dir, _hub) = ctx_from_mature_pad(300_000_000);
@@ -8799,13 +8800,12 @@ fn sendraw_of_a_spender_of_a_held_parent_answers_after_the_package() {
         parent.compute_txid(),
         spender_hex,
     );
-    assert_eq!(
-        sent.expect("the spender pays for its parent"),
-        json!(spender.compute_txid().to_string())
-    );
+    let err = sent.expect_err("the failed package took the parent back");
+    assert_eq!(err["code"], json!(-25), "{err}");
+    assert_eq!(err["message"], "bad-txns-inputs-missingorspent", "{err}");
     let mp = &ctx.mempool;
-    assert!(mp.contains(&spender.compute_txid()));
-    assert!(mp.contains(&parent.compute_txid()));
+    assert!(!mp.contains(&spender.compute_txid()));
+    assert!(!mp.contains(&parent.compute_txid()));
 }
 
 /// A multi-tx `testmempoolaccept` keeps a `prioritisetransaction` delta
@@ -8876,21 +8876,74 @@ fn testmempoolaccept_package_keeps_a_fee_delta() {
 #[test]
 fn sendraw_of_a_1p1c_parent_answers_after_the_failed_pair() {
     let (ctx, _dir, _hub) = ctx_from_mature_pad(300_000_000);
+    ctx.mempool.set_relay_enabled(true);
     let (parent_hex, parent) = zero_fee_parent(&ctx);
-    let alone = dispatch(&ctx, "sendrawtransaction", vec![json!(parent_hex)]).unwrap_err();
-    assert_eq!(alone["message"], "min relay fee not met", "{alone}");
-    let bad_hex = script_failing_child(&parent, 50_000);
+    let mut bad = child_of(&parent, 50_000);
+    bad.input[0].witness =
+        bitcoin::Witness::from_slice(&[vec![0x02], one_equal_script().into_bytes()]);
     let ctx = Arc::new(ctx);
-    let sent = sendraw_while_tentative(
-        &ctx,
-        "sendrawtransaction",
-        vec![json!(bad_hex)],
-        parent.compute_txid(),
-        parent_hex,
-    );
+    let ctx_send = Arc::clone(&ctx);
+    let mp = Arc::clone(&ctx.mempool);
+    let lane = mp.api_script_lane();
+    let spare = lane.available_permits().saturating_sub(1) as u32;
+    let _held = (spare > 0).then(|| lane.clone().try_acquire_many_owned(spare).unwrap());
+    lane.add_permits(1);
+    let pid = parent.compute_txid();
+    let sent = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()
+        .unwrap()
+        .block_on(async move {
+            // Park the bad child from peer 7, then pause when peer 7's parent
+            // tentatively commits for the 1p1c pair.
+            let _ = mp
+                .accept_tx_from_async(bad, rbitcoin_net::TxOrigin::Relay(Some(7)))
+                .await
+                .expect_err("bad child orphans");
+            mp.pause_after_tentative_commit
+                .store(true, Ordering::Release);
+            let mp_op = Arc::clone(&mp);
+            let parent_op = parent.clone();
+            let op = tokio::spawn(async move {
+                mp_op
+                    .accept_tx_from_async(parent_op, rbitcoin_net::TxOrigin::Relay(Some(7)))
+                    .await
+            });
+            let deadline = Instant::now() + Duration::from_secs(10);
+            while !mp.contains(&pid) || !mp.tentative_commit_parked.load(Ordering::Acquire) {
+                assert!(
+                    Instant::now() < deadline,
+                    "peer 1p1c did not park after committing the parent"
+                );
+                tokio::task::yield_now().await;
+            }
+            let send = tokio::spawn(async move {
+                let params = RpcParams::positional(vec![json!(parent_hex)]);
+                sendrawtransaction_async(&ctx_send, &params).await
+            });
+            while !send.is_finished() && mp.tentative_waiters() == 0 {
+                assert!(
+                    Instant::now() < deadline,
+                    "sendrawtransaction neither answered nor waited"
+                );
+                tokio::task::yield_now().await;
+            }
+            mp.pause_after_tentative_commit
+                .store(false, Ordering::Release);
+            while !op.is_finished() || !send.is_finished() {
+                assert!(
+                    Instant::now() < deadline,
+                    "peer 1p1c or sendrawtransaction did not finish after the release"
+                );
+                tokio::task::yield_now().await;
+            }
+            let _ = op.await.expect("join the parked 1p1c call");
+            send.await.expect("join sendrawtransaction")
+        });
     let err = sent.expect_err("the pair took the parent back");
     assert_eq!(err["message"], "min relay fee not met", "{err}");
-    assert!(!ctx.mempool.contains(&parent.compute_txid()));
+    assert!(!ctx.mempool.contains(&pid));
 }
 
 /// HTTP `generatetoaddress`, `generatetodescriptor`, `generateblock`, and a
