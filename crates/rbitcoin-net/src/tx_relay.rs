@@ -2122,8 +2122,9 @@ pub struct MempoolHub {
     #[doc(hidden)]
     pub pause_before_commit: TxidLatch,
     /// Test latch. An async admit of a txid in this set, or a member of an
-    /// async 1p1c pair, parks on its commit job, after the commit and before
-    /// its publication, until the txid leaves the set.
+    /// async 1p1c pair, parks on its commit job, after the commit (or the
+    /// attempt, for a lone admit) and before its publication, until the txid
+    /// leaves the set.
     #[cfg(debug_assertions)]
     #[doc(hidden)]
     pub pause_in_commit_job: TxidLatch,
@@ -4782,7 +4783,10 @@ impl MempoolHub {
     /// The caller already ran scripts for `tx`. A promoted orphan passes
     /// the generation of its take as `taken_gen` (others pass 0); one with a
     /// parent [`Self::held_parents`] names is parked again under that parent
-    /// instead of committing.
+    /// instead of committing. One whose take is closed is not committed: an
+    /// earlier attempt of that take parked it again, and the parked copy's
+    /// next take owns it. A walk dropped between that park and forgetting
+    /// the take retries the old snapshot.
     #[doc(hidden)]
     #[allow(clippy::too_many_arguments)] // stage inputs stay unbundled
     pub fn commit_sampled(
@@ -4803,12 +4807,19 @@ impl MempoolHub {
             let t_lock = Instant::now();
             let mut g = self.lock_write();
             g.last_accept_stages = stages;
-            let held = if taken_gen == 0 {
+            let owned = Self::owns_take(&g, taken_gen);
+            let held = if taken_gen == 0 || !owned {
                 BTreeSet::new()
             } else {
                 self.held_parents(&g, tx)
             };
-            let committed = if held.is_empty() {
+            let committed = if !owned {
+                CommitOutcome::err(AcceptError::Orphaned {
+                    txid: tx.compute_txid(),
+                    missing: BTreeSet::new(),
+                    fresh: false,
+                })
+            } else if held.is_empty() {
                 let committed = self.commit_rechecked(&mut g, body, prep, utxo, admit, &sample);
                 self.note_committed(&mut g, tx, origin, &committed.result);
                 committed
@@ -5438,6 +5449,13 @@ impl MempoolHub {
             .await;
     }
 
+    /// Whether an admit of take `taken_gen` still owns its orphan: a fresh
+    /// admit (`0`) always does, a promotion walk's only while its take is
+    /// open. Read under the write lock of the commit it gates.
+    fn owns_take(g: &ActiveMempool, taken_gen: u64) -> bool {
+        taken_gen == 0 || g.orphanage.take_open(taken_gen)
+    }
+
     /// The parents of `tx` that an unsettled admit holds in the pool without
     /// relay rows, read under the write lock `g` of `tx`'s commit.
     ///
@@ -5695,6 +5713,7 @@ impl MempoolHub {
         // The permit covers the coin re-read only. Publication runs in the
         // same job, so a commit is never left unpublished, and promotion
         // runs after it, so an orphan's scripts do not hold the store budget.
+        let txid = prep.txid;
         let (committed, us) = crate::reactor::off_pool(move || {
             let utxo = hub.utxo_provider();
             let (committed, us) = hub.commit_sampled(
@@ -5709,8 +5728,8 @@ impl MempoolHub {
                 taken_gen,
             );
             drop(permit);
+            hub.park_in_commit_job(&txid);
             if let Ok(r) = &committed.result {
-                hub.park_in_commit_job(&r.txid);
                 hub.meter_accept_wall(us, true);
                 hub.publish_indexed(&tx, r, &committed.prevouts);
                 let _ = hub.expire_stale();
@@ -5835,7 +5854,7 @@ impl MempoolHub {
             }
             let from = origin.peer();
             match self
-                .admit_1p1c_work(&tx, &missing, origin, max_fee_sat_kvb)
+                .admit_1p1c_work(&tx, &missing, origin, taken_gen, max_fee_sat_kvb)
                 .await
             {
                 Ok(PairAdmit::Admitted(r)) => {
@@ -5986,7 +6005,7 @@ impl MempoolHub {
     ) -> Result<Option<AcceptResult>, AcceptError> {
         let pid = parent.compute_txid();
         let admitted = self
-            .admit_1p1c_work(&child, &BTreeSet::from([pid]), origin, max_fee_sat_kvb)
+            .admit_1p1c_work(&child, &BTreeSet::from([pid]), origin, 0, max_fee_sat_kvb)
             .await;
         let paired = match admitted {
             Err(e) => {
@@ -6457,6 +6476,7 @@ impl MempoolHub {
         child: &Transaction,
         missing: &BTreeSet<Txid>,
         origin: TxOrigin,
+        taken_gen: u64,
         max_fee_sat_kvb: Option<u64>,
     ) -> Result<PairAdmit, AcceptError> {
         let hub = Arc::clone(self);
@@ -6480,7 +6500,7 @@ impl MempoolHub {
             PairLookup::Skip => return Ok(PairAdmit::Not),
         };
         let admitted = self
-            .admit_pair_work(parent, child, origin, deltas, max_fee_sat_kvb)
+            .admit_pair_work(parent, child, origin, deltas, taken_gen, max_fee_sat_kvb)
             .await;
         if let (Ok(None), Some(key)) = (&admitted, key) {
             let hub = Arc::clone(self);
@@ -6500,6 +6520,7 @@ impl MempoolHub {
         child: &Transaction,
         origin: TxOrigin,
         fee_deltas: (i64, i64),
+        taken_gen: u64,
         max_fee_sat_kvb: Option<u64>,
     ) -> Result<Option<AcceptResult>, AcceptError> {
         let guard = self.begin_tentative_guard();
@@ -6510,6 +6531,7 @@ impl MempoolHub {
                 origin,
                 fee_deltas,
                 guard.admit(),
+                taken_gen,
                 max_fee_sat_kvb,
             )
             .await;
@@ -6517,6 +6539,7 @@ impl MempoolHub {
         admitted
     }
 
+    #[allow(clippy::too_many_arguments)] // one call site; stage inputs stay unbundled
     async fn admit_pair_work_held(
         self: &Arc<Self>,
         parent: Transaction,
@@ -6524,6 +6547,7 @@ impl MempoolHub {
         origin: TxOrigin,
         fee_deltas: (i64, i64),
         admit: Tentative,
+        taken_gen: u64,
         max_fee_sat_kvb: Option<u64>,
     ) -> Result<Option<AcceptResult>, AcceptError> {
         let mut stages = rbitcoin_mempool::AcceptStageUs::default();
@@ -6554,10 +6578,16 @@ impl MempoolHub {
         let hub = Arc::clone(self);
         let parent_c = Arc::new(parent.clone());
         let parent_slot = Arc::clone(&pair.parent_commit);
-        let (parent_commit, floor) = crate::reactor::off_pool_budgeted(move || {
+        let committed = crate::reactor::off_pool_budgeted(move || {
             let utxo = hub.utxo_provider();
             let sample = hub.sample_chain_coins(&parent_c, &utxo);
             let mut g = hub.lock_write();
+            // A child from a promotion walk's take that is closed (parked
+            // again or forgotten) is not this call's to admit; nothing of
+            // the pair enters.
+            if !Self::owns_take(&g, taken_gen) {
+                return None;
+            }
             let floor = g.mempool_min_fee_sat_kvb();
             let committed = hub.commit_rechecked(
                 &mut g,
@@ -6574,9 +6604,17 @@ impl MempoolHub {
             if let Ok(r) = &committed.result {
                 hub.park_in_commit_job(&r.txid);
             }
-            (committed, floor)
+            Some((committed, floor))
         })
         .await;
+        let Some((parent_commit, floor)) = committed else {
+            pair.disarm();
+            return Err(AcceptError::Orphaned {
+                txid: child.compute_txid(),
+                missing: BTreeSet::new(),
+                fresh: false,
+            });
+        };
         let (parent_res, prevouts_p) = match parent_commit.result {
             Ok(r) => (r, parent_commit.prevouts),
             Err(e) => {
