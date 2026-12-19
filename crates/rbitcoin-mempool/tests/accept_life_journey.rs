@@ -402,19 +402,14 @@ fn raised_min_relay_one_parent_one_child(life: &mut Life) {
         life.accept(&lp),
         Err(AcceptError::Policy("min relay fee"))
     ));
-    let missing = BTreeSet::from([lpid]);
     let sib = spend_tx(out(lpid, 0), 49_899);
+    assert!(!life
+        .mp
+        .package_clears_floor(&lp, &sib, &life.chain, (0, 0)));
+    let payer = spend_all(&[out(lpid, 1), life.chain.fund(100_000)], 1_000);
     assert!(life
         .mp
-        .try_one_parent_package(&sib, &missing, &life.chain, (0, 0))
-        .is_none());
-    let payer = spend_all(&[out(lpid, 1), life.chain.fund(100_000)], 1_000);
-    assert_eq!(
-        life.mp
-            .try_one_parent_package(&payer, &missing, &life.chain, (0, 0))
-            .map(|p| p.compute_txid()),
-        Some(lpid)
-    );
+        .package_clears_floor(&lp, &payer, &life.chain, (0, 0)));
 
     let extra = spend_tx(life.chain.fund(100_000), 99_800);
     let wp = spend_tx(life.chain.fund(100_000), 99_800);
@@ -572,21 +567,13 @@ fn sigop_rbf_package_and_cluster(life: &mut Life) {
     drop_live(&mut life.mp);
     restore_sigop_knobs(&mut life.mp);
 
-    let pid = parent.compute_txid();
-    let missing = BTreeSet::from([pid]);
     assert!(matches!(
         life.mp.accept_tx(&parent, &utxos, TIP_OK),
         Err(AcceptError::Policy("min relay fee"))
     ));
-    assert_eq!(
-        life.mp.try_one_parent_package(&child, &missing, &utxos, (0, 0)),
-        None
-    );
+    assert!(!life.mp.package_clears_floor(&parent, &child, &utxos, (0, 0)));
     life.mp.set_bytes_per_sigop(0);
-    assert_eq!(
-        life.mp.try_one_parent_package(&child, &missing, &utxos, (0, 0)),
-        Some(parent)
-    );
+    assert!(life.mp.package_clears_floor(&parent, &child, &utxos, (0, 0)));
     restore_sigop_knobs(&mut life.mp);
 
     let (wide_op, _, wide_utxos) = chain_utxo(1_000_000);
@@ -1010,8 +997,6 @@ fn one_parent_package_size_sums_member_vsizes() {
     };
     let parent = witnessed(spend_tx(life.chain.fund(100_000), 100_000));
     let pid = parent.compute_txid();
-    life.mp.remember_extra_compact(&parent);
-    let missing = BTreeSet::from([pid]);
     let child_paying = |fee: u64| witnessed(spend_tx(out(pid, 0), 100_000 - fee));
 
     let (pw, cw) = (
@@ -1024,17 +1009,58 @@ fn one_parent_package_size_sums_member_vsizes() {
 
     // 1 sat/vB: the fee in sat equals the vbytes it covers.
     let short = child_paying(member_vsizes - 1);
-    assert_eq!(
-        life.mp
-            .try_one_parent_package(&short, &missing, &life.chain, (0, 0)),
-        None
-    );
+    assert!(!life
+        .mp
+        .package_clears_floor(&parent, &short, &life.chain, (0, 0)));
     let exact = child_paying(member_vsizes);
-    assert_eq!(
-        life.mp
-            .try_one_parent_package(&exact, &missing, &life.chain, (0, 0)),
-        Some(parent)
+    assert!(life
+        .mp
+        .package_clears_floor(&parent, &exact, &life.chain, (0, 0)));
+    restore_sigop_knobs(&mut life.mp);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn package_clears_floor_resolves_mempool_prevouts() {
+    let dir = tmp_dir();
+    let mut life = Life {
+        mp: ActiveMempool::open_or_create(&dir).unwrap(),
+        chain: LifeChain::default(),
+        tip: ChainTipCtx {
+            height: 200,
+            mtp: u32::MAX,
+        },
+    };
+    life.mp.set_min_relay_sat_kvb(1_000);
+    life.mp.set_bytes_per_sigop(0);
+
+    // Grandparent and an independent second parent are already in the mempool.
+    let gp = spend_tx(life.chain.fund(100_000), 95_000);
+    let gp_id = gp.compute_txid();
+    life.mp.accept_tx(&gp, &life.chain, life.tip).unwrap();
+    let other_parent = spend_tx(life.chain.fund(100_000), 95_000);
+    let other_id = other_parent.compute_txid();
+    life.mp
+        .accept_tx(&other_parent, &life.chain, life.tip)
+        .unwrap();
+
+    // 0-fee parent spends the unconfirmed grandparent; child spends both the
+    // 0-fee parent and the already-pooled other_parent and pays for the pair.
+    let parent = spend_tx(out(gp_id, 0), 95_000);
+    let pid = parent.compute_txid();
+    let child = spend_all(&[out(pid, 0), out(other_id, 0)], 180_000);
+
+    assert!(
+        life.mp.package_clears_floor(&parent, &child, &life.chain, (0, 0)),
+        "1p1c floor check must resolve live mempool prevouts of both parent and child"
     );
+    let low_child = spend_all(&[out(pid, 0), out(other_id, 0)], 190_000);
+    assert!(
+        !life.mp
+            .package_clears_floor(&parent, &low_child, &life.chain, (0, 0)),
+        "0-fee child over 0-fee parent must still fail the floor"
+    );
+
     restore_sigop_knobs(&mut life.mp);
     let _ = std::fs::remove_dir_all(&dir);
 }

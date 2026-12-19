@@ -198,16 +198,15 @@ pub fn spawn_with_store_budget<T: Send + 'static>(
     tokio::spawn(ArmedReads::capture().arm(fut))
 }
 
-/// This task's store budget and heavy turn, taken along to a future that
-/// runs elsewhere: a spawned task, or a thread with a runtime of its own.
+/// This task's store budget and heavy turn, taken along to a spawned task.
 /// A task without them captures nothing, so its reads stay unbudgeted.
-pub(crate) struct ArmedReads {
+struct ArmedReads {
     budget: Option<(Arc<ApiReadBudget>, ApiSurface)>,
     turn: Option<Arc<Semaphore>>,
 }
 
 impl ArmedReads {
-    pub(crate) fn capture() -> Self {
+    fn capture() -> Self {
         Self {
             budget: API_STORE_BUDGET.try_with(|(b, s)| (Arc::clone(b), *s)).ok(),
             turn: API_HEAVY_TURN.try_with(Arc::clone).ok(),
@@ -215,7 +214,7 @@ impl ArmedReads {
     }
 
     /// Run `fut` with the captured budget and turn armed.
-    pub(crate) async fn arm<T>(self, fut: impl Future<Output = T>) -> T {
+    async fn arm<T>(self, fut: impl Future<Output = T>) -> T {
         let Self { budget, turn } = self;
         let fut = async move {
             match turn {

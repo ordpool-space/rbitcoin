@@ -6269,10 +6269,10 @@ pub fn on_inv_txid(
     // a live node calls this on the blocking pool (`collect_inv_items_job`).
     crate::reactor::assert_not_reactor("txid inv store lookup");
     let mp = hub.mempool()?;
-    // Core `AlreadyHaveTx` (without the reconsiderable set): a recent reject
-    // is not asked for again, from this peer or another. The child of a
-    // rejected parent is in the set by txid.
-    if mp.try_recent_reject_txid(txid) {
+    // Core `AlreadyHaveTx`: a recent reject (hard or reconsiderable) is not
+    // asked for again via inv, from this peer or another. Orphan parent
+    // resolution bypasses `recent_rejects_reconsiderable` separately.
+    if mp.is_recent_reject_txid(txid) || mp.is_reconsiderable_reject_txid(txid) {
         return None;
     }
     // Core `AlreadyHaveTx` does not ask the orphanage by txid: a parked

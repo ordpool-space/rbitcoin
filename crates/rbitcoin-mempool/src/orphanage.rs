@@ -1,16 +1,19 @@
 //! Transaction orphanage for txs missing in-mempool / chain parents.
 //!
 //! Weight budget: 404_000 WU reserved per peer × 25-peer budget → ~10.1M WU
-//! unique orphans; unique-count cap 3000. Per-tx max 404_000 WU.
+//! unique orphans; unique-count cap 3000; global announcement latency-score cap
+//! 3000 (`1` per announcement plus `vin.len() / 10` per unique orphan). Per-tx
+//! max 404_000 WU.
 //!
-//! Eviction: FIFO by insert order when over weight or count.
+//! Eviction: FIFO by insert order when over weight or count; DoS-score
+//! eviction (`max(mem/reserve, latency/peer_budget)`) when over the global
+//! latency-score cap.
 //!
 //! Keyed by wtxid, as Core since bitcoin/bitcoin#30000: two witnesses of one
 //! txid are two orphans. Lookups by txid go through the txid index.
 
 use bitcoin::{Transaction, Txid, Wtxid};
-use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
-use std::sync::{Arc, Mutex};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 
 /// Reserved orphan weight per peer.
 pub const ORPHAN_RESERVED_WEIGHT_PER_PEER: u64 = 404_000;
@@ -20,6 +23,10 @@ pub const ORPHAN_PEER_BUDGET: u64 = 25;
 pub const DEFAULT_ORPHAN_MAX_WEIGHT: u64 = ORPHAN_RESERVED_WEIGHT_PER_PEER * ORPHAN_PEER_BUDGET;
 /// Secondary unique-count cap.
 pub const DEFAULT_ORPHAN_MAX_COUNT: usize = 3_000;
+/// Global announcement latency-score cap (Core `DEFAULT_MAX_ORPHANAGE_LATENCY_SCORE`).
+pub const DEFAULT_ORPHAN_MAX_LATENCY_SCORE: u64 = 3_000;
+/// Input count per extra latency-score point (Core `TxOrphanageImpl`: `vin.len() / 10`).
+const INPUTS_PER_LATENCY_SCORE: u64 = 10;
 /// Refuse orphans heavier than a standard tx.
 pub const MAX_ORPHAN_TX_WEIGHT: u64 = 404_000;
 /// Drop an orphan this long after it was parked. Not a knob.
@@ -62,9 +69,11 @@ pub struct OrphanEntry {
     /// was parked. One may be pooled since, when this orphan's own txid is
     /// pooled too and promote left it parked.
     pub missing: BTreeSet<Txid>,
-    /// P2P peer ids that announced this orphan.
-    pub announcers: BTreeSet<u64>,
+    /// P2P peer ids that announced this orphan → per-peer announcement sequence.
+    pub announcers: BTreeMap<u64, u64>,
     pub arrived_ms: u64,
+    /// Per-unique-orphan input latency score (`vin.len() / 10`).
+    input_score: u64,
 }
 
 /// One parked orphan (tx + announcer peer ids).
@@ -89,20 +98,24 @@ pub struct Orphanage {
     pub total_weight: u64,
     /// Announced weight per peer. Eviction reads this instead of scanning the set.
     peer_weight: HashMap<u64, u64>,
+    /// Global announcement latency score across all `(orphan, announcer)` pairs.
+    total_latency_score: u64,
+    /// Per-peer announcement latency score. Used to evict from the DoSiest peer
+    /// when `total_latency_score` exceeds `max_latency_score`.
+    peer_latency_score: HashMap<u64, u64>,
     max_weight: u64,
     max_count: usize,
+    max_latency_score: u64,
     /// Orphans `take_children_of` removed and that are not parked or admitted
     /// yet, one record per take, keyed by its generation.
     ///
     /// A disconnect in that gap cannot see `by_wtxid`. It edits this map, and
     /// the repark uses the result instead of the announcer list from the take.
     taken: HashMap<u64, TakenOrphan>,
-    /// Wtxids an admit in progress judges itself, with a count per caller.
-    /// Promotion and 1p1c pairing leave a held orphan parked. A leaf lock
-    /// of its own, so an [`OrphanHold`] releases without the pool lock.
-    held: Arc<Mutex<HashMap<Wtxid, u32>>>,
     /// Next generation for [`Self::taken`]. Zero is never assigned.
     next_taken_gen: u64,
+    /// Next per-peer announcement sequence for [`OrphanEntry::announcers`].
+    next_seq: u64,
     evicted: EvictionTally,
     /// When the first eviction in [`Self::evicted`] was summarized for.
     evicted_since_ms: Option<u64>,
@@ -110,35 +123,13 @@ pub struct Orphanage {
     summary_at_ms: Option<u64>,
 }
 
-/// One [`Orphanage::hold`] of a wtxid. Dropping it releases the hold.
-#[must_use = "the hold ends when this guard drops"]
-#[derive(Debug)]
-pub struct OrphanHold {
-    held: Arc<Mutex<HashMap<Wtxid, u32>>>,
-    wtxid: Wtxid,
-}
-
-impl Drop for OrphanHold {
-    fn drop(&mut self) {
-        let mut held = lock_held(&self.held);
-        if let Some(n) = held.get_mut(&self.wtxid) {
-            *n -= 1;
-            if *n == 0 {
-                held.remove(&self.wtxid);
-            }
-        }
-    }
-}
-
-/// The held set stays usable after a holder panicked under its lock.
-fn lock_held(held: &Mutex<HashMap<Wtxid, u32>>) -> std::sync::MutexGuard<'_, HashMap<Wtxid, u32>> {
-    held.lock().unwrap_or_else(|e| e.into_inner())
-}
-
-/// Announcers copied at take time. `drop` means a disconnect removed the last one.
-#[derive(Debug, Default)]
+/// Announcers (and their original per-peer sequence numbers) copied at take
+/// time. `drop` means a disconnect or failed-pair cancellation dropped the
+/// in-flight take.
+#[derive(Clone, Debug)]
 struct TakenOrphan {
-    announcers: BTreeSet<u64>,
+    wtxid: Wtxid,
+    announcers: BTreeMap<u64, u64>,
     drop: bool,
 }
 
@@ -148,6 +139,7 @@ impl Orphanage {
     }
 
     pub fn with_limits(max_weight: u64, max_count: usize) -> Self {
+        let max_count = max_count.max(1);
         Self {
             by_wtxid: HashMap::new(),
             by_txid: HashMap::new(),
@@ -155,11 +147,14 @@ impl Orphanage {
             fifo: VecDeque::new(),
             total_weight: 0,
             peer_weight: HashMap::new(),
+            total_latency_score: 0,
+            peer_latency_score: HashMap::new(),
             max_weight: max_weight.max(MAX_ORPHAN_TX_WEIGHT),
-            max_count: max_count.max(1),
+            max_count,
+            max_latency_score: DEFAULT_ORPHAN_MAX_LATENCY_SCORE,
             taken: HashMap::new(),
-            held: Arc::new(Mutex::new(HashMap::new())),
             next_taken_gen: 0,
+            next_seq: 0,
             evicted: EvictionTally::default(),
             evicted_since_ms: None,
             summary_at_ms: None,
@@ -192,7 +187,7 @@ impl Orphanage {
     pub fn has_announcer_for(&self, wtxid: &Wtxid, peer: u64) -> bool {
         self.by_wtxid
             .get(wtxid)
-            .is_some_and(|e| e.announcers.contains(&peer))
+            .is_some_and(|e| e.announcers.contains_key(&peer))
     }
 
     /// Unique parent txids referenced by a parked orphan's inputs, without
@@ -242,7 +237,21 @@ impl Orphanage {
         from: Option<u64>,
         now_ms: u64,
     ) -> bool {
-        let parked = self.park(tx, missing, from, now_ms);
+        let parked = self.park(tx, missing, from.map(|p| (p, None)), now_ms);
+        self.summarize_evictions(now_ms);
+        parked
+    }
+
+    /// Re-park a previously taken orphan preserving `from`'s original per-peer
+    /// announcement sequence.
+    pub(crate) fn insert_from_with_seq(
+        &mut self,
+        tx: Transaction,
+        missing: BTreeSet<Txid>,
+        from: Option<(u64, u64)>,
+    ) -> bool {
+        let now_ms = crate::accept::unix_ms();
+        let parked = self.park(tx, missing, from.map(|(p, seq)| (p, Some(seq))), now_ms);
         self.summarize_evictions(now_ms);
         parked
     }
@@ -251,7 +260,7 @@ impl Orphanage {
         &mut self,
         tx: Transaction,
         missing: BTreeSet<Txid>,
-        from: Option<u64>,
+        from: Option<(u64, Option<u64>)>,
         now_ms: u64,
     ) -> bool {
         if missing.is_empty() {
@@ -261,8 +270,8 @@ impl Orphanage {
         let txid = tx.compute_txid();
         let wtxid = tx.compute_wtxid();
         if self.by_wtxid.contains_key(&wtxid) {
-            if let Some(peer) = from {
-                self.add_announcer(&wtxid, peer);
+            if let Some((peer, seq)) = from {
+                self.add_announcer_inner(&wtxid, peer, seq);
             }
             return false;
         }
@@ -270,7 +279,7 @@ impl Orphanage {
         if weight > MAX_ORPHAN_TX_WEIGHT {
             return false;
         }
-        if let Some(peer) = from {
+        if let Some((peer, _)) = from {
             while self.peer_orphan_weight(peer).saturating_add(weight)
                 > ORPHAN_RESERVED_WEIGHT_PER_PEER
             {
@@ -298,10 +307,12 @@ impl Orphanage {
         for p in &missing {
             self.by_parent.entry(*p).or_default().insert(wtxid);
         }
-        let mut announcers = BTreeSet::new();
-        if let Some(peer) = from {
-            announcers.insert(peer);
+        let mut announcers = BTreeMap::new();
+        if let Some((peer, explicit_seq)) = from {
+            let seq = explicit_seq.unwrap_or_else(|| self.alloc_seq());
+            announcers.insert(peer, seq);
         }
+        let input_score = tx_input_latency_score(&tx);
         self.by_txid.entry(txid).or_default().push(wtxid);
         self.by_wtxid.insert(
             wtxid,
@@ -312,14 +323,16 @@ impl Orphanage {
                 missing,
                 announcers,
                 arrived_ms: now_ms,
+                input_score,
             },
         );
         self.fifo.push_back(wtxid);
         self.total_weight = self.total_weight.saturating_add(weight);
-        if let Some(peer) = from {
-            self.add_peer_weight(peer, weight);
+        if let Some((peer, _)) = from {
+            self.add_peer_accounting(peer, weight, input_score, true);
+            self.evict_over_latency_cap();
         }
-        true
+        self.by_wtxid.contains_key(&wtxid)
     }
 
     #[doc(hidden)]
@@ -391,14 +404,37 @@ impl Orphanage {
         self.summary_at_ms = Some(now_ms);
     }
 
-    #[doc(hidden)]
-    pub fn add_peer_weight(&mut self, peer: u64, weight: u64) {
-        let w = self.peer_weight.entry(peer).or_default();
-        *w = w.saturating_add(weight);
+    fn alloc_seq(&mut self) -> u64 {
+        self.next_seq = self.next_seq.wrapping_add(1);
+        if self.next_seq == 0 {
+            self.next_seq = 1;
+        }
+        self.next_seq
     }
 
-    #[doc(hidden)]
-    pub fn sub_peer_weight(&mut self, peer: u64, weight: u64) {
+    fn add_peer_accounting(
+        &mut self,
+        peer: u64,
+        weight: u64,
+        input_score: u64,
+        first_announcer: bool,
+    ) {
+        let w = self.peer_weight.entry(peer).or_default();
+        *w = w.saturating_add(weight);
+        let peer_delta = input_score.saturating_add(1);
+        let s = self.peer_latency_score.entry(peer).or_default();
+        *s = s.saturating_add(peer_delta);
+        let global_delta = if first_announcer { peer_delta } else { 1 };
+        self.total_latency_score = self.total_latency_score.saturating_add(global_delta);
+    }
+
+    fn sub_peer_accounting(
+        &mut self,
+        peer: u64,
+        weight: u64,
+        input_score: u64,
+        last_announcer: bool,
+    ) {
         let next = self
             .peer_weight
             .get(&peer)
@@ -410,13 +446,55 @@ impl Orphanage {
         } else {
             self.peer_weight.insert(peer, next);
         }
+        let peer_delta = input_score.saturating_add(1);
+        let next_score = self
+            .peer_latency_score
+            .get(&peer)
+            .copied()
+            .unwrap_or(0)
+            .saturating_sub(peer_delta);
+        if next_score == 0 {
+            self.peer_latency_score.remove(&peer);
+        } else {
+            self.peer_latency_score.insert(peer, next_score);
+        }
+        let global_delta = if last_announcer { peer_delta } else { 1 };
+        self.total_latency_score = self.total_latency_score.saturating_sub(global_delta);
+    }
+
+    /// Core `GetDosScore` in exact integer arithmetic: max of normalized
+    /// memory usage (`peer_weight / reserve`) and normalized latency score
+    /// (`peer_latency / (max_latency / peer_budget)`).
+    fn peer_dos_score(&self, peer: u64) -> u128 {
+        let mem_scaled = (self.peer_orphan_weight(peer) as u128) * (self.max_latency_score as u128);
+        let lat_scaled = (self.peer_latency_score.get(&peer).copied().unwrap_or(0) as u128)
+            * (ORPHAN_RESERVED_WEIGHT_PER_PEER as u128)
+            * (ORPHAN_PEER_BUDGET as u128);
+        mem_scaled.max(lat_scaled)
+    }
+
+    fn evict_over_latency_cap(&mut self) {
+        while self.total_latency_score > self.max_latency_score {
+            let Some((&victim, _)) = self
+                .peer_latency_score
+                .iter()
+                .max_by_key(|(&peer, &score)| (self.peer_dos_score(peer), score, peer))
+            else {
+                break;
+            };
+            if !self.evict_one_from_peer_with_reason(victim, EvictReason::GlobalCap) {
+                break;
+            }
+        }
     }
 
     #[doc(hidden)]
     pub fn unaccount(&mut self, e: &OrphanEntry) {
         self.total_weight = self.total_weight.saturating_sub(e.weight);
-        for peer in &e.announcers {
-            self.sub_peer_weight(*peer, e.weight);
+        let mut remaining = e.announcers.len();
+        for &peer in e.announcers.keys() {
+            remaining -= 1;
+            self.sub_peer_accounting(peer, e.weight, e.input_score, remaining == 0);
         }
     }
 
@@ -434,7 +512,7 @@ impl Orphanage {
             return false;
         }
         e.announcers
-            .iter()
+            .keys()
             .any(|p| self.peer_orphan_weight(*p) <= ORPHAN_RESERVED_WEIGHT_PER_PEER)
     }
 
@@ -442,13 +520,17 @@ impl Orphanage {
     /// another peer still announces it; only that peer's weight is released.
     #[doc(hidden)]
     pub fn evict_one_from_peer(&mut self, peer: u64) -> bool {
+        self.evict_one_from_peer_with_reason(peer, EvictReason::PeerReserve(peer))
+    }
+
+    fn evict_one_from_peer_with_reason(&mut self, peer: u64, reason: EvictReason) -> bool {
         let victim = self
             .fifo
             .iter()
             .find(|wtxid| {
                 self.by_wtxid
                     .get(*wtxid)
-                    .is_some_and(|e| e.announcers.contains(&peer))
+                    .is_some_and(|e| e.announcers.contains_key(&peer))
             })
             .copied();
         let Some(wtxid) = victim else {
@@ -457,7 +539,7 @@ impl Orphanage {
         let txid = self.by_wtxid.get(&wtxid).map(|e| e.txid);
         let removed = self.remove_announcer(&wtxid, peer);
         if let Some(txid) = txid.filter(|_| !self.by_wtxid.contains_key(&wtxid)) {
-            self.note_evicted(&txid, &wtxid, EvictReason::PeerReserve(peer));
+            self.note_evicted(&txid, &wtxid, reason);
         }
         removed
     }
@@ -465,16 +547,16 @@ impl Orphanage {
     /// Drop `peer` from `wtxid`'s announcers and erase the orphan when
     /// `peer` was its last announcer.
     pub fn remove_announcer(&mut self, wtxid: &Wtxid, peer: u64) -> bool {
-        let (weight, last) = {
+        let (weight, input_score, last) = {
             let Some(e) = self.by_wtxid.get_mut(wtxid) else {
                 return false;
             };
-            if !e.announcers.remove(&peer) {
+            if e.announcers.remove(&peer).is_none() {
                 return false;
             }
-            (e.weight, e.announcers.is_empty())
+            (e.weight, e.input_score, e.announcers.is_empty())
         };
-        self.sub_peer_weight(peer, weight);
+        self.sub_peer_accounting(peer, weight, input_score, last);
         if last {
             self.remove_wtxid(wtxid);
         }
@@ -515,6 +597,18 @@ impl Orphanage {
         self.remove_entry(wtxid).map(|e| e.tx)
     }
 
+    /// Remove `wtxid` if parked and cancel any in-flight `take_children_of`
+    /// record for it so a concurrent promotion cannot re-park a failed child.
+    pub fn cancel_and_remove_wtxid(&mut self, wtxid: &Wtxid) -> Option<Transaction> {
+        for taken in self.taken.values_mut() {
+            if taken.wtxid == *wtxid {
+                taken.announcers.clear();
+                taken.drop = true;
+            }
+        }
+        self.remove_wtxid(wtxid)
+    }
+
     fn remove_entry(&mut self, wtxid: &Wtxid) -> Option<OrphanEntry> {
         let e = self.unlink(wtxid)?;
         for p in &e.missing {
@@ -547,21 +641,6 @@ impl Orphanage {
         }
     }
 
-    /// Keep `wtxid` out of promotion and 1p1c pairing until the returned
-    /// guard drops, also when the holder unwinds or its future is dropped.
-    /// Holds nest.
-    pub fn hold(&self, wtxid: Wtxid) -> OrphanHold {
-        *lock_held(&self.held).entry(wtxid).or_default() += 1;
-        OrphanHold {
-            held: Arc::clone(&self.held),
-            wtxid,
-        }
-    }
-
-    pub fn is_held(&self, wtxid: &Wtxid) -> bool {
-        lock_held(&self.held).contains_key(wtxid)
-    }
-
     /// Take all orphans that listed `parent` as missing (for re-accept).
     ///
     /// The announcer list comes with the transaction. A child that still
@@ -582,7 +661,7 @@ impl Orphanage {
         let mut out = Vec::with_capacity(children.len());
         let mut stay = HashSet::new();
         for cid in children {
-            if self.is_held(&cid) || self.by_wtxid.get(&cid).is_some_and(|e| pooled(&e.txid)) {
+            if self.by_wtxid.get(&cid).is_some_and(|e| pooled(&e.txid)) {
                 stay.insert(cid);
                 continue;
             }
@@ -592,18 +671,19 @@ impl Orphanage {
                         self.unlink_parent(p, &cid);
                     }
                 }
-                let announcers = e.announcers;
+                let peers: Vec<u64> = e.announcers.keys().copied().collect();
                 let gen = self.alloc_taken_gen();
                 self.taken.insert(
                     gen,
                     TakenOrphan {
-                        announcers: announcers.clone(),
+                        wtxid: cid,
+                        announcers: e.announcers,
                         drop: false,
                     },
                 );
                 out.push(OrphanSnapshot {
                     tx: e.tx,
-                    announcers: announcers.into_iter().collect(),
+                    announcers: peers,
                     taken_gen: gen,
                 });
             }
@@ -630,7 +710,7 @@ impl Orphanage {
             .filter(|w| {
                 self.by_wtxid
                     .get(*w)
-                    .is_some_and(|e| e.announcers.contains(&peer) && pooled(&e.txid))
+                    .is_some_and(|e| e.announcers.contains_key(&peer) && pooled(&e.txid))
             })
             .copied()
             .collect();
@@ -647,12 +727,13 @@ impl Orphanage {
         self.next_taken_gen
     }
 
-    /// Consume take `gen`'s record and return the peers to park under.
+    /// Consume take `gen`'s record and return the `(peer, seq)` pairs to park
+    /// under, preserving each peer's original announcement sequence.
     /// Empty means the orphan never had an announcer.
     ///
     /// `None` when the last announcer disconnected while the orphan was out,
     /// or when `gen` is not an open take.
-    pub(crate) fn claim_taken(&mut self, gen: u64) -> Option<Vec<u64>> {
+    pub(crate) fn claim_taken(&mut self, gen: u64) -> Option<Vec<(u64, u64)>> {
         let taken = self.taken.remove(&gen)?;
         (!taken.drop).then(|| taken.announcers.into_iter().collect())
     }
@@ -666,49 +747,80 @@ impl Orphanage {
     pub fn announcers_of(&self, wtxid: &Wtxid) -> Vec<u64> {
         self.by_wtxid
             .get(wtxid)
-            .map(|e| e.announcers.iter().copied().collect())
+            .map(|e| e.announcers.keys().copied().collect())
             .unwrap_or_default()
     }
 
     pub fn has_announcer(&self, peer: u64) -> bool {
-        self.by_wtxid.values().any(|e| e.announcers.contains(&peer))
-            || self.taken.values().any(|t| t.announcers.contains(&peer))
+        self.by_wtxid
+            .values()
+            .any(|e| e.announcers.contains_key(&peer))
+            || self
+                .taken
+                .values()
+                .any(|t| t.announcers.contains_key(&peer))
     }
 
     pub fn add_announcer(&mut self, wtxid: &Wtxid, peer: u64) -> bool {
-        let weight = {
+        self.add_announcer_inner(wtxid, peer, None)
+    }
+
+    pub(crate) fn add_announcer_with_seq(&mut self, wtxid: &Wtxid, peer: u64, seq: u64) -> bool {
+        self.add_announcer_inner(wtxid, peer, Some(seq))
+    }
+
+    fn add_announcer_inner(&mut self, wtxid: &Wtxid, peer: u64, explicit_seq: Option<u64>) -> bool {
+        let (weight, input_score) = {
+            let Some(e) = self.by_wtxid.get(wtxid) else {
+                return false;
+            };
+            if e.announcers.contains_key(&peer) {
+                return false;
+            }
+            (e.weight, e.input_score)
+        };
+        while self.peer_orphan_weight(peer).saturating_add(weight) > ORPHAN_RESERVED_WEIGHT_PER_PEER
+        {
+            if !self.evict_one_from_peer(peer) {
+                return false;
+            }
+        }
+        let seq = explicit_seq.unwrap_or_else(|| self.alloc_seq());
+        let first_announcer = {
             let Some(e) = self.by_wtxid.get_mut(wtxid) else {
                 return false;
             };
-            if !e.announcers.insert(peer) {
+            let was_empty = e.announcers.is_empty();
+            if e.announcers.insert(peer, seq).is_some() {
                 return false;
             }
-            e.weight
+            was_empty
         };
-        self.add_peer_weight(peer, weight);
-        true
+        self.add_peer_accounting(peer, weight, input_score, first_announcer);
+        self.evict_over_latency_cap();
+        self.has_announcer_for(wtxid, peer)
     }
 
     /// Drop `peer` as announcer; erase orphans with no remaining announcers.
     ///
     /// Also edits orphans that are out for a promote. The repark reads that.
     pub fn erase_for_peer(&mut self, peer: u64) {
-        let hit: Vec<(Wtxid, u64, bool)> = self
+        let hit: Vec<(Wtxid, u64, u64, bool)> = self
             .by_wtxid
             .iter()
             .filter_map(|(wtxid, e)| {
-                if !e.announcers.contains(&peer) {
+                if !e.announcers.contains_key(&peer) {
                     return None;
                 }
-                Some((*wtxid, e.weight, e.announcers.len() == 1))
+                Some((*wtxid, e.weight, e.input_score, e.announcers.len() == 1))
             })
             .collect();
         let mut drop = Vec::new();
-        for (wtxid, weight, last) in hit {
+        for (wtxid, weight, input_score, last) in hit {
             if let Some(e) = self.by_wtxid.get_mut(&wtxid) {
                 e.announcers.remove(&peer);
             }
-            self.sub_peer_weight(peer, weight);
+            self.sub_peer_accounting(peer, weight, input_score, last);
             if last {
                 drop.push(wtxid);
             }
@@ -717,7 +829,7 @@ impl Orphanage {
             self.remove_wtxid(&w);
         }
         for taken in self.taken.values_mut() {
-            if taken.announcers.remove(&peer) && taken.announcers.is_empty() {
+            if taken.announcers.remove(&peer).is_some() && taken.announcers.is_empty() {
                 taken.drop = true;
             }
         }
@@ -729,7 +841,7 @@ impl Orphanage {
             if let Some(e) = self.by_wtxid.get(wtxid) {
                 out.push(OrphanSnapshot {
                     tx: e.tx.clone(),
-                    announcers: e.announcers.iter().copied().collect(),
+                    announcers: e.announcers.keys().copied().collect(),
                     taken_gen: 0,
                 });
             }
@@ -754,4 +866,8 @@ impl Orphanage {
             self.remove_wtxid(&w);
         }
     }
+}
+
+fn tx_input_latency_score(tx: &Transaction) -> u64 {
+    tx.input.len() as u64 / INPUTS_PER_LATENCY_SCORE
 }

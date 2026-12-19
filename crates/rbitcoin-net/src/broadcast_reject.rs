@@ -17,9 +17,9 @@ const TRANSACTION_ALREADY_IN_UTXO_SET: i64 = -27;
 /// Core `TransactionError::MISSING_INPUTS` text on `sendrawtransaction`.
 const MISSING_OR_SPENT: &str = "bad-txns-inputs-missingorspent";
 
-/// Core `max-fee-exceeded` text. A 1p1c child that clears this only after its
-/// parent output resolves uses the same string, so [`BroadcastReject::of`]
-/// answers `-25` rather than a generic `-26`.
+/// Core `max-fee-exceeded` text. A local broadcast whose parent entered the
+/// pool between preflight and prepare uses the same string, so
+/// [`BroadcastReject::of`] answers `-25` rather than a generic `-26`.
 pub(crate) const MAX_FEE_REASON: &str =
     "Fee exceeds maximum configured by user (e.g. -maxtxfee, maxfeerate)";
 

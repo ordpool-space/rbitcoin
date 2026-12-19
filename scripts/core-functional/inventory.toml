@@ -777,9 +777,7 @@ analog = "historical reconstruct serve (no prune)"
 
 [[test]]
 name = "p2p_opportunistic_1p1c.py"
-status = "skip"
-reason = "core-net-policy"
-analog = "peer 1p1c is for anchor parents only (#1407); no reconsiderable-reject filter on a re-announced low-fee parent"
+status = "run"
 
 [[test]]
 name = "p2p_orphan_handling.py"
