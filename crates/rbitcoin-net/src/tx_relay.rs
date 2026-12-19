@@ -6960,7 +6960,8 @@ impl MempoolHub {
     /// blocks a Tokio reactor worker. Extra announcers are added only while
     /// still registered in `parent_req.sessions`, so a disconnect cannot be
     /// undone by a delayed add.
-    pub(crate) async fn finish_parked_orphan_announcers(
+    #[doc(hidden)]
+    pub async fn finish_parked_orphan_announcers(
         self: &Arc<Self>,
         wtxid: Wtxid,
         add: Vec<u64>,
