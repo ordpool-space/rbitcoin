@@ -12152,53 +12152,50 @@ fn pair_whose_member_lookup_fails_keeps_the_live_member() {
     assert!(hub.relay_indexed(&child_id));
 }
 
-/// With the tx index off, a 1p1c member that left the pool is not known to
-/// be trimmed, so the pair is not taken back: the live child stays and is
-/// published.
+/// With the tx index off, the tip lookup cannot tell a trimmed 1p1c
+/// member from a confirmed one. A member that left the pool for a reason
+/// the pair's trim does not explain is not known to be trimmed, so the
+/// pair is not taken back: the live child stays and is published. A pair
+/// that its own trim evicts is taken back and not reported accepted, on
+/// the sync (round 0) and async (round 1) path.
 #[test]
-fn pair_with_the_tx_index_off_keeps_the_live_member() {
-    // A pad of its own: the hook turns its tx index off.
-    let (_store, q, cbs) = pad_cbs(2);
-    let hub = Arc::new(MempoolHub::open(tmp(), Arc::clone(&q)).unwrap());
-    hub.set_relay_enabled(true);
-    let (parent, child) = pair_below_the_floor(&hub, cbs[0]);
-    let pid = parent.compute_txid();
-    let child_id = child.compute_txid();
+fn pair_with_the_tx_index_off_keeps_a_live_member_and_takes_back_a_trimmed_one() {
+    // A pad of its own: the hooks turn its tx index off.
+    let (_store, q, cbs) = pad_cbs(5);
+    {
+        let hub = Arc::new(MempoolHub::open(tmp(), Arc::clone(&q)).unwrap());
+        hub.set_relay_enabled(true);
+        let (parent, child) = pair_below_the_floor(&hub, cbs[0]);
+        let pid = parent.compute_txid();
+        let child_id = child.compute_txid();
 
-    let hub_h = Arc::clone(&hub);
-    let q_h = Arc::clone(&q);
-    hub.set_pair_check_hooks(
-        move || {
-            hub_h.remove_for_block(&[pid]);
-            q_h.set_tx_index(false);
-        },
-        || (),
-    );
-    let res = block_on(hub.accept_tx_from_work(child, TxOrigin::Relay(Some(8)), None));
-    assert!(res.is_ok(), "{res:?}");
-    assert!(!hub.contains(&pid));
-    assert!(
-        hub.contains(&child_id),
-        "an unreadable confirmation took the pair back"
-    );
-    assert!(hub.relay_indexed(&child_id));
-}
+        let hub_h = Arc::clone(&hub);
+        let q_h = Arc::clone(&q);
+        hub.set_pair_check_hooks(
+            move || {
+                hub_h.remove_for_block(&[pid]);
+                q_h.set_tx_index(false);
+            },
+            || (),
+        );
+        let res = block_on(hub.accept_tx_from_work(child, TxOrigin::Relay(Some(8)), None));
+        q.set_tx_index(true);
+        assert!(res.is_ok(), "{res:?}");
+        assert!(!hub.contains(&pid));
+        assert!(
+            hub.contains(&child_id),
+            "an unreadable confirmation took the pair back"
+        );
+        assert!(hub.relay_indexed(&child_id));
+    }
 
-/// A 1p1c pair that its own trim evicts is taken back and not reported
-/// accepted, also with the tx index off, where the tip lookup cannot tell
-/// a trimmed member from a confirmed one. Sync (round 0) and async
-/// (round 1) path.
-#[test]
-fn pair_its_trim_evicts_with_the_tx_index_off_is_not_accepted() {
-    // A pad of its own: the hook turns its tx index off.
-    let (_store, q, cbs) = pad_cbs(4);
     for round in 0..2usize {
         let hub = Arc::new(MempoolHub::open(tmp(), Arc::clone(&q)).unwrap());
         hub.set_relay_enabled(true);
         // A small filler with a feerate far above the pair's fills the
         // budget, so the trim after the pair evicts the pair's chunk.
         let filler = spend_true(
-            cbs[2 * round + 1],
+            cbs[2 * round + 2],
             1_000_000,
             ScriptBuf::from_bytes(vec![0x51]),
         );
@@ -12208,7 +12205,7 @@ fn pair_its_trim_evicts_with_the_tx_index_off_is_not_accepted() {
             let mut g = hub.lock_write();
             g.max_weight = g.graph.total_weight();
         }
-        let (parent, child) = pair_below_the_floor(&hub, cbs[2 * round]);
+        let (parent, child) = pair_below_the_floor(&hub, cbs[2 * round + 1]);
         let pid = parent.compute_txid();
         let child_id = child.compute_txid();
 
@@ -12451,91 +12448,94 @@ fn kept_parent_check_and_relay_rows_share_one_write_lock() {
     );
 }
 
-/// A 1p1c admit whose child fails the fee cap, when another spender keeps
-/// its parent, publishes that parent and promotes the orphan a walk parked
-/// under it while the pair was under way.
+/// A 1p1c pair whose child fails after its parent committed, while another
+/// spender keeps that parent, publishes the parent and promotes the orphan
+/// a walk parked under it while the pair held it, and leaves out the
+/// conflicts the parent replaced, since it still replaces them.
+///
+/// Round 0: async, the child fails the fee cap. Rounds 1 and 2: sync, the
+/// child's scripts fail (prepare arm), or its commit fails because the
+/// spender took the same output first (commit arm). Round 3: sync, the
+/// parent replaced a conflict that a fee delta would now let back in.
 #[test]
-fn pair_whose_child_fails_publishes_a_kept_parent_and_promotes_its_orphans() {
-    let (_store, q, cbs) = pad_cbs(3);
-    let hub = Arc::new(MempoolHub::open(tmp(), Arc::clone(&q)).unwrap());
-    hub.set_relay_enabled(true);
-    hub.lock_write().note_evicted_feerate(5_000);
-    let parent = v2_spend(
-        &[OutPoint::new(cbs[1], 0)],
-        vec![
-            pay_true(COINBASE_SAT - 100 - 2_000_000),
-            pay_true(1_000_000),
-            pay_true(1_000_000),
-        ],
-    );
-    let pid = parent.compute_txid();
-    let pair_child = v2_spend(
-        &[OutPoint::new(pid, 0)],
-        vec![pay_true(COINBASE_SAT - 100 - 2_000_000 - 50_000)],
-    );
-    let spender = v2_spend(&[OutPoint::new(pid, 2)], vec![pay_true(1_000_000 - 50_000)]);
-    let err = from_peer(&hub, &parent, 7, false).expect_err("below the floor");
-    assert!(
-        matches!(err, AcceptError::Policy("mempool min fee")),
-        "{err:?}"
-    );
-    let (child, root) = orphan_of_root_and(&hub, cbs[0], &parent, 1);
-    let child_id = child.compute_txid();
-
+fn kept_pair_parent_after_a_failed_child_is_published_and_promotes_its_orphans() {
+    let (_store, q, cbs) = pad_cbs(7);
     struct Release<'a>(&'a std::sync::atomic::AtomicBool);
     impl Drop for Release<'_> {
         fn drop(&mut self) {
             self.0.store(false, Ordering::Release);
         }
     }
-    let release = Release(&hub.pause_after_tentative_commit);
-    hub.pause_after_tentative_commit
-        .store(true, Ordering::Release);
-    // A cap far below the child's feerate: the child fails it after the
-    // parent committed.
-    let pair = hub.accept_tx_from_work(pair_child, TxOrigin::Relay(Some(8)), Some(1_000));
-    let mut pair = Box::pin(pair);
-    block_on(async {
-        let deadline = Instant::now() + Duration::from_secs(10);
-        while !hub.tentative_commit_parked.load(Ordering::Acquire) {
-            let ready = std::future::poll_fn(|cx| {
-                std::task::Poll::Ready(std::future::Future::poll(pair.as_mut(), cx).is_ready())
-            })
-            .await;
-            assert!(!ready, "the pair finished before its parent was held");
-            assert!(Instant::now() < deadline, "the pair parent did not commit");
-            tokio::task::yield_now().await;
-        }
-    });
-    block_on(hub.accept_tx_from_work(root, TxOrigin::Relay(None), None)).expect("the root enters");
-    assert!(!hub.contains(&child_id), "the orphan waits for its parent");
-    from_peer(&hub, &spender, 9, false).expect("the spender enters");
 
-    drop(release);
-    let err = block_on(pair).expect_err("the child fails the cap");
-    assert!(matches!(err, AcceptError::Policy(_)), "{err:?}");
-    assert!(hub.contains(&pid), "the spender keeps the parent");
-    assert!(hub.relay_indexed(&pid), "the kept parent was not published");
-    wait_until("the orphan parked under the kept parent is lost", || {
-        hub.contains(&child_id)
-    });
-    assert_eq!(hub.orphan_count(), 0);
-}
-
-/// The sync 1p1c path, when its child fails after the parent committed and
-/// another spender keeps that parent, publishes the parent and promotes the
-/// orphan a walk parked under it while the pair held it. Both failure arms:
-/// the child's scripts fail (round 0), and the child's commit fails because
-/// the spender took the same output first (round 1).
-#[test]
-fn sync_pair_whose_child_fails_publishes_a_kept_parent_and_promotes_its_orphans() {
-    let (_store, q, cbs) = pad_cbs(4);
-    for round in 0..2usize {
+    // Round 0.
+    {
         let hub = Arc::new(MempoolHub::open(tmp(), Arc::clone(&q)).unwrap());
         hub.set_relay_enabled(true);
         hub.lock_write().note_evicted_feerate(5_000);
-        // Round 0: the pair child's output fails its scripts (OP_0).
-        let child_spk = if round == 0 {
+        let parent = v2_spend(
+            &[OutPoint::new(cbs[1], 0)],
+            vec![
+                pay_true(COINBASE_SAT - 100 - 2_000_000),
+                pay_true(1_000_000),
+                pay_true(1_000_000),
+            ],
+        );
+        let pid = parent.compute_txid();
+        let pair_child = v2_spend(
+            &[OutPoint::new(pid, 0)],
+            vec![pay_true(COINBASE_SAT - 100 - 2_000_000 - 50_000)],
+        );
+        let spender = v2_spend(&[OutPoint::new(pid, 2)], vec![pay_true(1_000_000 - 50_000)]);
+        let err = from_peer(&hub, &parent, 7, false).expect_err("below the floor");
+        assert!(
+            matches!(err, AcceptError::Policy("mempool min fee")),
+            "{err:?}"
+        );
+        let (child, root) = orphan_of_root_and(&hub, cbs[0], &parent, 1);
+        let child_id = child.compute_txid();
+
+        let release = Release(&hub.pause_after_tentative_commit);
+        hub.pause_after_tentative_commit
+            .store(true, Ordering::Release);
+        // A cap far below the child's feerate: the child fails it after the
+        // parent committed.
+        let pair = hub.accept_tx_from_work(pair_child, TxOrigin::Relay(Some(8)), Some(1_000));
+        let mut pair = Box::pin(pair);
+        block_on(async {
+            let deadline = Instant::now() + Duration::from_secs(10);
+            while !hub.tentative_commit_parked.load(Ordering::Acquire) {
+                let ready = std::future::poll_fn(|cx| {
+                    std::task::Poll::Ready(std::future::Future::poll(pair.as_mut(), cx).is_ready())
+                })
+                .await;
+                assert!(!ready, "the pair finished before its parent was held");
+                assert!(Instant::now() < deadline, "the pair parent did not commit");
+                tokio::task::yield_now().await;
+            }
+        });
+        block_on(hub.accept_tx_from_work(root, TxOrigin::Relay(None), None))
+            .expect("the root enters");
+        assert!(!hub.contains(&child_id), "the orphan waits for its parent");
+        from_peer(&hub, &spender, 9, false).expect("the spender enters");
+
+        drop(release);
+        let err = block_on(pair).expect_err("the child fails the cap");
+        assert!(matches!(err, AcceptError::Policy(_)), "{err:?}");
+        assert!(hub.contains(&pid), "the spender keeps the parent");
+        assert!(hub.relay_indexed(&pid), "the kept parent was not published");
+        wait_until("the orphan parked under the kept parent is lost", || {
+            hub.contains(&child_id)
+        });
+        assert_eq!(hub.orphan_count(), 0);
+    }
+
+    // Rounds 1 and 2.
+    for round in 1..3usize {
+        let hub = Arc::new(MempoolHub::open(tmp(), Arc::clone(&q)).unwrap());
+        hub.set_relay_enabled(true);
+        hub.lock_write().note_evicted_feerate(5_000);
+        // Round 1: the pair child's output fails its scripts (OP_0).
+        let child_spk = if round == 1 {
             ScriptBuf::from_bytes(vec![0x00])
         } else {
             ScriptBuf::from_bytes(vec![0x51])
@@ -12557,9 +12557,9 @@ fn sync_pair_whose_child_fails_publishes_a_kept_parent_and_promotes_its_orphans(
             vec![pay_true(COINBASE_SAT - 100 - 2_000_000 - 50_000)],
         );
         let pair_child_id = pair_child.compute_txid();
-        // Round 1 spends the pair child's output with a higher fee, so the
+        // Round 2 spends the pair child's output with a higher fee, so the
         // child cannot replace it at its commit.
-        let spender = if round == 0 {
+        let spender = if round == 1 {
             v2_spend(&[OutPoint::new(pid, 2)], vec![pay_true(1_000_000 - 50_000)])
         } else {
             v2_spend(
@@ -12580,11 +12580,7 @@ fn sync_pair_whose_child_fails_publishes_a_kept_parent_and_promotes_its_orphans(
         // the spender enters and keeps the parent.
         let hub_h = Arc::clone(&hub);
         hub.set_before_scripts(pair_child_id, move || {
-            let rt = tokio::runtime::Builder::new_current_thread()
-                .enable_all()
-                .build()
-                .unwrap();
-            rt.block_on(hub_h.accept_tx_from_work(root, TxOrigin::Relay(None), None))
+            block_on(hub_h.accept_tx_from_work(root, TxOrigin::Relay(None), None))
                 .expect("the root enters");
             assert!(
                 !hub_h.contains(&child_id),
@@ -12609,6 +12605,54 @@ fn sync_pair_whose_child_fails_publishes_a_kept_parent_and_promotes_its_orphans(
         assert!(
             !hub.lock_read().orphanage.contains(&child_id),
             "round {round}: the promoted orphan left the orphanage"
+        );
+    }
+
+    // Round 3.
+    {
+        let hub = Arc::new(MempoolHub::open(tmp(), Arc::clone(&q)).unwrap());
+        hub.set_relay_enabled(true);
+        let victim = spend_true(cbs[6], 1_000, ScriptBuf::from_bytes(vec![0x51]));
+        let victim_id = victim.compute_txid();
+        hub.admit(&victim).expect("victim");
+        let parent = v2_spend(
+            &[OutPoint::new(cbs[6], 0)],
+            vec![
+                TxOut {
+                    value: Amount::from_sat(COINBASE_SAT - 50_000 - 1_000_000),
+                    script_pubkey: ScriptBuf::from_bytes(vec![0x00]),
+                },
+                pay_true(1_000_000),
+            ],
+        );
+        let pid = parent.compute_txid();
+        assert!(hub.try_note_extra_compact(&parent));
+        keep_on_pair_path(&hub, &parent, 50_000);
+        // The child's scripts fail (OP_0), after the parent replaced the
+        // victim.
+        let pair_child = v2_spend(
+            &[OutPoint::new(pid, 0)],
+            vec![pay_true(COINBASE_SAT - 50_000 - 1_000_000 - 500_000)],
+        );
+        let pair_child_id = pair_child.compute_txid();
+        let spender = v2_spend(&[OutPoint::new(pid, 1)], vec![pay_true(500_000)]);
+        let hub_h = Arc::clone(&hub);
+        hub.set_before_scripts(pair_child_id, move || {
+            assert!(
+                !hub_h.contains(&victim_id),
+                "the parent replaced the victim"
+            );
+            from_peer(&hub_h, &spender, 9, false).expect("the spender enters");
+            // A delta that would let the victim back in over the parent.
+            hub_h.prioritise_tx(victim_id, 100_000_000);
+        });
+        let res = from_peer(&hub, &pair_child, 8, false);
+        assert!(res.is_err(), "{res:?}");
+        assert!(hub.contains(&pid), "the spender keeps the parent");
+        assert!(hub.relay_indexed(&pid), "the kept parent was not published");
+        assert!(
+            !hub.contains(&victim_id),
+            "the conflict a kept parent replaced was put back"
         );
     }
 }
