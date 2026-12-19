@@ -10350,6 +10350,59 @@ fn pair_with_the_tx_index_off_keeps_the_live_member() {
     assert!(hub.relay_indexed(&child_id));
 }
 
+/// A 1p1c pair that its own trim evicts is taken back and not reported
+/// accepted, also with the tx index off, where the tip lookup cannot tell
+/// a trimmed member from a confirmed one. Sync (round 0) and async
+/// (round 1) path.
+#[test]
+fn pair_its_trim_evicts_with_the_tx_index_off_is_not_accepted() {
+    // A pad of its own: the hook turns its tx index off.
+    let (_store, q, cbs) = pad_cbs(4);
+    for round in 0..2usize {
+        let (_mp_dir, hub) = open_relay_hub(Arc::clone(&q));
+        // A small filler with a feerate far above the pair's fills the
+        // budget, so the trim after the pair evicts the pair's chunk.
+        let filler = spend_true(
+            cbs[2 * round + 1],
+            1_000_000,
+            ScriptBuf::from_bytes(vec![0x51]),
+        );
+        let filler_id = filler.compute_txid();
+        hub.admit(&filler).expect("filler");
+        {
+            let mut g = hub.lock_write();
+            g.max_weight = g.graph.total_weight();
+        }
+        let (parent, child) = pair_below_the_floor(&hub, cbs[2 * round]);
+        let pid = parent.compute_txid();
+        let child_id = child.compute_txid();
+
+        let q_h = Arc::clone(&q);
+        hub.set_pair_check_hooks(move || q_h.set_tx_index(false), || ());
+        let res = if round == 0 {
+            from_peer(&hub, &child, 8)
+        } else {
+            block_on(hub.accept_tx_from_work(child, TxOrigin::Relay(Some(8)), None))
+        };
+        q.set_tx_index(true);
+        assert!(
+            !hub.contains(&pid),
+            "round {round}: the trim took the parent"
+        );
+        assert!(
+            !hub.contains(&child_id),
+            "round {round}: the trim took the child"
+        );
+        assert!(
+            res.is_err(),
+            "round {round}: the evicted child was reported accepted: {res:?}"
+        );
+        assert!(!hub.relay_indexed(&pid), "round {round}");
+        assert!(!hub.relay_indexed(&child_id), "round {round}");
+        assert!(hub.contains(&filler_id), "round {round}");
+    }
+}
+
 /// A 1p1c admit dropped in its child's commit job, whose parent a block
 /// confirms before the drop job runs, publishes only the child: a
 /// confirmed parent gets no relay rows again.
