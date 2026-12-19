@@ -90,9 +90,16 @@ fn off_pool_tx() -> mpsc::Sender<Box<dyn FnOnce() + Send>> {
 /// Queue `f` on the one `rbtc-off-pool` thread without waiting.
 ///
 /// Cleanup that must leave a Tokio worker (a `Drop`) uses this. The job must
-/// not call [`off_pool`], same as any other job on that thread.
+/// not call [`off_pool`], same as any other job on that thread. A panic in
+/// `f` is caught and logged at WARN, as [`off_pool`] hands it back to its
+/// awaiter: nobody awaits this job, and an unwind would end the thread that
+/// every later job needs.
 pub(crate) fn queue_off_pool(f: impl FnOnce() + Send + 'static) {
-    let job: Box<dyn FnOnce() + Send> = Box::new(f);
+    let job: Box<dyn FnOnce() + Send> = Box::new(move || {
+        if catch_unwind(AssertUnwindSafe(f)).is_err() {
+            rbitcoin_log::warn!("rbtc-off-pool: a queued job panicked; the thread keeps running");
+        }
+    });
     let _ = off_pool_tx().send(job);
 }
 

@@ -11804,6 +11804,47 @@ fn pair_dropped_in_its_child_commit_job_publishes_both() {
     assert!(hub.contains(&child_id));
 }
 
+/// A dropped 1p1c pair whose settle job panics on `rbtc-off-pool` (here in
+/// the post-trim check) does not end that thread: a later job still runs,
+/// and a later admit still enters.
+#[test]
+fn dropped_pair_whose_settle_job_panics_keeps_the_off_pool_thread() {
+    let (_store, q, cbs) = pad_cbs(3);
+    let hub = Arc::new(MempoolHub::open(tmp(), Arc::clone(&q)).unwrap());
+    hub.set_relay_enabled(true);
+    let (_parent, child) = pair_below_the_floor(&hub, cbs[0]);
+    let child_id = child.compute_txid();
+
+    let panicked = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let panicked_h = Arc::clone(&panicked);
+    hub.set_pair_check_hooks(
+        move || {
+            panicked_h.store(true, Ordering::Release);
+            panic!("the settle job of a dropped pair panics");
+        },
+        || (),
+    );
+    let admit = hub.accept_tx_from_work(child, TxOrigin::Relay(Some(8)), None);
+    assert_eq!(
+        drop_parked_admit(
+            &hub.pause_in_commit_job,
+            &hub.commit_parked,
+            admit,
+            &[child_id]
+        ),
+        child_id
+    );
+    wait_until("the settle job did not run", || {
+        panicked.load(Ordering::Acquire)
+    });
+    // Queued behind the settle job on the same thread.
+    assert_eq!(block_on(rbitcoin_net::off_pool(|| 7)), 7);
+    let other = spend_true(cbs[1], 10_000, ScriptBuf::from_bytes(vec![0x51]));
+    block_on(hub.accept_tx_from_work(other.clone(), TxOrigin::Relay(None), None))
+        .expect("a later admit enters");
+    assert!(hub.relay_indexed(&other.compute_txid()));
+}
+
 /// A 1p1c admit dropped in its parent's commit job takes the parent back
 /// once that job has committed it. The same child then admits the pair.
 #[test]
