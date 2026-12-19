@@ -11,7 +11,8 @@ Fixed
   is dropped and added to hard `recent_rejects` by txid and wtxid). Re-sending
   a reconsiderable parent with no waiting orphan skips UTXO revalidation until
   the next block (or direct tx receipt after a positive `prioritisetransaction`
-  delta on that tx); when a waiting orphan exists from that peer, it pairs with
+  delta on that tx, an rbitcoin extension: Core never validates such a tx
+  alone); when a waiting orphan exists from that peer, it pairs with
   that peer's newest announced waiting child (skipping hard-rejected child
   txids and any child that fails to spend the parent's dust) and evaluates
   combined modified fees — resolving live mempool prevouts and
