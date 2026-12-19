@@ -3833,19 +3833,28 @@ mod accept_mutant_pins {
         };
         assert_eq!(empty.utxo_view_stamp(), Some(0));
 
-        // Fee failures are reconsiderable via the relay reconsiderable-rejects
-        // filter, not by keeping bodies in `extra_compact` (which stays
-        // dedicated to BIP152 compact-block reconstruction).
+        // Fee failures still feed `extra_compact` for BIP152 compact-block
+        // reconstruction (Core `vExtraTxnForCompact`), while `mempool full`
+        // records nothing.
         let dust = padded(1, 0);
         let paid = padded(1, 1_000);
         for err in [
             AcceptError::Policy("min relay fee"),
             AcceptError::Policy("mempool min fee"),
-            AcceptError::Policy("mempool full"),
         ] {
-            assert_eq!(ActiveMempool::accept_failure_record(&dust, &err), None);
-            assert_eq!(ActiveMempool::accept_failure_record(&paid, &err), None);
+            assert_eq!(
+                ActiveMempool::accept_failure_record(&dust, &err),
+                Some(AcceptFailureRecord::Extra)
+            );
+            assert_eq!(
+                ActiveMempool::accept_failure_record(&paid, &err),
+                Some(AcceptFailureRecord::Extra)
+            );
         }
+        assert_eq!(
+            ActiveMempool::accept_failure_record(&paid, &AcceptError::Policy("mempool full")),
+            None
+        );
 
         // Two parents + one child meets package min relay.
         let dir = tmp_dir();
@@ -3955,7 +3964,7 @@ mod accept_mutant_pins {
         // Attach peer 1 as announcer so `pair_child(&parent, 1, ..)` actually
         // exercises the `missing.len() == 1` filter rather than failing on peer.
         assert!(mp.orphanage.add_announcer(&child.compute_wtxid(), 1));
-        assert!(mp.pair_child(&parent, 1, |_| false).is_none());
+        assert!(mp.pair_child(&parent, 1, |_, _| false).is_none());
 
         // One dead slot vs one live slot compacts on slot count even when dead bytes < live bytes.
         let slot_dir = tmp_dir();
@@ -3999,18 +4008,32 @@ mod accept_mutant_pins {
         assert!(mp.orphanage.add_announcer(&c2.compute_wtxid(), 2));
         assert!(mp.orphanage.add_announcer(&c1.compute_wtxid(), 2));
 
+        let mut visited_p1 = Vec::new();
         assert_eq!(
-            mp.pair_child(&parent, 1, |_| false)
-                .map(|t| t.compute_wtxid()),
+            mp.pair_child(&parent, 1, |w, _| {
+                visited_p1.push(*w);
+                false
+            })
+            .map(|t| t.compute_wtxid()),
             Some(c2.compute_wtxid()),
             "peer 1's newest announcement is c2"
         );
         assert_eq!(
-            mp.pair_child(&parent, 2, |_| false)
-                .map(|t| t.compute_wtxid()),
+            visited_p1,
+            vec![c2.compute_wtxid()],
+            "newest-first walk stops at the first untried child without visiting older ones"
+        );
+        let mut visited_p2 = Vec::new();
+        assert_eq!(
+            mp.pair_child(&parent, 2, |w, _| {
+                visited_p2.push(*w);
+                false
+            })
+            .map(|t| t.compute_wtxid()),
             Some(c1.compute_wtxid()),
             "peer 2's newest announcement is c1"
         );
+        assert_eq!(visited_p2, vec![c1.compute_wtxid()]);
     }
 
     /// A dust-carrying parent never clears the lone admission floor on its own,
@@ -4073,7 +4096,7 @@ mod accept_mutant_pins {
         );
 
         assert_eq!(
-            mp.pair_child(&parent, 1, |_| false)
+            mp.pair_child(&parent, 1, |_, _| false)
                 .map(|t| t.compute_wtxid()),
             Some(c_new.compute_wtxid()),
             "re-parking c_old must not promote it ahead of c_new"

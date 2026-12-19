@@ -811,10 +811,11 @@ fn latency_score_charges_inputs_and_dos_score_weighs_memory_and_latency() {
         o.len()
     );
 
-    // Now test normalized DoS score: a peer using 100% of its weight reserve
-    // (1 x 404k WU orphan) vs a peer with 2 tiny orphans. When global latency
-    // cap triggers, the heavy-memory peer has higher DoS score and is evicted
-    // before the small-orphan peer.
+    // Now test Core `GetDosScore` dynamic per-peer divisor (`3000 / peer_count`):
+    // 1. With 62 peers (peer_allowance = 3000 / 62 ~= 48.4), 60 fanout peers
+    //    at latency 50 (50 / 48.4 = 103.3%) outrank a peer at 100% memory
+    //    reserve (1 x 404k WU, latency 1) and are trimmed first; the reserve
+    //    peer survives!
     let mut o2 = Orphanage::new();
     let heavy_parent = txid_n(44);
     let heavy = orphan_of_weight(heavy_parent, ORPHAN_RESERVED_WEIGHT_PER_PEER);
@@ -829,9 +830,6 @@ fn latency_score_charges_inputs_and_dos_score_weighs_memory_and_latency() {
     assert!(o2.insert_from(tiny1, miss_one_parent(tiny_parent), Some(2)));
     assert!(o2.insert_from(tiny2, miss_one_parent(tiny_parent), Some(2)));
 
-    // Fill remaining latency budget with 60 peers x 50 tiny shared orphans (= 3,000),
-    // pushing total score to 3,003 so 3 evictions happen. Peer 1 is at 100%
-    // memory reserve (higher DoS score than both peer 2 and the 50-score peers).
     let shared: Vec<_> = (0u8..50).map(|i| make_orphan(txid_n(46), i)).collect();
     for tx in &shared {
         let _ = o2.insert_from(tx.clone(), miss_one_parent(txid_n(46)), Some(100));
@@ -842,11 +840,53 @@ fn latency_score_charges_inputs_and_dos_score_weighs_memory_and_latency() {
         }
     }
     assert!(
-        !o2.contains_wtxid(&heavy_w),
-        "peer at 100% memory reserve must be evicted before lower-DoS peers"
+        o2.contains_wtxid(&heavy_w),
+        "with 62 peers, 50-score fanout peers exceed Core allowance (3000/62) and must be evicted ahead of a 100%-reserve peer"
     );
     assert!(o2.contains_wtxid(&tiny1_w));
     assert!(o2.contains_wtxid(&tiny2_w));
+
+    // 2. When global weight cap triggers with 25 peers at 100% memory reserve
+    //    plus 1 honest peer with 1 tiny orphan, DoS-score eviction trims a
+    //    100%-memory peer rather than the honest peer's older tiny orphan.
+    let mut o3 = Orphanage::new();
+    let honest3 = make_orphan(txid_n(49), 1);
+    let honest3_w = honest3.compute_wtxid();
+    assert!(o3.insert_from(honest3, miss_one_parent(txid_n(49)), Some(1)));
+    for peer in 2u64..=27 {
+        let mut heavy = orphan_of_weight(txid_n(48), ORPHAN_RESERVED_WEIGHT_PER_PEER);
+        heavy.lock_time = LockTime::from_height(peer as u32).unwrap();
+        let _ = o3.insert_from(heavy, miss_one_parent(txid_n(48)), Some(peer));
+    }
+    assert!(
+        o3.contains_wtxid(&honest3_w),
+        "honest peer's older tiny orphan must survive 26 heavy-weight peers filling the weight cap"
+    );
+}
+
+/// Claude Bug #3: two doser peers staying inside their 404k WU per-peer weight
+/// reserves by parking 1,500 minimal orphans each (3,000 total) must NOT evict
+/// an honest peer's older single orphan via FIFO when `max_count` is reached;
+/// DoS-score eviction must trim the dosers instead.
+#[test]
+fn two_dosers_cannot_evict_honest_peer_at_unique_count_cap() {
+    let mut o = Orphanage::new();
+    let honest = make_orphan(txid_n(50), 1);
+    let honest_w = honest.compute_wtxid();
+    assert!(o.insert_from(honest, miss_one_parent(txid_n(50)), Some(1)));
+
+    for doser in [2u64, 3u64] {
+        for i in 0u32..1_550 {
+            let mut tx = make_orphan(txid_n(51 + doser as u8), (i & 0xff) as u8);
+            tx.lock_time = LockTime::from_height(50_000 + i).unwrap();
+            let _ = o.insert_from(tx, miss_one_parent(txid_n(51 + doser as u8)), Some(doser));
+        }
+    }
+    assert!(
+        o.contains_wtxid(&honest_w),
+        "honest peer's single orphan must survive 2 dosers flooding 3,100 minimal orphans inside their weight reserves"
+    );
+    assert!(o.len() <= DEFAULT_ORPHAN_MAX_COUNT);
 }
 
 /// Cancelling a failed 1p1c child removes it from the orphanage and also marks

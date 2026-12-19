@@ -5,9 +5,9 @@
 //! 3000 (`1` per announcement plus `vin.len() / 10` per unique orphan). Per-tx
 //! max 404_000 WU.
 //!
-//! Eviction: FIFO by insert order when over weight or count; DoS-score
-//! eviction (`max(mem/reserve, latency/peer_budget)`) when over the global
-//! latency-score cap.
+//! Eviction: DoS-score eviction (`max(mem/reserve, latency/(3000/peers))`)
+//! when over the global latency-score, weight, or count caps (FIFO fallback
+//! for anonymous orphans without announcers).
 //!
 //! Keyed by wtxid, as Core since bitcoin/bitcoin#30000: two witnesses of one
 //! txid are two orphans. Lookups by txid go through the txid index.
@@ -101,11 +101,10 @@ pub struct Orphanage {
     /// Global announcement latency score across all `(orphan, announcer)` pairs.
     total_latency_score: u64,
     /// Per-peer announcement latency score. Used to evict from the DoSiest peer
-    /// when `total_latency_score` exceeds `max_latency_score`.
+    /// when any global cap is exceeded.
     peer_latency_score: HashMap<u64, u64>,
     max_weight: u64,
     max_count: usize,
-    max_latency_score: u64,
     /// Orphans `take_children_of` removed and that are not parked or admitted
     /// yet, one record per take, keyed by its generation.
     ///
@@ -139,7 +138,6 @@ impl Orphanage {
     }
 
     pub fn with_limits(max_weight: u64, max_count: usize) -> Self {
-        let max_count = max_count.max(1);
         Self {
             by_wtxid: HashMap::new(),
             by_txid: HashMap::new(),
@@ -150,8 +148,7 @@ impl Orphanage {
             total_latency_score: 0,
             peer_latency_score: HashMap::new(),
             max_weight: max_weight.max(MAX_ORPHAN_TX_WEIGHT),
-            max_count,
-            max_latency_score: DEFAULT_ORPHAN_MAX_LATENCY_SCORE,
+            max_count: max_count.max(1),
             taken: HashMap::new(),
             next_taken_gen: 0,
             next_seq: 0,
@@ -248,10 +245,10 @@ impl Orphanage {
         &mut self,
         tx: Transaction,
         missing: BTreeSet<Txid>,
-        from: Option<(u64, u64)>,
+        from: (u64, u64),
     ) -> bool {
         let now_ms = crate::accept::unix_ms();
-        let parked = self.park(tx, missing, from.map(|(p, seq)| (p, Some(seq))), now_ms);
+        let parked = self.park(tx, missing, Some((from.0, Some(from.1))), now_ms);
         self.summarize_evictions(now_ms);
         parked
     }
@@ -464,25 +461,31 @@ impl Orphanage {
 
     /// Core `GetDosScore` in exact integer arithmetic: max of normalized
     /// memory usage (`peer_weight / reserve`) and normalized latency score
-    /// (`peer_latency / (max_latency / peer_budget)`).
+    /// (`peer_latency / (DEFAULT_ORPHAN_MAX_LATENCY_SCORE / peer_count)`).
     fn peer_dos_score(&self, peer: u64) -> u128 {
-        let mem_scaled = (self.peer_orphan_weight(peer) as u128) * (self.max_latency_score as u128);
+        let peer_count = self.peer_latency_score.len().max(1) as u128;
+        let mem_scaled =
+            (self.peer_orphan_weight(peer) as u128) * (DEFAULT_ORPHAN_MAX_LATENCY_SCORE as u128);
         let lat_scaled = (self.peer_latency_score.get(&peer).copied().unwrap_or(0) as u128)
-            * (ORPHAN_RESERVED_WEIGHT_PER_PEER as u128)
-            * (ORPHAN_PEER_BUDGET as u128);
+            * peer_count
+            * (ORPHAN_RESERVED_WEIGHT_PER_PEER as u128);
         mem_scaled.max(lat_scaled)
     }
 
+    fn evict_dosiest_peer(&mut self) -> bool {
+        let Some((&victim, _)) = self
+            .peer_latency_score
+            .iter()
+            .max_by_key(|(&peer, &score)| (self.peer_dos_score(peer), score, peer))
+        else {
+            return false;
+        };
+        self.evict_one_from_peer_with_reason(victim, EvictReason::GlobalCap)
+    }
+
     fn evict_over_latency_cap(&mut self) {
-        while self.total_latency_score > self.max_latency_score {
-            let Some((&victim, _)) = self
-                .peer_latency_score
-                .iter()
-                .max_by_key(|(&peer, &score)| (self.peer_dos_score(peer), score, peer))
-            else {
-                break;
-            };
-            if !self.evict_one_from_peer_with_reason(victim, EvictReason::GlobalCap) {
+        while self.total_latency_score > DEFAULT_ORPHAN_MAX_LATENCY_SCORE {
+            if !self.evict_dosiest_peer() {
                 break;
             }
         }
@@ -568,8 +571,12 @@ impl Orphanage {
         if self.evict_oldest_filtered(true) {
             return true;
         }
-        // The reserve is a preference. A set that is entirely protected still
-        // makes room for one newer orphan.
+        // The reserve is a preference. Once only peer-announced orphans remain,
+        // evict from the highest-DoS peer rather than FIFO so heavy peers
+        // cannot displace a quiet peer's older orphan.
+        if self.evict_dosiest_peer() {
+            return true;
+        }
         self.evict_oldest_filtered(false)
     }
 

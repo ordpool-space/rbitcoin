@@ -298,10 +298,20 @@ impl AcceptError {
 
 impl std::error::Error for AcceptError {}
 
-/// Side effects of a recordable accept failure (recent-invalid).
+/// Side effects of a recordable accept failure (recent-invalid / compact-block extra).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AcceptFailureRecord {
     Invalid(Txid),
+    Extra,
+}
+
+/// Outcome of [`ActiveMempool::package_clears_floor`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PackageFloorCheck {
+    Clears,
+    BelowFloor,
+    /// At least one prevout of the parent or child did not resolve.
+    MissingPrevout,
 }
 
 impl From<MempoolError> for AcceptError {
@@ -815,7 +825,7 @@ pub struct ActiveMempool {
     pub rolling_updated_ms: u64,
     /// Txids recently rejected as invalid (not policy-reconsiderable).
     pub recent_invalid: HashSet<Txid>,
-    /// Recent RBF replacements for compact block fill.
+    /// Recent rejected or removed txs for BIP152 compact block fill.
     pub extra_compact: VecDeque<(Txid, Transaction)>,
     /// Sum of each body's BIP144 length (`Transaction::total_size`).
     pub extra_compact_bytes: usize,
@@ -1729,7 +1739,7 @@ impl ActiveMempool {
         let inserted = match from {
             Some((peer, Some(seq))) => {
                 self.orphanage
-                    .insert_from_with_seq(tx.clone(), missing.clone(), Some((peer, seq)))
+                    .insert_from_with_seq(tx.clone(), missing.clone(), (peer, seq))
             }
             Some((peer, None)) => {
                 self.orphanage
@@ -2649,32 +2659,40 @@ impl ActiveMempool {
     /// Newest parked orphan from `peer` (in `peer`'s own announcement order)
     /// that waits only on `parent`, to be admitted with `parent` as 1p1c
     /// (Core `Find1P1CPackage`). Restricted to `peer` so another peer's orphan
-    /// or bad witness cannot interfere. `tried` skips a child whose pair with
-    /// `parent` already failed. When `parent` carries dust, only a child that
-    /// spends it qualifies: any other child fails the pair as
-    /// `missing-ephemeral-spends`.
+    /// or bad witness cannot interfere. Walks newest-first and calls `skip` on
+    /// `(child_wtxid, child_txid)` only until the first eligible untried child
+    /// is found. When `parent` carries dust, only a child that spends it
+    /// qualifies: any other child fails the pair as `missing-ephemeral-spends`.
     pub fn pair_child(
         &self,
         parent: &Transaction,
         peer: u64,
-        tried: impl Fn(&Transaction) -> bool,
+        mut skip: impl FnMut(&Wtxid, &Txid) -> bool,
     ) -> Option<Transaction> {
         let pid = parent.compute_txid();
         let has_dust = policy::dust_vouts(parent).next().is_some();
-        self.orphanage
+        let mut candidates: Vec<(u64, &Wtxid, &crate::orphanage::OrphanEntry)> = self
+            .orphanage
             .by_parent
             .get(&pid)?
             .iter()
-            .filter_map(|id| self.orphanage.by_wtxid.get(id))
-            .filter(|e| {
-                e.missing.len() == 1
-                    && e.announcers.contains_key(&peer)
-                    && !self.graph.contains(&e.txid)
-                    && (!has_dust || policy::spends_dust_of(parent, &e.tx))
-                    && !tried(&e.tx)
+            .filter_map(|id| {
+                let e = self.orphanage.by_wtxid.get(id)?;
+                let &seq = e.announcers.get(&peer)?;
+                if e.missing.len() != 1
+                    || self.graph.contains(&e.txid)
+                    || (has_dust && !policy::spends_dust_of(parent, &e.tx))
+                {
+                    return None;
+                }
+                Some((seq, id, e))
             })
-            .max_by_key(|e| e.announcers.get(&peer).copied().unwrap_or(0))
-            .map(|e| e.tx.clone())
+            .collect();
+        candidates.sort_unstable_by_key(|a| std::cmp::Reverse(a.0));
+        candidates
+            .into_iter()
+            .find(|(_, wtxid, e)| !skip(wtxid, &e.txid))
+            .map(|(_, _, e)| e.tx.clone())
     }
 
     /// Park the orphan of take `gen` again under the announcers that take's
@@ -3072,13 +3090,17 @@ impl ActiveMempool {
             {
                 Some(AcceptFailureRecord::Invalid(tx.compute_txid()))
             }
+            AcceptError::Policy("min relay fee") | AcceptError::Policy("mempool min fee") => {
+                Some(AcceptFailureRecord::Extra)
+            }
             _ => None,
         }
     }
 
-    pub fn apply_accept_failure(&mut self, _tx: &Transaction, rec: AcceptFailureRecord) {
+    pub fn apply_accept_failure(&mut self, tx: &Transaction, rec: AcceptFailureRecord) {
         match rec {
             AcceptFailureRecord::Invalid(txid) => self.note_invalid(txid),
+            AcceptFailureRecord::Extra => self.note_extra(tx),
         }
     }
 
@@ -3191,7 +3213,7 @@ impl ActiveMempool {
         child: &Transaction,
         utxos: &impl UtxoProvider,
         fee_deltas: (i64, i64),
-    ) -> bool {
+    ) -> PackageFloorCheck {
         let bps = self.graph.bytes_per_sigop();
         let pid = parent.compute_txid();
         let resolve = |op: OutPoint| {
@@ -3219,28 +3241,32 @@ impl ActiveMempool {
             })
             .collect();
         let (Some(p_prev), Some(c_prev)) = (p_prev, c_prev) else {
-            return false;
+            return PackageFloorCheck::MissingPrevout;
         };
         let (Some((pf, pw)), Some((cf, cw))) = (
             fee_and_adjusted_weight(parent, &p_prev, bps),
             fee_and_adjusted_weight(child, &c_prev, bps),
         ) else {
-            return false;
+            return PackageFloorCheck::BelowFloor;
         };
         let modified =
             i128::from(pf) + i128::from(cf) + i128::from(fee_deltas.0) + i128::from(fee_deltas.1);
         let Ok(modified) = u64::try_from(modified) else {
-            return false;
+            return PackageFloorCheck::BelowFloor;
         };
         // Core's package size is the sum of each member's vsize
         // (`m_total_vsize`, `validation.cpp:1493-1494`), not the vsize of the
         // summed weight.
         let vsize = policy::vbytes_ceil(pw).saturating_add(policy::vbytes_ceil(cw));
-        policy::meets_min_relay_fee_at(
+        if policy::meets_min_relay_fee_at(
             modified,
             vsize.saturating_mul(4),
             self.mempool_min_fee_sat_kvb(),
-        )
+        ) {
+            PackageFloorCheck::Clears
+        } else {
+            PackageFloorCheck::BelowFloor
+        }
     }
 
     /// Fill sigop cost for entries migrated from schema ≤ 2 (open-time pass).

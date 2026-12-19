@@ -403,13 +403,16 @@ fn raised_min_relay_one_parent_one_child(life: &mut Life) {
         Err(AcceptError::Policy("min relay fee"))
     ));
     let sib = spend_tx(out(lpid, 0), 49_899);
-    assert!(!life
-        .mp
-        .package_clears_floor(&lp, &sib, &life.chain, (0, 0)));
+    assert_eq!(
+        life.mp.package_clears_floor(&lp, &sib, &life.chain, (0, 0)),
+        rbitcoin_mempool::PackageFloorCheck::BelowFloor
+    );
     let payer = spend_all(&[out(lpid, 1), life.chain.fund(100_000)], 1_000);
-    assert!(life
-        .mp
-        .package_clears_floor(&lp, &payer, &life.chain, (0, 0)));
+    assert_eq!(
+        life.mp
+            .package_clears_floor(&lp, &payer, &life.chain, (0, 0)),
+        rbitcoin_mempool::PackageFloorCheck::Clears
+    );
 
     let extra = spend_tx(life.chain.fund(100_000), 99_800);
     let wp = spend_tx(life.chain.fund(100_000), 99_800);
@@ -571,9 +574,15 @@ fn sigop_rbf_package_and_cluster(life: &mut Life) {
         life.mp.accept_tx(&parent, &utxos, TIP_OK),
         Err(AcceptError::Policy("min relay fee"))
     ));
-    assert!(!life.mp.package_clears_floor(&parent, &child, &utxos, (0, 0)));
+    assert_eq!(
+        life.mp.package_clears_floor(&parent, &child, &utxos, (0, 0)),
+        rbitcoin_mempool::PackageFloorCheck::BelowFloor
+    );
     life.mp.set_bytes_per_sigop(0);
-    assert!(life.mp.package_clears_floor(&parent, &child, &utxos, (0, 0)));
+    assert_eq!(
+        life.mp.package_clears_floor(&parent, &child, &utxos, (0, 0)),
+        rbitcoin_mempool::PackageFloorCheck::Clears
+    );
     restore_sigop_knobs(&mut life.mp);
 
     let (wide_op, _, wide_utxos) = chain_utxo(1_000_000);
@@ -1009,13 +1018,17 @@ fn one_parent_package_size_sums_member_vsizes() {
 
     // 1 sat/vB: the fee in sat equals the vbytes it covers.
     let short = child_paying(member_vsizes - 1);
-    assert!(!life
-        .mp
-        .package_clears_floor(&parent, &short, &life.chain, (0, 0)));
+    assert_eq!(
+        life.mp
+            .package_clears_floor(&parent, &short, &life.chain, (0, 0)),
+        rbitcoin_mempool::PackageFloorCheck::BelowFloor
+    );
     let exact = child_paying(member_vsizes);
-    assert!(life
-        .mp
-        .package_clears_floor(&parent, &exact, &life.chain, (0, 0)));
+    assert_eq!(
+        life.mp
+            .package_clears_floor(&parent, &exact, &life.chain, (0, 0)),
+        rbitcoin_mempool::PackageFloorCheck::Clears
+    );
     restore_sigop_knobs(&mut life.mp);
     let _ = std::fs::remove_dir_all(&dir);
 }
@@ -1050,15 +1063,24 @@ fn package_clears_floor_resolves_mempool_prevouts() {
     let pid = parent.compute_txid();
     let child = spend_all(&[out(pid, 0), out(other_id, 0)], 180_000);
 
-    assert!(
+    assert_eq!(
         life.mp.package_clears_floor(&parent, &child, &life.chain, (0, 0)),
+        rbitcoin_mempool::PackageFloorCheck::Clears,
         "1p1c floor check must resolve live mempool prevouts of both parent and child"
     );
     let low_child = spend_all(&[out(pid, 0), out(other_id, 0)], 190_000);
-    assert!(
-        !life.mp
+    assert_eq!(
+        life.mp
             .package_clears_floor(&parent, &low_child, &life.chain, (0, 0)),
+        rbitcoin_mempool::PackageFloorCheck::BelowFloor,
         "0-fee child over 0-fee parent must still fail the floor"
+    );
+    let missing_child = spend_all(&[out(pid, 0), out(Txid::from_byte_array([0xee; 32]), 0)], 180_000);
+    assert_eq!(
+        life.mp
+            .package_clears_floor(&parent, &missing_child, &life.chain, (0, 0)),
+        rbitcoin_mempool::PackageFloorCheck::MissingPrevout,
+        "unresolved prevout must be distinguished from a fee-floor failure"
     );
 
     restore_sigop_knobs(&mut life.mp);
