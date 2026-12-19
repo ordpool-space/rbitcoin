@@ -10956,6 +10956,50 @@ fn resent_reconsiderable_parent_without_child_skips_until_tip_or_prioritise() {
     }
 }
 
+/// A re-sent reconsiderable parent with no pooled orphan to erase answers
+/// without the mempool write lock, so a held read lock does not hold it up.
+#[test]
+fn resent_reconsiderable_parent_needs_no_write_lock_without_pooled_orphans() {
+    let (_store, q, cbs) = pad_cbs(2);
+    for (round, on_async) in [false, true].into_iter().enumerate() {
+        let hub = MempoolHub::open(tmp(), Arc::clone(&q)).unwrap();
+        hub.set_relay_enabled(true);
+        let (parent, _) = cpfp_pair(cbs[round], 0, 0, false);
+        let err = from_peer(&hub, &parent, 7, on_async).expect_err("0-fee parent");
+        assert!(
+            matches!(err, AcceptError::Policy("min relay fee")),
+            "{err:?}"
+        );
+
+        let (locked_tx, locked_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+        let hold = Arc::clone(&hub);
+        let reader = std::thread::spawn(move || {
+            let _g = hold.lock_read();
+            locked_tx.send(()).unwrap();
+            release_rx.recv().unwrap();
+        });
+        locked_rx.recv().unwrap();
+        let (done_tx, done_rx) = std::sync::mpsc::channel();
+        let resend = {
+            let hub = Arc::clone(&hub);
+            let parent = parent.clone();
+            std::thread::spawn(move || {
+                let _ = done_tx.send(from_peer(&hub, &parent, 7, on_async).is_err());
+            })
+        };
+        let answered = done_rx.recv_timeout(Duration::from_secs(5));
+        release_tx.send(()).unwrap();
+        reader.join().unwrap();
+        resend.join().unwrap();
+        assert_eq!(
+            answered,
+            Ok(true),
+            "the resent parent is skipped without the write lock (on_async={on_async})"
+        );
+    }
+}
+
 /// A re-sent reconsiderable parent whose 1p1c pair fails returns the actual
 /// pair failure error rather than always fabricating `"mempool min fee"`.
 #[test]
