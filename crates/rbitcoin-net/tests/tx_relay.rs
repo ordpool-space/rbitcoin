@@ -9819,6 +9819,101 @@ fn promotion_parks_an_orphan_whose_pool_parent_is_tentative() {
     assert_eq!(hub.orphan_count(), 0);
 }
 
+/// Clears `pause_after_tentative_commit` when dropped.
+struct ReleaseTentative<'a>(&'a std::sync::atomic::AtomicBool);
+
+impl Drop for ReleaseTentative<'_> {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::Release);
+    }
+}
+
+type PairAdmitFuture<'a> = std::pin::Pin<
+    Box<dyn std::future::Future<Output = Result<rbitcoin_mempool::AcceptResult, AcceptError>> + 'a>,
+>;
+
+/// A 1p1c pair from peer 8 whose parent `P` (two outputs beyond the pair's
+/// own) is below the floor, polled until `P` is committed and held without
+/// relay rows. `max_fee` is the fee cap on the pair's child. Returns the
+/// pair's future, `P` and the release of its pause.
+fn pair_held_after_parent<'a>(
+    hub: &'a Arc<MempoolHub>,
+    coin: Txid,
+    max_fee: Option<u64>,
+) -> (PairAdmitFuture<'a>, Transaction, ReleaseTentative<'a>) {
+    hub.lock_write().note_evicted_feerate(5_000);
+    let parent = v2_spend(
+        &[OutPoint::new(coin, 0)],
+        vec![
+            pay_true(COINBASE_SAT - 100 - 2_000_000),
+            pay_true(1_000_000),
+            pay_true(1_000_000),
+        ],
+    );
+    let pid = parent.compute_txid();
+    let pair_child = v2_spend(
+        &[OutPoint::new(pid, 0)],
+        vec![pay_true(COINBASE_SAT - 100 - 2_000_000 - 50_000)],
+    );
+    let err = from_peer(hub, &parent, 7).expect_err("below the floor");
+    assert!(
+        matches!(err, AcceptError::Policy("mempool min fee")),
+        "{err:?}"
+    );
+    let release = ReleaseTentative(&hub.pause_after_tentative_commit);
+    hub.pause_after_tentative_commit
+        .store(true, Ordering::Release);
+    let mut pair: PairAdmitFuture<'a> =
+        Box::pin(hub.accept_tx_from_work(pair_child, TxOrigin::Relay(Some(8)), max_fee));
+    block_on(async {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while !hub.tentative_commit_parked.load(Ordering::Acquire) {
+            let ready = std::future::poll_fn(|cx| {
+                std::task::Poll::Ready(std::future::Future::poll(pair.as_mut(), cx).is_ready())
+            })
+            .await;
+            assert!(!ready, "the pair finished before its parent was held");
+            assert!(Instant::now() < deadline, "the pair parent did not commit");
+            tokio::task::yield_now().await;
+        }
+    });
+    (pair, parent, release)
+}
+
+/// An async pair dropped while its parent's take-back job is queued, after
+/// its child failed the fee cap. A concurrent spender keeps the parent, and
+/// a walk parked an orphan under it while it was held. The take-back
+/// publishes the parent, and the dropped pair's recovery, which reads that
+/// result instead of taking the parent back again, promotes the orphan.
+#[test]
+fn pair_dropped_during_its_take_back_publishes_the_kept_parent() {
+    let (_store, q, cbs) = pad_cbs(3);
+    let (_mp_dir, hub) = open_relay_hub(Arc::clone(&q));
+    let (pair, parent, release) = pair_held_after_parent(&hub, cbs[1], Some(1));
+    let pid = parent.compute_txid();
+    let (orphan, root) = orphan_of_root_and(&hub, cbs[0], &parent, 1);
+    let orphan_id = orphan.compute_txid();
+
+    // The root's walk parks the orphan under the held parent.
+    block_on(hub.accept_tx_from_work(root, TxOrigin::Relay(None), None)).expect("the root enters");
+    assert!(!hub.contains(&orphan_id), "the orphan waits for its parent");
+    let spender = spend_vout(OutPoint::new(pid, 2), 1_000_000 - 50_000);
+    from_peer(&hub, &spender, 9).expect("the spender enters");
+
+    drop(release);
+    let parked = drop_parked_admit(&hub.pause_in_take_back, &hub.commit_parked, pair, &[pid]);
+    assert_eq!(parked, pid);
+
+    wait_until("the kept parent was not published", || {
+        hub.relay_indexed(&pid)
+    });
+    wait_until("the orphan under the kept parent was not promoted", || {
+        hub.contains(&orphan_id)
+    });
+    assert!(hub.contains(&pid));
+    assert_eq!(hub.orphan_count(), 0);
+}
+
 /// A promotion walk admits a taken orphan whose parent is settled in the
 /// pool without relay rows yet, as a reorg re-admit leaves it: that
 /// parent's promotion already ran, so a parked orphan would wait for one
@@ -10533,6 +10628,91 @@ fn pair_whose_child_fails_publishes_a_kept_parent_and_promotes_its_orphans() {
         hub.contains(&child_id)
     });
     assert_eq!(hub.orphan_count(), 0);
+}
+
+/// A 1p1c pair, when its child fails after the parent committed and
+/// another spender keeps that parent, publishes the parent and promotes the
+/// orphan a walk parked under it while the pair held it. Both failure arms:
+/// the child's scripts fail (round 0), and the child's commit fails because
+/// the spender took the same output first (round 1).
+#[test]
+fn pair_whose_child_fails_in_either_arm_publishes_a_kept_parent() {
+    let (_store, q, cbs) = pad_cbs(4);
+    for round in 0..2usize {
+        let (_mp_dir, hub) = open_relay_hub(Arc::clone(&q));
+        hub.lock_write().note_evicted_feerate(5_000);
+        // Round 0: the pair child's output fails its scripts (OP_0).
+        let child_spk = if round == 0 {
+            ScriptBuf::from_bytes(vec![0x00])
+        } else {
+            ScriptBuf::from_bytes(vec![0x51])
+        };
+        let parent = v2_spend(
+            &[OutPoint::new(cbs[2 * round + 1], 0)],
+            vec![
+                TxOut {
+                    value: Amount::from_sat(COINBASE_SAT - 100 - 2_000_000),
+                    script_pubkey: child_spk,
+                },
+                pay_true(1_000_000),
+                pay_true(1_000_000),
+            ],
+        );
+        let pid = parent.compute_txid();
+        let pair_child = v2_spend(
+            &[OutPoint::new(pid, 0)],
+            vec![pay_true(COINBASE_SAT - 100 - 2_000_000 - 50_000)],
+        );
+        let pair_child_id = pair_child.compute_txid();
+        // Round 1 spends the pair child's output with a higher fee, so the
+        // child cannot replace it at its commit.
+        let spender = if round == 0 {
+            v2_spend(&[OutPoint::new(pid, 2)], vec![pay_true(1_000_000 - 50_000)])
+        } else {
+            v2_spend(
+                &[OutPoint::new(pid, 0)],
+                vec![pay_true(COINBASE_SAT - 100 - 2_000_000 - 500_000)],
+            )
+        };
+        let err = from_peer(&hub, &parent, 7).expect_err("below the floor");
+        assert!(
+            matches!(err, AcceptError::Policy("mempool min fee")),
+            "{err:?}"
+        );
+        let (child, root) = orphan_of_root_and(&hub, cbs[2 * round], &parent, 1);
+        let child_id = child.compute_txid();
+
+        // Between the parent's commit and the child's scripts: the root
+        // enters and its walk parks the orphan under the held parent, then
+        // the spender enters and keeps the parent.
+        let hub_h = Arc::clone(&hub);
+        hub.set_before_scripts(pair_child_id, move || {
+            hub_h.admit(&root).expect("the root enters");
+            assert!(
+                !hub_h.contains(&child_id),
+                "the orphan waits for its parent"
+            );
+            from_peer(&hub_h, &spender, 9).expect("the spender enters");
+        });
+        let res = from_peer(&hub, &pair_child, 8);
+        assert!(res.is_err(), "round {round}: {res:?}");
+        assert!(!hub.contains(&pair_child_id), "round {round}");
+        assert!(
+            hub.contains(&pid),
+            "round {round}: the spender keeps the parent"
+        );
+        assert!(
+            hub.relay_indexed(&pid),
+            "round {round}: the kept parent was not published"
+        );
+        wait_until("the orphan parked under the kept parent is lost", || {
+            hub.contains(&child_id)
+        });
+        assert!(
+            !hub.lock_read().orphanage.contains(&child_id),
+            "round {round}: the promoted orphan left the orphanage"
+        );
+    }
 }
 
 /// An async promotion walk run on a Tokio worker takes its backlog's lock
