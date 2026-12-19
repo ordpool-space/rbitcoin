@@ -261,6 +261,14 @@ fn try_read_nonblocking<T>(l: &RwLock<T>) -> Option<std::sync::RwLockReadGuard<'
     }
 }
 
+/// The guard of `m`, waiting for it only off a Tokio worker. `None` on a
+/// worker that finds it held, so the caller answers `Contended`.
+fn lock_off_worker<T>(m: &Mutex<T>) -> Option<std::sync::MutexGuard<'_, T>> {
+    try_lock_nonblocking(m).or_else(|| {
+        (!on_tokio_without_blocking()).then(|| m.lock().unwrap_or_else(|e| e.into_inner()))
+    })
+}
+
 fn try_write_nonblocking<T>(l: &RwLock<T>) -> Option<std::sync::RwLockWriteGuard<'_, T>> {
     match l.try_write() {
         Ok(g) => Some(g),
@@ -7047,37 +7055,18 @@ impl MempoolHub {
         if parents.is_empty() {
             return true;
         }
-        match try_lock_nonblocking(&self.recent_confirmed) {
-            Some(r) => parents.retain(|txid| !r.contains_txid(txid)),
-            None => {
-                if on_tokio_without_blocking() {
-                    return false;
-                }
-                let r = self
-                    .recent_confirmed
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner());
-                parents.retain(|txid| !r.contains_txid(txid));
-            }
-        }
+        let Some(r) = lock_off_worker(&self.recent_confirmed) else {
+            return false;
+        };
+        parents.retain(|txid| !r.contains_txid(txid));
+        drop(r);
         if parents.is_empty() {
             return true;
         }
-        match try_lock_nonblocking(&self.recent_rejects) {
-            Some(r) => {
-                parents.retain(|txid| !r.contains(&Wtxid::from_byte_array(txid.to_byte_array())))
-            }
-            None => {
-                if on_tokio_without_blocking() {
-                    return false;
-                }
-                let r = self
-                    .recent_rejects
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner());
-                parents.retain(|txid| !r.contains(&Wtxid::from_byte_array(txid.to_byte_array())));
-            }
-        }
+        let Some(r) = lock_off_worker(&self.recent_rejects) else {
+            return false;
+        };
+        parents.retain(|txid| !r.contains(&Wtxid::from_byte_array(txid.to_byte_array())));
         true
     }
 
@@ -7101,29 +7090,19 @@ impl MempoolHub {
         peer: Option<(u64, P)>,
         can_ask_back: bool,
     ) -> WtxidInvState<P> {
-        let hard_rejected = match try_lock_nonblocking(&self.recent_rejects) {
-            Some(g) => g.contains(wtxid),
-            None => {
-                if on_tokio_without_blocking() {
-                    return WtxidInvState::Contended;
-                }
-                self.is_recent_reject(wtxid)
-            }
+        let Some(hard_rejected) = lock_off_worker(&self.recent_rejects).map(|g| g.contains(wtxid))
+        else {
+            return WtxidInvState::Contended;
         };
-        let recons_rejected = if hard_rejected {
-            false
-        } else {
-            match try_lock_nonblocking(&self.recent_rejects_reconsiderable) {
-                Some(g) => g.contains(wtxid),
-                None => {
-                    if on_tokio_without_blocking() {
-                        return WtxidInvState::Contended;
-                    }
-                    self.is_reconsiderable_reject(wtxid)
-                }
-            }
+        let rejected = hard_rejected || {
+            let Some(soft) =
+                lock_off_worker(&self.recent_rejects_reconsiderable).map(|g| g.contains(wtxid))
+            else {
+                return WtxidInvState::Contended;
+            };
+            soft
         };
-        if hard_rejected || recons_rejected {
+        if rejected {
             let id = peer.as_ref().map_or(0, |(id, _)| *id);
             rbitcoin_log::debug!(
                 Txrelay,
@@ -7131,14 +7110,10 @@ impl MempoolHub {
             );
             return WtxidInvState::Have;
         }
-        let hit = match try_read_nonblocking(&self.inner) {
-            Some(g) => classify_wtxid_read(&g, wtxid, peer),
-            None => {
-                if on_tokio_without_blocking() {
-                    return WtxidInvState::Contended;
-                }
-                classify_wtxid_read(&self.lock_read(), wtxid, peer)
-            }
+        let read = try_read_nonblocking(&self.inner)
+            .or_else(|| (!on_tokio_without_blocking()).then(|| self.lock_read()));
+        let Some(hit) = read.map(|g| classify_wtxid_read(&g, wtxid, peer)) else {
+            return WtxidInvState::Contended;
         };
         match hit {
             WtxidReadHit::Graph(txid) => {
@@ -7159,25 +7134,11 @@ impl MempoolHub {
                     WtxidInvState::NewOrphanAnnouncer(ctx, parents)
                 }
             }
-            WtxidReadHit::Miss => {
-                let confirmed = match try_lock_nonblocking(&self.recent_confirmed) {
-                    Some(r) => r.contains_wtxid(wtxid),
-                    None => {
-                        if on_tokio_without_blocking() {
-                            return WtxidInvState::Contended;
-                        }
-                        self.recent_confirmed
-                            .lock()
-                            .unwrap_or_else(|e| e.into_inner())
-                            .contains_wtxid(wtxid)
-                    }
-                };
-                if confirmed {
-                    WtxidInvState::Have
-                } else {
-                    WtxidInvState::NeedFetch
-                }
-            }
+            WtxidReadHit::Miss => match lock_off_worker(&self.recent_confirmed) {
+                None => WtxidInvState::Contended,
+                Some(r) if r.contains_wtxid(wtxid) => WtxidInvState::Have,
+                Some(_) => WtxidInvState::NeedFetch,
+            },
         }
     }
 
