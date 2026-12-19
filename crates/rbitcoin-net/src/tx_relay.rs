@@ -1365,7 +1365,9 @@ impl Drop for PromoteIfDropped {
 /// child did not commit, publishes the parent if a concurrent spender keeps
 /// it, and publishes both if the child committed. The rest (conflicts put
 /// back, orphans promoted) runs through [`finish_detached`]. A child is
-/// never left published over a parent with no relay rows.
+/// never left published over a parent with no relay rows. The call stays
+/// armed until it holds its take-back's result; a drop after that job ran
+/// owes only what the job left ([`TookBack`]), never a second take-back.
 struct PairOwner {
     hub: Arc<MempoolHub>,
     armed: bool,
@@ -1378,8 +1380,24 @@ struct PairOwner {
     /// Whether the job that indexes the pair found a member trimmed, set
     /// inside that job.
     trimmed: Arc<std::sync::OnceLock<bool>>,
+    /// The child's failed commit is settled (its own conflicts are back), so
+    /// only the parent's take-back is owed.
+    child_settled: bool,
+    /// The parent's take-back, set inside its job.
+    took_back: Arc<std::sync::OnceLock<TookBack>>,
     /// The call's store budget, so the rest of the pair stays budgeted.
     reads: Option<crate::reactor::ArmedReads>,
+}
+
+/// How a 1p1c parent's take-back ended ([`MempoolHub::take_back_parent`]).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum TookBack {
+    /// The parent left the pool. The conflicts it replaced are owed back.
+    Removed,
+    /// A concurrent spender keeps the parent. `published`: it got its relay
+    /// rows in the same job, and the orphans waiting on it are owed a
+    /// promotion.
+    Kept { published: bool },
 }
 
 /// Where a committed 1p1c member stands after the trim, decided under the
@@ -1425,6 +1443,8 @@ impl PairOwner {
             parent_commit: Arc::default(),
             child_commit: Arc::default(),
             trimmed: Arc::default(),
+            child_settled: false,
+            took_back: Arc::default(),
             reads: Some(crate::reactor::ArmedReads::capture()),
         }
     }
@@ -1448,13 +1468,16 @@ impl Drop for PairOwner {
         let parent_commit = Arc::clone(&self.parent_commit);
         let child_commit = Arc::clone(&self.child_commit);
         let trimmed = Arc::clone(&self.trimmed);
+        let child_settled = self.child_settled;
+        let took_back = Arc::clone(&self.took_back);
         crate::reactor::queue_off_pool(move || {
             let left = hub.settle_dropped_pair(
                 parent_tx,
                 child_tx,
                 parent_commit.get(),
-                child_commit.get(),
+                (!child_settled).then(|| child_commit.get()).flatten(),
                 trimmed.get().copied(),
+                took_back.get().copied(),
             );
             let _ = done.send(left);
         });
@@ -2211,8 +2234,14 @@ pub struct MempoolHub {
     #[cfg(debug_assertions)]
     #[doc(hidden)]
     pub pause_in_commit_job: TxidLatch,
-    /// The txid parked on [`Self::pause_before_commit`] or
-    /// [`Self::pause_in_commit_job`], if one is.
+    /// Test latch. The take-back of a 1p1c parent in this set parks at its
+    /// start, until the txid leaves the set.
+    #[cfg(debug_assertions)]
+    #[doc(hidden)]
+    pub pause_in_take_back: TxidLatch,
+    /// The txid parked on [`Self::pause_before_commit`],
+    /// [`Self::pause_in_commit_job`] or [`Self::pause_in_take_back`], if one
+    /// is.
     #[cfg(debug_assertions)]
     #[doc(hidden)]
     pub commit_parked: Mutex<Option<Txid>>,
@@ -2836,6 +2865,8 @@ impl MempoolHub {
             pause_before_commit: TxidLatch::default(),
             #[cfg(debug_assertions)]
             pause_in_commit_job: TxidLatch::default(),
+            #[cfg(debug_assertions)]
+            pause_in_take_back: TxidLatch::default(),
             #[cfg(debug_assertions)]
             commit_parked: Mutex::new(None),
             #[cfg(debug_assertions)]
@@ -5389,7 +5420,7 @@ impl MempoolHub {
             Err(e) => {
                 self.note_if_accept_failure(child, &e);
                 self.meter_accept_stages(lock_us, stages);
-                self.rollback_1p1c_parent(&parent_res);
+                self.take_back_pair_parent(parent, &parent_res, &prevouts_p, utxo);
                 return None;
             }
         };
@@ -5434,7 +5465,7 @@ impl MempoolHub {
                 self.note_if_accept_failure(child, &e);
                 self.unindex_evicted(&child_commit.failed_evict);
                 self.restore_replaced(&child_commit.undone);
-                self.rollback_1p1c_parent(&parent_res);
+                self.take_back_pair_parent(parent, &parent_res, &prevouts_p, utxo);
                 self.publish_fee_floor();
                 None
             }
@@ -5444,16 +5475,60 @@ impl MempoolHub {
     /// Take back a 1p1c parent whose child did not commit. A spender of the
     /// parent that another admit committed meanwhile keeps the parent in.
     ///
-    /// The conflicts that parent unlinked are admitted again. When the
-    /// parent leaves, the trust marks it took are put back first, and the
-    /// replacement rows it wrote are marked so they go as each conflict
-    /// returns. A parent that stays replaced what it replaced. A victim
-    /// that cannot re-enter loses its relay and scripthash rows. One that
-    /// re-enters keeps the rows it already had, including a local-origin mark.
+    /// When the parent leaves, the conflicts it unlinked are admitted again.
+    /// The trust marks it took are put back first, and the replacement rows
+    /// it wrote are marked so they go as each conflict returns. A parent
+    /// that stays still replaces what it replaced, so its conflicts stay
+    /// out. A victim that cannot re-enter loses its relay and scripthash
+    /// rows. One that re-enters keeps the rows it already had, including a
+    /// local-origin mark. Returns whether the parent was removed.
     #[doc(hidden)]
-    pub fn rollback_1p1c_parent(&self, parent: &AcceptResult) {
-        self.unlink_1p1c_parent(parent);
-        self.restore_replaced(&parent.replaced_txs);
+    pub fn rollback_1p1c_parent(&self, parent: &AcceptResult) -> bool {
+        let removed = self.unlink_1p1c_parent(parent);
+        if removed {
+            self.restore_replaced(&parent.replaced_txs);
+        }
+        removed
+    }
+
+    /// [`Self::rollback_1p1c_parent`] for the sync pair path, as
+    /// [`Self::after_parent_unlink`] does on the async one. A parent that a
+    /// concurrent spender keeps is published if it is still in the pool,
+    /// and its orphans are promoted: a walk may have parked one under it
+    /// while the pair held it without relay rows.
+    fn take_back_pair_parent(
+        &self,
+        parent: &Transaction,
+        parent_res: &AcceptResult,
+        prevouts_p: &[TxOut],
+        utxo: &impl rbitcoin_mempool::UtxoProvider,
+    ) {
+        match self.take_back_parent(parent, parent_res, prevouts_p) {
+            TookBack::Removed => self.restore_replaced(&parent_res.replaced_txs),
+            TookBack::Kept { published: true } => {
+                self.promote_orphans_staged(parent_res.txid, utxo);
+            }
+            TookBack::Kept { published: false } => {}
+        }
+    }
+
+    /// Take a 1p1c parent back ([`Self::unlink_1p1c_parent`]); one that a
+    /// concurrent spender keeps is published in the same call
+    /// ([`Self::publish_kept_parent`]). Puts no conflicts back and promotes
+    /// nothing: the result says which of the two is owed. Off the reactor.
+    fn take_back_parent(
+        &self,
+        parent: &Transaction,
+        parent_res: &AcceptResult,
+        prevouts_p: &[TxOut],
+    ) -> TookBack {
+        self.park_in_take_back(&parent_res.txid);
+        if self.unlink_1p1c_parent(parent_res) {
+            return TookBack::Removed;
+        }
+        TookBack::Kept {
+            published: self.publish_kept_parent(parent, parent_res, prevouts_p),
+        }
     }
 
     /// Drop the 1p1c parent. Does not put its conflicts back. Callers that
@@ -6658,8 +6733,10 @@ impl MempoolHub {
 
     /// A 1p1c child whose commit failed after its parent committed: put the
     /// child's own conflicts back, then take the parent back
-    /// ([`Self::after_parent_unlink`]). `before_unlink` runs once the
-    /// parent's removal is the next step.
+    /// ([`Self::take_back_parent`], [`Self::after_parent_unlink`]). `owner`,
+    /// the call's [`PairOwner`], learns once the child's conflicts are back
+    /// and is disarmed once the take-back's result is in hand, so a drop in
+    /// between owes only what the take-back left.
     async fn pair_child_failed(
         self: &Arc<Self>,
         parent: &Transaction,
@@ -6667,7 +6744,7 @@ impl MempoolHub {
         outcome: CommitOutcome,
         parent_res: AcceptResult,
         prevouts_p: &[TxOut],
-        before_unlink: impl FnOnce(),
+        mut owner: Option<&mut PairOwner>,
     ) {
         let CommitOutcome {
             result,
@@ -6688,41 +6765,56 @@ impl MempoolHub {
         })
         .await;
         self.restore_replaced_async(undone).await;
-        before_unlink();
-        let hub = Arc::clone(self);
-        let unlinked = parent_res.clone();
-        let removed = crate::reactor::off_pool(move || hub.unlink_1p1c_parent(&unlinked)).await;
-        self.after_parent_unlink(removed, parent, &parent_res, prevouts_p)
+        let slot = owner.as_deref_mut().map(|o| {
+            o.child_settled = true;
+            Arc::clone(&o.took_back)
+        });
+        let took = self
+            .take_back_parent_async(parent, &parent_res, prevouts_p, slot)
             .await;
+        if let Some(o) = owner {
+            o.disarm();
+        }
+        self.after_parent_unlink(took, &parent_res).await;
         let hub = Arc::clone(self);
         crate::reactor::off_pool(move || hub.publish_fee_floor()).await;
     }
 
-    /// After a 1p1c parent's take-back. `removed`: it left the pool, and the
-    /// conflicts it replaced go back. Otherwise a concurrent spender keeps
-    /// it: it is published if it is still in the pool, its orphans are
-    /// promoted, and its conflicts stay out, since it still replaces them.
-    async fn after_parent_unlink(
+    /// [`Self::take_back_parent`] in a job on `rbtc-off-pool`. The result
+    /// also goes to `slot`, the call's [`PairOwner`], inside the job.
+    async fn take_back_parent_async(
         self: &Arc<Self>,
-        removed: bool,
         parent: &Transaction,
         parent_res: &AcceptResult,
         prevouts_p: &[TxOut],
-    ) {
-        if removed {
-            self.restore_replaced_async(parent_res.replaced_txs.clone())
-                .await;
-            return;
-        }
+        slot: Option<Arc<std::sync::OnceLock<TookBack>>>,
+    ) -> TookBack {
         let hub = Arc::clone(self);
         let (parent_f, res_f, prevouts_f) =
             (parent.clone(), parent_res.clone(), prevouts_p.to_vec());
-        let published = crate::reactor::off_pool(move || {
-            hub.publish_kept_parent(&parent_f, &res_f, &prevouts_f)
+        crate::reactor::off_pool(move || {
+            let took = hub.take_back_parent(&parent_f, &res_f, &prevouts_f);
+            if let Some(slot) = slot {
+                let _ = slot.set(took);
+            }
+            took
         })
-        .await;
-        if published {
-            self.promote_orphans_async(parent_res.txid).await;
+        .await
+    }
+
+    /// What a 1p1c parent's take-back leaves owed. A removed parent's
+    /// conflicts go back. A kept one that was published has its orphans
+    /// promoted, and its conflicts stay out, since it still replaces them.
+    async fn after_parent_unlink(self: &Arc<Self>, took: TookBack, parent_res: &AcceptResult) {
+        match took {
+            TookBack::Removed => {
+                self.restore_replaced_async(parent_res.replaced_txs.clone())
+                    .await;
+            }
+            TookBack::Kept { published: true } => {
+                self.promote_orphans_async(parent_res.txid).await;
+            }
+            TookBack::Kept { published: false } => {}
         }
     }
 
@@ -6914,8 +7006,9 @@ impl MempoolHub {
 
     /// The part of a dropped 1p1c pair that must run before its admit
     /// settles, in a job queued after every commit job the call queued.
-    /// `parent_commit` and `child` are the commits that ran, `trimmed` the
-    /// index job's verdict if it ran.
+    /// `parent_commit` and `child` are the commits that ran (`child` none
+    /// once its failure is settled), `trimmed` the index job's verdict and
+    /// `took_back` the parent's take-back, each if it ran.
     fn settle_dropped_pair(
         &self,
         parent: Transaction,
@@ -6923,6 +7016,7 @@ impl MempoolHub {
         parent_commit: Option<&CommitOutcome>,
         child: Option<&CommitOutcome>,
         trimmed: Option<bool>,
+        took_back: Option<TookBack>,
     ) -> DroppedPair {
         let Some(parent_commit) = parent_commit else {
             return DroppedPair::Nothing;
@@ -6942,13 +7036,14 @@ impl MempoolHub {
             prevouts_p: parent_commit.prevouts.clone(),
         };
         let Some(commit) = child else {
-            if self.unlink_1p1c_parent(&pair.parent_res) {
-                return DroppedPair::ParentGone(pair.parent_res.replaced_txs);
-            }
-            if !self.publish_kept_parent(&pair.parent, &pair.parent_res, &pair.prevouts_p) {
-                return DroppedPair::Nothing;
-            }
-            return DroppedPair::ParentKept(pair.parent_res.txid);
+            let took = took_back.unwrap_or_else(|| {
+                self.take_back_parent(&pair.parent, &pair.parent_res, &pair.prevouts_p)
+            });
+            return match took {
+                TookBack::Removed => DroppedPair::ParentGone(pair.parent_res.replaced_txs),
+                TookBack::Kept { published: false } => DroppedPair::Nothing,
+                TookBack::Kept { published: true } => DroppedPair::ParentKept(pair.parent_res.txid),
+            };
         };
         match &commit.result {
             Ok(child_res) => DroppedPair::Committed {
@@ -6988,7 +7083,7 @@ impl MempoolHub {
                     parent_res,
                     prevouts_p,
                 } = *pair;
-                self.pair_child_failed(&parent, &child, *outcome, parent_res, &prevouts_p, || ())
+                self.pair_child_failed(&parent, &child, *outcome, parent_res, &prevouts_p, None)
                     .await;
             }
         }
@@ -7155,36 +7250,31 @@ impl MempoolHub {
             Ok(p) => p,
             Err(e) => {
                 let hub = Arc::clone(self);
-                let stages_f = stages;
-                let lock_f = lock_us;
-                let unlinked = parent_res.clone();
                 let child_f = child.clone();
-                pair.disarm();
-                let removed = crate::reactor::off_pool(move || {
+                crate::reactor::off_pool(move || {
                     hub.note_if_accept_failure(&child_f, &e);
-                    hub.meter_accept_stages(lock_f, stages_f);
-                    hub.unlink_1p1c_parent(&unlinked)
+                    hub.meter_accept_stages(lock_us, stages);
                 })
                 .await;
-                self.after_parent_unlink(removed, &parent, &parent_res, &prevouts_p)
+                let slot = Some(Arc::clone(&pair.took_back));
+                let took = self
+                    .take_back_parent_async(&parent, &parent_res, &prevouts_p, slot)
                     .await;
+                pair.disarm();
+                self.after_parent_unlink(took, &parent_res).await;
                 return Ok(None);
             }
         };
         if let Some(max) = max_fee_sat_kvb {
             if rbitcoin_consensus::policy::fee_exceeds_max(prep_c.fee_sat, prep_c.weight, max) {
                 let hub = Arc::clone(self);
-                let stages_f = stages;
-                let lock_f = lock_us;
-                let unlinked = parent_res.clone();
-                pair.disarm();
-                let removed = crate::reactor::off_pool(move || {
-                    hub.meter_accept_stages(lock_f, stages_f);
-                    hub.unlink_1p1c_parent(&unlinked)
-                })
-                .await;
-                self.after_parent_unlink(removed, &parent, &parent_res, &prevouts_p)
+                crate::reactor::off_pool(move || hub.meter_accept_stages(lock_us, stages)).await;
+                let slot = Some(Arc::clone(&pair.took_back));
+                let took = self
+                    .take_back_parent_async(&parent, &parent_res, &prevouts_p, slot)
                     .await;
+                pair.disarm();
+                self.after_parent_unlink(took, &parent_res).await;
                 return Err(AcceptError::Policy(crate::broadcast_reject::MAX_FEE_REASON));
             }
         }
@@ -7247,7 +7337,7 @@ impl MempoolHub {
                     child_commit,
                     parent_res,
                     &prevouts_p,
-                    || pair.disarm(),
+                    Some(&mut pair),
                 )
                 .await;
                 Ok(None)
@@ -8996,6 +9086,21 @@ impl MempoolHub {
         }
         #[cfg(not(debug_assertions))]
         let _ = txid;
+    }
+
+    /// [`Self::pause_in_take_back`], on `rbtc-off-pool`. Returns at once
+    /// unless a test armed it for `parent`.
+    fn park_in_take_back(&self, parent: &Txid) {
+        #[cfg(debug_assertions)]
+        if self.pause_in_take_back.armed_for(parent) {
+            self.note_commit_parked(Some(*parent));
+            while self.pause_in_take_back.armed_for(parent) {
+                std::thread::yield_now();
+            }
+            self.note_commit_parked(None);
+        }
+        #[cfg(not(debug_assertions))]
+        let _ = parent;
     }
 
     /// [`Self::pause_in_take_job`], on `rbtc-off-pool`. Returns at once
