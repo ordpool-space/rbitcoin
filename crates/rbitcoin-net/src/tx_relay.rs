@@ -1412,8 +1412,9 @@ enum TrimmedMember {
     Confirmed,
     /// Neither in the pool nor confirmed: the trim took it.
     Gone,
-    /// Not in the pool, and whether it confirmed cannot be read (the tip
-    /// lookup failed, or the tx index is off).
+    /// Not in the pool, not evicted by the pair's own trim, and whether it
+    /// confirmed cannot be read (the tip lookup failed, or the tx index is
+    /// off).
     Unknown,
 }
 
@@ -5437,19 +5438,22 @@ impl MempoolHub {
         self.meter_accept_stages(lock_us, stages);
         match child_commit.result {
             Ok(r) => {
-                self.trim_over_budget();
-                let Some(published) = self.publish_pair_after_trim([
-                    PairPart {
-                        tx: parent,
-                        res: &parent_res,
-                        prevouts: &prevouts_p,
-                    },
-                    PairPart {
-                        tx: child,
-                        res: &r,
-                        prevouts: &child_commit.prevouts,
-                    },
-                ]) else {
+                let trimmed = self.trim_over_budget();
+                let Some(published) = self.publish_pair_after_trim(
+                    [
+                        PairPart {
+                            tx: parent,
+                            res: &parent_res,
+                            prevouts: &prevouts_p,
+                        },
+                        PairPart {
+                            tx: child,
+                            res: &r,
+                            prevouts: &child_commit.prevouts,
+                        },
+                    ],
+                    &trimmed,
+                ) else {
                     self.rollback_package_accepted(&[parent_res, r]);
                     self.publish_fee_floor();
                     return None;
@@ -6686,19 +6690,22 @@ impl MempoolHub {
         child_res: &AcceptResult,
         prevouts_c: &[TxOut],
     ) -> bool {
-        self.trim_over_budget();
-        let Some(published) = self.publish_pair_after_trim([
-            PairPart {
-                tx: &pair.parent,
-                res: &pair.parent_res,
-                prevouts: &pair.prevouts_p,
-            },
-            PairPart {
-                tx: &pair.child,
-                res: child_res,
-                prevouts: prevouts_c,
-            },
-        ]) else {
+        let trimmed = self.trim_over_budget();
+        let Some(published) = self.publish_pair_after_trim(
+            [
+                PairPart {
+                    tx: &pair.parent,
+                    res: &pair.parent_res,
+                    prevouts: &pair.prevouts_p,
+                },
+                PairPart {
+                    tx: &pair.child,
+                    res: child_res,
+                    prevouts: prevouts_c,
+                },
+            ],
+            &trimmed,
+        ) else {
             return true;
         };
         self.note_published_chunk_fees(&published);
@@ -6867,8 +6874,14 @@ impl MempoolHub {
     /// removes a published member afterwards also removes its rows. A
     /// member whose confirmation cannot be read ([`TrimmedMember::Unknown`])
     /// gets no rows and does not take the pair back, so a failed lookup
-    /// never unlinks a live member. Off the reactor.
-    fn publish_pair_after_trim(&self, parts: [PairPart<'_>; 2]) -> Option<Vec<Txid>> {
+    /// never unlinks a live member. `trimmed` lists what the pair's own trim
+    /// evicted: a member in it that the lookup cannot place is
+    /// [`TrimmedMember::Gone`], since the trim took it. Off the reactor.
+    fn publish_pair_after_trim(
+        &self,
+        parts: [PairPart<'_>; 2],
+        trimmed: &[Txid],
+    ) -> Option<Vec<Txid>> {
         #[cfg(debug_assertions)]
         self.run_pair_check_hook(0);
         let mut tip: [Option<TrimmedMember>; 2] = [None, None];
@@ -6894,8 +6907,9 @@ impl MempoolHub {
                 read_at = now;
                 continue;
             }
-            let checked: [Option<TrimmedMember>; 2] =
-                std::array::from_fn(|i| self.member_after_trim(&g, &parts[i].res.txid, tip[i]));
+            let checked: [Option<TrimmedMember>; 2] = std::array::from_fn(|i| {
+                self.member_after_trim(&g, &parts[i].res.txid, tip[i], trimmed)
+            });
             let [Some(a), Some(b)] = checked else {
                 continue;
             };
@@ -6925,13 +6939,16 @@ impl MempoolHub {
 
     /// Where `txid`, a committed 1p1c member, stands after the trim. `g` is
     /// the caller's write lock, `tip` the member's [`Self::tip_state`] read
-    /// before it. `None` when the member is out of the pool and was not
-    /// looked up: it left after the lookup round.
+    /// before it, `trimmed` what the pair's trim evicted. `None` when the
+    /// member is out of the pool and was not looked up: it left after the
+    /// lookup round. A member the trim evicted and the lookup cannot place
+    /// is [`TrimmedMember::Gone`].
     fn member_after_trim(
         &self,
         g: &ActiveMempool,
         txid: &Txid,
         tip: Option<TrimmedMember>,
+        trimmed: &[Txid],
     ) -> Option<TrimmedMember> {
         if self.recent_block_has(txid) {
             return Some(TrimmedMember::Confirmed);
@@ -6939,7 +6956,10 @@ impl MempoolHub {
         if g.graph.contains(txid) {
             return Some(TrimmedMember::Live);
         }
-        tip
+        match tip {
+            Some(TrimmedMember::Unknown) if trimmed.contains(txid) => Some(TrimmedMember::Gone),
+            tip => tip,
+        }
     }
 
     /// What the confirmed tip says about `txid`, a 1p1c member out of the
@@ -9893,13 +9913,15 @@ impl MempoolHub {
     }
 
     /// Core `LimitMempoolSize` after a package: no member is protected.
+    /// Returns the txids it evicted.
     #[doc(hidden)]
-    pub fn trim_over_budget(&self) {
+    pub fn trim_over_budget(&self) -> Vec<Txid> {
         let gone = {
             let mut g = self.lock_write();
             g.evict_to_budget(None).unwrap_or_default()
         };
         self.unindex_evicted(&gone);
+        gone
     }
 
     #[doc(hidden)]
