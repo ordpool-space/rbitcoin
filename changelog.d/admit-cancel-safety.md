@@ -12,10 +12,11 @@ Fixed
   had taken, are handed to a run on a thread of its own that attempts to
   admit them or park them again; it also attempts to put back the
   conflicts a taken-back parent replaced. A promotion walk run this way
-  is resumed a bounded number of times if it panics. Any such run is
-  skipped, logged at WARN, if no thread or runtime can be started for
-  it. A promotion walk does not commit an orphan ahead of a parent that
+  is resumed a bounded number of times if it panics; after the last, or
+  when no thread or runtime can be started for it, it is skipped, logged
+  at WARN, and the orphans it took are dropped. A promotion walk does not commit an orphan ahead of a parent that
   an unfinished admit holds in the pool without relay rows: the orphan
   waits in the orphanage until that parent is published. A 1p1c parent
   that another spender keeps after its child fails is published, so the
-  orphans waiting on it are promoted.
+  orphans waiting on it are promoted, also when the admit is dropped
+  while it takes that parent back.
