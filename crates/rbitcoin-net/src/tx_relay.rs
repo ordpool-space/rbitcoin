@@ -5927,6 +5927,19 @@ impl MempoolHub {
         self.unindex_evicted(&r.evicted);
     }
 
+    /// [`Self::insert_relay_rows`] for a 1p1c member or a kept parent,
+    /// whose check decided it is live under `_held`. Taking the guard keeps
+    /// the rows inside the write lock that check ran under.
+    fn insert_checked_rows(
+        &self,
+        _held: &std::sync::RwLockWriteGuard<'_, ActiveMempool>,
+        tx: &Transaction,
+        r: &AcceptResult,
+        prevouts: &[TxOut],
+    ) {
+        self.insert_relay_rows(tx, r, prevouts);
+    }
+
     /// Relay, recent and scripthash rows of a committed tx. Takes only leaf
     /// locks, so it may run under the mempool write lock.
     fn insert_relay_rows(&self, tx: &Transaction, r: &AcceptResult, prevouts: &[TxOut]) {
@@ -6877,7 +6890,7 @@ impl MempoolHub {
             #[cfg(debug_assertions)]
             self.run_pair_check_hook(1);
             if live {
-                self.insert_relay_rows(parent, parent_res, prevouts_p);
+                self.insert_checked_rows(&g, parent, parent_res, prevouts_p);
             }
             live
         };
@@ -6959,7 +6972,7 @@ impl MempoolHub {
             self.run_pair_check_hook(1);
             for (p, state) in parts.iter().zip(states) {
                 if state == TrimmedMember::Live {
-                    self.insert_relay_rows(p.tx, p.res, p.prevouts);
+                    self.insert_checked_rows(&g, p.tx, p.res, p.prevouts);
                 }
             }
             break states;
