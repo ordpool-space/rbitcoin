@@ -12055,61 +12055,71 @@ fn pair_member_tip_lookup_runs_outside_the_write_lock() {
     assert!(!hub.relay_indexed(&child_id));
 }
 
-/// A block that confirms a 1p1c member the trim took lands after the
-/// member's tip lookup and before the pair's write lock, while the block
-/// is on the tip but not yet in the recent blocks. The pair sees the tip
-/// moved, looks the member up again, finds it confirmed and keeps its live
-/// sibling.
+/// A block that confirms a 1p1c member the trim took reaches the tip after
+/// the member's tip lookup, while it is not yet in the recent blocks: in
+/// round 0 before the pair's write lock, in round 1 under it, before the
+/// member checks. The pair sees the tip moved, looks the member up again,
+/// finds it confirmed and keeps its live sibling.
 #[test]
 fn pair_looks_a_member_up_again_when_the_tip_moves_after_its_lookup() {
     use rbitcoin_consensus::{ChainParams, Milestone};
-    // A pad of its own: the hook connects a block to it.
+    // A pad of its own: the hooks connect blocks to it.
     let (_store, q, cbs) = copy_maturity_pad(3);
-    let hub = Arc::new(MempoolHub::open(tmp(), Arc::clone(&q)).unwrap());
-    hub.set_relay_enabled(true);
-    let (parent, child) = pair_below_the_floor(&hub, cbs[0]);
-    let pid = parent.compute_txid();
-    let child_id = child.compute_txid();
+    for (round, &coin) in cbs.iter().take(2).enumerate() {
+        let hub = Arc::new(MempoolHub::open(tmp(), Arc::clone(&q)).unwrap());
+        hub.set_relay_enabled(true);
+        let (parent, child) = pair_below_the_floor(&hub, coin);
+        let pid = parent.compute_txid();
+        let child_id = child.compute_txid();
 
-    let hub_h = Arc::clone(&hub);
-    hub.set_pair_check_hooks(
-        move || {
-            hub_h.remove_for_block(&[pid]);
-        },
-        || (),
-    );
-    let q_h = Arc::clone(&q);
-    let parent_h = parent.clone();
-    hub.set_pair_lookup_hook(move || {
-        let params = ChainParams::regtest();
-        let tip_h = q_h.tip_height().expect("tip").0;
-        let fk = q_h.tip_header_fk().unwrap().expect("tip header");
-        let rec = q_h.get_header(fk).unwrap();
-        let block = rbitcoin_consensus::mine_regtest_paying(
-            bitcoin::BlockHash::from_byte_array(rec.hash),
-            rec.timestamp + 600,
-            tip_h + 1,
-            ScriptBuf::from_bytes(vec![0x51]),
-            vec![parent_h],
+        let hub_h = Arc::clone(&hub);
+        hub.set_pair_check_hooks(
+            move || {
+                hub_h.remove_for_block(&[pid]);
+            },
+            || (),
         );
-        rbitcoin_query::accept_and_connect_block(
-            &q_h,
-            &params,
-            Height(tip_h + 1),
-            &block,
-            Milestone::NONE,
-        )
-        .expect("connect the parent's block");
-    });
-    let res = block_on(hub.accept_tx_from_work(child, TxOrigin::Relay(Some(8)), None));
-    assert!(res.is_ok(), "{res:?}");
-    assert!(
-        q.tx_fk_by_txid_tip(&pid.to_byte_array()).unwrap().is_some(),
-        "the parent is on the tip"
-    );
-    assert!(hub.contains(&child_id), "a stale lookup took the pair back");
-    assert!(hub.relay_indexed(&child_id));
-    assert!(!hub.relay_indexed(&pid));
+        let q_h = Arc::clone(&q);
+        let parent_h = parent.clone();
+        let connect = move || {
+            let params = ChainParams::regtest();
+            let tip_h = q_h.tip_height().expect("tip").0;
+            let fk = q_h.tip_header_fk().unwrap().expect("tip header");
+            let rec = q_h.get_header(fk).unwrap();
+            let block = rbitcoin_consensus::mine_regtest_paying(
+                bitcoin::BlockHash::from_byte_array(rec.hash),
+                rec.timestamp + 600,
+                tip_h + 1,
+                ScriptBuf::from_bytes(vec![0x51]),
+                vec![parent_h],
+            );
+            rbitcoin_query::accept_and_connect_block(
+                &q_h,
+                &params,
+                Height(tip_h + 1),
+                &block,
+                Milestone::NONE,
+            )
+            .expect("connect the parent's block");
+        };
+        if round == 0 {
+            hub.set_pair_lookup_hook(connect);
+        } else {
+            hub.set_pair_locked_hook(connect);
+        }
+        let res = block_on(hub.accept_tx_from_work(child, TxOrigin::Relay(Some(8)), None));
+        assert!(res.is_ok(), "round {round}: {res:?}");
+        assert!(
+            q.tx_fk_by_txid_tip(&pid.to_byte_array()).unwrap().is_some(),
+            "round {round}: the parent is on the tip"
+        );
+        assert!(
+            hub.contains(&child_id),
+            "round {round}: a stale lookup took the pair back"
+        );
+        assert!(hub.relay_indexed(&child_id), "round {round}");
+        assert!(!hub.relay_indexed(&pid), "round {round}");
+    }
 }
 
 /// A 1p1c member that left the pool, whose confirmation cannot be read
