@@ -2001,10 +2001,11 @@ pub struct MempoolHub {
     /// first runs once before the check, the second once after it, under
     /// the check's write lock. The third runs once after a lookup round of
     /// [`Self::publish_pair_after_trim`], before its write lock
-    /// ([`Self::set_pair_lookup_hook`]).
+    /// ([`Self::set_pair_lookup_hook`]). The fourth runs once under that
+    /// write lock, before the member checks ([`Self::set_pair_locked_hook`]).
     /// Production leaves them empty.
     #[cfg(debug_assertions)]
-    pair_check_hooks: Mutex<[Option<crate::chain::TestHook>; 3]>,
+    pair_check_hooks: Mutex<[Option<crate::chain::TestHook>; 4]>,
     /// Test switch: the confirmed-tip lookup of `publish_pair_after_trim`
     /// fails.
     #[cfg(debug_assertions)]
@@ -2691,7 +2692,7 @@ impl MempoolHub {
             #[cfg(debug_assertions)]
             after_tip_txid_read: Mutex::new(None),
             #[cfg(debug_assertions)]
-            pair_check_hooks: Mutex::new([None, None, None]),
+            pair_check_hooks: Mutex::new([None, None, None, None]),
             #[cfg(debug_assertions)]
             fail_pair_tip_lookup: AtomicBool::new(false),
             #[cfg(debug_assertions)]
@@ -4108,6 +4109,17 @@ impl MempoolHub {
         self.pair_check_hooks
             .lock()
             .unwrap_or_else(|e| e.into_inner())[2] = Some(Box::new(hook));
+    }
+
+    /// Run `hook` once under the write lock of a 1p1c pair's post-trim
+    /// publication, before it checks the members. The hook must not take
+    /// the mempool lock.
+    #[cfg(debug_assertions)]
+    #[doc(hidden)]
+    pub fn set_pair_locked_hook(&self, hook: impl FnOnce() + Send + 'static) {
+        self.pair_check_hooks
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())[3] = Some(Box::new(hook));
     }
 
     #[cfg(debug_assertions)]
@@ -6230,8 +6242,9 @@ impl MempoolHub {
     /// write lock is then taken and every member checked again; a member
     /// that left the pool after the lookup round sends the check back to
     /// look it up. So does a tip that moved after the lookups
-    /// ([`Self::tip_identity`]): a member read as gone may be in the new
-    /// tip, whose block has not reached the recent blocks yet. The final check and the relay rows share that write
+    /// ([`Self::tip_identity`]), read after the checks: a member read as
+    /// gone may be in the new tip, whose block has not reached the recent
+    /// blocks yet. The final check and the relay rows share that write
     /// lock, so a block cannot remove a member between them; a block that
     /// removes a published member afterwards also removes its rows. A
     /// member whose confirmation cannot be read ([`TrimmedMember::Unknown`])
@@ -6263,15 +6276,21 @@ impl MempoolHub {
             let g = self.lock_write();
             #[cfg(debug_assertions)]
             let _mark = PoolWriteMark::set();
+            #[cfg(debug_assertions)]
+            self.run_pair_check_hook(3);
+            let checked: [Option<TrimmedMember>; 2] = std::array::from_fn(|i| {
+                self.member_after_trim(&g, &parts[i].res.txid, tip[i], trimmed)
+            });
+            // Read after the checks: a block that reached the tip before
+            // them, whose txs the recent blocks do not hold yet, sends the
+            // check back for fresh lookups. A tip that moves after this
+            // read follows the decision.
             let now = self.tip_identity();
             if now != read_at {
                 tip = [None, None];
                 read_at = now;
                 continue;
             }
-            let checked: [Option<TrimmedMember>; 2] = std::array::from_fn(|i| {
-                self.member_after_trim(&g, &parts[i].res.txid, tip[i], trimmed)
-            });
             let [Some(a), Some(b)] = checked else {
                 continue;
             };
