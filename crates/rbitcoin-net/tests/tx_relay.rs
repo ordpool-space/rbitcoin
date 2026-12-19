@@ -11521,6 +11521,171 @@ fn pair_dropped_during_its_take_back_publishes_the_kept_parent() {
     assert_eq!(hub.orphan_count(), 0);
 }
 
+/// The promotion walk of the root of an orphan of a held parent, dropped in
+/// the commit job that parks the orphan again under that parent: the job
+/// closes the walk's take, and the walk's backlog still holds the take's
+/// snapshot. `before_drop` runs while the job is parked. Returns once the
+/// job has run.
+fn drop_walk_after_its_take_closed(
+    hub: &Arc<MempoolHub>,
+    root: Transaction,
+    orphan: &Transaction,
+    before_drop: impl FnOnce(),
+) {
+    let orphan_id = orphan.compute_txid();
+    {
+        let _clear = ClearOnDrop(&hub.pause_in_commit_job);
+        hub.pause_in_commit_job.arm([orphan_id]);
+        let mut walk = Box::pin(hub.accept_tx_from_work(root, TxOrigin::Relay(None), None));
+        block_on(async {
+            let deadline = Instant::now() + Duration::from_secs(10);
+            loop {
+                let ready = std::future::poll_fn(|cx| {
+                    std::task::Poll::Ready(std::future::Future::poll(walk.as_mut(), cx).is_ready())
+                })
+                .await;
+                assert!(!ready, "the walk finished before the orphan's commit job");
+                if *hub.commit_parked.lock().unwrap() == Some(orphan_id) {
+                    break;
+                }
+                assert!(
+                    Instant::now() < deadline,
+                    "the orphan's commit job did not park"
+                );
+                tokio::task::yield_now().await;
+            }
+        });
+        assert!(
+            hub.lock_read().orphanage.contains(&orphan_id),
+            "the commit job parked the orphan again"
+        );
+        before_drop();
+    }
+    // A job queued after the latch cleared runs after the parked job.
+    assert_eq!(block_on(rbitcoin_net::off_pool(|| 7)), 7);
+    assert!(!hub.contains(&orphan_id));
+}
+
+/// A take whose attempt parked its orphan again no longer owns it. A walk
+/// dropped between that park and the job that forgets the take resumes
+/// with the take's old snapshot; that retry does not admit the orphan once
+/// its parent is published. The parked copy's next take admits it, and no
+/// copy stays behind in the orphanage. A hold keeps the parent's own
+/// promotion off the copy until the retry has run, as an admit of the same
+/// wtxid does.
+#[test]
+fn closed_take_does_not_admit_its_orphan_again() {
+    let (_store, q, cbs) = pad_cbs(3);
+    let hub = Arc::new(MempoolHub::open(tmp(), Arc::clone(&q)).unwrap());
+    hub.set_relay_enabled(true);
+    let (pair, parent, release) = pair_held_after_parent(&hub, cbs[1], None);
+    let pid = parent.compute_txid();
+    let (orphan, root) = orphan_of_root_and(&hub, cbs[0], &parent, 1);
+    let orphan_id = orphan.compute_txid();
+
+    // The resumed walk retries the snapshot and parks before its commit.
+    let _resume = ClearOnDrop(&hub.pause_before_commit);
+    drop_walk_after_its_take_closed(&hub, root, &orphan, || {
+        hub.pause_before_commit.arm([orphan_id]);
+    });
+    wait_until("the resumed walk did not reach the commit", || {
+        *hub.commit_parked.lock().unwrap() == Some(orphan_id)
+    });
+
+    let hold = hub.lock_read().orphanage.hold(orphan.compute_wtxid());
+    drop(release);
+    block_on(pair).expect("the pair enters");
+    assert!(hub.relay_indexed(&pid));
+    assert!(!hub.contains(&orphan_id), "the held copy was promoted");
+
+    // The retry, then the backlog read that ends the resumed walk.
+    let reads = hub.walk_backlog_reads.load(Ordering::Acquire);
+    hub.pause_before_commit.clear();
+    wait_until("the resumed walk did not end", || {
+        hub.walk_backlog_reads.load(Ordering::Acquire) > reads
+    });
+    assert!(
+        !hub.contains(&orphan_id),
+        "the closed take's snapshot admitted its orphan"
+    );
+
+    drop(hold);
+    hub.promote_orphans_staged(pid, &hub.utxo_provider());
+    assert!(hub.contains(&orphan_id), "the parked copy was not promoted");
+    assert!(
+        !hub.lock_read().orphanage.contains(&orphan_id),
+        "a parked copy of the admitted orphan stayed behind"
+    );
+    assert_eq!(hub.orphan_count(), 0);
+}
+
+/// A closed take's snapshot does not admit its orphan through a 1p1c pair
+/// either. The orphan's held parent leaves the pool (its pair's child
+/// fails the fee cap), so the resumed walk's retry finds only that parent
+/// missing once the orphan's other parent confirms, with its body still at
+/// hand and below the floor on its own, so the retry tries the two as a
+/// pair. The pair does not enter, and the parked copy keeps the orphan.
+#[test]
+fn closed_take_does_not_admit_its_orphan_as_a_pair_child() {
+    // A pad of its own: the test connects the root's block to it.
+    let (_store, q, cbs) = copy_maturity_pad(3);
+    let hub = Arc::new(MempoolHub::open(tmp(), Arc::clone(&q)).unwrap());
+    hub.set_relay_enabled(true);
+    let (pair, parent, release) = pair_held_after_parent(&hub, cbs[1], Some(1));
+    let pid = parent.compute_txid();
+    let (orphan, root) = orphan_of_root_and(&hub, cbs[0], &parent, 1);
+    let orphan_id = orphan.compute_txid();
+    let root_id = root.compute_txid();
+
+    // The first resumed run waits in the orphan's script check until the
+    // parent is gone, then unwinds; the second retries the snapshot.
+    let entered = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let gone = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let mut reads = 0;
+    drop_walk_after_its_take_closed(&hub, root.clone(), &orphan, || {
+        reads = hub.walk_backlog_reads.load(Ordering::Acquire);
+        let (entered, gone) = (Arc::clone(&entered), Arc::clone(&gone));
+        hub.set_before_scripts(orphan_id, move || {
+            entered.store(true, Ordering::Release);
+            while !gone.load(Ordering::Acquire) {
+                std::thread::yield_now();
+            }
+            panic!("the first resumed run stops");
+        });
+    });
+    wait_until("the first resumed run did not reach the scripts", || {
+        entered.load(Ordering::Acquire)
+    });
+    drop(release);
+    let err = block_on(pair).expect_err("the pair's child is over the fee cap");
+    assert!(matches!(err, AcceptError::Policy(_)), "{err:?}");
+    assert!(!hub.contains(&pid), "the parent was taken back");
+    // The root confirms, so the parent is the retry's only missing input;
+    // its body is at hand, and alone it stays below the floor, so the retry
+    // pairs it.
+    connect_regtest_block(&q, vec![root], 1);
+    hub.remove_for_block(&[root_id]);
+    assert!(!hub.contains(&root_id));
+    assert!(hub.try_note_extra_compact(&parent));
+    hub.lock_write().note_evicted_feerate(5_000);
+    gone.store(true, Ordering::Release);
+
+    // Three backlog reads: each run's retry of the snapshot, then the read
+    // that ends the second run.
+    wait_until("the first resumed run did not unwind", || {
+        hub.orphan_promote_panics.load(Ordering::Acquire) == 1
+    });
+    wait_until("the resumed walks did not end", || {
+        hub.walk_backlog_reads.load(Ordering::Acquire) >= reads + 3
+    });
+    assert!(
+        !hub.contains(&orphan_id),
+        "the closed take's snapshot admitted its orphan as a pair child"
+    );
+    assert!(!hub.contains(&pid));
+    assert!(hub.lock_read().orphanage.contains(&orphan_id));
+}
+
 /// A promotion walk admits a taken orphan whose parent is settled in the
 /// pool without relay rows yet, as a reorg re-admit leaves it: that
 /// parent's promotion already ran, so a parked orphan would wait for one

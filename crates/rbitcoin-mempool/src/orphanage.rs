@@ -657,6 +657,13 @@ impl Orphanage {
         (!taken.drop).then(|| taken.announcers.into_iter().collect())
     }
 
+    /// Whether take `gen` is still open: neither parked again
+    /// (`claim_taken`) nor forgotten. A closed take no longer owns
+    /// its orphan, so its snapshot must not admit it.
+    pub fn take_open(&self, gen: u64) -> bool {
+        self.taken.contains_key(&gen)
+    }
+
     /// Drop take `gen`'s record: its orphan was admitted, or rejected without
     /// a repark. Another take of the same orphan keeps its own record.
     pub fn forget_taken_gen(&mut self, gen: u64) {
