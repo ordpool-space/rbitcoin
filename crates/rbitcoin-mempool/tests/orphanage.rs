@@ -773,6 +773,52 @@ fn latency_score_cap_evicts_dosiest_peer_and_protects_honest_peer() {
     assert_eq!(total_anns(&o), 3_000);
 }
 
+/// Core `LimitOrphans` (`txorphanage.cpp`) has no unique-count cap and trims
+/// the peer with the highest DoS score. Three peers parking 1,500 one-input
+/// orphans each, inside their weight reserves, reach the count cap before the
+/// latency-score cap; the room is taken from them, not from the honest
+/// peer's single, oldest orphan.
+#[test]
+fn unique_orphan_flood_at_the_count_cap_keeps_the_honest_orphan() {
+    fn orphan(parent: Txid, n: u32) -> Transaction {
+        let mut tx = make_orphan(parent, 0);
+        tx.lock_time = LockTime::from_height(1 + n).unwrap();
+        // An empty output script keeps 1,500 orphans inside one reserve.
+        tx.output[0].script_pubkey = ScriptBuf::new();
+        tx
+    }
+    let mut o = Orphanage::new();
+    let honest_parent = txid_n(50);
+    let honest = orphan(honest_parent, 0);
+    let honest_w = honest.compute_wtxid();
+    assert!(o.insert_from(honest, miss_one_parent(honest_parent), Some(999)));
+    let flood_parent = txid_n(51);
+    let mut n = 1u32;
+    for peer in 1u64..=3 {
+        for _ in 0..1_500 {
+            let _ = o.insert_from(
+                orphan(flood_parent, n),
+                miss_one_parent(flood_parent),
+                Some(peer),
+            );
+            n += 1;
+        }
+        assert!(
+            o.peer_orphan_weight(peer) <= ORPHAN_RESERVED_WEIGHT_PER_PEER,
+            "the flood stays inside each peer's reserve"
+        );
+    }
+    assert_eq!(
+        o.len(),
+        DEFAULT_ORPHAN_MAX_COUNT,
+        "the flood reached the count cap"
+    );
+    assert!(
+        o.contains_wtxid(&honest_w),
+        "the honest peer's orphan must survive a flood that fills the count cap"
+    );
+}
+
 /// High-input orphans contribute `vin.len() / 10` (deduplicated per unique
 /// orphan globally, charged per peer) and DoS eviction compares normalized
 /// memory usage and latency score so a heavy-weight peer is evicted ahead of a
