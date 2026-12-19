@@ -10591,7 +10591,7 @@ fn peer_child_of_a_parent_below_min_relay_waits() {
 /// other peers while orphan parent fetch still requests the parent by txid.
 #[test]
 fn reconsiderable_reject_suppresses_inv_but_allows_orphan_parent_fetch() {
-    use rbitcoin_net::peer::{on_inv_wtxid, schedule_orphan_parent_getdata};
+    use rbitcoin_net::peer::{on_inv_txid, on_inv_wtxid, schedule_orphan_parent_getdata};
 
     let RelayNode {
         store,
@@ -10625,6 +10625,21 @@ fn reconsiderable_reject_suppresses_inv_but_allows_orphan_parent_fetch() {
     let mut capped = false;
     assert_eq!(
         on_inv_wtxid(&hub, Some(&peer), true, &pwtxid, &mut capped),
+        None
+    );
+    // So is a txid announcement of it. Core `AlreadyHaveTx` looks the
+    // announced hash up in the reconsiderable filter, which holds wtxids, so
+    // a txid hits for a tx without witness, as this parent is.
+    assert_eq!(pid.to_byte_array(), pwtxid.to_byte_array());
+    assert_eq!(
+        on_inv_txid(
+            &hub,
+            Some(&peer),
+            true,
+            &pid,
+            &mut capped,
+            &std::cell::OnceCell::new()
+        ),
         None
     );
 
@@ -10953,6 +10968,20 @@ fn resent_reconsiderable_parent_without_child_skips_until_tip_or_prioritise() {
         );
         from_peer(&hub, &parent, 7, on_async).expect("prioritised parent enters alone");
         assert!(hub.contains(&pid));
+
+        // A new block clears the filter, so `other` is validated again on
+        // its next resend and recorded afresh.
+        hub.note_recent_confirmed(&[]);
+        assert!(
+            !hub.try_reconsiderable_reject(&other.compute_wtxid()),
+            "a new block clears recent_rejects_reconsiderable"
+        );
+        let err = from_peer(&hub, &other, 7, on_async).expect_err("0-fee other");
+        assert!(matches!(err, AcceptError::Policy(_)), "{err:?}");
+        assert!(
+            hub.try_reconsiderable_reject(&other.compute_wtxid()),
+            "only validation records it again; the skip does not"
+        );
     }
 }
 
