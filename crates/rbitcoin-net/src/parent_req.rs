@@ -54,6 +54,19 @@ pub struct DueParent {
     pub wtxid: bool,
 }
 
+/// Whether a due announcement should still be requested or dropped.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ParentHave {
+    /// Still needed: emit `getdata`.
+    Need,
+    /// Reconsiderable reject: drop ordinary rows of this kind, keeping
+    /// `orphan_parent` rows intact.
+    Reconsiderable,
+    /// Already in mempool, orphanage, confirmed, or hard-rejected: drop every
+    /// row of this kind (including `orphan_parent`) in one pass.
+    Have,
+}
+
 /// Why `note_inv` did or did not ask this peer for the transaction now.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ParentNote {
@@ -78,6 +91,13 @@ pub struct ParentAnn {
     /// This announcement's getdata type. A wtxid inv does not retarget
     /// another peer's txid row.
     pub wtxid: bool,
+    /// True when scheduled for orphan-parent resolution (rather than an
+    /// ordinary txid `inv`), so [`ParentHave::Reconsiderable`] keeps it intact.
+    pub orphan_parent: bool,
+    /// When `schedule` upgrades an ordinary in-flight row to `orphan_parent`,
+    /// re-arm it once if that prior request expires or gets `notfound` (never
+    /// on a delivered-and-rejected `resolve(false)`).
+    pub rearm_after_inflight: bool,
     /// Announcement order across the tracker, set by [`ParentTracker::add_ann`].
     pub seq: u64,
 }
@@ -334,6 +354,8 @@ impl ParentTracker {
                 requested_until,
                 failed: false,
                 wtxid,
+                orphan_parent: false,
+                rearm_after_inflight: false,
                 seq: 0,
             },
         );
@@ -376,12 +398,37 @@ impl ParentTracker {
     }
 
     pub fn schedule(&mut self, hash: [u8; 32], peer: u64, preferred: bool, reqtime: u64) {
-        if self
-            .by_hash
-            .get(&hash)
-            .is_some_and(|slot| slot.anns.iter().any(|a| a.peer == peer && !a.wtxid))
-        {
-            return;
+        let inflight = self.kind_inflight_until(&hash, false);
+        let mut reindex: Option<(Option<u64>, u64, u64)> = None;
+        if let Some(slot) = self.by_hash.get_mut(&hash) {
+            if let Some(ann) = slot.anns.iter_mut().find(|a| a.peer == peer && !a.wtxid) {
+                let was_orphan_parent = ann.orphan_parent;
+                ann.orphan_parent = true;
+                ann.preferred |= preferred;
+                if ann.requested_until.is_none() {
+                    if was_orphan_parent && ann.failed {
+                        return;
+                    }
+                    ann.failed = false;
+                    let new_reqtime = ann.reqtime.min(reqtime);
+                    ann.reqtime = new_reqtime;
+                    let target_due = inflight.map_or(new_reqtime, |u| u.max(new_reqtime));
+                    if ann.due_at != Some(target_due) {
+                        let old_due = ann.due_at;
+                        ann.due_at = Some(target_due);
+                        reindex = Some((old_due, target_due, ann.seq));
+                    }
+                } else if !was_orphan_parent {
+                    ann.rearm_after_inflight = true;
+                }
+                if let Some((old_due, new_due, seq)) = reindex {
+                    if let Some(old) = old_due {
+                        unindex_due(&mut self.due_by_peer, peer, old, seq, &hash, false);
+                    }
+                    index_due(&mut self.due_by_peer, peer, new_due, seq, hash, false);
+                }
+                return;
+            }
         }
         if self.peer_at_cap(peer) {
             return;
@@ -396,6 +443,8 @@ impl ParentTracker {
                 requested_until: None,
                 failed: false,
                 wtxid: false,
+                orphan_parent: true,
+                rearm_after_inflight: false,
                 seq: 0,
             },
         );
@@ -430,15 +479,17 @@ impl ParentTracker {
             }
             return true;
         }
-        let mut to_add: Vec<[u8; 32]> = missing
+        let mut all: Vec<[u8; 32]> = missing.collect();
+        all.sort_unstable();
+        all.dedup();
+        let new_rows = all
+            .iter()
             .filter(|hash| !self.has_peer_txid_row(peer, hash))
-            .collect();
-        to_add.sort_unstable();
-        to_add.dedup();
-        if current.saturating_add(to_add.len()) > MAX_PARENT_ANN_PER_PEER {
+            .count();
+        if current.saturating_add(new_rows) > MAX_PARENT_ANN_PER_PEER {
             return false;
         }
-        for hash in to_add {
+        for hash in all {
             self.schedule(hash, peer, preferred, reqtime);
         }
         true
@@ -607,7 +658,8 @@ impl ParentTracker {
             }
             let inflight = self.inflight_peers(&hash);
             for (peer, exp, wtxid) in inflight {
-                self.fail_inflight(&hash, peer, exp, wtxid);
+                self.fail_inflight_inner(&hash, peer, exp, wtxid, false);
+                self.release_waiters(&hash, wtxid);
             }
             if self.slot_all_failed(&hash) {
                 self.remove_hash(&hash);
@@ -619,7 +671,7 @@ impl ParentTracker {
         &mut self,
         peer: u64,
         now: u64,
-        mut already_have: impl FnMut(&[u8; 32], bool) -> bool,
+        mut already_have: impl FnMut(&[u8; 32], bool, bool) -> ParentHave,
     ) -> Vec<DueParent> {
         self.expire_peer_inflight(peer, now);
         let due_hashes = self.due_hashes(peer, now);
@@ -649,12 +701,21 @@ impl ParentTracker {
                 self.remove_hash(&hash);
                 continue;
             }
-            let Some(wtxid) = self.select(peer, now, &hash) else {
+            let Some((wtxid, orphan_parent)) = self.select(peer, now, &hash) else {
                 continue;
             };
-            if already_have(&hash, wtxid) {
-                self.drop_kind(&hash, wtxid);
-                continue;
+            match already_have(&hash, wtxid, orphan_parent) {
+                ParentHave::Have => {
+                    self.drop_kind_matching(&hash, wtxid, true);
+                    continue;
+                }
+                ParentHave::Reconsiderable => {
+                    self.drop_kind_matching(&hash, wtxid, false);
+                    if !orphan_parent {
+                        continue;
+                    }
+                }
+                ParentHave::Need => {}
             }
             out.push(DueParent { hash, wtxid });
         }
@@ -688,9 +749,9 @@ impl ParentTracker {
     }
 
     #[doc(hidden)]
-    pub fn select(&mut self, peer: u64, now: u64, hash: &[u8; 32]) -> Option<bool> {
+    pub fn select(&mut self, peer: u64, now: u64, hash: &[u8; 32]) -> Option<(bool, bool)> {
         let exp = now.saturating_add(GETDATA_TX_INTERVAL_SECS);
-        let (due_at, wtxid) = {
+        let (due_at, wtxid, orphan_parent) = {
             let slot = self.by_hash.get_mut(hash)?;
             let has_pref = slot
                 .anns
@@ -700,6 +761,7 @@ impl ParentTracker {
                 !a.failed && a.reqtime <= now && a.peer == peer && (!has_pref || a.preferred)
             })?;
             let wtxid = slot.anns[pos].wtxid;
+            let orphan_parent = slot.anns[pos].orphan_parent;
             // Any in-flight request for these bytes blocks a second getdata.
             // A non-segwit wtxid inv uses the txid, so the orphan parent is
             // already in flight. The kind we would send stays this ann's own.
@@ -711,11 +773,11 @@ impl ParentTracker {
             ann.requested_until = Some(exp);
             ann.due_at = None;
             slot.sync_inflight();
-            (due_at, wtxid)
+            (due_at, wtxid, orphan_parent)
         };
         unindex_due(&mut self.due_by_peer, peer, due_at.0, due_at.1, hash, wtxid);
         self.index_inflight(peer, exp, *hash, wtxid);
-        Some(wtxid)
+        Some((wtxid, orphan_parent))
     }
 
     #[doc(hidden)]
@@ -761,8 +823,20 @@ impl ParentTracker {
 
     #[doc(hidden)]
     pub fn fail_inflight(&mut self, hash: &[u8; 32], peer: u64, exp: u64, wtxid: bool) {
+        self.fail_inflight_inner(hash, peer, exp, wtxid, true);
+    }
+
+    fn fail_inflight_inner(
+        &mut self,
+        hash: &[u8; 32],
+        peer: u64,
+        exp: u64,
+        wtxid: bool,
+        allow_rearm: bool,
+    ) {
         // Expire the ann whose window is `exp`. A same-peer txid parent is a
         // different row and must stay eligible once this window ends.
+        let mut rearm: Option<(u64, u64)> = None;
         if let Some(slot) = self.by_hash.get_mut(hash) {
             if let Some(ann) = slot
                 .anns
@@ -770,11 +844,31 @@ impl ParentTracker {
                 .find(|a| a.peer == peer && a.wtxid == wtxid && a.requested_until == Some(exp))
             {
                 ann.requested_until = None;
-                ann.failed = true;
+                let should_rearm = std::mem::take(&mut ann.rearm_after_inflight) && allow_rearm;
+                if should_rearm {
+                    ann.failed = false;
+                    rearm = Some((ann.reqtime, ann.seq));
+                } else {
+                    ann.failed = true;
+                }
                 slot.sync_inflight();
             }
         }
         self.unindex_inflight(peer, exp, hash, wtxid);
+        if let Some((new_reqtime, seq)) = rearm {
+            let inflight = self.kind_inflight_until(hash, wtxid);
+            let target_due = inflight.map_or(new_reqtime, |u| u.max(new_reqtime));
+            if let Some(slot) = self.by_hash.get_mut(hash) {
+                if let Some(ann) = slot
+                    .anns
+                    .iter_mut()
+                    .find(|a| a.peer == peer && a.wtxid == wtxid && a.seq == seq)
+                {
+                    ann.due_at = Some(target_due);
+                }
+            }
+            index_due(&mut self.due_by_peer, peer, target_due, seq, *hash, wtxid);
+        }
     }
 
     #[doc(hidden)]
@@ -795,14 +889,19 @@ impl ParentTracker {
     }
 
     #[doc(hidden)]
-    pub fn drop_kind(&mut self, hash: &[u8; 32], wtxid: bool) {
+    pub fn drop_kind_matching(
+        &mut self,
+        hash: &[u8; 32],
+        wtxid: bool,
+        include_orphan_parents: bool,
+    ) {
         let peers: Vec<u64> = self
             .by_hash
             .get(hash)
             .map(|slot| {
                 slot.anns
                     .iter()
-                    .filter(|a| a.wtxid == wtxid)
+                    .filter(|a| a.wtxid == wtxid && (include_orphan_parents || !a.orphan_parent))
                     .map(|a| a.peer)
                     .collect()
             })

@@ -21,20 +21,25 @@ fn txid_parent_already_have_does_not_follow_another_peers_wtxid() {
     );
     let now = 1_000 + GETDATA_TX_INTERVAL_SECS;
     let mut saw_txid = false;
-    let dropped = t.take_due(2, now, |h, wtxid| {
+    let dropped = t.take_due(2, now, |h, wtxid, orphan_parent| {
         assert_eq!(*h, hash);
         assert!(!wtxid, "txid parent is checked as a txid");
+        assert!(
+            orphan_parent,
+            "scheduled parent is flagged as orphan_parent"
+        );
         saw_txid = true;
-        true
+        ParentHave::Have
     });
     assert!(saw_txid);
     assert!(
         dropped.is_empty(),
         "a txid parent already in the mempool is not requested"
     );
-    let follow = t.take_due(3, now, |_, wtxid| {
+    let follow = t.take_due(3, now, |_, wtxid, orphan_parent| {
         assert!(wtxid, "wtxid follow-up is not checked as a txid");
-        false
+        assert!(!orphan_parent);
+        ParentHave::Need
     });
     assert_eq!(follow.len(), 1);
     assert!(follow[0].wtxid);
@@ -56,14 +61,16 @@ fn non_preferred_announcer_waits_for_a_preferred_one() {
         t.note_inv(InvSource::new(1, false), hash, 1_001, true),
         ParentNote::Deferred
     );
-    assert!(t.take_due(1, 1_001, |_, _| false).is_empty());
+    assert!(t.take_due(1, 1_001, |_, _, _| ParentHave::Need).is_empty());
     assert_eq!(
         t.note_inv(InvSource::new(2, true), hash, 1_001, true),
         ParentNote::RequestNow
     );
     assert!(
-        t.take_due(1, 1_000 + NONPREF_PEER_TX_DELAY_SECS, |_, _| false)
-            .is_empty(),
+        t.take_due(1, 1_000 + NONPREF_PEER_TX_DELAY_SECS, |_, _, _| {
+            ParentHave::Need
+        })
+        .is_empty(),
         "the preferred announcer holds the request"
     );
 
@@ -74,9 +81,13 @@ fn non_preferred_announcer_waits_for_a_preferred_one() {
         ParentNote::Deferred
     );
     assert!(t
-        .take_due(1, 2_000 + NONPREF_PEER_TX_DELAY_SECS - 1, |_, _| false)
+        .take_due(1, 2_000 + NONPREF_PEER_TX_DELAY_SECS - 1, |_, _, _| {
+            ParentHave::Need
+        })
         .is_empty());
-    let due = t.take_due(1, 2_000 + NONPREF_PEER_TX_DELAY_SECS, |_, _| false);
+    let due = t.take_due(1, 2_000 + NONPREF_PEER_TX_DELAY_SECS, |_, _, _| {
+        ParentHave::Need
+    });
     assert_eq!(due.len(), 1);
     assert_eq!(due[0].hash, alone);
     assert!(due[0].wtxid);
@@ -100,12 +111,16 @@ fn due_rows_are_asked_in_announcement_order() {
     }
     let due = 1_000 + NONPREF_PEER_TX_DELAY_SECS;
     let mut asked: Vec<[u8; 32]> = t
-        .take_due(1, due, |_, _| false)
+        .take_due(1, due, |_, _, _| ParentHave::Need)
         .into_iter()
         .map(|d| d.hash)
         .collect();
     assert_eq!(asked.len(), MAX_PARENTS_PER_PARK);
-    asked.extend(t.take_due(1, due, |_, _| false).into_iter().map(|d| d.hash));
+    asked.extend(
+        t.take_due(1, due, |_, _, _| ParentHave::Need)
+            .into_iter()
+            .map(|d| d.hash),
+    );
     assert_eq!(asked, burst);
 
     let mut t = ParentTracker::new();
@@ -118,7 +133,7 @@ fn due_rows_are_asked_in_announcement_order() {
     assert_eq!(t.note_inv(from, newer, 1_000, true), ParentNote::Deferred);
     let both = 1_000 + NONPREF_PEER_TX_DELAY_SECS + TXID_RELAY_DELAY_SECS;
     let order: Vec<[u8; 32]> = t
-        .take_due(1, both, |_, _| false)
+        .take_due(1, both, |_, _, _| ParentHave::Need)
         .into_iter()
         .map(|d| d.hash)
         .collect();
@@ -150,7 +165,7 @@ fn new_announcement_does_not_overtake_an_older_due_row() {
         "announcing again does not jump the queue either"
     );
     let order: Vec<[u8; 32]> = t
-        .take_due(1, 1_001, |_, _| false)
+        .take_due(1, 1_001, |_, _, _| ParentHave::Need)
         .into_iter()
         .map(|d| d.hash)
         .collect();
@@ -182,7 +197,7 @@ fn announcement_order_is_kept_per_peer() {
         "peer 1's due rows do not hold peer 2"
     );
     let asked = |t: &mut ParentTracker, peer| -> Vec<[u8; 32]> {
-        t.take_due(peer, due, |_, _| false)
+        t.take_due(peer, due, |_, _, _| ParentHave::Need)
             .into_iter()
             .map(|d| d.hash)
             .collect()
@@ -220,10 +235,11 @@ fn announcement_delays_add_up() {
         let hash = [0x79; 32];
         assert_eq!(t.note_inv(from, hash, 1_000, false), ParentNote::Deferred);
         assert!(
-            t.take_due(1, 1_000 + wait - 1, |_, _| false).is_empty(),
+            t.take_due(1, 1_000 + wait - 1, |_, _, _| ParentHave::Need)
+                .is_empty(),
             "preferred={preferred}: asked before {wait}s"
         );
-        let due = t.take_due(1, 1_000 + wait, |_, _| false);
+        let due = t.take_due(1, 1_000 + wait, |_, _, _| ParentHave::Need);
         assert_eq!(due.len(), 1, "preferred={preferred}: due at {wait}s");
         assert_eq!(due[0].hash, hash);
         assert!(!due[0].wtxid);
@@ -241,7 +257,7 @@ fn inflight_wtxid_of_the_same_hash_is_not_requested_again_as_txid() {
     );
     t.schedule(inflight, 2, false, 1_000);
     t.schedule(missing, 2, false, 1_000);
-    let due = t.take_due(2, 1_000, |_, _| false);
+    let due = t.take_due(2, 1_000, |_, _, _| ParentHave::Need);
     assert_eq!(
         due.len(),
         1,
@@ -332,17 +348,17 @@ fn work_on_shared_hashes_is_linear_in_rows() {
         read <= 8 * rows,
         "the holder leaving read {read} rows for {rows} announcements"
     );
-    let got = t.take_due(1, 1_002, |_, _| false);
+    let got = t.take_due(1, 1_002, |_, _, _| ParentHave::Need);
     assert_eq!(
         got.len(),
         MAX_PARENTS_PER_PARK,
         "a waiter is asked once the holder is gone"
     );
     for p in 2..peers {
-        t.take_due(p, 1_002, |_, _| false);
+        t.take_due(p, 1_002, |_, _, _| ParentHave::Need);
     }
     t.by_hash.take_steps();
-    let blocked = t.take_due(peers - 1, 1_003, |_, _| false);
+    let blocked = t.take_due(peers - 1, 1_003, |_, _, _| ParentHave::Need);
     assert!(
         blocked.is_empty(),
         "every hash is in flight at another peer"
@@ -361,7 +377,7 @@ fn work_on_shared_hashes_is_linear_in_rows() {
         "the holder's notfounds read {read} rows for {rows} announcements"
     );
     assert_eq!(
-        t.take_due(1, 1_002, |_, _| false).len(),
+        t.take_due(1, 1_002, |_, _, _| ParentHave::Need).len(),
         MAX_PARENTS_PER_PARK,
         "a waiter is asked after the notfound"
     );
@@ -454,8 +470,12 @@ fn indexes_match_rows_after_every_call() {
             3 => t.schedule(h, peer, next(2) == 0, now + next(5)),
             4 => t.note_not_found(peer, [h]),
             5 | 6 => {
-                let have = next(7) == 0;
-                asked += t.take_due(peer, now, |_, _| have).len();
+                let have = match next(7) {
+                    0 => ParentHave::Have,
+                    1 => ParentHave::Reconsiderable,
+                    _ => ParentHave::Need,
+                };
+                asked += t.take_due(peer, now, |_, _, _| have).len();
             }
             7 => t.resolve([h, hash(next(8))], next(3) == 0),
             8 if next(4) == 0 => t.forget_peer(peer),
@@ -546,11 +566,21 @@ fn parent_tracker_schedule_rearm_select_neighborhood() {
     let mut t = ParentTracker::new();
     t.note_inv(InvSource::new(1, true), hash, 1_000, true);
     t.schedule(hash, 1, true, 1_000);
-    t.drop_kind(&hash, true);
+    t.drop_kind_matching(&hash, true, true);
     assert!(
         t.hashes_by_peer.get(&1).is_some_and(|s| s.contains(&hash)),
         "the remaining txid row still owns the hash"
     );
+
+    // `drop_kind_matching(&hash, false, false)` drops ordinary txid inv rows
+    // while preserving orphan-parent txid rows for the same hash.
+    let mut t = ParentTracker::new();
+    t.note_inv(InvSource::new(1, false), hash, 1_000, false);
+    t.schedule(hash, 2, false, 1_000);
+    t.drop_kind_matching(&hash, false, false);
+    assert!(!t.hashes_by_peer.get(&1).is_some_and(|s| s.contains(&hash)));
+    assert!(t.hashes_by_peer.get(&2).is_some_and(|s| s.contains(&hash)));
+    assert_eq!(t.select(2, 1_000, &hash), Some((false, true)));
 
     let mut t = ParentTracker::new();
     t.note_inv(InvSource::new(1, true), hash, 2_000, true);
@@ -563,7 +593,7 @@ fn parent_tracker_schedule_rearm_select_neighborhood() {
     );
     assert_eq!(
         t.select(2, 2_000 + NONPREF_PEER_TX_DELAY_SECS, &hash),
-        Some(true),
+        Some((true, false)),
         "a failed preferred announcer does not block a due inbound"
     );
 
@@ -576,7 +606,7 @@ fn parent_tracker_schedule_rearm_select_neighborhood() {
     t.note_inv(InvSource::new(2, false), hash, 3_000, true);
     assert_eq!(
         t.select(2, 3_000 + NONPREF_PEER_TX_DELAY_SECS, &hash),
-        Some(true),
+        Some((true, false)),
         "a preferred announcer still in its delay does not win"
     );
 
@@ -615,13 +645,36 @@ fn parent_tracker_schedule_rearm_select_neighborhood() {
 fn try_schedule_orphan_parents_reuses_existing_txid_rows_at_cap() {
     let mut t = ParentTracker::new();
     let peer = 7;
+    let other_peer = 8;
     let now = 5_000;
-    let existing_txid = [0x11; 32];
+    let existing_ordinary = [0x11; 32];
+    let existing_failed = [0x12; 32];
     let existing_wtxid = [0x22; 32];
     let new_parent = [0x33; 32];
-    t.schedule(existing_txid, peer, true, now);
+
+    // 1. Ordinary delayed txid row (`orphan_parent = false`, delayed by NONPREF_PEER_TX_DELAY_SECS).
+    assert_eq!(
+        t.note_inv(InvSource::new(peer, false), existing_ordinary, now, false),
+        ParentNote::Deferred
+    );
+    // 2. Failed ordinary txid row (kept alive in the slot by `other_peer`).
+    assert_eq!(
+        t.note_inv(InvSource::new(peer, true), existing_failed, now, false),
+        ParentNote::RequestNow
+    );
+    assert_eq!(
+        t.note_inv(
+            InvSource::new(other_peer, true),
+            existing_failed,
+            now,
+            false
+        ),
+        ParentNote::Deferred
+    );
+    t.note_not_found(peer, [existing_failed]);
+    // 3. A wtxid row (does NOT satisfy a txid parent ask).
     t.note_inv(InvSource::new(peer, true), existing_wtxid, now, true);
-    for i in 0..(MAX_PARENT_ANN_PER_PEER - 3) as u32 {
+    for i in 0..(MAX_PARENT_ANN_PER_PEER - 4) as u32 {
         let mut h = [0x99; 32];
         h[..4].copy_from_slice(&i.to_le_bytes());
         t.schedule(h, peer, true, now);
@@ -632,24 +685,52 @@ fn try_schedule_orphan_parents_reuses_existing_txid_rows_at_cap() {
     );
     assert_indexes_match_rows(&t);
 
+    // Slow path (`current + missing.len() > MAX_PARENT_ANN_PER_PEER`): only
+    // `new_parent` needs a new slot, AND both existing txid rows must be
+    // upgraded (`orphan_parent = true`, `failed = false`, `due_at = Some(now)`).
     assert!(
-        t.try_schedule_orphan_parents([existing_txid, new_parent].into_iter(), peer, true, now),
-        "only one new row is needed when the other parent already has a txid row"
+        t.try_schedule_orphan_parents(
+            [existing_ordinary, existing_failed, new_parent].into_iter(),
+            peer,
+            true,
+            now
+        ),
+        "only one new row is needed when the other parents already have txid rows"
     );
     assert_eq!(
         t.ann_per_peer.get(&peer).copied(),
         Some(MAX_PARENT_ANN_PER_PEER)
     );
-    assert!(
-        t.hashes_by_peer
-            .get(&peer)
-            .is_some_and(|s| s.contains(&new_parent)),
-        "the genuinely new parent must be scheduled"
-    );
+    for h in [existing_ordinary, existing_failed, new_parent] {
+        let ann = t
+            .by_hash
+            .get(&h)
+            .unwrap()
+            .anns
+            .iter()
+            .find(|a| a.peer == peer && !a.wtxid)
+            .expect("peer txid row present");
+        assert!(
+            ann.orphan_parent,
+            "existing row must be upgraded to orphan_parent"
+        );
+        assert!(!ann.failed, "failed row must be re-armed");
+        assert_eq!(
+            ann.due_at,
+            Some(now),
+            "row must be due at orphan-parent reqtime"
+        );
+    }
     assert_indexes_match_rows(&t);
 
+    // Zero new rows needed when all missing parents already have txid rows.
     assert!(
-        t.try_schedule_orphan_parents([existing_txid, new_parent].into_iter(), peer, true, now),
+        t.try_schedule_orphan_parents(
+            [existing_ordinary, existing_failed, new_parent].into_iter(),
+            peer,
+            true,
+            now
+        ),
         "zero new rows are needed when all missing parents already have txid rows"
     );
     assert_eq!(
@@ -738,7 +819,7 @@ fn notfound_keeps_the_row_while_another_announcer_is_open() {
         "the peer that answered notfound is not asked again"
     );
 
-    let asked = t.take_due(2, 1_001, |_, _| false);
+    let asked = t.take_due(2, 1_001, |_, _, _| ParentHave::Need);
     assert_eq!(asked.len(), 1);
     t.note_not_found(2, [hash]);
     assert!(!t.by_hash.contains_key(&hash));
@@ -816,5 +897,270 @@ fn disconnect_keeps_a_hash_with_an_open_announcer() {
     assert_eq!(t.ann_per_peer.get(&1).copied(), Some(1));
     assert_eq!(t.ann_per_peer.get(&3).copied(), Some(1));
     assert_indexes_match_rows(&t);
-    assert_eq!(t.take_due(3, 1_001, |_, _| false).len(), 1);
+    assert_eq!(t.take_due(3, 1_001, |_, _, _| ParentHave::Need).len(), 1);
+}
+
+/// `schedule` re-arms a peer's failed or delayed ordinary txid row when
+/// upgrading it to `orphan_parent`, without reviving an already-failed
+/// `orphan_parent` row.
+#[test]
+fn schedule_rearms_failed_and_delayed_txid_rows_for_orphan_parent() {
+    // 1. Existing failed ordinary txid row (kept alive by another peer's row)
+    // is re-armed and indexed in `due_by_peer` when `schedule` runs.
+    let mut t = ParentTracker::new();
+    let hash = [0xa1; 32];
+    assert_eq!(
+        t.note_inv(InvSource::new(1, true), hash, 1_000, false),
+        ParentNote::RequestNow
+    );
+    assert_eq!(
+        t.note_inv(InvSource::new(2, true), hash, 1_000, false),
+        ParentNote::Deferred
+    );
+    t.note_not_found(1, [hash]);
+    t.schedule(hash, 1, true, 1_001);
+    assert_indexes_match_rows(&t);
+    let due = t.take_due(1, 1_001, |_, _, _| ParentHave::Need);
+    assert_eq!(
+        due.len(),
+        1,
+        "re-armed failed txid row must become due for orphan-parent fetch"
+    );
+    assert!(!due[0].wtxid && due[0].hash == hash);
+
+    // 2. Existing delayed ordinary txid row tightens its `reqtime` / `due_at`
+    // to the orphan-parent `reqtime` instead of waiting behind the inv delay.
+    let mut t = ParentTracker::new();
+    let hash2 = [0xa2; 32];
+    assert_eq!(
+        t.note_inv(InvSource::new(1, false), hash2, 2_000, false),
+        ParentNote::Deferred
+    );
+    t.schedule(hash2, 1, false, 2_000);
+    assert_indexes_match_rows(&t);
+    let due = t.take_due(1, 2_000, |_, _, _| ParentHave::Need);
+    assert_eq!(
+        due.len(),
+        1,
+        "delayed ordinary txid row upgraded by schedule must fire at orphan-parent reqtime"
+    );
+    assert!(!due[0].wtxid && due[0].hash == hash2);
+
+    // 3. An already-failed `orphan_parent` row (kept alive by another peer)
+    // must NOT be revived by a second `schedule` for the same peer.
+    let mut t = ParentTracker::new();
+    let hash3 = [0xa3; 32];
+    t.schedule(hash3, 1, true, 3_000);
+    t.schedule(hash3, 2, false, 3_010);
+    assert_eq!(t.take_due(1, 3_000, |_, _, _| ParentHave::Need).len(), 1);
+    t.note_not_found(1, [hash3]);
+    t.schedule(hash3, 1, true, 3_001);
+    assert!(
+        t.take_due(1, 3_001, |_, _, _| ParentHave::Need).is_empty(),
+        "already-failed orphan_parent row must not be revived"
+    );
+    assert_indexes_match_rows(&t);
+}
+
+/// 1. Upgrading a `!wtxid` row in `schedule` while another peer holds an
+///    in-flight `wtxid=true` request does not pin `due_at` to the cross-kind
+///    expiry, so an early `notfound` lets the orphan-parent row fire at once.
+/// 2. `resolve(false)` releases waiters of the same kind immediately.
+/// 3. `ParentHave::Have` drops both ordinary and `orphan_parent` rows;
+///    `ParentHave::Reconsiderable` drops only ordinary rows while keeping
+///    (and emitting if selected) `orphan_parent` rows.
+#[test]
+fn schedule_cross_kind_notfound_recovers_and_have_drops_all_rows_in_one_pass() {
+    let mut t = ParentTracker::new();
+    let hash = [0xb1; 32];
+    // Peer 1 holds an in-flight `wtxid = true` request expiring at 1_060.
+    assert_eq!(
+        t.note_inv(InvSource::new(1, true), hash, 1_000, true),
+        ParentNote::RequestNow
+    );
+    // Peer 2 announces by ordinary `!wtxid` inv (deferred), then upgrades via `schedule`.
+    assert_eq!(
+        t.note_inv(InvSource::new(2, false), hash, 1_000, false),
+        ParentNote::Deferred
+    );
+    t.schedule(hash, 2, false, 1_001);
+    assert_indexes_match_rows(&t);
+    // While Peer 1's wtxid request is still in flight, Peer 2 is blocked.
+    assert!(t.take_due(2, 1_001, |_, _, _| ParentHave::Need).is_empty());
+    // Peer 1 answers `notfound` early at 1_002 -> Peer 2 fires immediately at 1_002!
+    t.note_not_found(1, [hash]);
+    let due = t.take_due(2, 1_002, |_, _, _| ParentHave::Need);
+    assert_eq!(
+        due.len(),
+        1,
+        "orphan-parent txid row must fire immediately after cross-kind wtxid notfound"
+    );
+    assert!(!due[0].wtxid && due[0].hash == hash);
+    assert_indexes_match_rows(&t);
+
+    // 2. `ParentHave::Have` on Peer A's ordinary `!wtxid` row drops Peer B's
+    // `orphan_parent: true` row in one pass; `ParentHave::Reconsiderable` keeps it.
+    let mut t = ParentTracker::new();
+    let h_have = [0xb2; 32];
+    t.note_inv(InvSource::new(1, false), h_have, 2_000, false);
+    t.schedule(h_have, 2, false, 2_000);
+    assert!(t.take_due(1, 2_010, |_, _, _| ParentHave::Have).is_empty());
+    assert!(
+        !t.by_hash.contains_key(&h_have),
+        "ParentHave::Have must drop both ordinary and orphan_parent rows in one pass"
+    );
+    assert_indexes_match_rows(&t);
+
+    // 3. `ParentHave::Reconsiderable` drops Peer 1's ordinary row while keeping
+    // Peer 2's `orphan_parent` row, and emits Peer 2's row even if the callback
+    // returns `Reconsiderable` directly for an `orphan_parent` selection.
+    let mut t = ParentTracker::new();
+    let h_rec = [0xb3; 32];
+    t.note_inv(InvSource::new(1, false), h_rec, 2_000, false);
+    t.schedule(h_rec, 2, false, 2_000);
+    assert!(t
+        .take_due(1, 2_010, |_, _, _| ParentHave::Reconsiderable)
+        .is_empty());
+    let due = t.take_due(2, 2_010, |_, _, _| ParentHave::Reconsiderable);
+    assert_eq!(
+        due.len(),
+        1,
+        "Reconsiderable must preserve and emit orphan_parent row"
+    );
+    assert!(!due[0].wtxid && due[0].hash == h_rec);
+    assert_indexes_match_rows(&t);
+
+    // 3b. Deferred ordinary txid announcement after Peer 1 resolves false
+    // is dropped when callback returns `Reconsiderable` (Core AlreadyHaveTx).
+    let mut t = ParentTracker::new();
+    let h_def = [0xb5; 32];
+    assert_eq!(
+        t.note_inv(InvSource::new(1, true), h_def, 2_000, false),
+        ParentNote::RequestNow
+    );
+    assert_eq!(
+        t.note_inv(InvSource::new(2, true), h_def, 2_000, false),
+        ParentNote::Deferred
+    );
+    t.resolve([h_def, h_def], false);
+    assert!(t
+        .take_due(2, 10_000, |_, _, _| ParentHave::Reconsiderable)
+        .is_empty());
+    assert!(!t.by_hash.contains_key(&h_def));
+    assert_indexes_match_rows(&t);
+
+    // 4. `resolve(false)` releases same-kind waiters without waiting for expiry.
+    let mut t = ParentTracker::new();
+    let h_rel = [0xb4; 32];
+    assert_eq!(
+        t.note_inv(InvSource::new(1, true), h_rel, 3_000, false),
+        ParentNote::RequestNow
+    );
+    t.schedule(h_rel, 2, false, 3_001);
+    t.resolve([h_rel, h_rel], false);
+    let due = t.take_due(2, 3_002, |_, _, _| ParentHave::Need);
+    assert_eq!(
+        due.len(),
+        1,
+        "resolve(false) must release same-kind waiters"
+    );
+    assert_indexes_match_rows(&t);
+}
+
+/// Upgrading an in-flight ordinary txid row via `schedule` re-arms it ONCE on
+/// expiry or `notfound`, never on a delivered-and-rejected `resolve(false)`,
+/// and never for a second orphan child hitting an already-`orphan_parent` row.
+#[test]
+fn inflight_ordinary_txid_upgraded_to_orphan_parent_rearms_once_on_expiry_and_notfound() {
+    // 1. Timeout / expiry path.
+    let mut t = ParentTracker::new();
+    let hash = [0xc1; 32];
+    assert_eq!(
+        t.note_inv(InvSource::new(7, true), hash, 1_000, false),
+        ParentNote::RequestNow
+    );
+    // Child parks missing `hash` while Peer 7's ordinary txid request is in flight.
+    t.schedule(hash, 7, true, 1_001);
+    assert_indexes_match_rows(&t);
+
+    // At 1_000 + GETDATA_TX_INTERVAL_SECS (1_060), the original ordinary request
+    // expires -> must re-arm ONCE and become due immediately on `take_due`.
+    let due = t.take_due(7, 1_060, |_, _, _| ParentHave::Need);
+    assert_eq!(
+        due.len(),
+        1,
+        "upgraded in-flight ordinary txid row must re-arm once on expiry"
+    );
+    assert!(!due[0].wtxid && due[0].hash == hash);
+    assert_indexes_match_rows(&t);
+
+    // If the re-armed request ALSO expires, it must fail cleanly (no infinite retry).
+    let due_again = t.take_due(7, 1_120, |_, _, _| ParentHave::Need);
+    assert!(
+        due_again.is_empty(),
+        "second expiry must not re-arm infinitely"
+    );
+    assert!(!t.by_hash.contains_key(&hash));
+    assert_indexes_match_rows(&t);
+
+    // 2. `notfound` path.
+    let mut t = ParentTracker::new();
+    let hash2 = [0xc2; 32];
+    assert_eq!(
+        t.note_inv(InvSource::new(7, true), hash2, 2_000, false),
+        ParentNote::RequestNow
+    );
+    t.schedule(hash2, 7, true, 2_001);
+    assert_indexes_match_rows(&t);
+
+    t.note_not_found(7, [hash2]);
+    assert!(
+        t.by_hash.contains_key(&hash2),
+        "upgraded in-flight row must survive first notfound to retry once"
+    );
+    let due = t.take_due(7, 2_001, |_, _, _| ParentHave::Need);
+    assert_eq!(
+        due.len(),
+        1,
+        "upgraded in-flight row must become due after first notfound"
+    );
+    assert!(!due[0].wtxid && due[0].hash == hash2);
+    assert_indexes_match_rows(&t);
+
+    // Second notfound completes and removes the hash.
+    t.note_not_found(7, [hash2]);
+    assert!(!t.by_hash.contains_key(&hash2));
+    assert_indexes_match_rows(&t);
+
+    // 3. An already-`orphan_parent` in-flight row receiving a second `schedule`
+    // (e.g. a second orphan child from the same peer sharing the same missing
+    // parent, as in Core `test_orphans_overlapping_parents`) must NOT re-arm on expiry.
+    let mut t = ParentTracker::new();
+    let hash3 = [0xc3; 32];
+    t.schedule(hash3, 7, true, 3_000);
+    assert_eq!(t.take_due(7, 3_000, |_, _, _| ParentHave::Need).len(), 1);
+    t.schedule(hash3, 7, true, 3_005);
+    assert!(
+        t.take_due(7, 3_060, |_, _, _| ParentHave::Need).is_empty(),
+        "second orphan child sharing an already in-flight orphan_parent row must not re-request on expiry"
+    );
+    assert!(!t.by_hash.contains_key(&hash3));
+    assert_indexes_match_rows(&t);
+
+    // 4. `resolve(false)` (peer actually delivered the tx and it was rejected)
+    // must NOT re-arm the upgraded row.
+    let mut t = ParentTracker::new();
+    let hash4 = [0xc4; 32];
+    assert_eq!(
+        t.note_inv(InvSource::new(7, true), hash4, 4_000, false),
+        ParentNote::RequestNow
+    );
+    t.schedule(hash4, 7, true, 4_001);
+    t.resolve([hash4, hash4], false);
+    assert!(
+        t.take_due(7, 4_002, |_, _, _| ParentHave::Need).is_empty(),
+        "resolve(false) must not re-request a tx the peer just delivered"
+    );
+    assert!(!t.by_hash.contains_key(&hash4));
+    assert_indexes_match_rows(&t);
 }
