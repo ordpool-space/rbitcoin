@@ -7520,7 +7520,7 @@ impl MempoolHub {
 
     pub fn take_due_parent_getdata(&self, peer: u64, now: u64) -> Vec<DueParent> {
         let mut g = self.parent_req.lock().unwrap();
-        g.take_due(peer, now, |hash, wtxid| {
+        g.take_due(peer, now, |hash, wtxid, _orphan_parent| {
             // A local-origin tx is in the pool, but the private broadcast is
             // still asking peers who announced it. Dropping the row here
             // leaves the next announcer unasked after a notfound or a drop.
@@ -7530,15 +7530,23 @@ impl MempoolHub {
                     .try_txid_for_wtxid(&w)
                     .is_some_and(|txid| self.skip_standing_inv(&txid))
                 {
-                    return false;
+                    return parent_req::ParentHave::Need;
                 }
-                self.try_contains_wtxid(&w) || self.try_recent_reject(&w)
+                if self.try_contains_wtxid(&w) || self.try_recent_reject(&w) {
+                    parent_req::ParentHave::Have
+                } else {
+                    parent_req::ParentHave::Need
+                }
             } else {
                 let txid = Txid::from_byte_array(*hash);
                 if self.skip_standing_inv(&txid) {
-                    return false;
+                    return parent_req::ParentHave::Need;
                 }
-                self.parent_already_have(&txid)
+                if self.parent_already_have(&txid) {
+                    parent_req::ParentHave::Have
+                } else {
+                    parent_req::ParentHave::Need
+                }
             }
         })
     }
