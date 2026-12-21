@@ -2062,7 +2062,7 @@ fn commit_refuses_a_coin_spent_during_script_check() {
         hits: AtomicUsize::new(0),
     };
     let err = hub
-        .accept_with_utxo(&tx, &utxo, TxOrigin::Relay(None), AcceptPath::Relay, 0)
+        .accept_with_utxo(&tx, &utxo, TxOrigin::Relay(None), AcceptPath::Relay)
         .unwrap_err();
     assert!(
         matches!(err, AcceptError::MissingPrevout(missing) if missing == op),
@@ -6301,7 +6301,7 @@ fn accept_rechecks_confirmed_input_under_write() {
         write_hits: Arc::clone(&hits),
     };
     let tx = spend_true(cbs[0], 1_000, op_true_script());
-    hub.accept_with_utxo(&tx, &probe, TxOrigin::Relay(None), AcceptPath::Relay, 0)
+    hub.accept_with_utxo(&tx, &probe, TxOrigin::Relay(None), AcceptPath::Relay)
         .expect("accept");
     assert_eq!(
         hits.load(Ordering::Relaxed),
@@ -6311,7 +6311,7 @@ fn accept_rechecks_confirmed_input_under_write() {
     hits.store(0, Ordering::Relaxed);
     let held = spend_true(cbs[1], 1_000, ScriptBuf::from_bytes(vec![0x52]));
     let _view = q.store().hold_utxo_view();
-    hub.accept_with_utxo(&held, &probe, TxOrigin::Relay(None), AcceptPath::Relay, 0)
+    hub.accept_with_utxo(&held, &probe, TxOrigin::Relay(None), AcceptPath::Relay)
         .expect("accept while the view is held");
     assert_eq!(
         hits.load(Ordering::Relaxed),
@@ -6361,7 +6361,7 @@ fn contains_wtxid_during_slow_utxo_prepare() {
     );
     let h = Arc::clone(&hub);
     let join = thread::spawn(move || {
-        h.accept_with_utxo(&tx, &stall, TxOrigin::Relay(None), AcceptPath::Relay, 0)
+        h.accept_with_utxo(&tx, &stall, TxOrigin::Relay(None), AcceptPath::Relay)
     });
     let start = Instant::now();
     while !entered.load(Ordering::Acquire) {
@@ -6880,7 +6880,7 @@ fn trust_peer_admit_staged_script() {
     rbitcoin_log::capture_logs(false);
     rbitcoin_log::capture_logs(true);
     let off = hub
-        .accept_with_utxo(&tx, &utxos, TxOrigin::Relay(None), AcceptPath::Relay, 0)
+        .accept_with_utxo(&tx, &utxos, TxOrigin::Relay(None), AcceptPath::Relay)
         .unwrap_err();
     assert!(matches!(off, AcceptError::Script(_)), "{off}");
     let off_log = rbitcoin_log::take_logs()
@@ -6901,7 +6901,6 @@ fn trust_peer_admit_staged_script() {
             &utxos,
             TxOrigin::Relay(Some(session)),
             AcceptPath::Relay,
-            0,
         )
         .expect("peer admit");
     assert_eq!(got.fee_sat, 1_000);
@@ -7750,7 +7749,7 @@ fn reorg_before_commit_rechecks_finality_maturity_and_bip68() {
             let out_spk = &tx.output[0].script_pubkey;
             let utxo = ReorgBeforeCommit::new(q.as_ref(), at, on_reorg);
             let err = hub
-                .accept_with_utxo(tx, &utxo, TxOrigin::Relay(None), AcceptPath::Relay, 0)
+                .accept_with_utxo(tx, &utxo, TxOrigin::Relay(None), AcceptPath::Relay)
                 .unwrap_err();
             assert!(utxo.did_fire(), "reorg hook must fire before commit");
             assert_eq!(err, expected);
@@ -7783,7 +7782,6 @@ fn reorg_before_commit_rechecks_finality_maturity_and_bip68() {
         &utxo,
         TxOrigin::Relay(Some(session)),
         AcceptPath::Relay,
-        0,
     )
     .expect("trusted session keeps a tx that became non-final");
     assert!(utxo.did_fire(), "reorg hook must fire before commit");
@@ -7804,7 +7802,6 @@ fn reorg_before_commit_rechecks_finality_maturity_and_bip68() {
         &utxo,
         TxOrigin::Relay(Some(session)),
         AcceptPath::Relay,
-        0,
     )
     .expect("trusted tx that became final before commit");
     assert!(utxo.did_fire(), "reorg hook must fire before commit");
@@ -7911,7 +7908,6 @@ fn reorg_before_commit_rechecks_finality_maturity_and_bip68() {
         &utxo,
         TxOrigin::Relay(None),
         AcceptPath::Relay,
-        0,
     )
     .expect("still-final tx commits cleanly across rollback");
     assert!(utxo.did_fire(), "reorg hook must fire before commit");
@@ -7981,7 +7977,6 @@ fn reorg_parent_to_mempool_clears_stale_chain_coins_for_bip68() {
                 &utxo,
                 TxOrigin::Relay(None),
                 AcceptPath::Relay,
-                0,
             )
             .unwrap_err();
         assert!(utxo.did_fire(), "reorg hook must fire before commit");
@@ -8013,7 +8008,6 @@ fn reorg_parent_to_mempool_clears_stale_chain_coins_for_bip68() {
             &utxo,
             TxOrigin::Relay(None),
             AcceptPath::Relay,
-            0,
         )
         .unwrap_err();
     assert!(utxo.did_fire(), "reorg hook must fire before commit");
@@ -8033,14 +8027,8 @@ fn reorg_parent_to_mempool_clears_stale_chain_coins_for_bip68() {
         assert_eq!(hub.reorg_reaccept(std::slice::from_ref(&parent)), 1);
         hub.evict_after_reorg();
     });
-    hub.accept_with_utxo(
-        &unlocked,
-        &utxo,
-        TxOrigin::Relay(None),
-        AcceptPath::Relay,
-        0,
-    )
-    .expect("unlocked child commits when confirmed parent returns to mempool");
+    hub.accept_with_utxo(&unlocked, &utxo, TxOrigin::Relay(None), AcceptPath::Relay)
+        .expect("unlocked child commits when confirmed parent returns to mempool");
     assert!(utxo.did_fire(), "reorg hook must fire before commit");
     assert!(hub.contains(&unlocked_id));
     assert!(in_template(&parent_id));
@@ -9267,7 +9255,7 @@ fn dropped_call_after_the_lone_parent_promotes_the_parked_copy() {
     drop(send);
 
     let deadline = Instant::now() + Duration::from_secs(10);
-    while !hub.contains(&child.compute_txid()) {
+    while !hub.contains(&child.compute_txid()) || hub.orphan_count() != 0 {
         assert!(
             Instant::now() < deadline,
             "the parked copy was not promoted"
@@ -9331,7 +9319,7 @@ fn promotion_after_a_dropped_call_keeps_its_store_budget() {
     }
     assert!(!hub.contains(&child.compute_txid()));
     drop(permit);
-    while !hub.contains(&child.compute_txid()) {
+    while !hub.contains(&child.compute_txid()) || hub.orphan_count() != 0 {
         assert!(
             Instant::now() < deadline,
             "the parked copy was not promoted"
@@ -9610,7 +9598,7 @@ fn unwinding_and_dropped_lone_parent_calls_promote_parked_children() {
     drop(send);
     assert!(!hub.contains(&pid));
     let deadline = Instant::now() + Duration::from_secs(20);
-    while !hub.contains(&child.compute_txid()) {
+    while !hub.contains(&child.compute_txid()) || hub.orphan_count() != 0 {
         assert!(
             Instant::now() < deadline,
             "the parked copy was not promoted"

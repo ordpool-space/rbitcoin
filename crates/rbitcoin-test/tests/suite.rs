@@ -32,7 +32,6 @@ impl Admit for rbitcoin_net::MempoolHub {
             &self.utxo_provider(),
             rbitcoin_net::TxOrigin::Relay(None),
             rbitcoin_net::tx_relay::AcceptPath::Relay,
-            0,
         )
     }
 }

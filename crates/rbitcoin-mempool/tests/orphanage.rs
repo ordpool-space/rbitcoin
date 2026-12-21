@@ -100,7 +100,7 @@ fn shared_announcer_eviction_keeps_the_other_peer() {
         "peer 1's orphan must survive peer 2's reserve"
     );
     assert!(o.announcers_of(&wid).contains(&1));
-    let kids = o.take_children_of(&parent, |_| false);
+    let kids = o.claim_children_of(&parent, |_| false);
     assert!(
         kids.iter().any(|tx| tx.tx.compute_txid() == tid),
         "the parent still delivers peer 1's orphan"
@@ -121,8 +121,15 @@ fn insert_and_take_by_parent() {
     assert!(o.contains_wtxid(&wtxid));
     assert_eq!(o.missing_of(&wtxid).map(|s| s.len()), Some(1));
     assert_eq!(o.len(), 1);
-    let kids = o.take_children_of(&p, |_| false);
+    let kids = o.claim_children_of(&p, |_| false);
     assert_eq!(kids.len(), 1);
+    assert!(
+        o.contains_wtxid(&wtxid),
+        "in-place promote keeps entry until settled"
+    );
+    assert!(o
+        .finish_promote(&wtxid, kids[0].claim, PromoteOutcome::Admitted, |_| false)
+        .is_none());
     assert!(o.is_empty());
     assert!(!o.contains_wtxid(&wtxid));
 }
@@ -188,7 +195,7 @@ fn reject_oversize_duplicate_and_remove() {
     let tid = tx.compute_txid();
     o.remove_wtxid(&tx.compute_wtxid());
     assert!(!o.contains(&tid));
-    assert!(o.take_children_of(&txid_n(99), |_| false).is_empty());
+    assert!(o.claim_children_of(&txid_n(99), |_| false).is_empty());
     // Count-cap eviction (with_limits floors max_weight at MAX_ORPHAN_TX_WEIGHT).
     let mut o2 = Orphanage::with_limits(DEFAULT_ORPHAN_MAX_WEIGHT, 3);
     for i in 0..8u8 {
@@ -207,26 +214,82 @@ fn reject_oversize_duplicate_and_remove() {
     assert!(!o2.contains(&tid3));
 }
 
-/// Promote forgets the in-flight row for the gen it took (`promote_orphans_of`).
-/// Gen 0 is not a take. A matching gen drops the announcer; a stale gen does not.
+/// In-place promotion handles disconnect, eviction, concurrent parent `recheck`,
+/// and claim-token ABA (stale `Rejected`/`StillMissing`/`Admitted` cannot
+/// clobber a freshly re-parked and re-claimed entry).
 #[test]
-fn forget_taken_gen_drops_only_the_matching_take() {
+fn inplace_promote_handles_disconnect_eviction_and_concurrent_parent_recheck() {
     let mut o = Orphanage::new();
-    let parent = txid_n(4);
-    let tx = make_orphan(parent, 7);
-    let mut miss = BTreeSet::new();
-    miss.insert(parent);
-    assert!(o.insert_from(tx, miss, Some(3)));
-    let taken = o.take_children_of(&parent, |_| false);
-    assert_eq!(taken.len(), 1);
-    let gen = taken[0].taken_gen;
-    assert_ne!(gen, 0);
-    o.forget_taken_gen(0);
-    assert!(o.has_announcer(3), "gen 0 is not a take");
-    o.forget_taken_gen(gen.wrapping_add(1));
-    assert!(o.has_announcer(3), "a newer take must survive");
-    o.forget_taken_gen(gen);
-    assert!(!o.has_announcer(3), "the taken gen drops the in-flight row");
+    let p_a = txid_n(4);
+    let p_b = txid_n(5);
+    let tx = make_orphan(p_a, 7);
+    let wtxid = tx.compute_wtxid();
+    let miss_ab = BTreeSet::from([p_a, p_b]);
+    assert!(o.insert_from(tx.clone(), miss_ab.clone(), Some(3)));
+    assert!(o.add_announcer(&wtxid, 8));
+    assert_eq!(o.total_latency_score(), 2);
+
+    // Claim for p_a; while in flight, p_b also arrives (sets `recheck`) and peer 3 disconnects.
+    let claimed = o.claim_children_of(&p_a, |_| false);
+    assert_eq!(claimed.len(), 1);
+    let claim1 = claimed[0].claim;
+    assert!(
+        o.claim_children_of(&p_b, |_| false).is_empty(),
+        "second claim marks recheck"
+    );
+    o.erase_for_peer(3);
+    assert_eq!(o.announcers_of(&wtxid), vec![8]);
+    assert_eq!(o.total_latency_score(), 1);
+
+    // Settling StillMissing({p_b}) returns the orphan immediately because `recheck` was set.
+    let again = o
+        .finish_promote(
+            &wtxid,
+            claim1,
+            PromoteOutcome::StillMissing(BTreeSet::from([p_b])),
+            |_| false,
+        )
+        .expect("recheck must re-deliver orphan immediately");
+    assert_eq!(again.announcers, vec![8]);
+    assert_eq!(again.claim, claim1);
+    assert_eq!(o.missing_of(&wtxid), Some(&BTreeSet::from([p_b])));
+    assert!(!o.by_parent.contains_key(&p_a));
+
+    // Peer 8 disconnects while still in flight -> removed; stale StillMissing does not re-park.
+    o.erase_for_peer(8);
+    assert!(!o.contains_wtxid(&wtxid));
+    assert_eq!(o.total_latency_score(), 0);
+    assert!(o
+        .finish_promote(
+            &wtxid,
+            claim1,
+            PromoteOutcome::StillMissing(BTreeSet::from([p_b])),
+            |_| false,
+        )
+        .is_none());
+    assert!(!o.contains_wtxid(&wtxid));
+
+    // ABA: Peer 9 re-parks `tx` and a new claim (`claim2`) claims it. Stale
+    // `claim1` outcomes (`Rejected`, `StillMissing`, `Admitted`) must all be
+    // ignored without mutating or deleting `claim2`'s active entry.
+    assert!(o.insert_from(tx, BTreeSet::from([p_b]), Some(9)));
+    let claim2 = o.claim_children_of(&p_b, |_| false)[0].claim;
+    assert_ne!(claim2, claim1);
+    for stale in [
+        PromoteOutcome::Rejected,
+        PromoteOutcome::StillMissing(miss_ab),
+        PromoteOutcome::Admitted,
+    ] {
+        assert!(o.finish_promote(&wtxid, claim1, stale, |_| false).is_none());
+    }
+    assert!(o.has_announcer_for(&wtxid, 9) && o.is_in_flight(&wtxid));
+    assert_eq!(o.missing_of(&wtxid), Some(&BTreeSet::from([p_b])));
+
+    // Settling with matching `claim2` removes it cleanly.
+    assert!(o
+        .finish_promote(&wtxid, claim2, PromoteOutcome::Admitted, |_| false)
+        .is_none());
+    assert!(!o.contains_wtxid(&wtxid));
 }
 
 #[test]
@@ -332,7 +395,15 @@ fn orphan_counters_limits_and_child_take() {
     let body = make_orphan(parent, 4);
     let id = body.compute_wtxid();
     assert!(linked.insert_from_at(body, miss.clone(), None, 0));
-    let taken = linked.take_children_of(&parent, |_| false);
+    let taken = linked.claim_children_of(&parent, |_| false);
+    assert!(linked
+        .finish_promote(
+            &taken[0].tx.compute_wtxid(),
+            taken[0].claim,
+            PromoteOutcome::Admitted,
+            |_| false,
+        )
+        .is_none());
     assert_eq!(taken.len(), 1);
     assert!(
         !linked
@@ -499,15 +570,32 @@ fn take_children_leaves_a_pooled_txid_parked() {
         assert!(o.insert_from(tx.clone(), BTreeSet::from([p]), Some(1)));
     }
     let pooled_id = pooled.compute_txid();
-    let taken = o.take_children_of(&p, |t| *t == pooled_id);
+    let taken = o.claim_children_of(&p, |t| *t == pooled_id);
     assert_eq!(taken.len(), 1);
     assert_eq!(taken[0].tx.compute_txid(), other.compute_txid());
+    assert!(o
+        .finish_promote(
+            &other.compute_wtxid(),
+            taken[0].claim,
+            PromoteOutcome::Admitted,
+            |_| false,
+        )
+        .is_none());
     assert!(o.contains_wtxid(&pooled.compute_wtxid()));
     assert!(o
         .by_parent
         .get(&p)
         .is_some_and(|set| set.len() == 1 && set.contains(&pooled.compute_wtxid())));
-    assert!(o.take_children_of(&p, |_| false).len() == 1);
+    let taken2 = o.claim_children_of(&p, |_| false);
+    assert_eq!(taken2.len(), 1);
+    assert!(o
+        .finish_promote(
+            &pooled.compute_wtxid(),
+            taken2[0].claim,
+            PromoteOutcome::Admitted,
+            |_| false,
+        )
+        .is_none());
     assert!(o.by_parent.is_empty());
 }
 
@@ -720,4 +808,105 @@ fn eviction_summary_is_due_without_a_further_orphan() {
         ]
     );
     assert_eq!(orphanage_lines(&later, Level::Info), Vec::<String>::new());
+}
+
+/// Core `TxOrphanage` DoS/latency cap + per-peer `seq` eviction:
+/// 1. Announcement fanout + `vin.len()/10` input score are capped at 3,000,
+///    evicting the highest-DoS peer so honest peers survive floods.
+/// 2. At unique-count and global-weight caps, DoS-score eviction trims heavy /
+///    flooding peers instead of an honest peer's older tiny orphan.
+/// 3. Per-peer eviction drops that peer's own oldest announcement (`seq`), not
+///    a globally older orphan it only announced more recently.
+#[test]
+fn dos_and_latency_caps_protect_honest_peers_and_drop_peers_oldest_seq() {
+    // 1. Shared-orphan fanout hits the 3,000 announcement cap; honest peer survives flood.
+    let mut o = Orphanage::new();
+    let parent = txid_n(40);
+    let shared: Vec<_> = (0u8..51).map(|i| make_orphan(parent, i)).collect();
+    for tx in &shared {
+        assert!(o.insert_from(tx.clone(), miss_one_parent(parent), Some(1)));
+    }
+    for peer in 2u64..=60 {
+        for tx in &shared {
+            let _ = o.add_announcer(&tx.compute_wtxid(), peer);
+        }
+    }
+    let total_anns =
+        |o: &Orphanage| -> usize { o.snapshot().iter().map(|s| s.announcers.len()).sum() };
+    assert_eq!(total_anns(&o), 3_000);
+    let honest = make_orphan(txid_n(41), 255);
+    let honest_w = honest.compute_wtxid();
+    assert!(o.insert_from(honest, miss_one_parent(txid_n(41)), Some(999)));
+    for i in 0u8..100 {
+        let _ = o.insert_from(
+            make_orphan(txid_n(42), i),
+            miss_one_parent(txid_n(42)),
+            Some(1_000),
+        );
+    }
+    assert!(o.contains_wtxid(&honest_w));
+    assert_eq!(total_anns(&o), 3_000);
+
+    // 2. High-input orphans contribute `vin.len() / 10` (300 * 11 = 3,300 > 3,000).
+    let mut o_wide = Orphanage::new();
+    let p_wide = txid_n(43);
+    for idx in 0u16..300 {
+        let mut tx = make_orphan(p_wide, (idx & 0xff) as u8);
+        tx.lock_time = LockTime::from_height(10_000 + idx as u32).unwrap();
+        for vout in 1u32..100 {
+            tx.input
+                .push(rbitcoin_consensus::testutil::tx_in_rbf(p_wide, vout));
+        }
+        let _ = o_wide.insert_from(tx, miss_one_parent(p_wide), Some((idx / 10) as u64 + 1));
+    }
+    assert!(
+        o_wide.len() < 300,
+        "input latency score must cap high-input orphans"
+    );
+
+    // 3. Unique-count cap (2 dosers x 1,550 minimal orphans) preserves honest peer.
+    let mut o_cnt = Orphanage::new();
+    let h_cnt = make_orphan(txid_n(50), 1);
+    let h_cnt_w = h_cnt.compute_wtxid();
+    assert!(o_cnt.insert_from(h_cnt, miss_one_parent(txid_n(50)), Some(1)));
+    let park_many = |o: &mut Orphanage, parent: Txid, peer: u64, count: u32, h_base: u32| {
+        for i in 0..count {
+            let mut tx = make_orphan(parent, (i & 0xff) as u8);
+            tx.lock_time = LockTime::from_height(h_base + i).unwrap();
+            let _ = o.insert_from(tx, miss_one_parent(parent), Some(peer));
+        }
+    };
+    park_many(&mut o_cnt, txid_n(53), 2, 1_550, 50_000);
+    park_many(&mut o_cnt, txid_n(54), 3, 1_550, 60_000);
+    assert!(o_cnt.contains_wtxid(&h_cnt_w));
+    assert!(o_cnt.len() <= DEFAULT_ORPHAN_MAX_COUNT);
+
+    // 4. Global-weight cap (26 heavy peers) preserves honest peer's older tiny orphan.
+    let mut o_wt = Orphanage::new();
+    let h_wt = make_orphan(txid_n(49), 1);
+    let h_wt_w = h_wt.compute_wtxid();
+    assert!(o_wt.insert_from(h_wt, miss_one_parent(txid_n(49)), Some(1)));
+    for peer in 2u64..=27 {
+        let mut heavy = orphan_of_weight(txid_n(48), ORPHAN_RESERVED_WEIGHT_PER_PEER);
+        heavy.lock_time = LockTime::from_height(peer as u32).unwrap();
+        let _ = o_wt.insert_from(heavy, miss_one_parent(txid_n(48)), Some(peer));
+    }
+    assert!(o_wt.contains_wtxid(&h_wt_w));
+}
+
+/// Core `ByPeerView`: per-peer eviction drops that peer's own oldest
+/// announcement (`seq`), not a globally older orphan it only announced later.
+#[test]
+fn evict_one_from_peer_drops_peers_oldest_seq() {
+    let mut o_seq = Orphanage::new();
+    let shared_old = make_orphan(txid_n(60), 1);
+    let shared_old_w = shared_old.compute_wtxid();
+    let peer2_first = make_orphan(txid_n(61), 2);
+    let peer2_first_w = peer2_first.compute_wtxid();
+    assert!(o_seq.insert_from(shared_old, miss_one_parent(txid_n(60)), Some(1)));
+    assert!(o_seq.insert_from(peer2_first, miss_one_parent(txid_n(61)), Some(2)));
+    assert!(o_seq.add_announcer(&shared_old_w, 2));
+    assert!(o_seq.evict_one_from_peer(2));
+    assert!(!o_seq.has_announcer_for(&peer2_first_w, 2));
+    assert!(o_seq.has_announcer_for(&shared_old_w, 2));
 }

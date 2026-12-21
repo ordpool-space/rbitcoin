@@ -3321,103 +3321,38 @@ fn disconnect_while_the_orphan_is_out_is_not_reparked() {
     missing.insert(parent_b.compute_txid());
     mp.park_orphan_from(&child, missing.clone(), Some(4));
     mp.orphanage.add_announcer(&child.compute_wtxid(), 8);
-    let taken = mp.take_orphan_children(parent_a.compute_txid());
+    let claimed = mp.claim_orphan_children(parent_a.compute_txid());
+    assert_eq!(claimed.len(), 1);
     mp.orphanage.erase_for_peer(4);
-    let _ = mp.park_announced(&child, missing.clone(), taken[0].taken_gen);
+    assert!(mp
+        .finish_promote_orphan(
+            &child.compute_wtxid(),
+            claimed[0].claim,
+            rbitcoin_mempool::PromoteOutcome::StillMissing(BTreeSet::from([
+                parent_b.compute_txid()
+            ])),
+        )
+        .is_none());
     assert_eq!(
         mp.orphanage.announcers_of(&child.compute_wtxid()),
         vec![8],
-        "only the peer that is still connected is restored"
+        "only the peer that is still connected remains"
     );
-    let taken = mp.take_orphan_children(parent_b.compute_txid());
+    let claimed = mp.claim_orphan_children(parent_b.compute_txid());
+    assert_eq!(claimed.len(), 1);
     mp.orphanage.erase_for_peer(8);
-    let _ = mp.park_announced(&child, missing, taken[0].taken_gen);
+    assert!(mp
+        .finish_promote_orphan(
+            &child.compute_wtxid(),
+            claimed[0].claim,
+            rbitcoin_mempool::PromoteOutcome::StillMissing(missing),
+        )
+        .is_none());
     assert!(
         !mp.orphanage.contains(&child_id),
-        "the last live announcer disconnecting while the orphan is out drops it on repark"
+        "the last live announcer disconnecting while in flight drops it"
     );
     let _ = utxos;
-}
-
-#[test]
-fn older_promote_forget_does_not_clear_a_newer_take() {
-    let dir = tmp_dir();
-    let (ops, utxos) = chain_coins(&[100_000, 100_000]);
-    let mut mp = ActiveMempool::open_or_create(&dir).unwrap();
-    let parent_a = spend_tx(ops[0], 99_000);
-    let parent_b = spend_tx(ops[1], 99_000);
-    let child = rbitcoin_consensus::testutil::tx_v2(
-        vec![
-            rbitcoin_consensus::testutil::tx_in_rbf(parent_a.compute_txid(), 0),
-            rbitcoin_consensus::testutil::tx_in_rbf(parent_b.compute_txid(), 0),
-        ],
-        vec![rbitcoin_consensus::testutil::op_true_out(197_000)],
-    );
-    let child_id = child.compute_txid();
-    let mut missing = BTreeSet::new();
-    missing.insert(parent_a.compute_txid());
-    missing.insert(parent_b.compute_txid());
-    mp.park_orphan_from(&child, missing.clone(), Some(4));
-    let first = mp.take_orphan_children(parent_a.compute_txid());
-    let old_gen = first[0].taken_gen;
-    let _ = mp.park_announced(&child, missing.clone(), old_gen);
-    let second = mp.take_orphan_children(parent_b.compute_txid());
-    assert_eq!(
-        second.len(),
-        1,
-        "the second promote took the reparked child"
-    );
-    mp.orphanage.forget_taken_gen(old_gen);
-    assert!(
-        mp.orphanage.has_announcer(4),
-        "the second take's record outlives the first promote's forget"
-    );
-    mp.orphanage.erase_for_peer(4);
-    let _ = mp.park_announced(&child, missing, second[0].taken_gen);
-    assert!(
-        !mp.orphanage.contains(&child_id),
-        "a forget from the first promote must not drop the second promote's disconnect"
-    );
-    let _ = utxos;
-}
-
-/// A peer sends a taken orphan again, and a second promote takes that
-/// Reparking respects both peer disconnect and `forget_taken_gen` across two
-/// concurrent promotes holding the same orphan.
-#[test]
-fn orphan_repark_respects_disconnect_and_forget_gen() {
-    let parent = |tag: u8| OutPoint {
-        txid: Txid::from_byte_array([tag; 32]),
-        vout: 0,
-    };
-
-    // Disconnected peer 8 is not restored by the second repark; peer 4 stays.
-    let dir = tmp_dir();
-    let mut mp = ActiveMempool::open_or_create(&dir).unwrap();
-    let (a, b) = (parent(0xa0), parent(0xa1));
-    let child = ver_tx(&[a, b], 2, vec![pay(1_000)]);
-    let missing = BTreeSet::from([a.txid, b.txid]);
-    mp.park_orphan_from(&child, missing.clone(), Some(4));
-    let first = mp.take_orphan_children(a.txid);
-    mp.park_orphan_from(&child, missing.clone(), Some(8));
-    let second = mp.take_orphan_children(b.txid);
-    assert_eq!((first.len(), second.len()), (1, 1));
-    let _ = mp.park_announced(&child, missing.clone(), first[0].taken_gen);
-    mp.orphanage.erase_for_peer(8);
-    let _ = mp.park_announced(&child, missing.clone(), second[0].taken_gen);
-    assert_eq!(mp.orphanage.announcers_of(&child.compute_wtxid()), vec![4]);
-
-    // Forgetting the newer take does not prevent the older take from reparking.
-    let dir2 = tmp_dir();
-    let mut mp2 = ActiveMempool::open_or_create(&dir2).unwrap();
-    mp2.park_orphan_from(&child, missing.clone(), Some(4));
-    let first = mp2.take_orphan_children(a.txid);
-    mp2.park_orphan_from(&child, missing.clone(), Some(8));
-    let second = mp2.take_orphan_children(b.txid);
-    assert_eq!((first.len(), second.len()), (1, 1));
-    mp2.orphanage.forget_taken_gen(second[0].taken_gen);
-    let _ = mp2.park_announced(&child, missing, first[0].taken_gen);
-    assert_eq!(mp2.orphanage.announcers_of(&child.compute_wtxid()), vec![4]);
 }
 
 /// Package admit, rollback, and script-reject all leave parked members under

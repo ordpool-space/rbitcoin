@@ -13463,7 +13463,6 @@ mod peer_session_pins {
             &mp.utxo_provider(),
             rbitcoin_net::tx_relay::TxOrigin::Relay(None),
             rbitcoin_net::tx_relay::AcceptPath::Relay,
-            0,
         )
         .expect("older");
         mp.note_unbroadcast(older);
@@ -13500,7 +13499,6 @@ mod peer_session_pins {
             &mp.utxo_provider(),
             rbitcoin_net::tx_relay::TxOrigin::Relay(None),
             rbitcoin_net::tx_relay::AcceptPath::Relay,
-            0,
         )
         .expect("newer");
         let mut from = rbitcoin_net::peers::CappedSet::new();
