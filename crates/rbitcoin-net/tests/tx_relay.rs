@@ -9172,7 +9172,7 @@ fn dropped_call_after_the_lone_parent_promotes_the_parked_copy() {
     drop(send);
 
     let deadline = Instant::now() + Duration::from_secs(10);
-    while !hub.contains(&child.compute_txid()) {
+    while !hub.contains(&child.compute_txid()) || hub.orphan_count() != 0 {
         assert!(
             Instant::now() < deadline,
             "the parked copy was not promoted"
@@ -9236,7 +9236,7 @@ fn promotion_after_a_dropped_call_keeps_its_store_budget() {
     }
     assert!(!hub.contains(&child.compute_txid()));
     drop(permit);
-    while !hub.contains(&child.compute_txid()) {
+    while !hub.contains(&child.compute_txid()) || hub.orphan_count() != 0 {
         assert!(
             Instant::now() < deadline,
             "the parked copy was not promoted"
@@ -9468,7 +9468,7 @@ fn unwinding_and_dropped_lone_parent_calls_promote_parked_children() {
     drop(send);
     assert!(!hub.contains(&pid));
     let deadline = Instant::now() + Duration::from_secs(20);
-    while !hub.contains(&child.compute_txid()) {
+    while !hub.contains(&child.compute_txid()) || hub.orphan_count() != 0 {
         assert!(
             Instant::now() < deadline,
             "the parked copy was not promoted"

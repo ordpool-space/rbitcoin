@@ -5,7 +5,7 @@ use crate::graph::{
     sigops_adjusted_weight, RemovalBatch, SelectBudget, Selected, TxEntry, TxGraph,
     MAX_BLOCK_SIGOPS_COST,
 };
-use crate::orphanage::{OrphanSnapshot, Orphanage};
+use crate::orphanage::{OrphanSnapshot, Orphanage, PromoteOutcome};
 use crate::packed::VinAux;
 use crate::sequence::{PoolSequence, Removal, RemovalReason, RemovedRows};
 use crate::store::Mempool;
@@ -1855,10 +1855,23 @@ impl ActiveMempool {
         }
     }
 
-    /// Take orphans waiting on `parent` (hub promote outside the write lock).
-    pub fn take_orphan_children(&mut self, parent: Txid) -> Vec<OrphanSnapshot> {
+    /// Claim orphans waiting on `parent` for in-place promotion (hub promote
+    /// outside the write lock).
+    pub fn claim_orphan_children(&mut self, parent: Txid) -> Vec<OrphanSnapshot> {
         self.orphanage
-            .take_children_of(&parent, |t| self.graph.contains(t))
+            .claim_children_of(&parent, |t| self.graph.contains(t))
+    }
+
+    /// Settle an in-place promotion claim against the live graph.
+    pub fn finish_promote_orphan(
+        &mut self,
+        wtxid: &Wtxid,
+        claim: u64,
+        outcome: PromoteOutcome,
+    ) -> Option<OrphanSnapshot> {
+        let graph = &self.graph;
+        self.orphanage
+            .finish_promote(wtxid, claim, outcome, |t| graph.contains(t))
     }
 
     /// Core `Find1P1CPackage`: erase `peer`'s orphans of `parent` whose txid
@@ -2444,8 +2457,8 @@ impl ActiveMempool {
     /// A worklist, so a parked chain does not keep one frame per descendant.
     /// The first child is admitted, then its descendants, then the next sibling.
     ///
-    /// A child that still misses another parent goes back to the orphanage.
-    /// Conflicts put back by that failure join this same list.
+    /// A child that still misses another parent stays parked in place with its
+    /// updated `missing` set. Conflicts put back by that failure join this same list.
     pub fn promote_orphans_of(
         &mut self,
         parent: Txid,
@@ -2455,16 +2468,20 @@ impl ActiveMempool {
         let mut queue = VecDeque::new();
         self.push_orphan_children(parent, &mut queue);
         while let Some(child) = queue.pop_front() {
+            let wtxid = child.tx.compute_wtxid();
             match self.accept_tx_with(&child.tx, utxos, tip, 0, true, None, SiblingEviction::On) {
                 Ok(r) => {
-                    self.orphanage.forget_taken_gen(child.taken_gen);
+                    self.finish_promote_orphan(&wtxid, child.claim, PromoteOutcome::Admitted);
                     self.push_orphan_children(r.txid, &mut queue);
                 }
                 Err(e) => {
-                    if let AcceptError::Orphaned { missing, .. } = e {
-                        let _ = self.park_announced(&child.tx, missing, child.taken_gen);
+                    let outcome = if let AcceptError::Orphaned { missing, .. } = e {
+                        PromoteOutcome::StillMissing(missing)
                     } else {
-                        self.orphanage.forget_taken_gen(child.taken_gen);
+                        PromoteOutcome::Rejected
+                    };
+                    if let Some(again) = self.finish_promote_orphan(&wtxid, child.claim, outcome) {
+                        queue.push_front(again);
                     }
                     for id in self.restore_conflicts(utxos, tip, RestoreOrphans::Defer) {
                         self.push_orphan_children(id, &mut queue);
@@ -2477,7 +2494,7 @@ impl ActiveMempool {
     /// Orphans of `parent`, earlier children still ahead of later ones.
     #[doc(hidden)]
     pub fn push_orphan_children(&mut self, parent: Txid, queue: &mut VecDeque<OrphanSnapshot>) {
-        for child in self.take_orphan_children(parent).into_iter().rev() {
+        for child in self.claim_orphan_children(parent).into_iter().rev() {
             queue.push_front(child);
         }
     }
@@ -2773,7 +2790,8 @@ impl ActiveMempool {
             .filter(|id| !self.orphanage.is_held(id))
             .filter_map(|id| self.orphanage.by_wtxid.get(id))
             .filter(|e| {
-                e.missing.len() == 1
+                e.claim.is_none()
+                    && e.missing.len() == 1
                     && (!has_dust || policy::spends_dust_of(parent, &e.tx))
                     && !tried(&e.tx)
             });
@@ -2782,41 +2800,12 @@ impl ActiveMempool {
             let Some(e) = untried.next() else {
                 break other?;
             };
-            if e.announcers.contains(&peer) {
+            if e.announcers.contains_key(&peer) {
                 break e;
             }
             other.get_or_insert(e);
         };
         Some(child.tx.clone())
-    }
-
-    /// Park the orphan of take `gen` again under the announcers that take's
-    /// in-flight record still holds, and end the take.
-    ///
-    /// A disconnect while the orphan was out edited that record. The first
-    /// peer is recorded by the insert. The rest are added before this write
-    /// lock returns, so a disconnect sees the full set. A take whose last
-    /// announcer disconnected parks nothing.
-    pub fn park_announced(
-        &mut self,
-        tx: &Transaction,
-        missing: BTreeSet<Txid>,
-        gen: u64,
-    ) -> AcceptError {
-        let wtxid = tx.compute_wtxid();
-        let Some(live) = self.orphanage.claim_taken(gen) else {
-            return AcceptError::Orphaned {
-                txid: tx.compute_txid(),
-                missing,
-                fresh: false,
-            };
-        };
-        let first = live.first().copied();
-        let err = self.park_orphan_from(tx, missing, first);
-        for peer in live.iter().skip(1) {
-            self.orphanage.add_announcer(&wtxid, *peer);
-        }
-        err
     }
 
     #[doc(hidden)]
