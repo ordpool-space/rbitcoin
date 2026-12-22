@@ -9708,3 +9708,40 @@ fn resent_reconsiderable_parent_needs_no_write_lock_without_pooled_orphans() {
         "the resent parent is skipped without the write lock"
     );
 }
+
+/// A waiting child that spends more than its inputs is invalid, not below
+/// the fee floor. Its resent fee-rejected parent pairs with it, the child is
+/// rejected by wtxid as Core's `TX_CONSENSUS` failure is, and leaves the
+/// orphanage. The parent answers with its own fee error.
+#[test]
+fn reconsiderable_1p1c_negative_fee_child_is_hard_rejected() {
+    let (_store, q, cbs) = pad_cbs(3);
+    let (_mp_dir, hub) = open_relay_hub(Arc::clone(&q));
+    let (parent, _) = cpfp_pair(cbs[0], 0, 0, false);
+    let child = v2_spend(
+        &[OutPoint::new(parent.compute_txid(), 0)],
+        vec![pay_true(COINBASE_SAT + 1_000)],
+    );
+    assert!(matches!(
+        peer_tx(&hub, &parent, 7),
+        Err(AcceptError::Policy("min relay fee"))
+    ));
+    assert!(matches!(
+        peer_tx(&hub, &child, 7),
+        Err(AcceptError::Orphaned { .. })
+    ));
+    assert_eq!(hub.orphan_count(), 1);
+
+    assert_eq!(
+        peer_tx(&hub, &parent, 7).expect_err("an invalid child carries no parent"),
+        AcceptError::Policy("min relay fee")
+    );
+    let cw = child.compute_wtxid();
+    assert!(
+        hub.try_recent_reject(&cw),
+        "the invalid child is a hard reject"
+    );
+    assert!(!hub.try_reconsiderable_reject(&cw));
+    assert_eq!(hub.orphan_count(), 0);
+    assert!(!hub.contains(&parent.compute_txid()));
+}
