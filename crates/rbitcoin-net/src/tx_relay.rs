@@ -1342,6 +1342,9 @@ enum TrimmedMember {
     /// In a recent block (even while the block has not removed it from the
     /// pool yet) or on the confirmed tip.
     Confirmed,
+    /// It left the pool and its txid is back with another witness. The admit
+    /// that brought that one in publishes it; this member gets no rows.
+    Superseded,
     /// Neither in the pool nor confirmed: the trim took it.
     Gone,
     /// Not in the pool, not evicted by the pair's own trim, and whether it
@@ -6228,8 +6231,10 @@ impl MempoolHub {
             let g = self.lock_write();
             #[cfg(debug_assertions)]
             let _mark = PoolWriteMark::set();
-            let live =
-                g.graph.contains(&parent_res.txid) && !self.recent_block_has(&parent_res.txid);
+            // By wtxid: the same txid can be back with another witness, and
+            // the admit that brought it in publishes it.
+            let live = g.graph.contains_wtxid(&parent.compute_wtxid())
+                && !self.recent_block_has(&parent_res.txid);
             #[cfg(debug_assertions)]
             self.run_pair_check_hook(1);
             if live {
@@ -6291,9 +6296,8 @@ impl MempoolHub {
             let _mark = PoolWriteMark::set();
             #[cfg(debug_assertions)]
             self.run_pair_check_hook(3);
-            let checked: [Option<TrimmedMember>; 2] = std::array::from_fn(|i| {
-                self.member_after_trim(&g, &parts[i].res.txid, tip[i], trimmed)
-            });
+            let checked: [Option<TrimmedMember>; 2] =
+                std::array::from_fn(|i| self.member_after_trim(&g, &parts[i], tip[i], trimmed));
             // Read after the checks: a block that reached the tip before
             // them, whose txs the recent blocks do not hold yet, sends the
             // check back for fresh lookups. A tip that moves after this
@@ -6331,7 +6335,7 @@ impl MempoolHub {
         Some(published)
     }
 
-    /// Where `txid`, a committed 1p1c member, stands after the trim. `g` is
+    /// Where `part`, a committed 1p1c member, stands after the trim. `g` is
     /// the caller's write lock, `tip` the member's [`Self::tip_state`] read
     /// before it, `trimmed` what the pair's trim evicted. `None` when the
     /// member is out of the pool and was not looked up: it left after the
@@ -6340,15 +6344,19 @@ impl MempoolHub {
     fn member_after_trim(
         &self,
         g: &ActiveMempool,
-        txid: &Txid,
+        part: &PairPart<'_>,
         tip: Option<TrimmedMember>,
         trimmed: &[Txid],
     ) -> Option<TrimmedMember> {
+        let txid = &part.res.txid;
         if self.recent_block_has(txid) {
             return Some(TrimmedMember::Confirmed);
         }
-        if g.graph.contains(txid) {
+        if g.graph.contains_wtxid(&part.tx.compute_wtxid()) {
             return Some(TrimmedMember::Live);
+        }
+        if g.graph.contains(txid) {
+            return Some(TrimmedMember::Superseded);
         }
         match tip {
             Some(TrimmedMember::Unknown) if trimmed.contains(txid) => Some(TrimmedMember::Gone),

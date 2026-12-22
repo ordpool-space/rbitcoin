@@ -10396,6 +10396,73 @@ fn pair_member_in_a_recent_block_gets_no_relay_rows() {
     assert!(hub.relay_indexed(&child_id));
 }
 
+/// A witness script that takes any one stack item, so a spend has many
+/// valid witnesses.
+fn drop_true_script() -> bitcoin::ScriptBuf {
+    use bitcoin::blockdata::opcodes::{all::OP_DROP, OP_TRUE};
+    bitcoin::ScriptBuf::builder()
+        .push_opcode(OP_DROP)
+        .push_opcode(OP_TRUE)
+        .into_script()
+}
+
+/// A 1p1c member can leave the pool and its txid come back with another
+/// witness before the pair is published. The rows of the pair's own witness
+/// would name a wtxid the pool does not hold, so that member gets none.
+#[test]
+fn pair_member_back_with_another_witness_gets_no_relay_rows() {
+    let (_store, q, cbs) = pad_cbs(3);
+    let (_mp_dir, hub) = open_relay_hub(Arc::clone(&q));
+    hub.lock_write().note_evicted_feerate(5_000);
+    let ws = drop_true_script();
+    let parent = v2_spend(
+        &[OutPoint::new(cbs[0], 0)],
+        vec![TxOut {
+            value: bitcoin::Amount::from_sat(COINBASE_SAT - 100),
+            script_pubkey: bitcoin::ScriptBuf::new_p2wsh(&ws.wscript_hash()),
+        }],
+    );
+    let with_item = |item: u8| {
+        let mut tx = v2_spend(
+            &[OutPoint::new(parent.compute_txid(), 0)],
+            vec![pay_true(COINBASE_SAT - 100 - 50_000)],
+        );
+        tx.input[0].witness = bitcoin::Witness::from_slice(&[vec![item], ws.to_bytes()]);
+        tx
+    };
+    let (child, other) = (with_item(1), with_item(2));
+    let child_id = child.compute_txid();
+    assert_eq!(child_id, other.compute_txid());
+    from_peer(&hub, &parent, 7).expect_err("below the floor");
+
+    let hub_h = Arc::clone(&hub);
+    let other_h = other.clone();
+    hub.set_pair_check_hooks(
+        move || {
+            hub_h.remove_for_block(&[child_id]);
+            hub_h
+                .lock_write()
+                .accept_tx(
+                    &other_h,
+                    &rbitcoin_mempool::accept::MapUtxoProvider {
+                        map: std::collections::HashMap::new(),
+                    },
+                    rbitcoin_mempool::ChainTipCtx::default(),
+                )
+                .expect("the other witness enters");
+        },
+        || (),
+    );
+    let res = block_on(hub.accept_tx_from_work(child, TxOrigin::Relay(Some(8)), None));
+    assert!(res.is_ok(), "{res:?}");
+    assert!(hub.lock_read().graph.contains_wtxid(&other.compute_wtxid()));
+    assert!(
+        !hub.relay_indexed(&child_id),
+        "the replaced witness was published"
+    );
+    assert!(hub.relay_indexed(&parent.compute_txid()));
+}
+
 /// A 1p1c member that left the pool, and that the tip does not hold, was
 /// taken by the trim: the pair is taken back. Its tip lookup is a store
 /// read, which runs with the mempool write lock released (a debug assert
@@ -10730,6 +10797,113 @@ fn kept_pair_parent_in_a_recent_block_gets_no_relay_rows() {
     assert!(
         !hub.relay_indexed(&pid),
         "the kept parent in a recent block was published"
+    );
+}
+
+/// A kept 1p1c parent can leave the pool and its txid come back with
+/// another witness before it is published. The admit that brought that one
+/// in publishes it; the kept parent's own witness gets no relay rows.
+#[test]
+fn kept_pair_parent_back_with_another_witness_gets_no_relay_rows() {
+    // A pad of its own: the funding tx confirms in it.
+    let (_store, q, cbs) = copy_maturity_pad(3);
+    let ws = drop_true_script();
+    let funding = v2_spend(
+        &[OutPoint::new(cbs[1], 0)],
+        vec![TxOut {
+            value: bitcoin::Amount::from_sat(COINBASE_SAT - 50_000),
+            script_pubkey: bitcoin::ScriptBuf::new_p2wsh(&ws.wscript_hash()),
+        }],
+    );
+    connect_block_with(&q, vec![funding.clone()]);
+    let (_mp_dir, hub) = open_relay_hub(Arc::clone(&q));
+    hub.lock_write().note_evicted_feerate(5_000);
+    let left = COINBASE_SAT - 50_000 - 100 - 1_000_000;
+    let with_item = |item: u8| {
+        let mut tx = v2_spend(
+            &[OutPoint::new(funding.compute_txid(), 0)],
+            vec![pay_true(left), pay_true(1_000_000)],
+        );
+        tx.input[0].witness = bitcoin::Witness::from_slice(&[vec![item], ws.to_bytes()]);
+        tx
+    };
+    let (parent, other) = (with_item(1), with_item(2));
+    let pid = parent.compute_txid();
+    let pair_child = v2_spend(&[OutPoint::new(pid, 0)], vec![pay_true(left - 50_000)]);
+    let spender = v2_spend(&[OutPoint::new(pid, 1)], vec![pay_true(1_000_000 - 50_000)]);
+    let err = from_peer(&hub, &parent, 7).expect_err("below the floor");
+    assert!(
+        matches!(err, AcceptError::Policy("mempool min fee")),
+        "{err:?}"
+    );
+
+    struct Release<'a>(&'a std::sync::atomic::AtomicBool);
+    impl Drop for Release<'_> {
+        fn drop(&mut self) {
+            self.0.store(false, Ordering::Release);
+        }
+    }
+    let release = Release(&hub.pause_after_tentative_commit);
+    hub.pause_after_tentative_commit
+        .store(true, Ordering::Release);
+    // A cap far below the child's feerate: the child fails it after the
+    // parent committed.
+    let pair = hub.accept_tx_from_work(pair_child, TxOrigin::Relay(Some(8)), Some(1_000));
+    let mut pair = Box::pin(pair);
+    block_on(async {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while !hub.tentative_commit_parked.load(Ordering::Acquire) {
+            let ready = std::future::poll_fn(|cx| {
+                std::task::Poll::Ready(std::future::Future::poll(pair.as_mut(), cx).is_ready())
+            })
+            .await;
+            assert!(!ready, "the pair finished before its parent was held");
+            assert!(Instant::now() < deadline, "the pair parent did not commit");
+            tokio::task::yield_now().await;
+        }
+    });
+    from_peer(&hub, &spender, 9).expect("the spender enters");
+    let hub_h = Arc::clone(&hub);
+    let other_h = other.clone();
+    let (coin_at, coin) = (other.input[0].previous_output, funding.output[0].clone());
+    hub.set_pair_check_hooks(
+        move || {
+            hub_h.remove_for_block(&[pid]);
+            // A fee delta lifts it over the floor on its own.
+            hub_h
+                .lock_write()
+                .accept_tx_with(
+                    &other_h,
+                    &rbitcoin_mempool::accept::MapUtxoProvider {
+                        map: std::collections::HashMap::from([(
+                            coin_at,
+                            rbitcoin_mempool::Coin {
+                                txout: coin,
+                                create_height: 1,
+                                create_mtp: 0,
+                                is_coinbase: false,
+                                create_fk: None,
+                            },
+                        )]),
+                    },
+                    rbitcoin_mempool::ChainTipCtx::default(),
+                    1_000_000,
+                    true,
+                    None,
+                    rbitcoin_mempool::SiblingEviction::On,
+                )
+                .expect("the other witness enters");
+        },
+        || (),
+    );
+
+    drop(release);
+    let err = block_on(pair).expect_err("the child fails the cap");
+    assert!(matches!(err, AcceptError::Policy(_)), "{err:?}");
+    assert!(hub.lock_read().graph.contains_wtxid(&other.compute_wtxid()));
+    assert!(
+        !hub.relay_indexed(&pid),
+        "the replaced witness was published"
     );
 }
 
