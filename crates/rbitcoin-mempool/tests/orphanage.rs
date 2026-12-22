@@ -1199,3 +1199,40 @@ fn orphanage_counters_match_a_recount_after_every_operation() {
         assert_eq!(latency_capped, wide, "seed {seed:#x}: latency cap reached");
     }
 }
+
+/// A parent that `StillMissing` names for the first time and that is
+/// already pooled re-delivers the orphan. That parent's own claim pass ran
+/// before the orphan waited on it, so it set no `recheck`.
+#[test]
+fn still_missing_on_an_already_pooled_new_parent_redelivers_the_orphan() {
+    let mut o = Orphanage::new();
+    let p_a = txid_n(4);
+    let p_b = txid_n(5);
+    let tx = make_orphan(p_a, 7);
+    let wtxid = tx.compute_wtxid();
+    assert!(o.insert_from(tx, BTreeSet::from([p_a]), Some(3)));
+    let claim = o.claim_children_of(&p_a, |_| false)[0].claim;
+    assert!(o.claim_children_of(&p_b, |_| false).is_empty());
+
+    let again = o
+        .finish_promote(
+            &wtxid,
+            claim,
+            PromoteOutcome::StillMissing(BTreeSet::from([p_b])),
+            |t| *t == p_b,
+        )
+        .expect("a pooled new parent re-delivers the orphan");
+    assert_eq!(again.claim, claim);
+    assert_eq!(o.claim_of(&wtxid), claim);
+
+    assert!(o
+        .finish_promote(
+            &wtxid,
+            claim,
+            PromoteOutcome::StillMissing(BTreeSet::from([p_b])),
+            |_| false,
+        )
+        .is_none());
+    assert_eq!(o.claim_of(&wtxid), 0, "settled without a new parent");
+    assert_eq!(o.missing_of(&wtxid), Some(&BTreeSet::from([p_b])));
+}
