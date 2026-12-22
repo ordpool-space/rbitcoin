@@ -166,6 +166,24 @@ pub(crate) enum WtxidInvState<P> {
     NeedFetch,
     Have,
     NewOrphanAnnouncer(P, Vec<Txid>),
+    Contended,
+}
+
+/// Lock `m` without blocking a Tokio worker outside [`crate::reactor::BlockingRegion`].
+/// Returns `None` on reactor contention; waits when off-reactor or inside a blocking region.
+pub(crate) fn lock_or_contended<T>(
+    m: &std::sync::Mutex<T>,
+) -> Option<std::sync::MutexGuard<'_, T>> {
+    match m.try_lock() {
+        Ok(g) => Some(g),
+        Err(std::sync::TryLockError::Poisoned(e)) => Some(e.into_inner()),
+        Err(std::sync::TryLockError::WouldBlock) => {
+            if crate::reactor::on_tokio_worker() && !crate::reactor::in_blocking_region() {
+                return None;
+            }
+            Some(m.lock().unwrap_or_else(|e| e.into_inner()))
+        }
+    }
 }
 
 enum WtxidReadHit<P> {
@@ -6411,15 +6429,6 @@ impl MempoolHub {
         self.lock_read().orphanage.snapshot()
     }
 
-    pub fn add_orphan_announcer(&self, wtxid: &Wtxid, peer: u64) -> bool {
-        if let Some(r) = self.orphan_write(|g| g.orphanage.add_announcer(wtxid, peer)) {
-            return r;
-        }
-        let _g = crate::reactor::BlockingRegion::enter();
-        self.orphan_write(|g| g.orphanage.add_announcer(wtxid, peer))
-            .unwrap_or(false)
-    }
-
     /// Apply orphanage announcer updates on `rbtc-off-pool` after `on_tx`
     /// schedules parent fetches, so a contended mempool write lock never
     /// blocks a Tokio reactor worker. Extra announcers are added only while
@@ -6489,13 +6498,66 @@ impl MempoolHub {
     /// Handshake/INV/disconnect run on the reactor. Prefer `try_write`; wait only off-reactor.
     #[doc(hidden)]
     pub fn orphan_write<R>(&self, f: impl FnOnce(&mut ActiveMempool) -> R) -> Option<R> {
-        if let Ok(mut g) = self.inner.try_write() {
-            return Some(f(&mut g));
+        match self.inner.try_write() {
+            Ok(mut g) => Some(f(&mut g)),
+            Err(std::sync::TryLockError::Poisoned(e)) => panic!("mempool inner poisoned: {e}"),
+            Err(std::sync::TryLockError::WouldBlock) => {
+                if crate::reactor::on_tokio_worker() && !crate::reactor::in_blocking_region() {
+                    return None;
+                }
+                Some(f(&mut self.lock_write()))
+            }
         }
-        if crate::reactor::on_tokio_worker() && !crate::reactor::in_blocking_region() {
-            return None;
+    }
+
+    fn read_or_contended(&self) -> Option<std::sync::RwLockReadGuard<'_, ActiveMempool>> {
+        match self.inner.try_read() {
+            Ok(g) => Some(g),
+            Err(std::sync::TryLockError::Poisoned(e)) => panic!("mempool inner poisoned: {e}"),
+            Err(std::sync::TryLockError::WouldBlock) => {
+                if crate::reactor::on_tokio_worker() && !crate::reactor::in_blocking_region() {
+                    return None;
+                }
+                Some(self.lock_read())
+            }
         }
-        Some(f(&mut self.lock_write()))
+    }
+
+    pub(crate) fn try_add_orphan_announcer(&self, wtxid: &Wtxid, peer: u64) -> Option<bool> {
+        self.orphan_write(|g| g.orphanage.add_announcer(wtxid, peer))
+    }
+
+    fn try_is_wtxid_rejected(&self, wtxid: &Wtxid) -> Option<bool> {
+        Some(lock_or_contended(&self.recent_rejects)?.contains(wtxid))
+    }
+
+    fn try_skip_standing_inv(&self, txid: &Txid) -> Option<bool> {
+        if !self.isolated_broadcast() {
+            return Some(false);
+        }
+        Some(
+            lock_or_contended(&self.local_origin)?
+                .txs
+                .contains_key(txid),
+        )
+    }
+
+    fn try_retain_unconfirmed_unrejected(&self, parents: &mut Vec<Txid>) -> Option<()> {
+        if parents.is_empty() {
+            return Some(());
+        }
+        {
+            let r = lock_or_contended(&self.recent_confirmed)?;
+            parents.retain(|txid| !r.contains_txid(txid));
+        }
+        if parents.is_empty() {
+            return Some(());
+        }
+        {
+            let r = lock_or_contended(&self.recent_rejects)?;
+            parents.retain(|txid| !r.contains(&Wtxid::from_byte_array(txid.to_byte_array())));
+        }
+        Some(())
     }
 
     fn parent_already_have(&self, txid: &Txid) -> bool {
@@ -6549,7 +6611,10 @@ impl MempoolHub {
         peer: Option<(u64, P)>,
         can_ask_back: bool,
     ) -> WtxidInvState<P> {
-        if self.try_recent_reject(wtxid) {
+        let Some(rejected) = self.try_is_wtxid_rejected(wtxid) else {
+            return WtxidInvState::Contended;
+        };
+        if rejected {
             let id = peer.as_ref().map_or(0, |(id, _)| *id);
             rbitcoin_log::debug!(
                 Txrelay,
@@ -6557,21 +6622,31 @@ impl MempoolHub {
             );
             return WtxidInvState::Have;
         }
-        let hit = self
-            .inner
-            .try_read()
-            .map_or(WtxidReadHit::Miss, |g| classify_wtxid_read(&g, wtxid, peer));
+        let Some(g) = self.read_or_contended() else {
+            return WtxidInvState::Contended;
+        };
+        let hit = classify_wtxid_read(&g, wtxid, peer);
+        drop(g);
         match hit {
             WtxidReadHit::Graph(txid) => {
-                if can_ask_back && self.skip_standing_inv(&txid) {
-                    WtxidInvState::NeedFetch
-                } else {
+                if !can_ask_back {
                     WtxidInvState::Have
+                } else {
+                    match self.try_skip_standing_inv(&txid) {
+                        Some(true) => WtxidInvState::NeedFetch,
+                        Some(false) => WtxidInvState::Have,
+                        None => WtxidInvState::Contended,
+                    }
                 }
             }
             WtxidReadHit::Have => WtxidInvState::Have,
             WtxidReadHit::Orphan(ctx, mut parents) => {
-                self.retain_unconfirmed_unrejected(&mut parents);
+                if self
+                    .try_retain_unconfirmed_unrejected(&mut parents)
+                    .is_none()
+                {
+                    return WtxidInvState::Contended;
+                }
                 if parents.is_empty() {
                     WtxidInvState::Have
                 } else {
@@ -6579,12 +6654,10 @@ impl MempoolHub {
                 }
             }
             WtxidReadHit::Miss => {
-                if self
-                    .recent_confirmed
-                    .try_lock()
-                    .ok()
-                    .is_some_and(|r| r.contains_wtxid(wtxid))
-                {
+                let Some(r) = lock_or_contended(&self.recent_confirmed) else {
+                    return WtxidInvState::Contended;
+                };
+                if r.contains_wtxid(wtxid) {
                     WtxidInvState::Have
                 } else {
                     WtxidInvState::NeedFetch
@@ -6653,6 +6726,24 @@ impl MempoolHub {
         )
     }
 
+    /// Non-blocking reactor variant of [`Self::try_schedule_orphan_parents`].
+    pub(crate) fn try_schedule_orphan_parents_nonblocking(
+        &self,
+        missing: &[Txid],
+        peer: u64,
+        preferred: bool,
+        now: u64,
+    ) -> Option<bool> {
+        let reqtime = orphan_parent_reqtime(preferred, now);
+        let mut g = lock_or_contended(&self.parent_req)?;
+        Some(g.try_schedule_orphan_parents(
+            missing.iter().map(|p| p.to_byte_array()),
+            peer,
+            preferred,
+            reqtime,
+        ))
+    }
+
     /// Another announcer of the orphan is asked only while the tracker still
     /// holds its session and has room under `MAX_PARENT_ANN_PER_PEER`.
     /// `unregister` forgets a peer before it leaves the live list, and a row
@@ -6705,6 +6796,17 @@ impl MempoolHub {
             .lock()
             .unwrap()
             .note_inv(from, hash, now, wtxid)
+    }
+
+    /// Non-blocking reactor variant of [`Self::note_inv_tx_requested`].
+    pub(crate) fn try_note_inv_tx_requested(
+        &self,
+        from: InvSource,
+        hash: [u8; 32],
+        now: u64,
+        wtxid: bool,
+    ) -> Option<ParentNote> {
+        Some(lock_or_contended(&self.parent_req)?.note_inv(from, hash, now, wtxid))
     }
 
     /// Locks the tx request tracker, so a Tokio worker never calls it.
@@ -8307,6 +8409,13 @@ impl MempoolHub {
 
     pub fn is_local_origin(&self, txid: &Txid) -> bool {
         self.local_origin.lock().unwrap().txs.contains_key(txid)
+    }
+
+    #[cfg(feature = "testutil")]
+    #[doc(hidden)]
+    pub fn with_local_origin_locked(&self, f: impl FnOnce()) {
+        let _g = self.local_origin.lock().unwrap();
+        f();
     }
 
     pub fn set_isolated_broadcast(&self, on: bool) {

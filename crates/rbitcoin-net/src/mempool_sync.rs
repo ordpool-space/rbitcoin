@@ -131,6 +131,11 @@ impl PeerMempoolSync {
     pub fn backlog(&self) -> std::sync::MutexGuard<'_, Backlog> {
         self.backlog.lock().unwrap_or_else(|e| e.into_inner())
     }
+
+    /// Non-blocking reactor variant of [`Self::backlog`].
+    pub(crate) fn try_backlog(&self) -> Option<std::sync::MutexGuard<'_, Backlog>> {
+        crate::tx_relay::lock_or_contended(&self.backlog)
+    }
 }
 
 /// A `--connect` or `--trust-peer` peer that relays transactions to us, while
