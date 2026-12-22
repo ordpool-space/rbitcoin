@@ -1261,6 +1261,69 @@ impl AcceptPath {
     }
 }
 
+/// The promotion claims of one batch of orphans. Dropped with claims left, as
+/// when an orphan's admit panics, it removes those orphans: a claimed orphan
+/// is skipped by every later promotion and pair, so it would stay parked.
+/// A peer can send them again.
+struct ClaimGuard {
+    hub: Arc<MempoolHub>,
+    open: Vec<(Wtxid, u64)>,
+}
+
+impl ClaimGuard {
+    fn new(hub: &Arc<MempoolHub>, kids: &[rbitcoin_mempool::OrphanSnapshot]) -> Self {
+        Self {
+            hub: Arc::clone(hub),
+            open: kids
+                .iter()
+                .map(|k| (k.tx.compute_wtxid(), k.claim))
+                .collect(),
+        }
+    }
+
+    fn settled(&mut self, wtxid: &Wtxid) {
+        self.open.retain(|(w, _)| w != wtxid);
+    }
+}
+
+impl Drop for ClaimGuard {
+    fn drop(&mut self) {
+        if self.open.is_empty() {
+            return;
+        }
+        let hub = Arc::clone(&self.hub);
+        let open = std::mem::take(&mut self.open);
+        // A drop can run on a Tokio worker, which may not take the write lock.
+        crate::reactor::queue_off_pool(move || {
+            let mut g = hub.lock_write();
+            for (wtxid, claim) in open {
+                let _ = g.finish_promote_orphan(
+                    &wtxid,
+                    claim,
+                    rbitcoin_mempool::PromoteOutcome::Rejected,
+                );
+            }
+        });
+    }
+}
+
+/// What a pair's failed child leaves of its parent.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ParentLeft {
+    /// Out of the pool.
+    Gone,
+    /// A spender from another admit keeps it in.
+    Kept,
+    /// The pool holds its txid with another witness, from another admit.
+    OtherWitness,
+}
+
+/// Whether the pool holds the txid of `r` with another witness: `r` left the
+/// pool and another admit brought the txid back.
+fn other_witness_pooled(g: &ActiveMempool, r: &AcceptResult) -> bool {
+    g.graph.contains(&r.txid) && !g.graph.contains_wtxid(&r.wtxid)
+}
+
 fn promote_outcome_of(
     result: &Result<AcceptResult, AcceptError>,
 ) -> rbitcoin_mempool::PromoteOutcome {
@@ -4047,8 +4110,9 @@ impl MempoolHub {
     /// survived under the write lock, remove `child_wtxid` from the orphanage,
     /// and index/meter both members. Returns `false` when trim dropped either
     /// member (leaving the orphan entry intact for `record_failed_pair_fee`).
+    #[doc(hidden)]
     #[allow(clippy::too_many_arguments)]
-    fn finalize_and_index_1p1c(
+    pub fn finalize_and_index_1p1c(
         &self,
         parent: &Transaction,
         child: &Transaction,
@@ -4060,11 +4124,11 @@ impl MempoolHub {
     ) -> bool {
         let parent_id = parent_res.txid;
         let child_id = child_res.txid;
-        let child_wtxid = child.compute_wtxid();
+        let child_wtxid = child_res.wtxid;
         self.trim_over_budget();
         {
             let mut g = self.lock_write();
-            if !g.graph.contains(&parent_id) || !g.graph.contains(&child_id) {
+            if !g.graph.contains_wtxid(&parent_res.wtxid) || !g.graph.contains_wtxid(&child_wtxid) {
                 return false;
             }
             if matches!(origin, TxOrigin::Relay(Some(_))) && !g.orphanage.is_in_flight(&child_wtxid)
@@ -4737,32 +4801,69 @@ impl MempoolHub {
     pub async fn rollback_1p1c_parent_async(self: &Arc<Self>, mut parent: AcceptResult) {
         let victims = std::mem::take(&mut parent.replaced_txs);
         let hub = Arc::clone(self);
-        crate::reactor::off_pool(move || hub.unlink_1p1c_parent(&parent)).await;
-        self.restore_replaced_async(victims).await;
+        let left = crate::reactor::off_pool(move || hub.unlink_1p1c_parent(&parent)).await;
+        if left == ParentLeft::Gone {
+            self.restore_replaced_async(victims).await;
+        }
+    }
+
+    /// Take back the parent of a pair whose child did not commit, and put the
+    /// conflicts it replaced back. A parent a spender keeps is published
+    /// instead: it stays in the pool, so it needs its relay rows, its
+    /// announcement and its orphans promoted, and it still replaces them.
+    async fn drop_or_publish_pair_parent(
+        self: &Arc<Self>,
+        tx: Transaction,
+        parent: AcceptResult,
+        prevouts: Vec<TxOut>,
+    ) {
+        let txid = parent.txid;
+        let victims = parent.replaced_txs.clone();
+        let hub = Arc::clone(self);
+        let left = crate::reactor::off_pool(move || {
+            let left = hub.unlink_1p1c_parent(&parent);
+            if left == ParentLeft::Kept {
+                hub.publish_indexed(&tx, &parent, &prevouts);
+            }
+            left
+        })
+        .await;
+        match left {
+            ParentLeft::Gone => self.restore_replaced_async(victims).await,
+            ParentLeft::Kept => self.promote_orphans_async(txid).await,
+            ParentLeft::OtherWitness => {}
+        }
     }
 
     /// Drop the 1p1c parent. Does not put its conflicts back. Callers that
     /// still hold a store permit across this use [`Self::restore_replaced_async`]
     /// afterwards. A parent a concurrent spender kept is left in place, and
-    /// its trust marks and replacement rows stay with it.
-    fn unlink_1p1c_parent(&self, parent: &AcceptResult) {
+    /// its trust marks and replacement rows stay with it. So is a parent whose
+    /// txid is back with another witness, which another admit owns.
+    fn unlink_1p1c_parent(&self, parent: &AcceptResult) -> ParentLeft {
         let mut gone = parent.evicted.clone();
-        {
+        let left = {
             let mut g = self.lock_write();
             let spent = g
                 .graph
                 .descendant_set(&parent.txid)
                 .is_some_and(|d| d.len() > 1);
-            if !spent {
+            if other_witness_pooled(&g, parent) {
+                ParentLeft::OtherWitness
+            } else if spent {
+                ParentLeft::Kept
+            } else {
                 for id in &parent.replaced_trust {
                     g.trust_kept.insert(*id);
                 }
                 g.kept_heights.extend(&parent.replaced_heights);
                 gone.extend(g.remove_txid_tree(&parent.txid, Removal::Undo));
                 g.forget_admits(std::slice::from_ref(parent));
+                ParentLeft::Gone
             }
-        }
+        };
         self.unindex_evicted(&gone);
+        left
     }
 
     /// Roll the package back, restoring replaced conflicts with scripts
@@ -4779,25 +4880,26 @@ impl MempoolHub {
     }
 
     /// Drop the package members and return the conflicts they replaced.
-    /// Does not put those conflicts back.
+    /// Does not put those conflicts back. A member whose txid is back with
+    /// another witness stays, and the conflicts it replaced stay out.
     fn unlink_package_accepted(&self, accepted: &[AcceptResult]) -> Vec<Transaction> {
-        let victims: Vec<Transaction> = accepted
-            .iter()
-            .flat_map(|r| r.replaced_txs.iter().cloned())
-            .collect();
+        let mut victims = Vec::new();
         let mut gone: Vec<Txid> = accepted
             .iter()
             .flat_map(|r| r.evicted.iter().copied())
             .collect();
         {
             let mut g = self.lock_write();
-            for id in accepted.iter().flat_map(|r| r.replaced_trust.iter()) {
-                g.trust_kept.insert(*id);
-            }
-            for r in accepted {
+            let owned: Vec<&AcceptResult> = accepted
+                .iter()
+                .filter(|r| !other_witness_pooled(&g, r))
+                .collect();
+            for r in &owned {
+                victims.extend(r.replaced_txs.iter().cloned());
+                g.trust_kept.extend(r.replaced_trust.iter().copied());
                 g.kept_heights.extend(&r.replaced_heights);
             }
-            for r in accepted.iter().rev() {
+            for r in owned.iter().rev() {
                 gone.extend(g.remove_txid_tree(&r.txid, Removal::Undo));
             }
             g.forget_admits(accepted);
@@ -4831,9 +4933,7 @@ impl MempoolHub {
                         let publish = crate::reactor::off_pool(move || {
                             if hub.relay_indexed(&result.txid) {
                                 hub.unindex_evicted(&result.evicted);
-                                for old in &result.replaced {
-                                    hub.unindex_txid(old);
-                                }
+                                hub.unindex_absent(&result.replaced);
                                 None
                             } else {
                                 Some((result, prevouts, tx_pub))
@@ -4954,10 +5054,18 @@ impl MempoolHub {
             return;
         }
         self.note_template_update();
-        for tid in gone {
-            self.unindex_txid(tid);
-        }
+        self.unindex_absent(gone);
         self.publish_fee_floor();
+    }
+
+    /// Drop the rows of each of `txids` the pool does not hold. One that is
+    /// back got its rows from the admit that brought it back. The read lock
+    /// spans the check and the removal, so none enters in between.
+    fn unindex_absent(&self, txids: &[Txid]) {
+        let g = self.lock_read();
+        for txid in txids.iter().filter(|t| !g.graph.contains(t)) {
+            self.unindex_txid(txid);
+        }
     }
 
     #[doc(hidden)]
@@ -5028,9 +5136,7 @@ impl MempoolHub {
     /// Relay index for one committed tx. Fee-flow metering is separate so a
     /// pair can be one chunk sample.
     fn index_for_relay(&self, tx: &Transaction, r: &AcceptResult, prevouts: &[TxOut]) {
-        for old in &r.replaced {
-            self.unindex_txid(old);
-        }
+        self.unindex_absent(&r.replaced);
         debug_assert!(
             !r.evicted.contains(&r.txid),
             "a successful admit is not in its own eviction set"
@@ -5094,9 +5200,10 @@ impl MempoolHub {
                         }
                         for id in batch {
                             let hub = Arc::clone(self);
-                            let kids = crate::reactor::off_pool(move || {
-                                let mut g = hub.lock_write();
-                                g.claim_orphan_children(id)
+                            let (kids, mut claims) = crate::reactor::off_pool(move || {
+                                let kids = hub.lock_write().claim_orphan_children(id);
+                                let claims = ClaimGuard::new(&hub, &kids);
+                                (kids, claims)
                             })
                             .await;
                             let mut work: VecDeque<_> =
@@ -5123,6 +5230,8 @@ impl MempoolHub {
                                 .await
                                 {
                                     work.push_front((again, false));
+                                } else {
+                                    claims.settled(&wtxid);
                                 }
                             }
                         }
@@ -5967,18 +6076,17 @@ impl MempoolHub {
                 let hub = Arc::clone(self);
                 let stages_f = stages;
                 let lock_f = lock_us;
-                let replaced = parent_res.replaced_txs.clone();
                 let child_f = child.clone();
                 let e = crate::reactor::off_pool(move || {
                     if !matches!(e, AcceptError::MissingPrevout(_)) {
                         hub.note_if_pair_child_failure(&child_f, &e, origin);
                     }
                     hub.meter_accept_stages(lock_f, stages_f);
-                    hub.unlink_1p1c_parent(&parent_res);
                     e
                 })
                 .await;
-                self.restore_replaced_async(replaced).await;
+                self.drop_or_publish_pair_parent(parent, parent_res, prevouts_p)
+                    .await;
                 let hub = Arc::clone(self);
                 crate::reactor::off_pool(move || hub.publish_fee_floor()).await;
                 return PairOutcome::ChildFailed(e);
@@ -6007,7 +6115,6 @@ impl MempoolHub {
                 let hub = Arc::clone(self);
                 let failed = child_commit.failed_evict;
                 let undone = child_commit.undone;
-                let replaced = parent_res.replaced_txs.clone();
                 let child_f = child.clone();
                 // Put the child's own conflicts back before dropping the
                 // parent. A spender of the parent that this commit evicted
@@ -6021,9 +6128,8 @@ impl MempoolHub {
                 })
                 .await;
                 self.restore_replaced_async(undone).await;
-                let hub = Arc::clone(self);
-                crate::reactor::off_pool(move || hub.unlink_1p1c_parent(&parent_res)).await;
-                self.restore_replaced_async(replaced).await;
+                self.drop_or_publish_pair_parent(parent, parent_res, prevouts_p)
+                    .await;
                 let hub = Arc::clone(self);
                 crate::reactor::off_pool(move || hub.publish_fee_floor()).await;
                 PairOutcome::ChildFailed(e)
@@ -6584,9 +6690,7 @@ impl MempoolHub {
         for (i, (tx, r)) in txs.iter().zip(accepted.iter()).enumerate() {
             self.meter_accept_wall(per, true);
             self.push_recent(tx, r);
-            for old in &r.replaced {
-                self.unindex_txid(old);
-            }
+            self.unindex_absent(&r.replaced);
             self.unindex_evicted(&r.evicted);
             // Same relay-age clock as an individual admit (`mempool_limit.py` INV).
             let seq = self.next_relay_seq.fetch_add(1, Ordering::Relaxed);
@@ -8488,11 +8592,12 @@ impl MempoolHub {
 
     #[doc(hidden)]
     pub fn live_accept_result(&self, txid: &Txid) -> Option<AcceptResult> {
-        let (txid, fee_sat, weight, slot, seq) = {
+        let (txid, wtxid, fee_sat, weight, slot, seq) = {
             let g = self.lock_read();
             let e = g.graph.get(txid)?;
             (
                 e.txid,
+                e.wtxid,
                 e.fee_sat,
                 e.adjusted_weight(g.graph.bytes_per_sigop()),
                 e.slot,
@@ -8503,6 +8608,7 @@ impl MempoolHub {
         let began = seq;
         Some(AcceptResult {
             txid,
+            wtxid,
             fee_sat,
             modified_fee_sat: rbitcoin_consensus::policy::modified_fee_sat(
                 fee_sat,

@@ -10449,3 +10449,247 @@ fn announcer_update_waiting_on_write_lock_leaves_parent_tracker_free() {
         "take_due_parent_getdata must not wait for the mempool write lock"
     );
 }
+
+/// Connects the next regtest block over `q`'s tip with `txs`.
+fn connect_block_with(q: &Query, txs: Vec<Transaction>) {
+    use rbitcoin_consensus::{ChainParams, Milestone};
+    let tip_h = q.tip_height().expect("tip").0;
+    let fk = q.tip_header_fk().unwrap().expect("tip header");
+    let rec = q.get_header(fk).unwrap();
+    let tip = bitcoin::BlockHash::from_byte_array(rec.hash);
+    let block = rbitcoin_consensus::mine_regtest_paying(
+        tip,
+        rec.timestamp + 600,
+        tip_h + 1,
+        op_true_script(),
+        txs,
+    );
+    rbitcoin_query::accept_and_connect_block(
+        q,
+        &ChainParams::regtest(),
+        Height(tip_h + 1),
+        &block,
+        Milestone::NONE,
+    )
+    .unwrap();
+    q.apply_sh_pending().unwrap();
+}
+
+fn drop_true_script() -> bitcoin::ScriptBuf {
+    use bitcoin::blockdata::opcodes::{all::OP_DROP, OP_TRUE};
+    bitcoin::ScriptBuf::builder()
+        .push_opcode(OP_DROP)
+        .push_opcode(OP_TRUE)
+        .into_script()
+}
+
+/// Take `gone` out of the pool, then admit `other`, a spend of `coin`, with
+/// no relay rows.
+fn swap_in(hub: &Arc<MempoolHub>, gone: &[Txid], other: &Transaction, coin: &TxOut) {
+    hub.remove_for_block(gone);
+    // A fee delta lifts it over the floor on its own.
+    hub.lock_write()
+        .accept_tx_with(
+            other,
+            &rbitcoin_mempool::accept::MapUtxoProvider {
+                map: std::collections::HashMap::from([(
+                    other.input[0].previous_output,
+                    rbitcoin_mempool::Coin {
+                        txout: coin.clone(),
+                        create_height: 1,
+                        create_mtp: 0,
+                        is_coinbase: false,
+                        create_fk: None,
+                    },
+                )]),
+            },
+            rbitcoin_mempool::ChainTipCtx::default(),
+            1_000_000,
+            true,
+            None,
+            rbitcoin_mempool::SiblingEviction::On,
+        )
+        .expect("the spend enters");
+}
+
+/// A pair of peer 7 whose child fails its scripts (`OP_0`), with a second
+/// parent output to spend.
+fn pair_with_a_failing_child(prev: OutPoint, value: u64) -> (Transaction, Transaction) {
+    let parent = v2_spend(
+        &[prev],
+        vec![
+            tx_out(value - 1_000_000, ScriptBuf::from_bytes(vec![0x00])),
+            pay_true(1_000_000),
+        ],
+    );
+    let child = v2_spend(
+        &[OutPoint::new(parent.compute_txid(), 0)],
+        vec![pay_true(value - 1_000_000 - 50_000)],
+    );
+    (parent, child)
+}
+
+/// A pair's child fails its scripts after another admit spent the parent.
+/// The parent stays for that spender, with its relay rows.
+#[test]
+fn pair_parent_a_spender_keeps_is_published() {
+    let (_store, q, cbs) = pad_cbs(3);
+    let (_mp_dir, hub) = open_relay_hub(Arc::clone(&q));
+    let (parent, child) = pair_with_a_failing_child(OutPoint::new(cbs[1], 0), COINBASE_SAT);
+    let pid = parent.compute_txid();
+    assert!(peer_tx(&hub, &child, 7).is_err());
+    let spender = v2_spend(&[OutPoint::new(pid, 1)], vec![pay_true(500_000)]);
+    let hub_h = Arc::clone(&hub);
+    hub.set_before_scripts(child.compute_txid(), move || {
+        // `peer_tx` starts a runtime, which this admit's thread already runs.
+        std::thread::spawn(move || peer_tx(&hub_h, &spender, 9).expect("the spender enters"))
+            .join()
+            .unwrap();
+    });
+    let _ = peer_tx(&hub, &parent, 7);
+    assert!(hub.contains(&pid), "the spender keeps the parent");
+    assert!(hub.relay_indexed(&pid), "the kept parent was not published");
+}
+
+/// A pair whose child fails, over a P2WSH coin the parent can spend with
+/// either of two witnesses.
+struct TwoWitnessPair {
+    parent: Transaction,
+    other: Transaction,
+    child: Transaction,
+    coin: TxOut,
+    hub: Arc<MempoolHub>,
+    _mp_dir: rbitcoin_store::testutil::TempDir,
+    _pad: (Arc<Query>, rbitcoin_store::testutil::TempDir),
+}
+
+fn two_witness_pair() -> TwoWitnessPair {
+    let (store, q, cbs) = copy_maturity_pad(3);
+    let ws = drop_true_script();
+    let coin = tx_out(
+        COINBASE_SAT - 50_000,
+        ScriptBuf::new_p2wsh(&ws.wscript_hash()),
+    );
+    let funding = v2_spend(&[OutPoint::new(cbs[1], 0)], vec![coin.clone()]);
+    connect_block_with(&q, vec![funding.clone()]);
+    let (mp_dir, hub) = open_relay_hub(Arc::clone(&q));
+    let (mut parent, child) = pair_with_a_failing_child(
+        OutPoint::new(funding.compute_txid(), 0),
+        COINBASE_SAT - 50_000,
+    );
+    let mut other = parent.clone();
+    parent.input[0].witness = Witness::from_slice(&[vec![1], ws.to_bytes()]);
+    other.input[0].witness = Witness::from_slice(&[vec![2], ws.to_bytes()]);
+    TwoWitnessPair {
+        parent,
+        other,
+        child,
+        coin,
+        hub,
+        _mp_dir: mp_dir,
+        _pad: (q, store),
+    }
+}
+
+/// While the child's scripts run, the pair's parent leaves the pool and its
+/// txid comes back with another witness. The take-back leaves that entry.
+#[test]
+fn pair_take_back_keeps_the_parent_with_another_witness() {
+    let p = two_witness_pair();
+    assert!(peer_tx(&p.hub, &p.child, 7).is_err());
+    let (hub_h, other, coin) = (Arc::clone(&p.hub), p.other.clone(), p.coin.clone());
+    let pid = p.parent.compute_txid();
+    p.hub.set_before_scripts(p.child.compute_txid(), move || {
+        assert!(hub_h.contains(&pid), "the parent committed");
+        swap_in(&hub_h, &[pid], &other, &coin);
+    });
+    let _ = peer_tx(&p.hub, &p.parent, 7);
+    assert!(
+        p.hub
+            .lock_read()
+            .graph
+            .contains_wtxid(&p.other.compute_wtxid()),
+        "the take-back removed the other witness"
+    );
+}
+
+/// A committed member left the pool and its txid is back with another
+/// witness: the pair is not published for it, and the rollback of the whole
+/// package leaves that entry.
+#[test]
+fn package_rollback_keeps_a_member_with_another_witness() {
+    let p = two_witness_pair();
+    let hub = &p.hub;
+    let pid = p.parent.compute_txid();
+    swap_in(hub, &[], &p.parent, &p.coin);
+    let member = hub.live_accept_result(&pid).expect("the member");
+    swap_in(hub, &[pid], &p.other, &p.coin);
+
+    let coins = std::slice::from_ref(&p.coin);
+    assert!(
+        !hub.finalize_and_index_1p1c(
+            &p.parent,
+            &p.parent,
+            TxOrigin::Relay(Some(7)),
+            &member,
+            &member,
+            coins,
+            coins,
+        ),
+        "a member with another witness was published"
+    );
+    block_on(hub.abandon_package_async(vec![member]));
+    assert!(
+        hub.lock_read()
+            .graph
+            .contains_wtxid(&p.other.compute_wtxid()),
+        "the rollback removed the other witness"
+    );
+}
+
+/// A conflict that is back in the pool, with rows of its own, keeps them when
+/// the admit that replaced it is published or cleaned up late.
+#[test]
+fn late_publication_keeps_the_rows_of_a_conflict_that_is_back() {
+    let (_store, q, cbs) = pad_cbs(3);
+    let (_mp_dir, hub) = open_relay_hub(Arc::clone(&q));
+    let victim = spend_true(cbs[0], 1_000, op_true_script());
+    let vid = victim.compute_txid();
+    hub.admit(&victim).expect("victim");
+    let bump = spend_true(cbs[0], 50_000, op_true_script());
+    let late = hub.admit(&bump).expect("the replacement");
+    assert_eq!(late.replaced, vec![vid]);
+    hub.remove_for_block(&[bump.compute_txid()]);
+    hub.admit(&victim).expect("the victim is back");
+    assert!(hub.relay_indexed(&vid));
+
+    let coin = pay_true(COINBASE_SAT);
+    hub.publish_indexed(&bump, &late, std::slice::from_ref(&coin));
+    assert!(hub.relay_indexed(&vid), "the publication took the rows");
+    hub.unindex_evicted(&[vid]);
+    assert!(hub.relay_indexed(&vid), "the cleanup took the rows");
+}
+
+/// A panic while a promoted orphan is admitted drops the orphan instead of
+/// leaving it claimed, where no later parent or pair would take it.
+#[test]
+fn panicking_promotion_leaves_no_claimed_orphan() {
+    let (_store, q, cbs) = pad_cbs(3);
+    let (_mp_dir, hub) = open_relay_hub(Arc::clone(&q));
+    let parent = spend_true(cbs[0], 10_000, op_true_script());
+    let child = spend_vout(
+        OutPoint::new(parent.compute_txid(), 0),
+        COINBASE_SAT - 20_000,
+    );
+    assert!(peer_tx(&hub, &child, 7).is_err());
+    hub.set_before_scripts(child.compute_txid(), || panic!("promotion panics"));
+    let admit = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        block_on(hub.accept_tx_async(parent.clone())).map(|r| r.txid)
+    }));
+    assert!(admit.is_err(), "the hook did not run");
+    assert!(hub.contains(&parent.compute_txid()));
+    // The claims are released in a queued job.
+    block_on(rbitcoin_net::reactor::off_pool(|| ()));
+    assert_eq!(hub.orphan_count(), 0, "the orphan stays claimed");
+    peer_tx(&hub, &child, 8).expect("sent again, it enters");
+}
