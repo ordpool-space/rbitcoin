@@ -6759,7 +6759,8 @@ impl MempoolHub {
                 };
                 let child_c = child_res.clone();
                 let prevouts_c = child_commit.prevouts;
-                let trimmed = crate::reactor::off_pool(move || {
+                // Budgeted: a member out of the pool is looked up in the store.
+                let trimmed = crate::reactor::off_pool_budgeted(move || {
                     let trimmed = hub.index_1p1c(&pair_c, &child_c, &prevouts_c);
                     let _ = indexed.set(trimmed);
                     trimmed

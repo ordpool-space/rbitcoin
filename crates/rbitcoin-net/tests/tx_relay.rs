@@ -10192,6 +10192,51 @@ fn pair_dropped_in_its_child_commit_job_publishes_both() {
     assert!(hub.contains(&child_id));
 }
 
+/// The post-trim check of a 1p1c pair looks a member out of the pool up in
+/// the store, so it runs under the call's store permit: the surface's one
+/// permit is taken during the lookup and back after the call.
+#[test]
+fn pair_check_after_the_trim_holds_the_calls_store_permit() {
+    use rbitcoin_query::{ApiReadBudget, ApiSurface};
+    let (_store, q, cbs) = pad_cbs(3);
+    let (_mp_dir, hub) = open_relay_hub(Arc::clone(&q));
+    let (parent, child) = pair_below_the_floor(&hub, cbs[0]);
+    let pid = parent.compute_txid();
+    let child_id = child.compute_txid();
+
+    let budget = ApiReadBudget::new(1, &[ApiSurface::Electrum]);
+    let free = Arc::new(Mutex::new(None));
+    let hub_h = Arc::clone(&hub);
+    let budget_h = Arc::clone(&budget);
+    let free_h = Arc::clone(&free);
+    hub.set_pair_check_hooks(
+        move || {
+            // The parent leaves the pool, so the check has to look it up.
+            hub_h.note_recent_confirmed(std::slice::from_ref(&parent));
+            hub_h.remove_for_block(&[pid]);
+            *free_h.lock().unwrap() = Some(budget_h.try_acquire(ApiSurface::Electrum).is_some());
+        },
+        || (),
+    );
+    block_on(rbitcoin_net::with_store_budget(
+        Arc::clone(&budget),
+        ApiSurface::Electrum,
+        hub.accept_tx_from_work(child, TxOrigin::Relay(Some(8)), None),
+    ))
+    .expect("the child stays");
+
+    assert_eq!(
+        *free.lock().unwrap(),
+        Some(false),
+        "the check ran without the call's store permit"
+    );
+    assert!(hub.relay_indexed(&child_id));
+    assert!(
+        budget.try_acquire(ApiSurface::Electrum).is_some(),
+        "the call kept its permit"
+    );
+}
+
 /// A dropped 1p1c pair whose settle job panics on `rbtc-off-pool` (here in
 /// the post-trim check) does not end that thread: a later job still runs,
 /// and a later admit still enters.
