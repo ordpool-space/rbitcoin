@@ -1,0 +1,11 @@
+Fixed
+
+- **A failed 1p1c pair leaves other admits' transactions alone.** When a
+  pair's child fails while another spender keeps its parent in the mempool,
+  the parent is announced and served instead of staying in the pool without
+  relay or scripthash rows, and the conflicts it replaced stay out. A pair or
+  package that is taken back no longer removes a transaction whose txid came
+  back with another witness in the meantime, and a replaced or evicted
+  transaction that is back in the pool keeps its relay and scripthash rows.
+- **A panic while an orphan is promoted does not leave it claimed.** The
+  orphans of that promotion are dropped, and a peer can send them again.
