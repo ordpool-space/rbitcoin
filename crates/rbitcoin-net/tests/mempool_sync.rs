@@ -34,14 +34,22 @@ fn peer(peers: &Arc<PeerHub>, port: u16, conn: PeerConnType, relay: bool) -> Arc
 
 /// A peer that did not negotiate BIP339 and announces by txid.
 fn txid_peer(peers: &Arc<PeerHub>, port: u16, conn: PeerConnType, relay: bool) -> Arc<LivePeer> {
-    let addr = SocketAddr::from(([127, 0, 0, 1], port));
+    txid_peer_at(peers, SocketAddr::from(([127, 0, 0, 1], port)), conn, relay)
+}
+
+fn txid_peer_at(
+    peers: &Arc<PeerHub>,
+    addr: SocketAddr,
+    conn: PeerConnType,
+    relay: bool,
+) -> Arc<LivePeer> {
     let ver = bitcoin::p2p::message_network::VersionMessage {
         version: 70016,
         services: bitcoin::p2p::ServiceFlags::NETWORK | bitcoin::p2p::ServiceFlags::WITNESS,
         timestamp: 0,
         receiver: bitcoin::p2p::address::Address::new(&addr, bitcoin::p2p::ServiceFlags::NONE),
         sender: bitcoin::p2p::address::Address::new(&addr, bitcoin::p2p::ServiceFlags::NONE),
-        nonce: u64::from(port),
+        nonce: u64::from(addr.port()),
         user_agent: "/rbitcoin:test/".into(),
         start_height: 0,
         relay,
@@ -1415,13 +1423,15 @@ async fn directly_resolved_connect_name_keeps_its_backoff_across_ips() {
     peers.set_mock_now(T0);
     set_now(&mp, T0);
     peers.set_connect_hosts(vec!["direct.example".into()], 18444);
-    let redial = |id: u16| {
-        let resolved = SocketAddr::from(([127, 0, 0, 1], id));
+    let redialled = |host: u8| {
+        let resolved = SocketAddr::from(([127, 0, 0, host], 18444));
         peers.redial_remembered_with(|_| Ok(DialTarget::Socket(resolved)));
+        let p = txid_peer_at(&peers, resolved, PeerConnType::Manual, true);
+        p.set_wtxid_relay();
+        p
     };
 
-    redial(1);
-    let first = peer(&peers, 1, PeerConnType::Manual, true);
+    let first = redialled(1);
     let (out_tx, mut rx) = rbitcoin_net::send_queue::peer_out_channel();
     let mut follow = PeerFollowState::new();
     heartbeat(&hub, &out_tx, &mut follow, &first).await;
@@ -1435,8 +1445,7 @@ async fn directly_resolved_connect_name_keeps_its_backoff_across_ips() {
         "the refusal is kept for the name"
     );
 
-    redial(2);
-    let second = peer(&peers, 2, PeerConnType::Manual, true);
+    let second = redialled(2);
     assert_ne!(first.net, second.net, "another resolved address");
     let (out_tx, mut rx) = rbitcoin_net::send_queue::peer_out_channel();
     let mut follow = PeerFollowState::new();
