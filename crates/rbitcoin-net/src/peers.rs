@@ -4639,7 +4639,7 @@ impl PeerHub {
     /// `--connect` DNS hosts, dialled again by the redial pass.
     ///
     /// Each host takes its slot in the name table here, before `addnode`
-    /// names can fill it, so [`Self::try_connect_target`] finds a name there.
+    /// names can fill it, so `try_connect_target` finds a name there.
     pub fn set_connect_hosts(&self, hosts: Vec<String>, default_port: u16) {
         self.note_default_port(default_port);
         for key in hosts.iter().filter_map(|host| self.host_key(host)) {
