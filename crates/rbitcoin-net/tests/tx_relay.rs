@@ -9745,3 +9745,40 @@ fn reconsiderable_1p1c_negative_fee_child_is_hard_rejected() {
     assert_eq!(hub.orphan_count(), 0);
     assert!(!hub.contains(&parent.compute_txid()));
 }
+
+/// Core `AlreadyHaveTx(include_reconsiderable=true)`: a deferred ordinary
+/// txid announcement of a tx that has since failed only on fee is not
+/// fetched from the next announcer.
+#[test]
+fn deferred_txid_inv_of_a_reconsiderable_tx_is_not_fetched() {
+    let (_store, q, cbs) = pad_cbs(3);
+    let (_mp_dir, mp) = open_relay_hub(Arc::clone(&q));
+    let p = spend_true(cbs[0], 0, op_true_script());
+    let p_txid = p.compute_txid();
+    assert_eq!(p_txid.to_byte_array(), p.compute_wtxid().to_byte_array());
+    let src = |peer| InvSource {
+        peer,
+        preferred: true,
+        wtxid_peers: false,
+        relay_perm: false,
+    };
+    assert_eq!(
+        mp.note_inv_tx_requested(src(7), p_txid.to_byte_array(), 100, false),
+        ParentNote::RequestNow
+    );
+    assert_eq!(
+        mp.note_inv_tx_requested(src(8), p_txid.to_byte_array(), 100, false),
+        ParentNote::Deferred
+    );
+
+    assert!(matches!(
+        peer_tx(&mp, &p, 7),
+        Err(AcceptError::Policy("min relay fee"))
+    ));
+    mp.resolve_tx_request(&p_txid, &p.compute_wtxid(), false);
+    assert!(mp.try_reconsiderable_reject(&p.compute_wtxid()));
+    assert!(
+        mp.take_due_parent_getdata(8, 10_000).is_empty(),
+        "the deferred announcement of a reconsiderable tx is dropped"
+    );
+}
