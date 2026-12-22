@@ -196,6 +196,38 @@ impl Orphanage {
         self.total_latency_score
     }
 
+    #[cfg(feature = "testutil")]
+    #[doc(hidden)]
+    pub fn peer_latency_score(&self, peer: u64) -> u64 {
+        self.peer_latency_score.get(&peer).copied().unwrap_or(0)
+    }
+
+    #[cfg(feature = "testutil")]
+    #[doc(hidden)]
+    pub fn anon_count(&self) -> usize {
+        self.anon_count
+    }
+
+    /// `peer`'s `(seq, wtxid)` eviction index, oldest first.
+    #[cfg(feature = "testutil")]
+    #[doc(hidden)]
+    pub fn peer_seq_rows(&self, peer: u64) -> Vec<(u64, Wtxid)> {
+        self.peer_seqs
+            .get(&peer)
+            .map(|rows| rows.iter().copied().collect())
+            .unwrap_or_default()
+    }
+
+    /// The active promotion claim of `wtxid`, `0` when unclaimed or absent.
+    #[cfg(feature = "testutil")]
+    #[doc(hidden)]
+    pub fn claim_of(&self, wtxid: &Wtxid) -> u64 {
+        self.by_wtxid
+            .get(wtxid)
+            .and_then(|e| e.claim)
+            .map_or(0, NonZeroU64::get)
+    }
+
     /// Any witness of `txid` is parked.
     pub fn contains(&self, txid: &Txid) -> bool {
         self.by_txid.contains_key(txid)

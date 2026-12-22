@@ -910,3 +910,292 @@ fn evict_one_from_peer_drops_peers_oldest_seq() {
     assert!(!o_seq.has_announcer_for(&peer2_first_w, 2));
     assert!(o_seq.has_announcer_for(&shared_old_w, 2));
 }
+
+/// Deterministic xorshift, so the operation sequence is the same on every run.
+struct Rng(u64);
+
+impl Rng {
+    fn next(&mut self) -> u64 {
+        let mut x = self.0;
+        x ^= x << 13;
+        x ^= x >> 7;
+        x ^= x << 17;
+        self.0 = x;
+        x
+    }
+
+    fn below(&mut self, n: u64) -> u64 {
+        self.next() % n
+    }
+}
+
+/// An orphan spending `inputs` outputs of the parents in `parents`, with a
+/// `pad`-byte output script, made unique by `n` (its lock time).
+fn acct_orphan(parents: &[Txid], inputs: usize, pad: usize, n: u32) -> Transaction {
+    let ins = (0..inputs)
+        .map(|i| rbitcoin_consensus::testutil::tx_in_rbf(parents[i % parents.len()], i as u32))
+        .collect();
+    let mut tx = rbitcoin_consensus::testutil::tx_v2(
+        ins,
+        vec![rbitcoin_consensus::testutil::tx_out(
+            1000,
+            ScriptBuf::from_bytes(vec![0x6a; pad]),
+        )],
+    );
+    tx.lock_time = LockTime::from_consensus(n);
+    tx
+}
+
+/// Recompute every counter of `o` from its parked entries and compare.
+fn assert_orphanage_accounting(o: &Orphanage, max_count: usize, peers: u64, step: usize, op: &str) {
+    use std::collections::{BTreeMap, HashMap, HashSet};
+    let ctx = format!("step {step} ({op})");
+    let mut weight = 0u64;
+    let mut latency = 0u64;
+    let mut anon = 0usize;
+    let mut peer_weight: HashMap<u64, u64> = HashMap::new();
+    let mut peer_latency: HashMap<u64, u64> = HashMap::new();
+    let mut peer_rows: HashMap<u64, Vec<(u64, bitcoin::Wtxid)>> = HashMap::new();
+    let mut by_txid: BTreeMap<Txid, BTreeSet<bitcoin::Wtxid>> = BTreeMap::new();
+    let mut by_parent: BTreeMap<Txid, BTreeSet<bitcoin::Wtxid>> = BTreeMap::new();
+    for (w, e) in &o.by_wtxid {
+        assert!(!e.missing.is_empty(), "{ctx}: parked with nothing missing");
+        weight += e.weight;
+        let input_score = (e.tx.input.len() / 10) as u64;
+        if e.announcers.is_empty() {
+            anon += 1;
+        } else {
+            latency += e.announcers.len() as u64 + input_score;
+        }
+        for (&p, &seq) in &e.announcers {
+            *peer_weight.entry(p).or_default() += e.weight;
+            *peer_latency.entry(p).or_default() += 1 + input_score;
+            peer_rows.entry(p).or_default().push((seq, *w));
+        }
+        by_txid.entry(e.txid).or_default().insert(*w);
+        for p in &e.missing {
+            by_parent.entry(*p).or_default().insert(*w);
+        }
+    }
+    assert_eq!(o.total_weight(), weight, "{ctx}: total weight");
+    assert_eq!(o.total_latency_score(), latency, "{ctx}: total latency");
+    assert_eq!(o.anon_count(), anon, "{ctx}: anonymous count");
+    for p in 0..=peers {
+        assert_eq!(
+            o.peer_orphan_weight(p),
+            peer_weight.get(&p).copied().unwrap_or(0),
+            "{ctx}: weight of peer {p}"
+        );
+        assert_eq!(
+            o.peer_latency_score(p),
+            peer_latency.get(&p).copied().unwrap_or(0),
+            "{ctx}: latency of peer {p}"
+        );
+        assert_eq!(
+            o.has_announcer(p),
+            peer_weight.contains_key(&p),
+            "{ctx}: per-peer index of peer {p}"
+        );
+        assert!(
+            o.peer_orphan_weight(p) <= ORPHAN_RESERVED_WEIGHT_PER_PEER,
+            "{ctx}: peer {p} over its reserve"
+        );
+        let mut rows = peer_rows.remove(&p).unwrap_or_default();
+        rows.sort();
+        assert_eq!(o.peer_seq_rows(p), rows, "{ctx}: seq index of peer {p}");
+    }
+    let claims: Vec<u64> = o
+        .by_wtxid
+        .keys()
+        .map(|w| o.claim_of(w))
+        .filter(|&c| c != 0)
+        .collect();
+    let unique: HashSet<u64> = claims.iter().copied().collect();
+    assert_eq!(
+        unique.len(),
+        claims.len(),
+        "{ctx}: one claim token per entry"
+    );
+    let got_txid: BTreeMap<Txid, BTreeSet<bitcoin::Wtxid>> = o
+        .by_txid
+        .iter()
+        .map(|(t, ws)| {
+            let set: BTreeSet<_> = ws.iter().copied().collect();
+            assert_eq!(set.len(), ws.len(), "{ctx}: duplicate in by_txid");
+            (*t, set)
+        })
+        .collect();
+    assert_eq!(got_txid, by_txid, "{ctx}: by_txid");
+    let got_parent: BTreeMap<Txid, BTreeSet<bitcoin::Wtxid>> = o
+        .by_parent
+        .iter()
+        .map(|(t, ws)| (*t, ws.iter().copied().collect()))
+        .collect();
+    assert_eq!(got_parent, by_parent, "{ctx}: by_parent");
+    let fifo: HashSet<_> = o.fifo.iter().copied().collect();
+    assert_eq!(fifo.len(), o.fifo.len(), "{ctx}: duplicate in fifo");
+    assert_eq!(
+        fifo,
+        o.by_wtxid.keys().copied().collect::<HashSet<_>>(),
+        "{ctx}: fifo"
+    );
+    assert!(o.len() <= max_count, "{ctx}: over the count cap");
+    assert!(
+        o.total_latency_score() <= DEFAULT_ORPHAN_MAX_LATENCY_SCORE,
+        "{ctx}: over the latency cap"
+    );
+}
+
+/// Every operation that parks, announces, claims, settles, evicts or removes
+/// an orphan keeps the counters equal to a recount of the parked entries.
+/// Two runs: a small count cap and few peers, so count and per-peer reserve
+/// eviction run often, and the default limits with many peers and wide
+/// orphans, so the latency cap runs.
+#[test]
+fn orphanage_counters_match_a_recount_after_every_operation() {
+    for (seed, max_count, peers, wide) in [
+        (0x2750_0001u64, 40usize, 7u64, false),
+        (0x2750_0002u64, DEFAULT_ORPHAN_MAX_COUNT, 60u64, true),
+    ] {
+        let mut rng = Rng(seed);
+        let mut o = Orphanage::with_limits(DEFAULT_ORPHAN_MAX_WEIGHT, max_count);
+        let parents: Vec<Txid> = (1..=12u8).map(txid_n).collect();
+        let mut made: Vec<Transaction> = Vec::new();
+        let mut claims: Vec<(bitcoin::Wtxid, u64, Vec<Txid>)> = Vec::new();
+        let mut now = 1_000_000u64;
+        let mut latency_capped = false;
+        for step in 0..6_000usize {
+            let pick_peer = |r: &mut Rng| r.below(peers);
+            // The wide run parks first, so the latency cap is reached.
+            let op = if wide && step < 1_500 {
+                [0, 1, 2, 5][rng.below(4) as usize]
+            } else {
+                rng.below(13)
+            };
+            let name;
+            match op {
+                0..=3 => {
+                    name = "insert";
+                    let k = 1 + rng.below(3) as usize;
+                    let mut ps: Vec<Txid> = (0..k)
+                        .map(|_| parents[rng.below(parents.len() as u64) as usize])
+                        .collect();
+                    ps.sort();
+                    ps.dedup();
+                    let inputs = if wide {
+                        10 + rng.below(30) as usize
+                    } else {
+                        1 + rng.below(25) as usize
+                    };
+                    let pad = if !wide && rng.below(6) == 0 {
+                        60_000
+                    } else {
+                        0
+                    };
+                    let tx = acct_orphan(&ps, inputs.max(ps.len()), pad, step as u32 + 1);
+                    let missing: BTreeSet<Txid> = ps.iter().copied().collect();
+                    let from = (rng.below(10) != 0).then(|| pick_peer(&mut rng));
+                    made.push(tx.clone());
+                    o.insert_from_at(tx, missing, from, now);
+                }
+                4 => {
+                    name = "repark";
+                    if let Some(tx) = made.get(rng.below(made.len() as u64 + 1) as usize) {
+                        let ps: BTreeSet<Txid> =
+                            tx.input.iter().map(|i| i.previous_output.txid).collect();
+                        let from = Some(pick_peer(&mut rng));
+                        o.insert_from_at(tx.clone(), ps, from, now);
+                    }
+                }
+                5 => {
+                    name = "add_announcer";
+                    let keys: Vec<_> = o.by_wtxid.keys().copied().collect();
+                    if !keys.is_empty() {
+                        let w = keys[rng.below(keys.len() as u64) as usize];
+                        o.add_announcer(&w, pick_peer(&mut rng));
+                    }
+                }
+                6 => {
+                    name = "remove_announcer";
+                    let keys: Vec<_> = o.by_wtxid.keys().copied().collect();
+                    if !keys.is_empty() {
+                        let w = keys[rng.below(keys.len() as u64) as usize];
+                        o.remove_announcer(&w, pick_peer(&mut rng));
+                    }
+                }
+                7 => {
+                    name = "erase_for_peer";
+                    let p = pick_peer(&mut rng);
+                    o.erase_for_peer(p);
+                    assert!(!o.has_announcer(p), "step {step}: peer {p} still announces");
+                }
+                8 => {
+                    name = "claim";
+                    let p = parents[rng.below(parents.len() as u64) as usize];
+                    let pooled_bit = rng.next();
+                    for s in o.claim_children_of(&p, |t| {
+                        t.to_byte_array()[0] as u64 & 7 == pooled_bit & 7
+                    }) {
+                        let ps: Vec<Txid> =
+                            s.tx.input.iter().map(|i| i.previous_output.txid).collect();
+                        claims.push((s.tx.compute_wtxid(), s.claim, ps));
+                    }
+                }
+                9 => {
+                    name = "finish";
+                    if !claims.is_empty() {
+                        let i = rng.below(claims.len() as u64) as usize;
+                        let (w, claim, ps) = claims.swap_remove(i);
+                        let outcome = match rng.below(3) {
+                            0 => PromoteOutcome::Admitted,
+                            1 => PromoteOutcome::Rejected,
+                            _ => {
+                                let m: BTreeSet<Txid> =
+                                    ps.iter().copied().filter(|_| rng.below(2) == 0).collect();
+                                PromoteOutcome::StillMissing(m)
+                            }
+                        };
+                        let pooled_bit = rng.next();
+                        if let Some(again) = o.finish_promote(&w, claim, outcome, |t| {
+                            t.to_byte_array()[0] as u64 & 7 == pooled_bit & 7
+                        }) {
+                            claims.push((w, again.claim, ps));
+                        }
+                    }
+                }
+                10 => {
+                    name = "erase_pooled_children";
+                    let p = parents[rng.below(parents.len() as u64) as usize];
+                    let peer = pick_peer(&mut rng);
+                    let pooled_bit = rng.next();
+                    o.erase_pooled_children(&p, peer, |t| {
+                        t.to_byte_array()[1] as u64 & 3 == pooled_bit & 3
+                    });
+                }
+                11 => {
+                    name = "remove";
+                    if !made.is_empty() {
+                        let tx = &made[rng.below(made.len() as u64) as usize];
+                        if rng.below(2) == 0 {
+                            o.remove_wtxid(&tx.compute_wtxid());
+                        } else {
+                            o.erase_for_block(&[tx.compute_txid()]);
+                        }
+                    }
+                }
+                _ => {
+                    name = "evict_or_expire";
+                    if !wide && rng.below(4) == 0 {
+                        now += ORPHAN_EXPIRE_MS / 3;
+                        o.expire(now);
+                    } else {
+                        o.evict_one_from_peer(pick_peer(&mut rng));
+                    }
+                }
+            }
+            assert_orphanage_accounting(&o, max_count, peers, step, name);
+            latency_capped |= o.total_latency_score() + 4 > DEFAULT_ORPHAN_MAX_LATENCY_SCORE;
+        }
+        assert_eq!(latency_capped, wide, "seed {seed:#x}: latency cap reached");
+    }
+}
