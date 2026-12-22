@@ -14,7 +14,7 @@ use rbitcoin_net::tx_relay::MempoolHub;
 
 const T0: u64 = 10_000;
 
-fn sync_hub(label: &str, flag: bool) -> (rbitcoin_query::testutil::TempDir, ChainHub) {
+fn sync_hub(label: &str, flag: bool) -> (rbitcoin_query::testutil::TempDir, Arc<ChainHub>) {
     let (dir, hub) = rbitcoin_net::chain::tiny_regtest_hub_labeled(label);
     hub.ensure_genesis().unwrap();
     let t = hub.tip_header().unwrap().time;
@@ -23,7 +23,7 @@ fn sync_hub(label: &str, flag: bool) -> (rbitcoin_query::testutil::TempDir, Chai
     mp.set_relay_enabled(true);
     assert!(hub.attach_mempool(mp).is_ok());
     hub.set_peer_mempool_sync(flag);
-    (dir, hub)
+    (dir, hub.into_arc())
 }
 
 fn peer(peers: &Arc<PeerHub>, port: u16, conn: PeerConnType, relay: bool) -> Arc<LivePeer> {
@@ -404,7 +404,7 @@ fn busy_name_table_defers_the_mempool_request() {
 
 fn busy_name_table_defers(proxied: bool) {
     let (_dir, hub) = sync_hub("mempool-sync-busy-names", true);
-    let hub = Arc::new(hub);
+    let hub = hub;
     let peers = PeerHub::new();
     peers.set_mock_now(T0);
     peers.set_connect_hosts(vec!["busy.example:18444".into()], 18444);
@@ -909,7 +909,6 @@ fn default_backlog_cap_covers_a_full_core_mempool() {
 #[test]
 fn backlog_moves_off_the_reactor() {
     let (_dir, hub) = sync_hub("mempool-sync-off-reactor", true);
-    let hub = hub.into_arc();
     let peers = PeerHub::new();
     peers.set_mock_now(T0);
     let p = connect_txid_peer(&peers, 1);
@@ -960,7 +959,6 @@ fn backlog_moves_off_the_reactor() {
 #[test]
 fn txid_reply_is_classified_off_the_reactor() {
     let (_dir, hub) = sync_hub("mempool-sync-txid-off-reactor", true);
-    let hub = hub.into_arc();
     let peers = PeerHub::new();
     peers.set_mock_now(T0);
     let p = connect_txid_peer(&peers, 1);
@@ -1086,9 +1084,71 @@ fn set_now(mp: &MempoolHub, now: u64) {
 }
 
 /// The peer of `p` closes the connection now, on the pool clock.
-fn closed(hub: &ChainHub, p: &LivePeer) {
-    let now = hub.mempool().unwrap().relay_now_secs();
-    rbitcoin_net::mempool_sync::note_closed_by_peer(hub, p, now);
+fn closed(hub: &Arc<ChainHub>, p: &LivePeer) {
+    use rbitcoin_net::mempool_sync::{note_closed_by_peer, peer_close_at};
+    let close = peer_close_at(hub, Some(p)).expect("the peer closed, not us");
+    note_closed_by_peer(hub, p, &close);
+}
+
+/// The session drains its queued frames after it saw the close, and the
+/// writer can take the waiting request meanwhile. The peer closed without
+/// it, so the close refuses nothing.
+#[tokio::test]
+async fn request_taken_after_the_close_is_no_refusal() {
+    use rbitcoin_net::mempool_sync::{note_closed_by_peer, peer_close_at};
+    let (_dir, hub) = sync_hub("mempool-sync-refusal-taken-late", true);
+    let mp = Arc::clone(hub.mempool().unwrap());
+    let peers = PeerHub::new();
+    peers.attach_mempool(&mp);
+    peers.set_mock_now(T0);
+    set_now(&mp, T0);
+    let p = connect_peer(&peers, 1);
+    let (out_tx, mut rx) = rbitcoin_net::send_queue::peer_out_channel();
+    let mut follow = PeerFollowState::new();
+    heartbeat(&hub, &out_tx, &mut follow, &p).await;
+    let close = peer_close_at(&hub, Some(&p)).expect("the peer closed, not us");
+    assert_eq!(taken_requests(&mut rx, &p), 1, "taken during the drain");
+    note_closed_by_peer(&hub, &p, &close);
+    assert_eq!(hub.mempool_refusals().snapshot(T0), Vec::new());
+}
+
+/// The reader can see the close before the write of a taken request fails.
+/// The peer never got that request, so the close refuses nothing.
+#[tokio::test]
+async fn request_whose_write_fails_after_the_close_is_no_refusal() {
+    use rbitcoin_net::mempool_sync::{note_closed_by_peer, peer_close_at};
+    let (_dir, hub) = sync_hub("mempool-sync-refusal-fails-late", true);
+    let mp = Arc::clone(hub.mempool().unwrap());
+    let peers = PeerHub::new();
+    peers.attach_mempool(&mp);
+    peers.set_mock_now(T0);
+    set_now(&mp, T0);
+    let p = connect_peer(&peers, 1);
+    let (out_tx, _rx) = rbitcoin_net::send_queue::peer_out_channel();
+    let mut follow = PeerFollowState::new();
+    heartbeat(&hub, &out_tx, &mut follow, &p).await;
+    let before = p.mempool_sync.note_request_taken();
+    let close = peer_close_at(&hub, Some(&p)).expect("the peer closed, not us");
+    p.mempool_sync.request_write_failed(before);
+    note_closed_by_peer(&hub, &p, &close);
+    assert_eq!(hub.mempool_refusals().snapshot(T0), Vec::new());
+}
+
+/// `--connect` names take their name table slots when they are configured,
+/// so names added later cannot leave one keyed by its resolved IP.
+#[test]
+fn connect_hosts_are_in_the_name_table_from_the_start() {
+    let peers = PeerHub::new();
+    peers.set_connect_hosts(
+        vec!["Early-Slot.example".into(), "early-slot2.example:7".into()],
+        18444,
+    );
+    for (host, port) in [("early-slot.example", 18444), ("early-slot2.example", 7)] {
+        assert!(
+            rbitcoin_net::NetAddr::known_name(host, port).is_some(),
+            "{host} has no slot"
+        );
+    }
 }
 
 /// Core closes the connection on `mempool` when it neither advertises
@@ -1596,7 +1656,7 @@ async fn peer_close_seen_by_the_writer_is_a_refusal() {
     use rbitcoin_net::mempool_sync::MEMPOOL_REFUSAL_FIRST_WAIT_SECS;
     use rbitcoin_net::peer::{peer_session_with, FollowSessionMeta};
     let (_dir, hub) = sync_hub("mempool-sync-refusal-writer", true);
-    let hub = Arc::new(hub);
+    let hub = hub;
     let mp = Arc::clone(hub.mempool().unwrap());
     let peers = PeerHub::new();
     peers.attach_mempool(&mp);
@@ -1751,7 +1811,7 @@ async fn close_holding_a_decoding_inv(
 ) -> DrainingClose {
     use rbitcoin_net::peer::{peer_session_with, FollowSessionMeta};
     let (dir, hub) = sync_hub(label, true);
-    let hub = Arc::new(hub);
+    let hub = hub;
     let mp = Arc::clone(hub.mempool().unwrap());
     let peers = PeerHub::new();
     peers.attach_mempool(&mp);
@@ -1925,7 +1985,7 @@ async fn early_tx_inv_then_close(label: &str, applied_live: bool) {
     use rbitcoin_net::mempool_sync::MEMPOOL_REFUSAL_FIRST_WAIT_SECS;
     use rbitcoin_net::peer::{peer_session_with, FollowSessionMeta};
     let (_dir, hub) = sync_hub(label, false);
-    let hub = Arc::new(hub);
+    let hub = hub;
     let mp = Arc::clone(hub.mempool().unwrap());
     let peers = PeerHub::new();
     peers.attach_mempool(&mp);

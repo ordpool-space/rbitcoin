@@ -292,7 +292,8 @@ impl PeerMempoolSync {
     }
 
     /// The write of the taken request failed, so the peer never got it.
-    pub(crate) fn request_write_failed(&self, before: u64) {
+    #[doc(hidden)]
+    pub fn request_write_failed(&self, before: u64) {
         self.requested_at.store(before, Ordering::Release);
     }
 
@@ -408,8 +409,13 @@ pub(crate) fn note_tx_announced(hub: &ChainHub, s: &LivePeer, items: &[Inventory
 /// off ([`MempoolRefusals::holds_off`]) until this is dropped, which the
 /// session does after [`note_closed_by_peer`], also when the session task
 /// is cancelled.
-pub(crate) struct PeerClose {
-    pub(crate) at: u64,
+#[doc(hidden)]
+pub struct PeerClose {
+    at: u64,
+    /// [`PeerMempoolSync::requested_at`] at the close. The writer can still
+    /// take a queued request while the session drains its frames; the peer
+    /// closed without it.
+    requested_at: u64,
     closing: Option<(Arc<ChainHub>, NetAddr)>,
 }
 
@@ -425,39 +431,49 @@ impl Drop for PeerClose {
 /// requested the disconnect, or when there is no mempool. Read where the
 /// session sees the close, before the drain of queued frames, which
 /// requests a disconnect itself and can wait on decode permits.
-pub(crate) fn peer_close_at(hub: &Arc<ChainHub>, session: Option<&LivePeer>) -> Option<PeerClose> {
+#[doc(hidden)]
+pub fn peer_close_at(hub: &Arc<ChainHub>, session: Option<&LivePeer>) -> Option<PeerClose> {
     if session.is_some_and(|s| s.disconnect_requested()) {
         return None;
     }
     let at = hub.mempool()?.relay_now_secs();
+    let requested_at = session.map_or(0, |s| s.mempool_sync.requested_at.load(Ordering::Acquire));
     let closing = session
-        .filter(|s| s.mempool_sync.requested() && !s.mempool_sync.replied.load(Ordering::Acquire))
+        .filter(|s| requested_at != 0 && !s.mempool_sync.replied.load(Ordering::Acquire))
         .and_then(|s| s.mempool_sync.asked.get())
         .map(|asked| {
             hub.mempool_refusals().mark_closing(asked.peer);
             (Arc::clone(hub), asked.peer)
         });
-    Some(PeerClose { at, closing })
+    Some(PeerClose {
+        at,
+        requested_at,
+        closing,
+    })
 }
 
-/// The peer of session `s` closed the connection at node second
-/// `closed_at`. When that was within [`MEMPOOL_REFUSAL_CLOSE_SECS`] of our
-/// latest `mempool` request and the peer announced no tx before it, the
-/// peer refused the request: its address gets no request until the wait
-/// [`MempoolRefusals`] sets from `closed_at` has passed.
+/// The peer of session `s` closed the connection (`close`). When that was
+/// within [`MEMPOOL_REFUSAL_CLOSE_SECS`] of the latest `mempool` request the
+/// writer took before it, and the peer announced no tx since, the peer
+/// refused the request: its address gets no request until the wait
+/// [`MempoolRefusals`] sets from the close has passed.
 #[doc(hidden)]
-pub fn note_closed_by_peer(hub: &ChainHub, s: &LivePeer, closed_at: u64) {
-    let at = s.mempool_sync.requested_at.load(Ordering::Acquire);
+pub fn note_closed_by_peer(hub: &ChainHub, s: &LivePeer, close: &PeerClose) {
+    // The smaller of the two: a request taken after the close is later than
+    // the one at the close, and a failed write puts the earlier time back.
+    let at = close
+        .requested_at
+        .min(s.mempool_sync.requested_at.load(Ordering::Acquire));
     if at == 0 || s.mempool_sync.replied.load(Ordering::Acquire) {
         return;
     }
-    if closed_at.saturating_sub(at) > MEMPOOL_REFUSAL_CLOSE_SECS {
+    if close.at.saturating_sub(at) > MEMPOOL_REFUSAL_CLOSE_SECS {
         return;
     }
     let Some(asked) = s.mempool_sync.asked.get() else {
         return;
     };
-    let wait = hub.mempool_refusals().note_refused(asked.peer, closed_at);
+    let wait = hub.mempool_refusals().note_refused(asked.peer, close.at);
     rbitcoin_log::warn!(
         "p2p: peer {} closed the connection on mempool; it needs whitelist=mempool@<our address> (Core) or NODE_BLOOM; asking again in {} s",
         asked.peer,

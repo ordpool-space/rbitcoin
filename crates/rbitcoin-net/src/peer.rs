@@ -561,9 +561,9 @@ impl DecodeQueue {
         rx: DecodeRx,
         n: usize,
         heavy: bool,
+        after_request: bool,
         session: Option<&crate::peers::LivePeer>,
     ) -> bool {
-        let after_request = session.is_some_and(|s| s.mempool_sync.requested());
         self.q.push_back(QueuedDecode {
             rx,
             n,
@@ -2911,6 +2911,11 @@ pub async fn peer_session_with(
                         Err(NetError::Protocol("peer misbehavior threshold"))
                     }
                 }), if reading => {
+                    // Read with the frame: the writer can take the `mempool`
+                    // request on another thread before the frame is queued.
+                    let after_request = session
+                        .as_deref()
+                        .is_some_and(|s| s.mempool_sync.requested());
                     follow.ban_score = decoy_score.load(Ordering::Relaxed);
                     let frame = match frame {
                         Ok(f) => f,
@@ -3063,6 +3068,7 @@ pub async fn peer_session_with(
                             rx,
                             n,
                             false,
+                            after_request,
                             DecodeDrain {
                                 hub: hub.as_ref(),
                                 out_tx: &out_tx,
@@ -3101,6 +3107,7 @@ pub async fn peer_session_with(
                             rx,
                             n,
                             true,
+                            after_request,
                             DecodeDrain {
                                 hub: hub.as_ref(),
                                 out_tx: &out_tx,
@@ -3126,6 +3133,7 @@ pub async fn peer_session_with(
                             rx,
                             n,
                             false,
+                            after_request,
                             DecodeDrain {
                                 hub: hub.as_ref(),
                                 out_tx: &out_tx,
@@ -3138,14 +3146,21 @@ pub async fn peer_session_with(
                         .await?;
                         continue;
                     }
-                    handle_peer_frame(
+                    if let Some(s) = session.as_deref() {
+                        s.mempool_sync.set_applying_early_frame(!after_request);
+                    }
+                    let handled = handle_peer_frame(
                         frame,
                         hub.as_ref(),
                         &out_tx,
                         follow,
                         session.as_deref(),
                     )
-                    .await?;
+                    .await;
+                    if let Some(s) = session.as_deref() {
+                        s.mempool_sync.set_applying_early_frame(false);
+                    }
+                    handled?;
                     note_block_request_window(follow, n_req, &mut requested_since);
                     if misbehavior_disconnects(follow.ban_score, session.as_deref()) {
                         rbitcoin_log::warn!(
@@ -3348,7 +3363,7 @@ pub async fn peer_session_with(
         let _ = (&mut writer_task.0).await;
     }
     if let (Some(s), Some(close)) = (session.as_deref(), &peer_closed_at) {
-        crate::mempool_sync::note_closed_by_peer(hub.as_ref(), s, close.at);
+        crate::mempool_sync::note_closed_by_peer(hub.as_ref(), s, close);
     }
     drop(peer_closed_at);
     match &result {
@@ -4110,9 +4125,10 @@ async fn push_decode_frame(
     rx: DecodeRx,
     n: usize,
     heavy: bool,
+    after_request: bool,
     drain: DecodeDrain<'_>,
 ) -> Result<(), NetError> {
-    if !decode_q.push(rx, n, heavy, drain.session) {
+    if !decode_q.push(rx, n, heavy, after_request, drain.session) {
         return Ok(());
     }
     finish_decode_queue_full(
