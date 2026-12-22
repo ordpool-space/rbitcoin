@@ -5051,17 +5051,18 @@ impl MempoolHub {
     /// Drop the 1p1c parent. Does not put its conflicts back. Callers that
     /// still hold a store permit across this use [`Self::restore_replaced_async`]
     /// afterwards. A parent a concurrent spender kept is left in place, and
-    /// its trust marks and replacement rows stay with it. Returns whether the
-    /// parent was removed.
+    /// its trust marks and replacement rows stay with it. So is a parent
+    /// whose txid is back with another witness ([`Self::superseded`]).
+    /// Returns whether the parent was removed.
     fn unlink_1p1c_parent(&self, parent: &AcceptResult) -> bool {
-        let mut gone = parent.evicted.clone();
-        let spent = {
+        let mut gone = Vec::new();
+        let kept = {
             let mut g = self.lock_write();
-            let spent = g
-                .graph
-                .descendant_set(&parent.txid)
-                .is_some_and(|d| d.len() > 1);
-            if !spent {
+            let kept = Self::superseded(&g, parent)
+                || g.graph
+                    .descendant_set(&parent.txid)
+                    .is_some_and(|d| d.len() > 1);
+            if !kept {
                 for id in &parent.replaced_trust {
                     g.trust_kept.insert(*id);
                 }
@@ -5069,10 +5070,18 @@ impl MempoolHub {
                 gone.extend(g.remove_txid_tree(&parent.txid, Removal::Undo));
                 g.forget_admits(std::slice::from_ref(parent));
             }
-            spent
+            kept
         };
         self.unindex_evicted(&gone);
-        !spent
+        self.unindex_absent(&parent.evicted);
+        !kept
+    }
+
+    /// Whether the pool holds `r`'s txid with another witness: `r`'s own
+    /// entry left, and the live one belongs to the admit that brought it in,
+    /// so nothing done for `r` may remove it.
+    fn superseded(g: &ActiveMempool, r: &AcceptResult) -> bool {
+        g.graph.contains(&r.txid) && !g.graph.contains_wtxid(&r.wtxid)
     }
 
     /// Roll the package back, restoring replaced conflicts with scripts
@@ -5089,30 +5098,34 @@ impl MempoolHub {
     }
 
     /// Drop the package members and return the conflicts they replaced.
-    /// Does not put those conflicts back.
+    /// Does not put those conflicts back. A member whose txid is back with
+    /// another witness ([`Self::superseded`]) stays, and so do its conflicts
+    /// out: the live entry spends the same coins.
     fn unlink_package_accepted(&self, accepted: &[AcceptResult]) -> Vec<Transaction> {
-        let victims: Vec<Transaction> = accepted
-            .iter()
-            .flat_map(|r| r.replaced_txs.iter().cloned())
-            .collect();
-        let mut gone: Vec<Txid> = accepted
-            .iter()
-            .flat_map(|r| r.evicted.iter().copied())
-            .collect();
+        let mut victims = Vec::new();
+        let mut gone = Vec::new();
         {
             let mut g = self.lock_write();
-            for id in accepted.iter().flat_map(|r| r.replaced_trust.iter()) {
-                g.trust_kept.insert(*id);
-            }
-            for r in accepted {
+            let owned: Vec<&AcceptResult> = accepted
+                .iter()
+                .filter(|r| !Self::superseded(&g, r))
+                .collect();
+            for r in &owned {
+                victims.extend(r.replaced_txs.iter().cloned());
+                g.trust_kept.extend(&r.replaced_trust);
                 g.kept_heights.extend(&r.replaced_heights);
             }
-            for r in accepted.iter().rev() {
+            for r in owned.iter().rev() {
                 gone.extend(g.remove_txid_tree(&r.txid, Removal::Undo));
             }
-            g.forget_admits(accepted);
+            for r in owned {
+                g.forget_admits(std::slice::from_ref(r));
+            }
         }
         self.unindex_evicted(&gone);
+        for r in accepted {
+            self.unindex_absent(&r.evicted);
+        }
         victims
     }
 
@@ -5320,16 +5333,31 @@ impl MempoolHub {
     }
 
     /// Drop the relay rows of the txs a committed admit replaced or
-    /// evicted.
+    /// evicted, except one that is back in the pool.
     fn unindex_displaced(&self, r: &AcceptResult) {
-        for old in &r.replaced {
-            self.unindex_txid(old);
-        }
         debug_assert!(
             !r.evicted.contains(&r.txid),
             "a successful admit is not in its own eviction set"
         );
-        self.unindex_evicted(&r.evicted);
+        self.unindex_absent(&r.replaced);
+        self.unindex_absent(&r.evicted);
+    }
+
+    /// [`Self::unindex_evicted`] for the txs of `txids` the pool does not
+    /// hold. The pool lock spans the check and the rows, so a tx admitted
+    /// again gets its rows after this, never before.
+    fn unindex_absent(&self, txids: &[Txid]) {
+        if txids.is_empty() {
+            return;
+        }
+        {
+            let g = self.lock_read();
+            for txid in txids.iter().filter(|t| !g.graph.contains(t)) {
+                self.unindex_txid(txid);
+            }
+        }
+        self.note_template_update();
+        self.publish_fee_floor();
     }
 
     /// [`Self::insert_relay_rows`] for a 1p1c member or a kept parent,
@@ -9144,11 +9172,12 @@ impl MempoolHub {
 
     #[doc(hidden)]
     pub fn live_accept_result(&self, txid: &Txid) -> Option<AcceptResult> {
-        let (txid, fee_sat, weight, slot, seq) = {
+        let (txid, wtxid, fee_sat, weight, slot, seq) = {
             let g = self.lock_read();
             let e = g.graph.get(txid)?;
             (
                 e.txid,
+                e.wtxid,
                 e.fee_sat,
                 e.adjusted_weight(g.graph.bytes_per_sigop()),
                 e.slot,
@@ -9159,6 +9188,7 @@ impl MempoolHub {
         let began = seq;
         Some(AcceptResult {
             txid,
+            wtxid,
             fee_sat,
             modified_fee_sat: rbitcoin_consensus::policy::modified_fee_sat(
                 fee_sat,

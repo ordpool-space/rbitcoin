@@ -10952,6 +10952,196 @@ fn kept_pair_parent_back_with_another_witness_gets_no_relay_rows() {
     );
 }
 
+/// A 1p1c pair on a pad of its own whose parent has a second valid witness:
+/// the pad, the pool, the pair's parent and child, the same parent with the
+/// other witness, and the coin the parent spends.
+struct TwoWitnessPair {
+    parent: Transaction,
+    child: Transaction,
+    other: Transaction,
+    coin: TxOut,
+    hub: Arc<MempoolHub>,
+    _mp_dir: rbitcoin_store::testutil::TempDir,
+    _pad: (Arc<Query>, rbitcoin_store::testutil::TempDir),
+}
+
+fn two_witness_pair() -> TwoWitnessPair {
+    let (store, q, cbs) = copy_maturity_pad(3);
+    let ws = drop_true_script();
+    let funding = v2_spend(
+        &[OutPoint::new(cbs[1], 0)],
+        vec![TxOut {
+            value: bitcoin::Amount::from_sat(COINBASE_SAT - 50_000),
+            script_pubkey: bitcoin::ScriptBuf::new_p2wsh(&ws.wscript_hash()),
+        }],
+    );
+    connect_block_with(&q, vec![funding.clone()]);
+    let (mp_dir, hub) = open_relay_hub(Arc::clone(&q));
+    hub.lock_write().note_evicted_feerate(5_000);
+    let left = COINBASE_SAT - 50_000 - 100;
+    let with_item = |item: u8| {
+        let mut tx = v2_spend(
+            &[OutPoint::new(funding.compute_txid(), 0)],
+            vec![pay_true(left)],
+        );
+        tx.input[0].witness = bitcoin::Witness::from_slice(&[vec![item], ws.to_bytes()]);
+        tx
+    };
+    let (parent, other) = (with_item(1), with_item(2));
+    let child = v2_spend(
+        &[OutPoint::new(parent.compute_txid(), 0)],
+        vec![pay_true(left - 50_000)],
+    );
+    let err = from_peer(&hub, &parent, 7).expect_err("below the floor");
+    assert!(
+        matches!(err, AcceptError::Policy("mempool min fee")),
+        "{err:?}"
+    );
+    TwoWitnessPair {
+        parent,
+        child,
+        other,
+        coin: funding.output[0].clone(),
+        hub,
+        _mp_dir: mp_dir,
+        _pad: (q, store),
+    }
+}
+
+/// Take `gone` out of the pool, then admit `other`, a spend of `coin`, with
+/// no relay rows.
+fn swap_in(hub: &Arc<MempoolHub>, gone: &[Txid], other: &Transaction, coin: &TxOut) {
+    hub.remove_for_block(gone);
+    // A fee delta lifts it over the floor on its own.
+    hub.lock_write()
+        .accept_tx_with(
+            other,
+            &rbitcoin_mempool::accept::MapUtxoProvider {
+                map: std::collections::HashMap::from([(
+                    other.input[0].previous_output,
+                    rbitcoin_mempool::Coin {
+                        txout: coin.clone(),
+                        create_height: 1,
+                        create_mtp: 0,
+                        is_coinbase: false,
+                        create_fk: None,
+                    },
+                )]),
+            },
+            rbitcoin_mempool::ChainTipCtx::default(),
+            1_000_000,
+            true,
+            None,
+            rbitcoin_mempool::SiblingEviction::On,
+        )
+        .expect("the spend enters");
+}
+
+/// A 1p1c parent whose txid is back with another witness when its child
+/// fails is not taken back: the live entry belongs to the admit that
+/// brought it in.
+#[test]
+fn pair_take_back_keeps_a_parent_back_with_another_witness() {
+    let p = two_witness_pair();
+    let hub = &p.hub;
+    let pid = p.parent.compute_txid();
+    let release = ReleaseTentative(&hub.pause_after_tentative_commit);
+    hub.pause_after_tentative_commit
+        .store(true, Ordering::Release);
+    // A cap far below the child's feerate: the child fails it after the
+    // parent committed.
+    let mut pair =
+        Box::pin(hub.accept_tx_from_work(p.child.clone(), TxOrigin::Relay(Some(8)), Some(1_000)));
+    block_on(async {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while !hub.tentative_commit_parked.load(Ordering::Acquire) {
+            let ready = std::future::poll_fn(|cx| {
+                std::task::Poll::Ready(std::future::Future::poll(pair.as_mut(), cx).is_ready())
+            })
+            .await;
+            assert!(!ready, "the pair finished before its parent was held");
+            assert!(Instant::now() < deadline, "the pair parent did not commit");
+            tokio::task::yield_now().await;
+        }
+    });
+    swap_in(hub, &[pid], &p.other, &p.coin);
+
+    drop(release);
+    let err = block_on(pair).expect_err("the child fails the cap");
+    assert!(matches!(err, AcceptError::Policy(_)), "{err:?}");
+    assert!(
+        hub.lock_read()
+            .graph
+            .contains_wtxid(&p.other.compute_wtxid()),
+        "the take-back removed the other witness"
+    );
+}
+
+/// A 1p1c pair taken back because its child is gone leaves a parent whose
+/// txid is back with another witness in the pool.
+#[test]
+fn trimmed_pair_keeps_a_parent_back_with_another_witness() {
+    let p = two_witness_pair();
+    let hub = &p.hub;
+    let ids = [p.parent.compute_txid(), p.child.compute_txid()];
+    let hub_h = Arc::clone(hub);
+    let (other, coin) = (p.other.clone(), p.coin.clone());
+    hub.set_pair_check_hooks(move || swap_in(&hub_h, &ids, &other, &coin), || ());
+    let res = block_on(hub.accept_tx_from_work(p.child.clone(), TxOrigin::Relay(Some(8)), None));
+    assert!(res.is_err(), "the pair was taken back: {res:?}");
+    assert!(!hub.contains(&ids[1]));
+    assert!(
+        hub.lock_read()
+            .graph
+            .contains_wtxid(&p.other.compute_wtxid()),
+        "the pair's take-back removed the other witness"
+    );
+}
+
+/// A conflict the pair's parent replaced can be back in the pool before the
+/// pair is published. It keeps the relay rows its own admit gave it.
+#[test]
+fn pair_publication_keeps_the_rows_of_a_conflict_back_in_the_pool() {
+    // A pad of its own: the hook turns its tx index off.
+    let (_store, q, cbs) = copy_maturity_pad(3);
+    let (_mp_dir, hub) = open_relay_hub(Arc::clone(&q));
+    let victim = spend_true(cbs[0], 1_000, ScriptBuf::from_bytes(vec![0x51]));
+    let victim_id = victim.compute_txid();
+    hub.admit(&victim).expect("victim");
+    let (parent, child) = cpfp_pair(cbs[0], 50_000, 500_000, false);
+    let ids = [parent.compute_txid(), child.compute_txid()];
+    assert!(hub.try_note_extra_compact(&parent));
+    keep_on_pair_path(&hub, &parent, 50_000);
+
+    let coin = pay_true(COINBASE_SAT);
+    let hub_h = Arc::clone(&hub);
+    let q_h = Arc::clone(&q);
+    hub.set_pair_check_hooks(
+        move || {
+            assert!(
+                !hub_h.contains(&victim_id),
+                "the parent replaced the victim"
+            );
+            // Both members leave for a reason the check cannot read, so the
+            // pair is neither published nor taken back.
+            hub_h.remove_for_block(&ids);
+            q_h.set_tx_index(false);
+            swap_in(&hub_h, &[], &victim, &coin);
+            let back = hub_h.live_accept_result(&victim_id).expect("live");
+            hub_h.publish_indexed(&victim, &back, std::slice::from_ref(&coin));
+            assert!(hub_h.relay_indexed(&victim_id));
+        },
+        || (),
+    );
+    let _ = block_on(hub.accept_tx_from_work(child, TxOrigin::Relay(Some(8)), None));
+    q.set_tx_index(true);
+    assert!(hub.contains(&victim_id));
+    assert!(
+        hub.relay_indexed(&victim_id),
+        "the pair's publication took the rows of a live tx"
+    );
+}
+
 /// A block that confirms a kept 1p1c parent cannot land between the
 /// parent's check and its relay rows: the check holds the write lock the
 /// block needs, so the block lands after the rows and removes them.
