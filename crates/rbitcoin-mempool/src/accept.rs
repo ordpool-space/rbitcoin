@@ -170,6 +170,9 @@ pub fn relay_floor(
 #[derive(Debug, Clone)]
 pub struct AcceptResult {
     pub txid: Txid,
+    /// The admitted witness. The pool can hold `txid` with another one later;
+    /// that entry belongs to the admit that brought it in.
+    pub wtxid: Wtxid,
     pub fee_sat: u64,
     pub modified_fee_sat: u64,
     /// Sigop-adjusted weight; `vsize = ceil(weight / 4)` is Core's `m_vsize`.
@@ -2110,6 +2113,7 @@ impl ActiveMempool {
 
         Ok(AcceptResult {
             txid,
+            wtxid: prep.wtxid,
             fee_sat,
             modified_fee_sat: policy::modified_fee_sat(fee_sat, prep.fee_delta),
             weight: adj_weight,
@@ -2169,6 +2173,7 @@ impl ActiveMempool {
         let (conflict_set, fee_sat, weight) = self.plan_after_script(tx, &prep)?;
         Ok(AcceptResult {
             txid: prep.txid,
+            wtxid: prep.wtxid,
             fee_sat,
             modified_fee_sat: policy::modified_fee_sat(fee_sat, prep.fee_delta),
             weight,
