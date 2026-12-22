@@ -9816,3 +9816,37 @@ fn exact_resend_of_a_pooled_reconsiderable_parent_keeps_parked_orphans() {
     assert_eq!(mp.orphan_count(), 1, "an exact resend erases nothing");
     assert!(!mp.try_recent_reject(&live_p.compute_wtxid()));
 }
+
+/// A promoted orphan keeps its announcer as origin. When it then fails only
+/// on fee, it pairs with that announcer's waiting child, on the async relay
+/// path as on the sync one.
+#[test]
+fn promoted_fee_rejected_orphan_pairs_with_its_announcers_child() {
+    let (_store, q, cbs) = pad_cbs(3);
+    let (_mp_dir, hub) = open_relay_hub(Arc::clone(&q));
+    let g = spend_true(cbs[0], 10_000, op_true_script());
+    let p = v2_spend(
+        &[OutPoint::new(g.compute_txid(), 0)],
+        vec![pay_true(g.output[0].value.to_sat())],
+    );
+    let c = v2_spend(
+        &[OutPoint::new(p.compute_txid(), 0)],
+        vec![pay_true(p.output[0].value.to_sat() - 50_000)],
+    );
+    assert!(matches!(
+        peer_tx(&hub, &p, 7),
+        Err(AcceptError::Orphaned { .. })
+    ));
+    assert!(matches!(
+        peer_tx(&hub, &c, 7),
+        Err(AcceptError::Orphaned { .. })
+    ));
+    assert_eq!(hub.orphan_count(), 2);
+
+    peer_tx(&hub, &g, 8).expect("grandparent");
+    assert!(
+        hub.contains(&p.compute_txid()) && hub.contains(&c.compute_txid()),
+        "the promoted parent pairs with peer 7's child"
+    );
+    assert_eq!(hub.orphan_count(), 0);
+}
