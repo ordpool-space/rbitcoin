@@ -10096,3 +10096,37 @@ fn deferred_txid_inv_of_a_reconsiderable_tx_is_not_fetched() {
         "the deferred announcement of a reconsiderable tx is dropped"
     );
 }
+
+/// Core drops an exact resend of a pooled tx in `AlreadyHaveTx`, before
+/// `Find1P1CPackage`. A resent fee-rejected parent that is now pooled
+/// under the same wtxid answers `Duplicate` and leaves the sender's parked
+/// witness of a pooled child alone.
+#[test]
+fn exact_resend_of_a_pooled_reconsiderable_parent_keeps_parked_orphans() {
+    let (_store, q, cbs) = pad_cbs(3);
+    let (_mp_dir, mp) = open_relay_hub(Arc::clone(&q));
+    let peer = 7;
+    let live_p = spend_true(cbs[0], 10_000, op_true_script());
+    mp.note_reconsiderable_reject(live_p.compute_wtxid());
+    mp.admit(&live_p).expect("live parent");
+    let live_c = spend_vout(
+        OutPoint::new(live_p.compute_txid(), 0),
+        COINBASE_SAT - 20_000,
+    );
+    mp.admit(&live_c).expect("live child");
+    let mut alt_c = live_c.clone();
+    alt_c.input[0].witness = Witness::from_slice(&[vec![0x02]]);
+    mp.lock_write().orphanage.insert_from(
+        alt_c.clone(),
+        BTreeSet::from([live_p.compute_txid()]),
+        Some(peer),
+    );
+    assert_eq!(mp.orphan_count(), 1);
+
+    assert_eq!(
+        peer_tx(&mp, &live_p, peer).expect_err("pooled"),
+        AcceptError::Duplicate(live_p.compute_txid())
+    );
+    assert_eq!(mp.orphan_count(), 1, "an exact resend erases nothing");
+    assert!(!mp.try_recent_reject(&live_p.compute_wtxid()));
+}
