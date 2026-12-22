@@ -7361,6 +7361,26 @@ impl MempoolHub {
         let Some(rejected) = self.try_is_wtxid_rejected(wtxid) else {
             return WtxidInvState::Contended;
         };
+        // A live local tx in isolated broadcast is asked back even when a
+        // reject from before its local submission is still on record, so only
+        // that case reads the pool past a reject.
+        let local_return = if rejected && can_ask_back && self.isolated_broadcast() {
+            let Some(g) = self.read_or_contended() else {
+                return WtxidInvState::Contended;
+            };
+            let live = g.graph.txid_for_wtxid(wtxid);
+            drop(g);
+            match live.map(|txid| self.try_skip_standing_inv(&txid)) {
+                Some(Some(local)) => local,
+                Some(None) => return WtxidInvState::Contended,
+                None => false,
+            }
+        } else {
+            false
+        };
+        if local_return {
+            return WtxidInvState::NeedFetch;
+        }
         if rejected {
             let id = peer.as_ref().map_or(0, |(id, _)| *id);
             rbitcoin_log::debug!(

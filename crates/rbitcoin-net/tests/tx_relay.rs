@@ -9850,3 +9850,62 @@ fn promoted_fee_rejected_orphan_pairs_with_its_announcers_child() {
     );
     assert_eq!(hub.orphan_count(), 0);
 }
+
+/// A local tx in isolated broadcast is asked back when a peer announces it,
+/// also when the same tx from a peer was fee-rejected before the local
+/// submission. Its return ends the isolated sends. A fee-rejected tx that is
+/// not local stays suppressed.
+#[test]
+fn isolated_local_tx_is_asked_back_after_an_earlier_fee_reject() {
+    use rbitcoin_net::peer::{on_inv_txid, on_inv_wtxid, on_tx, PeerFollowState};
+
+    let RelayNode {
+        _store,
+        _mp_dir,
+        hub,
+        mp,
+        peer,
+        _peers,
+        cbs,
+    } = relay_node_with_peer();
+    mp.set_isolated_broadcast(true);
+    let asks_back = |tx: &Transaction| {
+        let mut capped = false;
+        let scan = std::cell::OnceCell::new();
+        (
+            on_inv_wtxid(&hub, Some(&peer), true, &tx.compute_wtxid(), &mut capped).is_some(),
+            on_inv_txid(
+                &hub,
+                Some(&peer),
+                true,
+                &tx.compute_txid(),
+                &mut capped,
+                &scan,
+            )
+            .is_some(),
+        )
+    };
+
+    let (parent, child) = cpfp_pair(cbs[0], 0, 50_000, false);
+    assert!(matches!(
+        peer_tx(&mp, &parent, peer.id),
+        Err(AcceptError::Policy("min relay fee"))
+    ));
+    assert_eq!(asks_back(&parent), (false, false), "not local, not live");
+
+    mp.accept_package(&[parent.clone(), child])
+        .expect("local package");
+    let txid = parent.compute_txid();
+    assert!(mp.skip_standing_inv(&txid));
+    assert!(mp.try_reconsiderable_reject(&parent.compute_wtxid()));
+    assert_eq!(asks_back(&parent), (true, true), "the local tx came back");
+
+    let (out_tx, _out_rx) = peer_out_channel();
+    let mut follow = PeerFollowState::new();
+    block_on(on_tx(&hub, &out_tx, &mut follow, Some(&peer), &parent)).expect("returned tx");
+    assert!(
+        !mp.skip_standing_inv(&txid),
+        "the return ends the isolated sends"
+    );
+    assert_eq!(asks_back(&parent), (false, false), "live and not local");
+}

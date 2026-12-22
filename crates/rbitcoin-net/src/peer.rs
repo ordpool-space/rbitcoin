@@ -6298,16 +6298,22 @@ pub fn on_inv_txid(
     // a live node calls this on the blocking pool (`collect_inv_items_job`).
     crate::reactor::assert_not_reactor("txid inv store lookup");
     let mp = hub.mempool()?;
-    // Core `AlreadyHaveTx`: a recent reject (hard or reconsiderable) is not
-    // asked for again via inv, from this peer or another. Orphan parent
-    // resolution bypasses `recent_rejects_reconsiderable` separately.
-    if mp.is_recent_reject_txid(txid) || mp.is_reconsiderable_reject_txid(txid) {
-        return None;
-    }
-    // Core `AlreadyHaveTx` does not ask the orphanage by txid: a parked
-    // witness may not be the one announced.
-    if mp.try_contains(txid) && !asks_back_local_tx(mp, session, txid) {
-        return None;
+    // A live local tx in isolated broadcast is asked back even when a reject
+    // from before its local submission is still on record: its return ends
+    // the isolated sends.
+    if !(asks_back_local_tx(mp, session, txid) && mp.try_contains(txid)) {
+        // Core `AlreadyHaveTx`: a recent reject (hard or reconsiderable) is
+        // not asked for again via inv, from this peer or another. Orphan
+        // parent resolution bypasses `recent_rejects_reconsiderable`
+        // separately.
+        if mp.is_recent_reject_txid(txid) || mp.is_reconsiderable_reject_txid(txid) {
+            return None;
+        }
+        // Core `AlreadyHaveTx` does not ask the orphanage by txid: a parked
+        // witness may not be the one announced.
+        if mp.try_contains(txid) {
+            return None;
+        }
     }
     if let Some(s) = session {
         let wtxid_peers =
