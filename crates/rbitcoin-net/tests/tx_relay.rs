@@ -9618,3 +9618,51 @@ fn assert_1p1c_cap_and_missing_prevout_matrix(
         "stuck MissingPrevout child stays parked without caching"
     );
 }
+
+/// An announcer update waiting for the mempool write lock does not hold
+/// `parent_req`, so a session's due-parent pass still returns while the
+/// write lock is held elsewhere.
+#[test]
+fn announcer_update_waiting_on_write_lock_leaves_parent_tracker_free() {
+    let (_store, q, _cbs) = pad_cbs(3);
+    let (_mp_dir, mp) = open_relay_hub(Arc::clone(&q));
+    let wtxid = Wtxid::from_byte_array([7; 32]);
+
+    let (locked_tx, locked_rx) = std::sync::mpsc::channel();
+    let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+    let hold = Arc::clone(&mp);
+    let holder = std::thread::spawn(move || {
+        let _g = hold.lock_write();
+        locked_tx.send(()).unwrap();
+        release_rx.recv().unwrap();
+    });
+    locked_rx.recv().unwrap();
+
+    let fin = Arc::clone(&mp);
+    let finisher = std::thread::spawn(move || {
+        block_on(fin.finish_parked_orphan_announcers(wtxid, vec![5], None))
+    });
+    // The update queues behind the held write lock. Give it the time to
+    // reach that wait, and watch whether it takes `parent_req` meanwhile.
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while Instant::now() < deadline && mp.parent_req.try_lock().is_ok() {
+        std::thread::yield_now();
+    }
+
+    let (done_tx, done_rx) = std::sync::mpsc::channel();
+    let due = Arc::clone(&mp);
+    let taker = std::thread::spawn(move || {
+        let got = due.take_due_parent_getdata(5, u64::MAX);
+        let _ = done_tx.send(got.len());
+    });
+    let returned = done_rx.recv_timeout(Duration::from_secs(5));
+    release_tx.send(()).unwrap();
+    holder.join().unwrap();
+    finisher.join().unwrap();
+    taker.join().unwrap();
+    assert_eq!(
+        returned,
+        Ok(0),
+        "take_due_parent_getdata must not wait for the mempool write lock"
+    );
+}
