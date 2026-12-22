@@ -65,8 +65,8 @@ pub mod testutil;
 pub use accept::{
     check_mempool_structural, check_transaction, trust_keeps_structural, AcceptError,
     AcceptFailureRecord, AcceptResult, AcceptStageUs, ActiveMempool, ChainPrevout, ChainTipCtx,
-    Coin, PrepareOpts, PreparedAdmit, SiblingEviction, TestedMembers, UtxoProvider,
-    DEFAULT_MAX_MEMPOOL_WEIGHT, MAX_PACKAGE_COUNT, MAX_PACKAGE_WEIGHT,
+    Coin, PackageFloorCheck, PrepareOpts, PreparedAdmit, SiblingEviction, TestedMembers,
+    UtxoProvider, DEFAULT_MAX_MEMPOOL_WEIGHT, MAX_PACKAGE_COUNT, MAX_PACKAGE_WEIGHT,
 };
 pub use core_dat::{CoreDatTx, CoreMempoolDat};
 pub use error::MempoolError;
@@ -82,7 +82,7 @@ pub use graph::{
     frontier_feerate_from_chunks, weight_above_from_chunks, Chunk, Cluster, MempoolGraphStats,
     SelectBudget, Selected, StockAbove, TxEntry, TxGraph, MAX_CLUSTER_COUNT, MAX_CLUSTER_VSIZE,
 };
-pub use orphanage::{OrphanHold, OrphanSnapshot, Orphanage, PromoteOutcome};
+pub use orphanage::{OrphanSnapshot, Orphanage, PromoteOutcome};
 pub use packed::VinAux;
 #[doc(hidden)]
 pub use sequence::{PoolSequence, REMOVED_ROWS};

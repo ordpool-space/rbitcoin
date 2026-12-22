@@ -3609,7 +3609,8 @@ mod accept_mutant_pins {
             matches!(&err, AcceptError::Orphaned { missing, fresh: true, .. } if *missing == both),
             "{err}"
         );
-        assert!(mp.pair_child(&parent, 1, |_| false).is_none());
+        assert!(mp.pair_child(&parent, 1, |_, _| false).is_none());
+        assert_pair_child_and_floor_checks(&mut mp);
 
         // One dead slot vs one live slot compacts on slot count even when dead bytes < live bytes.
         let slot_dir = tmp_dir();
@@ -3630,6 +3631,63 @@ mod accept_mutant_pins {
         assert!(mp_slot.store.meta().slot_cap >= 8);
         assert!(!mp_slot.store.body_compaction_due().unwrap());
         assert!(mp_slot.maybe_compact().unwrap().is_some());
+    }
+
+    fn assert_pair_child_and_floor_checks(mp: &mut ActiveMempool) {
+        let (p_ops, p_utxos) = chain_coins(&[100_000, 100_000]);
+        let gp = spend_tx(p_ops[0], 90_000);
+        mp.accept_tx(&gp, &p_utxos, TIP_OK).unwrap();
+        let lp = spend_tx(OutPoint::new(gp.compute_txid(), 0), 90_000);
+        let lpid = lp.compute_txid();
+        let c_old = spend_tx(OutPoint::new(lpid, 0), 80_000);
+        let c_new = spend_tx(OutPoint::new(lpid, 0), 70_000);
+        let c_other_peer = spend_tx(OutPoint::new(lpid, 0), 60_000);
+        mp.park_orphan_from(&c_old, BTreeSet::from([lpid]), Some(7));
+        mp.park_orphan_from(&c_new, BTreeSet::from([lpid]), Some(7));
+        mp.park_orphan_from(&c_other_peer, BTreeSet::from([lpid]), Some(8));
+        assert_eq!(
+            mp.pair_child(&lp, 7, |_, _| false)
+                .map(|t| t.compute_txid()),
+            Some(c_new.compute_txid())
+        );
+        assert_eq!(
+            mp.pair_child(&lp, 7, |w, _| *w == c_new.compute_wtxid())
+                .map(|t| t.compute_txid()),
+            Some(c_old.compute_txid())
+        );
+        assert!(mp.pair_child(&lp, 9, |_, _| false).is_none());
+        assert_eq!(
+            mp.package_clears_floor(&lp, &c_new, &p_utxos, (0, 0)),
+            rbitcoin_mempool::PackageFloorCheck::Clears
+        );
+        assert_eq!(
+            mp.package_clears_floor(&lp, &c_new, &p_utxos, (0, i64::MAX)),
+            rbitcoin_mempool::PackageFloorCheck::Clears
+        );
+        assert_eq!(
+            mp.package_clears_floor(&lp, &c_new, &p_utxos, (0, -100_000)),
+            rbitcoin_mempool::PackageFloorCheck::BelowFloor
+        );
+        let neg_child = spend_tx(OutPoint::new(lpid, 0), 95_000);
+        assert_eq!(
+            mp.package_clears_floor(&lp, &neg_child, &p_utxos, (0, 0)),
+            rbitcoin_mempool::PackageFloorCheck::NegativeFee
+        );
+        let oob_child = spend_tx(OutPoint::new(lpid, 5), 50_000);
+        assert_eq!(
+            mp.package_clears_floor(&lp, &oob_child, &p_utxos, (0, 0)),
+            rbitcoin_mempool::PackageFloorCheck::MissingPrevout(OutPoint::new(lpid, 5))
+        );
+        assert!(!mp.parent_clears_floor(&lp, &p_utxos, 0));
+        assert!(mp.parent_clears_floor(&lp, &p_utxos, 10_000));
+        let mut dust_p = spend_tx(p_ops[1], 100_000);
+        dust_p
+            .output
+            .push(rbitcoin_consensus::testutil::op_true_out(0));
+        assert!(!mp.parent_clears_floor(&dust_p, &p_utxos, 50_000));
+        let claimed = mp.orphanage.claim_children_of(&lpid, |_| false);
+        assert_eq!(claimed.len(), 3);
+        assert!(mp.pair_child(&lp, 7, |_, _| false).is_none());
     }
 }
 

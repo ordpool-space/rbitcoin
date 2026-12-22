@@ -396,18 +396,16 @@ fn raised_min_relay_one_parent_one_child(life: &mut Life) {
         life.accept(&lp),
         Err(AcceptError::Policy("min relay fee"))
     ));
-    let missing = BTreeSet::from([lpid]);
     let sib = spend_tx(out(lpid, 0), 49_899);
-    assert!(life
-        .mp
-        .try_one_parent_package(&sib, &missing, &life.chain, (0, 0))
-        .is_none());
+    assert_eq!(
+        life.mp.package_clears_floor(&lp, &sib, &life.chain, (0, 0)),
+        rbitcoin_mempool::PackageFloorCheck::BelowFloor
+    );
     let payer = spend_all(&[out(lpid, 1), life.chain.fund(100_000)], 1_000);
     assert_eq!(
         life.mp
-            .try_one_parent_package(&payer, &missing, &life.chain, (0, 0))
-            .map(|p| p.compute_txid()),
-        Some(lpid)
+            .package_clears_floor(&lp, &payer, &life.chain, (0, 0)),
+        rbitcoin_mempool::PackageFloorCheck::Clears
     );
 
     let extra = spend_tx(life.chain.fund(100_000), 99_800);
@@ -566,20 +564,18 @@ fn sigop_rbf_package_and_cluster(life: &mut Life) {
     drop_live(&mut life.mp);
     restore_sigop_knobs(&mut life.mp);
 
-    let pid = parent.compute_txid();
-    let missing = BTreeSet::from([pid]);
     assert!(matches!(
         life.mp.accept_tx(&parent, &utxos, TIP_OK),
         Err(AcceptError::Policy("min relay fee"))
     ));
     assert_eq!(
-        life.mp.try_one_parent_package(&child, &missing, &utxos, (0, 0)),
-        None
+        life.mp.package_clears_floor(&parent, &child, &utxos, (0, 0)),
+        rbitcoin_mempool::PackageFloorCheck::BelowFloor
     );
     life.mp.set_bytes_per_sigop(0);
     assert_eq!(
-        life.mp.try_one_parent_package(&child, &missing, &utxos, (0, 0)),
-        Some(parent)
+        life.mp.package_clears_floor(&parent, &child, &utxos, (0, 0)),
+        rbitcoin_mempool::PackageFloorCheck::Clears
     );
     restore_sigop_knobs(&mut life.mp);
 
@@ -998,8 +994,6 @@ fn one_parent_package_size_sums_member_vsizes() {
     };
     let parent = witnessed(spend_tx(life.chain.fund(100_000), 100_000));
     let pid = parent.compute_txid();
-    life.mp.remember_extra_compact(&parent);
-    let missing = BTreeSet::from([pid]);
     let child_paying = |fee: u64| witnessed(spend_tx(out(pid, 0), 100_000 - fee));
 
     let (pw, cw) = (
@@ -1014,14 +1008,14 @@ fn one_parent_package_size_sums_member_vsizes() {
     let short = child_paying(member_vsizes - 1);
     assert_eq!(
         life.mp
-            .try_one_parent_package(&short, &missing, &life.chain, (0, 0)),
-        None
+            .package_clears_floor(&parent, &short, &life.chain, (0, 0)),
+        rbitcoin_mempool::PackageFloorCheck::BelowFloor
     );
     let exact = child_paying(member_vsizes);
     assert_eq!(
         life.mp
-            .try_one_parent_package(&exact, &missing, &life.chain, (0, 0)),
-        Some(parent)
+            .package_clears_floor(&parent, &exact, &life.chain, (0, 0)),
+        rbitcoin_mempool::PackageFloorCheck::Clears
     );
     restore_sigop_knobs(&mut life.mp);
     let _ = std::fs::remove_dir_all(&dir);

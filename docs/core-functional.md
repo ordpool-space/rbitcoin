@@ -231,10 +231,7 @@ of that script is `submitblock` + archive `getblockstats`. `feature_port.py`
 runs: the shim maps `-bind`/`-port` to `--listen` on those sockets, and a
 P2P port another process holds fails startup with Core's
 `Error: Unable to bind to …` InitError (#1485).
-`p2p_opportunistic_1p1c.py` is skip (`core-net-policy`): a peer's low-fee
-parent and its child are admitted together only when the child spends the
-parent's 0-value anchor (#1407). Core does this for any low-fee parent, and
-ignores a re-announced parent that failed only on fee.
+`p2p_opportunistic_1p1c.py` is `run`: reconsiderable fee rejects, same-peer orphan-and-refetch 1p1c (`Find1P1CPackage`), live mempool prevouts in package floor checks, and the orphanage's global announcement latency-score cap.
 `p2p_eviction.py` is skip (`core-net-policy`). The skip was recorded when protection kept 8 longest-connected peers, which covered that script's 21-peer set and rejected its extra inbound. Selection now follows Core's `SelectNodeToEvict` (half of the rest by uptime); the script has not been run against it.
 `feature_filelock.py` is skip (`harness`): the node exclusive-locks `{datadir}`
 (unit + shim InitError tests). Core `-wallet` SQLite flock and `-blocksdir`
@@ -263,7 +260,7 @@ ship PR (see [`releases.md`](./releases.md)). The `release-extra` job in
 `release-gate.yml` fails when a ship PR did not get a green
 `core-functional`, `overlay-functional`, `warnet-example`, and
 `consensus-spec`.
-The `core-functional` job is **30 minutes** (79 `test_runner` jobs: 73
+The `core-functional` job is **30 minutes** (80 `test_runner` jobs: 74
 inventory `run`; Core expands transport twins and `wallet_txn_*` flags).
 
 When that job is red, the inner loop is **local**, not another CI wait.

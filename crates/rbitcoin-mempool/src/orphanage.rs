@@ -22,7 +22,6 @@
 use bitcoin::{Transaction, Txid, Wtxid};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::num::NonZeroU64;
-use std::sync::{Arc, Mutex};
 
 /// Reserved orphan weight per peer.
 pub const ORPHAN_RESERVED_WEIGHT_PER_PEER: u64 = 404_000;
@@ -142,40 +141,11 @@ pub struct Orphanage {
     next_seq: u64,
     max_weight: u64,
     max_count: usize,
-    /// Wtxids an admit in progress judges itself, with a count per caller.
-    /// Promotion and 1p1c pairing leave a held orphan parked. A leaf lock
-    /// of its own, so an [`OrphanHold`] releases without the pool lock.
-    held: Arc<Mutex<HashMap<Wtxid, u32>>>,
     evicted: EvictionTally,
     /// When the first eviction in [`Self::evicted`] was summarized for.
     evicted_since_ms: Option<u64>,
     /// When the last INFO summary went out.
     summary_at_ms: Option<u64>,
-}
-
-/// One [`Orphanage::hold`] of a wtxid. Dropping it releases the hold.
-#[must_use = "the hold ends when this guard drops"]
-#[derive(Debug)]
-pub struct OrphanHold {
-    held: Arc<Mutex<HashMap<Wtxid, u32>>>,
-    wtxid: Wtxid,
-}
-
-impl Drop for OrphanHold {
-    fn drop(&mut self) {
-        let mut held = lock_held(&self.held);
-        if let Some(n) = held.get_mut(&self.wtxid) {
-            *n -= 1;
-            if *n == 0 {
-                held.remove(&self.wtxid);
-            }
-        }
-    }
-}
-
-/// The held set stays usable after a holder panicked under its lock.
-fn lock_held(held: &Mutex<HashMap<Wtxid, u32>>) -> std::sync::MutexGuard<'_, HashMap<Wtxid, u32>> {
-    held.lock().unwrap_or_else(|e| e.into_inner())
 }
 
 fn tx_input_score(tx: &Transaction) -> u64 {
@@ -202,7 +172,6 @@ impl Orphanage {
             next_seq: 0,
             max_weight: max_weight.max(MAX_ORPHAN_TX_WEIGHT),
             max_count: max_count.max(1),
-            held: Arc::new(Mutex::new(HashMap::new())),
             evicted: EvictionTally::default(),
             evicted_since_ms: None,
             summary_at_ms: None,
@@ -664,21 +633,6 @@ impl Orphanage {
         }
     }
 
-    /// Keep `wtxid` out of promotion and 1p1c pairing until the returned
-    /// guard drops, also when the holder unwinds or its future is dropped.
-    /// Holds nest.
-    pub fn hold(&self, wtxid: Wtxid) -> OrphanHold {
-        *lock_held(&self.held).entry(wtxid).or_default() += 1;
-        OrphanHold {
-            held: Arc::clone(&self.held),
-            wtxid,
-        }
-    }
-
-    pub fn is_held(&self, wtxid: &Wtxid) -> bool {
-        lock_held(&self.held).contains_key(wtxid)
-    }
-
     /// Claim orphans waiting on `parent` for in-place promotion (Core
     /// `AddChildrenToWorkSet`). Orphans stay in `by_wtxid` with a nonzero
     /// `claim` token until [`Self::finish_promote`] settles them, so
@@ -698,7 +652,6 @@ impl Orphanage {
         let candidates: Vec<Wtxid> = children.iter().copied().collect();
         let mut out = Vec::with_capacity(candidates.len());
         for cid in candidates {
-            let held = self.is_held(&cid);
             let Some(e) = self.by_wtxid.get(&cid) else {
                 continue;
             };
@@ -709,9 +662,6 @@ impl Orphanage {
                 if let Some(e) = self.by_wtxid.get_mut(&cid) {
                     e.recheck = true;
                 }
-                continue;
-            }
-            if held {
                 continue;
             }
             let token = self.alloc_claim();
@@ -800,9 +750,9 @@ impl Orphanage {
         let gone: Vec<Wtxid> = children
             .iter()
             .filter(|w| {
-                self.by_wtxid
-                    .get(*w)
-                    .is_some_and(|e| e.announcers.contains_key(&peer) && pooled(&e.txid))
+                self.by_wtxid.get(*w).is_some_and(|e| {
+                    e.claim.is_none() && e.announcers.contains_key(&peer) && pooled(&e.txid)
+                })
             })
             .copied()
             .collect();
