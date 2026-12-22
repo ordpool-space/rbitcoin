@@ -4740,21 +4740,26 @@ impl PeerHub {
             .copied()
     }
 
-    /// Whether this live session is a `--connect` target: a manual connection
-    /// to an address `--connect` names, to the socket a `--connect` hostname
-    /// resolved to last, or (under `--proxy`) to a `--connect` hostname itself. `--trust-peer` is one too, because the node
-    /// config adds the trusted address or name to `--connect`
-    /// (`NodeConfig::seal_trust_peer`). An `addnode` target is not, unless
-    /// `--connect` names it as well.
+    /// What `--connect` names for this live session, `Some(None)` when it is no
+    /// `--connect` target. A target is a manual connection to an address
+    /// `--connect` names, to the socket a `--connect` hostname resolved to
+    /// last, or (under `--proxy`) to a `--connect` hostname itself.
+    /// `--trust-peer` is one too, because the node config adds the trusted
+    /// address or name to `--connect` (`NodeConfig::seal_trust_peer`). An
+    /// `addnode` target is not, unless `--connect` names it as well.
     ///
     /// Never waits on a lock, so a session task may call it: `None` while one
     /// of the tables is busy, and the caller asks again later.
-    pub(crate) fn try_session_is_connect_peer(&self, session: &LivePeer) -> Option<bool> {
+    ///
+    /// The target is the same on every redial: the address, or for a hostname
+    /// the name, also when the node resolved it itself and the session carries
+    /// only the socket.
+    pub(crate) fn try_connect_target(&self, session: &LivePeer) -> Option<Option<crate::NetAddr>> {
         if session.conn_type != PeerConnType::Manual {
-            return Some(false);
+            return Some(None);
         }
         if try_guard(&self.connect_addrs)?.contains(&session.net) {
-            return Some(true);
+            return Some(Some(session.net));
         }
         let keys: Vec<String> = try_guard(&self.connect_hosts)?
             .iter()
@@ -4765,17 +4770,29 @@ impl PeerHub {
             // session carries the name itself rather than a socket. The
             // port compares as a number: `peer.example:018444` dials 18444.
             let host = id.try_host()?;
-            return Some(keys.iter().any(|key| {
+            let named = keys.iter().any(|key| {
                 key.rsplit_once(':').is_some_and(|(key_host, key_port)| {
                     key_host == host && key_port.parse::<u16>() == Ok(port)
                 })
-            }));
+            });
+            return Some(named.then_some(session.net));
         }
         let Some(socket) = session.net.socket_addr() else {
-            return Some(false);
+            return Some(None);
         };
         let sockets = try_guard(&self.host_sockets)?;
-        Some(keys.iter().any(|key| sockets.get(key) == Some(&socket)))
+        let Some(key) = keys.iter().find(|key| sockets.get(*key) == Some(&socket)) else {
+            return Some(None);
+        };
+        let named = key
+            .rsplit_once(':')
+            .and_then(|(host, port)| Some((host, port.parse().ok()?)));
+        let Some((host, port)) = named else {
+            return Some(Some(session.net));
+        };
+        // A full name table leaves the resolved address as the key.
+        let name = crate::NetAddr::try_name(host, port)?;
+        Some(Some(name.unwrap_or(session.net)))
     }
 
     /// True when `--trust-peer` is set and this live session is that peer.

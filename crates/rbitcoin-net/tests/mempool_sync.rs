@@ -143,6 +143,16 @@ fn mempool_requests(msgs: &[NetworkMessage]) -> usize {
         .count()
 }
 
+/// Take everything queued, as the session's writer does, and count the
+/// `mempool` requests in it.
+fn taken_requests(rx: &mut PeerOutRx, p: &LivePeer) -> usize {
+    let n = mempool_requests(&drain(rx));
+    for _ in 0..n {
+        p.mempool_sync.note_request_taken();
+    }
+    n
+}
+
 fn asked(msgs: &[NetworkMessage]) -> Vec<[u8; 32]> {
     msgs.iter()
         .filter_map(|m| match m {
@@ -374,17 +384,29 @@ async fn proxied_connect_name_matches_the_numeric_port() {
     }
 }
 
-/// The eligibility check of a proxied `--connect` name does not wait for the
-/// process-wide name table: while another thread holds it, the heartbeat
+/// The eligibility check of a `--connect` name, proxied or resolved by the
+/// node, does not wait for the process-wide name table: while another thread holds it, the heartbeat
 /// sends nothing and returns, and the next heartbeat sends the request.
 #[test]
 fn busy_name_table_defers_the_mempool_request() {
+    for proxied in [true, false] {
+        busy_name_table_defers(proxied);
+    }
+}
+
+fn busy_name_table_defers(proxied: bool) {
     let (_dir, hub) = sync_hub("mempool-sync-busy-names", true);
     let hub = Arc::new(hub);
     let peers = PeerHub::new();
     peers.set_mock_now(T0);
     peers.set_connect_hosts(vec!["busy.example:18444".into()], 18444);
-    let p = named_peer(&peers, 1, "busy.example", 18444);
+    let p = if proxied {
+        named_peer(&peers, 1, "busy.example", 18444)
+    } else {
+        let resolved = SocketAddr::from(([127, 0, 0, 1], 1));
+        peers.redial_remembered_with(|_| Ok(DialTarget::Socket(resolved)));
+        peer(&peers, 1, PeerConnType::Manual, true)
+    };
     let (out_tx, mut rx) = rbitcoin_net::send_queue::peer_out_channel();
 
     let held = rbitcoin_net::netaddr::hold_name_table();
@@ -1094,7 +1116,7 @@ async fn refusing_peer_is_asked_again_only_after_the_backoff() {
         let (out_tx, mut rx) = rbitcoin_net::send_queue::peer_out_channel();
         let mut follow = PeerFollowState::new();
         heartbeat(&hub, &out_tx, &mut follow, &p).await;
-        match mempool_requests(&drain(&mut rx)) {
+        match taken_requests(&mut rx, &p) {
             0 => {}
             1 => asked_at.push(t),
             n => panic!("{n} requests on one session"),
@@ -1132,7 +1154,7 @@ async fn refusal_warns_with_the_address_and_the_retry() {
     let (out_tx, mut rx) = rbitcoin_net::send_queue::peer_out_channel();
     let mut follow = PeerFollowState::new();
     heartbeat(&hub, &out_tx, &mut follow, &p).await;
-    assert_eq!(mempool_requests(&drain(&mut rx)), 1);
+    assert_eq!(taken_requests(&mut rx, &p), 1);
     rbitcoin_log::capture_logs(true);
     closed(&hub, &p);
     let logs = rbitcoin_log::take_logs();
@@ -1169,7 +1191,7 @@ async fn peer_that_answers_after_the_backoff_leaves_the_refusals() {
     let (out_tx, mut rx) = rbitcoin_net::send_queue::peer_out_channel();
     let mut follow = PeerFollowState::new();
     heartbeat(&hub, &out_tx, &mut follow, &refused).await;
-    assert_eq!(mempool_requests(&drain(&mut rx)), 1);
+    assert_eq!(taken_requests(&mut rx, &refused), 1);
     closed(&hub, &refused);
     peers.unregister(refused.id);
 
@@ -1179,13 +1201,13 @@ async fn peer_that_answers_after_the_backoff_leaves_the_refusals() {
     let (out_tx, mut rx) = rbitcoin_net::send_queue::peer_out_channel();
     let mut follow = PeerFollowState::new();
     heartbeat(&hub, &out_tx, &mut follow, &p).await;
-    assert_eq!(mempool_requests(&drain(&mut rx)), 0, "inside the wait");
+    assert_eq!(taken_requests(&mut rx, &p), 0, "inside the wait");
 
     now += 1;
     set_now(&mp, now);
     heartbeat(&hub, &out_tx, &mut follow, &p).await;
     assert_eq!(
-        mempool_requests(&drain(&mut rx)),
+        taken_requests(&mut rx, &p),
         1,
         "asked on the live session once the wait passed"
     );
@@ -1227,7 +1249,7 @@ async fn close_after_the_refusal_window_is_no_refusal() {
         let (out_tx, mut rx) = rbitcoin_net::send_queue::peer_out_channel();
         let mut follow = PeerFollowState::new();
         heartbeat(&hub, &out_tx, &mut follow, &p).await;
-        assert_eq!(mempool_requests(&drain(&mut rx)), 1);
+        assert_eq!(taken_requests(&mut rx, &p), 1);
         set_now(&mp, T0 + after);
         closed(&hub, &p);
         peers.unregister(p.id);
@@ -1241,7 +1263,7 @@ async fn close_after_the_refusal_window_is_no_refusal() {
         let mut follow = PeerFollowState::new();
         heartbeat(&hub, &out_tx, &mut follow, &again).await;
         assert_eq!(
-            mempool_requests(&drain(&mut rx)),
+            taken_requests(&mut rx, &again),
             usize::from(!refused),
             "next session after a close {after} s after the request"
         );
@@ -1297,7 +1319,7 @@ async fn proxied_connect_names_on_one_port_back_off_apart() {
     let (out_tx, mut rx) = rbitcoin_net::send_queue::peer_out_channel();
     let mut follow = PeerFollowState::new();
     heartbeat(&hub, &out_tx, &mut follow, &refuses).await;
-    assert_eq!(mempool_requests(&drain(&mut rx)), 1);
+    assert_eq!(taken_requests(&mut rx, &refuses), 1);
     rbitcoin_log::capture_logs(true);
     closed(&hub, &refuses);
     let logs = rbitcoin_log::take_logs();
@@ -1317,7 +1339,7 @@ async fn proxied_connect_names_on_one_port_back_off_apart() {
     let mut follow = PeerFollowState::new();
     heartbeat(&hub, &out_tx, &mut follow, &answers).await;
     assert_eq!(
-        mempool_requests(&drain(&mut rx)),
+        taken_requests(&mut rx, &answers),
         1,
         "the other name is asked"
     );
@@ -1342,7 +1364,7 @@ async fn proxied_connect_names_on_one_port_back_off_apart() {
     let mut follow = PeerFollowState::new();
     heartbeat(&hub, &out_tx, &mut follow, &again).await;
     assert_eq!(
-        mempool_requests(&drain(&mut rx)),
+        taken_requests(&mut rx, &again),
         0,
         "the refusing name is held off on its redial"
     );
@@ -1364,7 +1386,7 @@ async fn resolved_connect_name_keeps_its_backoff_across_ips() {
     let (out_tx, mut rx) = rbitcoin_net::send_queue::peer_out_channel();
     let mut follow = PeerFollowState::new();
     heartbeat(&hub, &out_tx, &mut follow, &first).await;
-    assert_eq!(mempool_requests(&drain(&mut rx)), 1);
+    assert_eq!(taken_requests(&mut rx, &first), 1);
     closed(&hub, &first);
     peers.unregister(first.id);
 
@@ -1374,9 +1396,147 @@ async fn resolved_connect_name_keeps_its_backoff_across_ips() {
     let mut follow = PeerFollowState::new();
     heartbeat(&hub, &out_tx, &mut follow, &second).await;
     assert_eq!(
-        mempool_requests(&drain(&mut rx)),
+        taken_requests(&mut rx, &second),
         0,
         "held off at the new address"
+    );
+}
+
+/// Without `--proxy` the node resolves a `--connect` name itself and the
+/// session carries only the socket. The refusal still follows the name when
+/// the next lookup gives another address, and the WARN names it.
+#[tokio::test]
+async fn directly_resolved_connect_name_keeps_its_backoff_across_ips() {
+    use rbitcoin_net::mempool_sync::MEMPOOL_REFUSAL_FIRST_WAIT_SECS;
+    let (_dir, hub) = sync_hub("mempool-sync-refusal-direct-name", true);
+    let mp = Arc::clone(hub.mempool().unwrap());
+    let peers = PeerHub::new();
+    peers.attach_mempool(&mp);
+    peers.set_mock_now(T0);
+    set_now(&mp, T0);
+    peers.set_connect_hosts(vec!["direct.example".into()], 18444);
+    let redial = |id: u16| {
+        let resolved = SocketAddr::from(([127, 0, 0, 1], id));
+        peers.redial_remembered_with(|_| Ok(DialTarget::Socket(resolved)));
+    };
+
+    redial(1);
+    let first = peer(&peers, 1, PeerConnType::Manual, true);
+    let (out_tx, mut rx) = rbitcoin_net::send_queue::peer_out_channel();
+    let mut follow = PeerFollowState::new();
+    heartbeat(&hub, &out_tx, &mut follow, &first).await;
+    assert_eq!(taken_requests(&mut rx, &first), 1);
+    closed(&hub, &first);
+    peers.unregister(first.id);
+    let name = rbitcoin_net::NetAddr::name("direct.example", 18444).unwrap();
+    assert_eq!(
+        hub.mempool_refusals().snapshot(T0),
+        vec![(name, MEMPOOL_REFUSAL_FIRST_WAIT_SECS)],
+        "the refusal is kept for the name"
+    );
+
+    redial(2);
+    let second = peer(&peers, 2, PeerConnType::Manual, true);
+    assert_ne!(first.net, second.net, "another resolved address");
+    let (out_tx, mut rx) = rbitcoin_net::send_queue::peer_out_channel();
+    let mut follow = PeerFollowState::new();
+    heartbeat(&hub, &out_tx, &mut follow, &second).await;
+    assert_eq!(
+        taken_requests(&mut rx, &second),
+        0,
+        "held off at the new address"
+    );
+    set_now(&mp, T0 + MEMPOOL_REFUSAL_FIRST_WAIT_SECS);
+    heartbeat(&hub, &out_tx, &mut follow, &second).await;
+    assert_eq!(taken_requests(&mut rx, &second), 1, "asked after the wait");
+}
+
+/// While the request waits on the writer channel the peer has not seen it:
+/// a tx `inv` then answers nothing, so a close after the writer took the
+/// request is a refusal, and a close before that is none.
+#[tokio::test]
+async fn request_waiting_for_the_writer_is_not_yet_asked() {
+    use rbitcoin_net::mempool_sync::MEMPOOL_REFUSAL_FIRST_WAIT_SECS;
+    for taken in [true, false] {
+        let (_dir, hub) = sync_hub("mempool-sync-refusal-waiting", true);
+        let mp = Arc::clone(hub.mempool().unwrap());
+        let peers = PeerHub::new();
+        peers.attach_mempool(&mp);
+        peers.set_mock_now(T0);
+        set_now(&mp, T0);
+        let p = connect_peer(&peers, 1);
+        let (out_tx, mut rx) = rbitcoin_net::send_queue::peer_out_channel();
+        let mut follow = PeerFollowState::new();
+        heartbeat(&hub, &out_tx, &mut follow, &p).await;
+        assert!(p.mempool_sync.sent(), "the request is queued");
+        on_inv(&hub, &out_tx, &mut follow, Some(&p), &inv(&[[7u8; 32]]))
+            .await
+            .unwrap();
+        if taken {
+            assert_eq!(taken_requests(&mut rx, &p), 1);
+        }
+        closed(&hub, &p);
+        let want = if taken {
+            vec![(p.net, MEMPOOL_REFUSAL_FIRST_WAIT_SECS)]
+        } else {
+            Vec::new()
+        };
+        assert_eq!(hub.mempool_refusals().snapshot(T0), want, "taken: {taken}");
+    }
+}
+
+/// A `mempool` request whose write fails never reached the peer, so the
+/// close that ends the session is no refusal of it.
+#[tokio::test]
+async fn request_whose_write_failed_is_no_refusal() {
+    use rbitcoin_net::peer::write_queued_peer_out;
+    let (_dir, hub) = sync_hub("mempool-sync-refusal-write-failed", true);
+    let mp = Arc::clone(hub.mempool().unwrap());
+    let peers = PeerHub::new();
+    peers.attach_mempool(&mp);
+    peers.set_mock_now(T0);
+    set_now(&mp, T0);
+    let p = connect_peer(&peers, 1);
+    let (_reader, writer, far_reader, far_writer, far_tcp) = v2_pair().await;
+    let mut writer = writer.into();
+    let _ = far_tcp.shutdown(std::net::Shutdown::Both);
+    drop((far_reader, far_writer, far_tcp));
+    let (out_tx, mut rx) = rbitcoin_net::send_queue::peer_out_channel();
+    tokio::time::timeout(Duration::from_secs(30), async {
+        loop {
+            out_tx.send(NetworkMessage::Ping(1)).unwrap();
+            let ping = rx.try_recv().unwrap();
+            if write_queued_peer_out(&mut writer, Some(&p), ping)
+                .await
+                .is_err()
+            {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("writes to the closed connection fail");
+
+    let mut follow = PeerFollowState::new();
+    heartbeat(&hub, &out_tx, &mut follow, &p).await;
+    let mut requests = 0;
+    while let Ok(queued) = rx.try_recv() {
+        let request = matches!(
+            queued.out(),
+            rbitcoin_net::peers::PeerOut::Msg(NetworkMessage::MemPool)
+        );
+        let res = write_queued_peer_out(&mut writer, Some(&p), queued).await;
+        if request {
+            requests += 1;
+            assert!(res.is_err(), "the write of the request fails");
+        }
+    }
+    assert_eq!(requests, 1);
+    closed(&hub, &p);
+    assert!(
+        hub.mempool_refusals().snapshot(T0).is_empty(),
+        "a request that was never written is no refusal"
     );
 }
 
@@ -1518,11 +1678,7 @@ async fn request_the_writer_never_took_is_no_refusal() {
     let (out_tx, mut rx) = rbitcoin_net::send_queue::peer_out_channel();
     let mut follow = PeerFollowState::new();
     heartbeat(&hub, &out_tx, &mut follow, &again).await;
-    assert_eq!(
-        mempool_requests(&drain(&mut rx)),
-        1,
-        "the next session asks"
-    );
+    assert_eq!(taken_requests(&mut rx, &again), 1, "the next session asks");
 }
 
 /// A session on one loopback v2 connection, asked `mempool` by its
@@ -1724,7 +1880,7 @@ async fn tx_inv_without_a_taken_request_keeps_the_refusal() {
     let (out_tx, mut rx) = rbitcoin_net::send_queue::peer_out_channel();
     let mut follow = PeerFollowState::new();
     heartbeat(&hub, &out_tx, &mut follow, &refused).await;
-    assert_eq!(mempool_requests(&drain(&mut rx)), 1);
+    assert_eq!(taken_requests(&mut rx, &refused), 1);
     closed(&hub, &refused);
     peers.unregister(refused.id);
 
@@ -1885,7 +2041,7 @@ async fn next_session_waits_for_the_draining_close() {
     let mut follow = PeerFollowState::new();
     heartbeat(&closing.hub, &out_tx, &mut follow, &next).await;
     assert_eq!(
-        mempool_requests(&drain(&mut rx)),
+        taken_requests(&mut rx, &next),
         0,
         "no request while the closed session drains"
     );
@@ -1895,8 +2051,8 @@ async fn next_session_waits_for_the_draining_close() {
         vec![(p.net, MEMPOOL_REFUSAL_FIRST_WAIT_SECS)]
     );
     heartbeat(&hub, &out_tx, &mut follow, &next).await;
-    assert_eq!(mempool_requests(&drain(&mut rx)), 0, "the wait holds");
+    assert_eq!(taken_requests(&mut rx, &next), 0, "the wait holds");
     set_now(hub.mempool().unwrap(), T0 + MEMPOOL_REFUSAL_FIRST_WAIT_SECS);
     heartbeat(&hub, &out_tx, &mut follow, &next).await;
-    assert_eq!(mempool_requests(&drain(&mut rx)), 1, "asked after the wait");
+    assert_eq!(taken_requests(&mut rx, &next), 1, "asked after the wait");
 }

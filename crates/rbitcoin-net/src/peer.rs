@@ -462,7 +462,7 @@ struct QueuedDecode {
     rx: DecodeRx,
     n: usize,
     heavy: bool,
-    /// A `mempool` request was queued on the writer when this frame was read.
+    /// The writer had taken a `mempool` request when this frame was read.
     after_request: bool,
 }
 
@@ -523,8 +523,8 @@ impl DecodeQueue {
         self.cheap_frames = self.cheap_frames.saturating_sub(1);
     }
 
-    /// The front frame, and whether it was read after a `mempool`
-    /// request was queued on the writer.
+    /// The front frame, and whether it was read after the writer took a
+    /// `mempool` request.
     fn pop_front(&mut self) -> Option<(DecodeRx, bool)> {
         let item = self.q.pop_front()?;
         self.release(item.n, item.heavy);
@@ -2161,6 +2161,12 @@ pub async fn write_queued_peer_out(
         PeerOut::Msg(NetworkMessage::Pong(queued)) => Some(*queued),
         _ => None,
     };
+    let mempool_request = match (&out, session) {
+        (PeerOut::Msg(NetworkMessage::MemPool), Some(s)) => {
+            Some((&s.mempool_sync, s.mempool_sync.note_request_taken()))
+        }
+        _ => None,
+    };
     // Heavy payloads encode on the existing scripts pool.
     let contents = match out {
         PeerOut::Msg(msg) | PeerOut::Served(msg) => crate::v2::encode_v2_payload(msg).await,
@@ -2172,6 +2178,9 @@ pub async fn write_queued_peer_out(
     };
     // Core SocketSendData: release the charge after the socket took the bytes.
     drop(charge);
+    if let (Err(_), Some((sync, before))) = (&result, mempool_request) {
+        sync.request_write_failed(before);
+    }
     result?;
     if let (Some(session), Some(written)) = (session, pong_written) {
         requeue_later_pong(session, written);
@@ -4226,8 +4235,8 @@ async fn apply_queued_decodes(
         };
         if let Ok(msg) = &decoded {
             if !queued_msg_is_block_body(msg) {
-                // Its tx entries, read after our `mempool` request was
-                // queued on the writer, still show that the peer answered it;
+                // Its tx entries, read after the writer took our
+                // `mempool` request, still show that the peer answered it;
                 // nothing is asked for them.
                 if let (NetworkMessage::Inv(items), Some(s)) = (msg.payload(), session) {
                     crate::mempool_sync::note_tx_announced(hub, s, items);

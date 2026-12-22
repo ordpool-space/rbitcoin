@@ -20,7 +20,7 @@
 //! entries per session.
 //!
 //! A peer that closes the connection on the request, before announcing any
-//! tx, refused it ([`MempoolRefusals`]). Its address is asked again only
+//! tx, refused it ([`MempoolRefusals`]). That peer is asked again only
 //! after a wait that doubles with each refusal.
 
 use crate::chain::ChainHub;
@@ -29,12 +29,13 @@ use crate::netaddr::NetAddr;
 use crate::peers::LivePeer;
 use crate::send_queue::PeerOutTx;
 use crate::tx_relay::parent_req::MAX_PARENT_ANN_PER_PEER;
+use crate::tx_relay::MempoolHub;
 use bitcoin::hashes::Hash;
 use bitcoin::p2p::message::NetworkMessage;
 use bitcoin::p2p::message_blockdata::Inventory;
 use std::collections::{HashMap, VecDeque};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock, Weak};
 
 /// Core's default `-maxmempool` in MB (`DEFAULT_MAX_MEMPOOL_SIZE_MB`,
 /// `src/kernel/mempool_options.h:19`, v30.2).
@@ -84,8 +85,11 @@ pub struct PeerMempoolSync {
     sent: AtomicBool,
     /// Tx relay paused for this session after `sent`: ask again once it is back.
     resend: AtomicBool,
-    /// Node seconds of the latest `mempool` request this session queued on
-    /// its writer (0 before the first).
+    /// Set when the first request is queued.
+    asked: OnceLock<Asked>,
+    /// Node seconds at which the writer took the latest `mempool` request
+    /// (0 before the first). A request still waiting on the writer channel,
+    /// or dropped with it, is not one the peer can refuse.
     requested_at: AtomicU64,
     /// The peer has announced a tx since the first request.
     replied: AtomicBool,
@@ -93,6 +97,15 @@ pub struct PeerMempoolSync {
     /// the first request, so its announcements answer nothing.
     applying_early_frame: AtomicBool,
     backlog: Mutex<Backlog>,
+}
+
+/// What the session keeps about its `mempool` request for the writer and
+/// the session end.
+struct Asked {
+    /// Key of the peer in [`MempoolRefusals`].
+    peer: NetAddr,
+    /// Clock of [`PeerMempoolSync::requested_at`].
+    pool: Weak<MempoolHub>,
 }
 
 /// A close this many seconds or sooner after a `mempool` request, before
@@ -120,9 +133,9 @@ pub const MEMPOOL_REFUSAL_MAX_WAIT_SECS: u64 = 3600;
 /// refusal, and a tx announced after a request clears the entry. Times are
 /// node seconds ([`MempoolHub::relay_now_secs`]).
 ///
-/// Entries are keyed by the address the session was dialled as
-/// ([`LivePeer::net`]), which is the same on every redial. The socket
-/// address is not: a proxied name, onion or I2P peer has only the
+/// Entries are keyed by the address or name `--connect` gives the peer
+/// ([`PeerHub::try_connect_target`]), which is the same on every redial. The
+/// socket address is not: a proxied name, onion or I2P peer has only the
 /// placeholder `0.0.0.0:<port>`, and a DNS name can resolve to another IP.
 ///
 /// A session whose peer closed the connection after our request holds its
@@ -132,6 +145,7 @@ pub const MEMPOOL_REFUSAL_MAX_WAIT_SECS: u64 = 3600;
 /// session must not ask before the refusal is recorded.
 ///
 /// [`MempoolHub::relay_now_secs`]: crate::tx_relay::MempoolHub::relay_now_secs
+/// [`PeerHub::try_connect_target`]: crate::peers::PeerHub::try_connect_target
 #[doc(hidden)]
 #[derive(Default)]
 pub struct MempoolRefusals {
@@ -258,9 +272,28 @@ impl PeerMempoolSync {
         self.sent.load(Ordering::Acquire)
     }
 
-    /// A `mempool` request of this session was queued on its writer.
+    /// The writer took a `mempool` request of this session.
     pub(crate) fn requested(&self) -> bool {
         self.requested_at.load(Ordering::Acquire) != 0
+    }
+
+    /// The writer takes the queued `mempool` request, before the first byte
+    /// goes out: the peer's answer or close can arrive before the write
+    /// returns. Returns the time it replaces, which
+    /// [`Self::request_write_failed`] restores.
+    #[doc(hidden)]
+    pub fn note_request_taken(&self) -> u64 {
+        let now = self
+            .asked
+            .get()
+            .and_then(|a| a.pool.upgrade())
+            .map_or(0, |mp| mp.relay_now_secs().max(1));
+        self.requested_at.swap(now, Ordering::AcqRel)
+    }
+
+    /// The write of the taken request failed, so the peer never got it.
+    pub(crate) fn request_write_failed(&self, before: u64) {
+        self.requested_at.store(before, Ordering::Release);
     }
 
     /// Mark whether the frame applied next was read before the first
@@ -281,19 +314,19 @@ impl PeerMempoolSync {
 /// v30.2). Only a peer the operator named can be expected to grant that, so
 /// addrman, `addnode`-only, block-relay-only, feeler and inbound peers are not
 /// asked.
-fn wants_peer_mempool(hub: &ChainHub, s: &LivePeer) -> bool {
+///
+/// Returns the peer's key in [`MempoolRefusals`].
+fn wants_peer_mempool(hub: &ChainHub, s: &LivePeer) -> Option<NetAddr> {
     if !hub.peer_mempool_sync() {
-        return false;
+        return None;
     }
     if !hub.mempool().is_some_and(|m| m.relay_enabled()) {
-        return false;
+        return None;
     }
     if !s.relay {
-        return false;
+        return None;
     }
-    s.peer_hub()
-        .and_then(|peers| peers.try_session_is_connect_peer(s))
-        .unwrap_or(false)
+    s.peer_hub()?.try_connect_target(s)?
 }
 
 /// Whether this session's tx announcements are classified now: our tx relay
@@ -321,33 +354,33 @@ pub(crate) fn maybe_queue_mempool_request(hub: &ChainHub, out_tx: &PeerOutTx, s:
             return;
         }
     }
-    if !wants_peer_mempool(hub, s) {
+    let Some(peer) = wants_peer_mempool(hub, s) else {
         return;
-    }
+    };
     let Some(mp) = hub.mempool() else {
         return;
     };
-    let now = mp.relay_now_secs();
-    if hub.mempool_refusals().holds_off(s.net, now) {
+    if hub.mempool_refusals().holds_off(peer, mp.relay_now_secs()) {
         return;
     }
     if sync.sent.swap(true, Ordering::AcqRel) && !sync.resend.swap(false, Ordering::AcqRel) {
         return;
     }
-    // A send to a writer that has exited is no request: the close that
-    // follows must not count as a refusal of it.
+    // The writer records the request when it takes it: one it never takes
+    // must not turn the close that follows into a refusal.
+    let _ = sync.asked.set(Asked {
+        peer,
+        pool: Arc::downgrade(mp),
+    });
     if out_tx.send(NetworkMessage::MemPool).is_ok() {
-        sync.requested_at.store(now.max(1), Ordering::Release);
         rbitcoin_log::info!("p2p: mempool request sent to peer={}", s.id);
     }
 }
 
-/// The first tx this session announces after our `mempool` request was
-/// queued on the writer shows the peer answers it, so its address leaves
-/// [`MempoolRefusals`]. An `inv` read off the socket before that (still
-/// queued for decode when the request was queued) answers nothing. One read
-/// between the queueing and the socket write counts as an answer: the cost
-/// is one more request after a reconnect.
+/// The first tx this session announces after the writer took our `mempool`
+/// request shows the peer answers it, so the peer leaves
+/// [`MempoolRefusals`]. An `inv` read off the socket before that answers
+/// nothing, also when it is applied later.
 pub(crate) fn note_tx_announced(hub: &ChainHub, s: &LivePeer, items: &[Inventory]) {
     let sync = &s.mempool_sync;
     if !sync.requested()
@@ -362,8 +395,11 @@ pub(crate) fn note_tx_announced(hub: &ChainHub, s: &LivePeer, items: &[Inventory
             Inventory::WTx(_) | Inventory::Transaction(_) | Inventory::WitnessTransaction(_)
         )
     });
-    if announces_tx && !sync.replied.swap(true, Ordering::AcqRel) {
-        hub.mempool_refusals().clear(s.net);
+    if !announces_tx || sync.replied.swap(true, Ordering::AcqRel) {
+        return;
+    }
+    if let Some(asked) = sync.asked.get() {
+        hub.mempool_refusals().clear(asked.peer);
     }
 }
 
@@ -396,9 +432,10 @@ pub(crate) fn peer_close_at(hub: &Arc<ChainHub>, session: Option<&LivePeer>) -> 
     let at = hub.mempool()?.relay_now_secs();
     let closing = session
         .filter(|s| s.mempool_sync.requested() && !s.mempool_sync.replied.load(Ordering::Acquire))
-        .map(|s| {
-            hub.mempool_refusals().mark_closing(s.net);
-            (Arc::clone(hub), s.net)
+        .and_then(|s| s.mempool_sync.asked.get())
+        .map(|asked| {
+            hub.mempool_refusals().mark_closing(asked.peer);
+            (Arc::clone(hub), asked.peer)
         });
     Some(PeerClose { at, closing })
 }
@@ -417,10 +454,13 @@ pub fn note_closed_by_peer(hub: &ChainHub, s: &LivePeer, closed_at: u64) {
     if closed_at.saturating_sub(at) > MEMPOOL_REFUSAL_CLOSE_SECS {
         return;
     }
-    let wait = hub.mempool_refusals().note_refused(s.net, closed_at);
+    let Some(asked) = s.mempool_sync.asked.get() else {
+        return;
+    };
+    let wait = hub.mempool_refusals().note_refused(asked.peer, closed_at);
     rbitcoin_log::warn!(
         "p2p: peer {} closed the connection on mempool; it needs whitelist=mempool@<our address> (Core) or NODE_BLOOM; asking again in {} s",
-        s.net,
+        asked.peer,
         wait
     );
 }

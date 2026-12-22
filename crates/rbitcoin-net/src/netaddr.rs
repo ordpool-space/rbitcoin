@@ -381,11 +381,15 @@ static NAMES: OnceLock<Mutex<Vec<String>>> = OnceLock::new();
 impl NameId {
     /// `None` once [`MAX_NAMES`] distinct names are held.
     pub fn intern(host: &str) -> Option<Self> {
-        let host = host.to_ascii_lowercase();
         let mut names = NAMES
             .get_or_init(Default::default)
             .lock()
             .unwrap_or_else(|e| e.into_inner());
+        Self::intern_in(&mut names, host)
+    }
+
+    fn intern_in(names: &mut Vec<String>, host: &str) -> Option<Self> {
+        let host = host.to_ascii_lowercase();
         if let Some(at) = names.iter().position(|n| *n == host) {
             return Some(Self(at as u32));
         }
@@ -394,6 +398,14 @@ impl NameId {
         }
         names.push(host);
         Some(Self(names.len() as u32 - 1))
+    }
+
+    fn try_names() -> Option<std::sync::MutexGuard<'static, Vec<String>>> {
+        match NAMES.get_or_init(Default::default).try_lock() {
+            Ok(names) => Some(names),
+            Err(std::sync::TryLockError::Poisoned(e)) => Some(e.into_inner()),
+            Err(std::sync::TryLockError::WouldBlock) => None,
+        }
     }
 
     /// The id of a name already interned; never takes a slot.
@@ -420,12 +432,7 @@ impl NameId {
     /// [`Self::host`] without waiting: `None` while another thread holds the
     /// name table, so a session task can ask again on its next heartbeat.
     pub(crate) fn try_host(self) -> Option<String> {
-        let names = match NAMES.get_or_init(Default::default).try_lock() {
-            Ok(names) => names,
-            Err(std::sync::TryLockError::Poisoned(e)) => e.into_inner(),
-            Err(std::sync::TryLockError::WouldBlock) => return None,
-        };
-        names.get(self.0 as usize).cloned()
+        Self::try_names()?.get(self.0 as usize).cloned()
     }
 }
 
@@ -506,6 +513,13 @@ impl NetAddr {
 
     pub fn name(host: &str, port: u16) -> Option<Self> {
         NameId::intern(host).map(|id| NetAddr::Name { id, port })
+    }
+
+    /// [`Self::name`] without waiting: the outer `None` while another thread
+    /// holds the name table, so a session task can ask again later.
+    pub(crate) fn try_name(host: &str, port: u16) -> Option<Option<Self>> {
+        let id = NameId::intern_in(&mut *NameId::try_names()?, host);
+        Some(id.map(|id| NetAddr::Name { id, port }))
     }
 
     /// [`Self::name`] for a name that must already be known: a question about
