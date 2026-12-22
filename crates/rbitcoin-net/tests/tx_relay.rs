@@ -3414,7 +3414,7 @@ fn compact_orphan_extra_fill_and_reject_parent_edges() {
         .unwrap_err();
     assert!(matches!(err, AcceptError::Orphaned { .. }), "{err}");
     assert_eq!(hub.orphan_snapshot()[0].announcers, vec![4]);
-    hub.add_orphan_announcer(&parked.compute_wtxid(), 8);
+    hub.orphan_write(|g| g.orphanage.add_announcer(&parked.compute_wtxid(), 8));
     assert_eq!(hub.orphan_snapshot()[0].announcers, vec![4, 8]);
     hub.erase_orphans_for_peer(4);
     assert_eq!(hub.orphan_count(), 1);
@@ -4075,8 +4075,9 @@ fn hub_package_admits_its_parked_child() {
             "spend of the missing parent must park, got {err:?}"
         );
     }
-    assert!(
-        hub.add_orphan_announcer(&child.compute_wtxid(), 4),
+    assert_eq!(
+        hub.orphan_write(|g| g.orphanage.add_announcer(&child.compute_wtxid(), 4)),
+        Some(true),
         "the parked child takes the peer"
     );
     let accepted = hub
@@ -4171,7 +4172,7 @@ fn failed_package_leaves_its_parked_child_parked() {
         let mut g = hub.lock_write();
         g.park_orphan_from(&child, missing, Some(4));
     }
-    hub.add_orphan_announcer(&child.compute_wtxid(), 8);
+    hub.orphan_write(|g| g.orphanage.add_announcer(&child.compute_wtxid(), 8));
     let dummy = tx_v2(
         vec![tx_in_rbf(Txid::from_byte_array([0x44; 32]), 0)],
         vec![op_true_out(1)],
@@ -4208,7 +4209,7 @@ fn failed_package_leaves_its_parked_child_parked() {
         let mut g = hub.lock_write();
         g.park_orphan_from(&child, missing, Some(4));
     }
-    hub.add_orphan_announcer(&child.compute_wtxid(), 8);
+    hub.orphan_write(|g| g.orphanage.add_announcer(&child.compute_wtxid(), 8));
     let dummy = tx_v2(
         vec![tx_in_rbf(Txid::from_byte_array([0x45; 32]), 0)],
         vec![op_true_out(1)],
@@ -5840,7 +5841,7 @@ fn arrivals_above_the_ladder_leave_near_targets_to_history() {
 
 /// Reactor-safe mempool operations run on a Tokio worker without panicking
 /// (`accept_tx_from_async`, `try_contains`, empty/parked orphan erase,
-/// `add_orphan_announcer`, `min_relay_sat_kvb`, and `rebroadcast_unbroadcast`).
+/// `orphan_write`, `min_relay_sat_kvb`, and `rebroadcast_unbroadcast`).
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn tokio_worker_mempool_reactor_safety() {
     let (_dir, hub) = tiny_relay_hub();
@@ -5902,8 +5903,14 @@ async fn tokio_worker_mempool_reactor_safety() {
     let (name, panicked) = tokio::spawn(async move {
         let name = std::thread::current().name().unwrap_or("").to_string();
         let panicked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            assert!(h.add_orphan_announcer(&wtxid, 8));
-            assert!(h.add_orphan_announcer(&wtxid, 9));
+            assert_eq!(
+                h.orphan_write(|g| g.orphanage.add_announcer(&wtxid, 8)),
+                Some(true)
+            );
+            assert_eq!(
+                h.orphan_write(|g| g.orphanage.add_announcer(&wtxid, 9)),
+                Some(true)
+            );
             h.erase_orphans_for_peer(4);
             h.erase_orphans_for_peer(8);
             h.erase_orphans_for_peer(9);
@@ -9702,4 +9709,282 @@ fn peer_child_of_a_parent_below_min_relay_waits() {
         assert!(hub.contains(&parent.compute_txid()));
         assert!(hub.contains(&child.compute_txid()));
     }
+}
+
+/// Contended `WTx` inv classification must offload off `tokio-rt-worker`
+/// instead of blocking or failing open into `NeedFetch`:
+/// 1. `inner` write lock -> live graph tx offloads and emits no getdata.
+/// 2. `parent_req` -> parked orphan (`NewOrphanAnnouncer`) offloads, emits no getdata, records announcer.
+/// 3. `recent_rejects` -> rejected tx offloads and returns `Have` (no getdata).
+/// 4. `recent_confirmed` -> confirmed tx (`Miss` arm) offloads and returns `Have` (no getdata).
+/// 5. Mid-inv resume boundary + `parent_req` (`NeedFetch`): prefix `[Block, WTx(live)]` runs
+///    inline, `WTx(unknown)` stalls at index 2, offloaded resume deduplicates repeats, keeps the
+///    block request, emits `GetData([WTx(unknown)])` once, and records the tracker row.
+/// 6. `local_origin` (`isolated_broadcast = true`) -> local graph tx offloads and asks back.
+/// 7. `mempool_sync.backlog` -> peer sent `mempool` offloads cleanly and emits `GetData`.
+#[test]
+fn wtxid_inv_offloads_on_contention_without_blocking_tokio_worker() {
+    use bitcoin::p2p::message::NetworkMessage;
+    use bitcoin::p2p::message_blockdata::Inventory;
+    use bitcoin::BlockHash;
+    use rbitcoin_net::peer::{on_inv, PeerFollowState};
+    use std::time::{Duration, Instant};
+
+    let RelayNode {
+        _store,
+        _mp_dir,
+        hub,
+        mp,
+        peer,
+        _peers,
+        cbs,
+    } = relay_node_with_peer();
+    _peers.set_mock_now(1_000);
+    let hub = hub.into_arc();
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(1)
+        .thread_name("tokio-rt-worker")
+        .enable_all()
+        .build()
+        .unwrap();
+
+    let run_contended = |lock_fn: Box<
+        dyn FnOnce(std::sync::mpsc::Sender<()>, std::sync::mpsc::Receiver<()>) + Send,
+    >,
+                         items: Vec<Inventory>,
+                         label: &str| {
+        let (locked_tx, locked_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        let holder = std::thread::spawn(move || lock_fn(locked_tx, release_rx));
+        locked_rx.recv().unwrap();
+        let msgs = rt.block_on(async {
+            let hub_inv = Arc::clone(&hub);
+            let peer_inv = Arc::clone(&peer);
+            let (entered_tx, entered_rx) = tokio::sync::oneshot::channel();
+            let inv_task = tokio::spawn(async move {
+                let name = std::thread::current().name().unwrap_or("").to_string();
+                assert!(
+                    name.starts_with("tokio-rt-worker"),
+                    "expected tokio-rt-worker, got {name:?}"
+                );
+                let (out_tx, mut out_rx) = peer_out_channel();
+                let mut follow = PeerFollowState::new();
+                let _ = entered_tx.send(());
+                on_inv(&hub_inv, &out_tx, &mut follow, Some(&peer_inv), &items)
+                    .await
+                    .unwrap();
+                let mut msgs = Vec::new();
+                while let Ok(q) = out_rx.try_recv() {
+                    msgs.push(q.expect_msg());
+                }
+                msgs
+            });
+            entered_rx.await.unwrap();
+            let t0 = Instant::now();
+            let val = tokio::spawn(async { 42u32 }).await.unwrap();
+            let elapsed = t0.elapsed();
+            let _ = release_tx.send(());
+            assert_eq!(val, 42);
+            assert!(
+                elapsed < Duration::from_millis(500),
+                "{label}: single tokio-rt-worker blocked for {elapsed:?}"
+            );
+            inv_task.await.unwrap()
+        });
+        holder.join().unwrap();
+        msgs
+    };
+    let getdata_wtxids = |msgs: &[NetworkMessage]| -> Vec<Wtxid> {
+        msgs.iter()
+            .filter_map(|m| match m {
+                NetworkMessage::GetData(v) => Some(v.as_slice()),
+                _ => None,
+            })
+            .flatten()
+            .filter_map(|i| match i {
+                Inventory::WTx(w) => Some(*w),
+                _ => None,
+            })
+            .collect()
+    };
+
+    // 1. Live graph tx while `inner` write lock is held: must NOT emit getdata.
+    let live_tx = spend_true(cbs[0], 10_000, op_true_script());
+    mp.admit_from(&live_tx, TxOrigin::Local).expect("live tx");
+    let live_w = live_tx.compute_wtxid();
+    let mp1 = Arc::clone(&mp);
+    let msgs1 = run_contended(
+        Box::new(move |tx, rx| {
+            let _g = mp1.lock_write();
+            tx.send(()).unwrap();
+            let _ = rx.recv_timeout(Duration::from_secs(3));
+        }),
+        vec![Inventory::WTx(live_w)],
+        "inner write lock",
+    );
+    assert!(
+        getdata_wtxids(&msgs1).is_empty(),
+        "live tx must not be fetched on inner contention"
+    );
+
+    // 2. Parked orphan (`NewOrphanAnnouncer`) while `parent_req` is held.
+    let parent = spend_true(cbs[1], 0, op_true_script());
+    let orphan = v2_spend(
+        &[OutPoint::new(parent.compute_txid(), 0)],
+        vec![pay_true(COINBASE_SAT - 50_000)],
+    );
+    let orphan_w = orphan.compute_wtxid();
+    assert!(matches!(
+        mp.admit_from(&orphan, TxOrigin::Relay(Some(peer.id + 100))),
+        Err(AcceptError::Orphaned { .. })
+    ));
+    let mp2 = Arc::clone(&mp);
+    let msgs2 = run_contended(
+        Box::new(move |tx, rx| {
+            let _g = mp2.parent_req.lock().unwrap();
+            tx.send(()).unwrap();
+            let _ = rx.recv_timeout(Duration::from_secs(3));
+        }),
+        vec![Inventory::WTx(orphan_w)],
+        "parent_req NewOrphanAnnouncer",
+    );
+    assert!(
+        getdata_wtxids(&msgs2).is_empty(),
+        "NewOrphanAnnouncer must not fetch the orphan"
+    );
+    assert!(mp
+        .lock_read()
+        .orphanage
+        .has_announcer_for(&orphan_w, peer.id));
+
+    // 3. Rejected tx while `recent_rejects` is held: must offload and return `Have`.
+    let rejected_w = Wtxid::from_byte_array([0xca; 32]);
+    mp.note_recent_reject(rejected_w);
+    let mp3 = Arc::clone(&mp);
+    let msgs3 = run_contended(
+        Box::new(move |tx, rx| {
+            let _g = mp3.recent_rejects.lock().unwrap();
+            tx.send(()).unwrap();
+            let _ = rx.recv_timeout(Duration::from_secs(3));
+        }),
+        vec![Inventory::WTx(rejected_w)],
+        "recent_rejects",
+    );
+    assert!(
+        getdata_wtxids(&msgs3).is_empty(),
+        "rejected tx must not be fetched on recent_rejects contention"
+    );
+
+    // 4. Confirmed tx (`Miss` arm) while `recent_confirmed` is held: must return `Have`.
+    let conf_tx = spend_true(cbs[2], 10_000, op_true_script());
+    let conf_w = conf_tx.compute_wtxid();
+    mp.note_recent_confirmed(&[conf_tx]);
+    let mp4 = Arc::clone(&mp);
+    let msgs4 = run_contended(
+        Box::new(move |tx, rx| {
+            let _g = mp4.recent_confirmed.lock().unwrap();
+            tx.send(()).unwrap();
+            let _ = rx.recv_timeout(Duration::from_secs(3));
+        }),
+        vec![Inventory::WTx(conf_w)],
+        "recent_confirmed",
+    );
+    assert!(
+        getdata_wtxids(&msgs4).is_empty(),
+        "confirmed tx must not be fetched on recent_confirmed contention"
+    );
+
+    // 5. Mid-inv resume boundary + `parent_req` (`NeedFetch`): Block and live_w run
+    //    inline; unknown stalls at index 2; offloaded resume deduplicates repeats and
+    //    records the tracker row.
+    let unknown = Wtxid::from_byte_array([0xde; 32]);
+    let unknown_block = BlockHash::from_byte_array([0xbb; 32]);
+    let mp5 = Arc::clone(&mp);
+    let msgs5 = run_contended(
+        Box::new(move |tx, rx| {
+            let _g = mp5.parent_req.lock().unwrap();
+            tx.send(()).unwrap();
+            let _ = rx.recv_timeout(Duration::from_secs(3));
+        }),
+        vec![
+            Inventory::Block(unknown_block),
+            Inventory::WTx(live_w),
+            Inventory::WTx(unknown),
+            Inventory::WTx(live_w),
+            Inventory::WTx(unknown),
+        ],
+        "mid-inv parent_req NeedFetch",
+    );
+    assert_eq!(
+        getdata_wtxids(&msgs5),
+        vec![unknown],
+        "mid-inv resume must emit unknown once and deduplicate repeats"
+    );
+    assert!(
+        msgs5
+            .iter()
+            .any(|m| matches!(m, NetworkMessage::GetHeaders(_))),
+        "block item before resume boundary must be kept"
+    );
+    // Repeat inv sees the tracker row recorded by the offloaded job and returns no getdata.
+    let repeat_msgs = rt.block_on(async {
+        let (out_tx, mut out_rx) = peer_out_channel();
+        let mut follow = PeerFollowState::new();
+        on_inv(
+            &hub,
+            &out_tx,
+            &mut follow,
+            Some(&peer),
+            &[Inventory::WTx(unknown)],
+        )
+        .await
+        .unwrap();
+        let mut msgs = Vec::new();
+        while let Ok(q) = out_rx.try_recv() {
+            msgs.push(q.expect_msg());
+        }
+        msgs
+    });
+    assert!(
+        getdata_wtxids(&repeat_msgs).is_empty(),
+        "offloaded NeedFetch must have recorded the tracker row"
+    );
+
+    // 6. Local graph tx with `isolated_broadcast = true` while `local_origin` is held.
+    mp.set_isolated_broadcast(true);
+    let mp6 = Arc::clone(&mp);
+    let msgs6 = run_contended(
+        Box::new(move |tx, rx| {
+            mp6.with_local_origin_locked(|| {
+                tx.send(()).unwrap();
+                let _ = rx.recv_timeout(Duration::from_secs(3));
+            });
+        }),
+        vec![Inventory::WTx(live_w)],
+        "local_origin Graph",
+    );
+    assert_eq!(
+        getdata_wtxids(&msgs6),
+        vec![live_w],
+        "offloaded local isolated_broadcast tx must ask back"
+    );
+
+    // 7. Contended `mempool_sync.backlog` offloads cleanly off the worker.
+    peer.mempool_sync.mark_sent_for_test();
+    let unknown2 = Wtxid::from_byte_array([0xdf; 32]);
+    let peer7 = Arc::clone(&peer);
+    let msgs7 = run_contended(
+        Box::new(move |tx, rx| {
+            let _g = peer7.mempool_sync.backlog();
+            tx.send(()).unwrap();
+            let _ = rx.recv_timeout(Duration::from_secs(3));
+        }),
+        vec![Inventory::WTx(unknown2)],
+        "mempool_sync backlog",
+    );
+    assert_eq!(
+        getdata_wtxids(&msgs7),
+        vec![unknown2],
+        "contended mempool_sync backlog must offload and emit getdata"
+    );
 }

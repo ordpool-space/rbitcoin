@@ -128,8 +128,19 @@ impl PeerMempoolSync {
         self.sent.load(Ordering::Acquire)
     }
 
+    #[cfg(feature = "testutil")]
+    #[doc(hidden)]
+    pub fn mark_sent_for_test(&self) {
+        self.sent.store(true, Ordering::Release);
+    }
+
     pub fn backlog(&self) -> std::sync::MutexGuard<'_, Backlog> {
         self.backlog.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Non-blocking reactor variant of [`Self::backlog`].
+    pub(crate) fn try_backlog(&self) -> Option<std::sync::MutexGuard<'_, Backlog>> {
+        crate::tx_relay::lock_or_contended(&self.backlog)
     }
 }
 

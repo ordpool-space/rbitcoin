@@ -5719,6 +5719,7 @@ struct BlockInvApply {
     unknown_for_headers: Option<BlockHash>,
 }
 
+#[derive(Default)]
 struct CollectedInv {
     blocks: Vec<BlockHash>,
     want: Vec<Inventory>,
@@ -5730,7 +5731,14 @@ struct CollectedInv {
     deferred: Vec<crate::mempool_sync::WaitingAnn>,
 }
 
-/// The gate `collect_inv_items` applies to the tx items of one message:
+#[derive(Default)]
+struct InvCollectState {
+    out: CollectedInv,
+    seen_txids: HashSet<bitcoin::Txid>,
+    seen_wtxids: HashSet<bitcoin::Wtxid>,
+}
+
+/// The gate `collect_inv_items_into` applies to the tx items of one message:
 /// relay on (node-wide or the peer's `relay` permission) and not in IBD.
 /// Read once per message, so the choice of where the message is classified
 /// and the classification itself see the same answer.
@@ -5753,15 +5761,16 @@ fn inv_reads_store(relay: bool, items: &[Inventory]) -> bool {
         })
 }
 
-/// [`collect_inv_items`] with the tx gate read once. A message that can read
-/// the store is classified off the Tokio worker: on the blocking pool when
+/// [`collect_inv_items_into`] with the tx gate read once. A message that can
+/// read the store, or whose `WTx` classification hits lock contention on a
+/// Tokio worker, is finished off the Tokio worker: on the blocking pool when
 /// the hub and the session are shared (a live node), else on a scoped thread
-/// the caller joins (a hub without [`ChainHub::into_arc`] is not a live
-/// node). A session no longer in its peer table is closing, and its txid
-/// items are not classified. The session applies the result in message
-/// order after the join. The job holds no decode permit: the session applies
-/// no later frame before it returns, so each session has at most one job in
-/// flight.
+/// the caller joins (which parks the caller, acceptable only for non-live
+/// hubs without [`ChainHub::into_arc`]). A session no longer in its peer
+/// table is closing, and its remaining tx items are not classified. The
+/// session applies the result in message order after the join. The job holds
+/// no decode permit: the session applies no later frame before it returns, so
+/// each session has at most one job in flight.
 async fn collect_inv_items_job(
     hub: &ChainHub,
     session: Option<&crate::peers::LivePeer>,
@@ -5773,19 +5782,28 @@ async fn collect_inv_items_job(
         relay,
         classify_txids: true,
     };
-    if !inv_reads_store(relay, items) {
-        return Ok(collect_inv_items(hub, session, items, gate));
-    }
+    let mut state = InvCollectState::default();
+    let resume_from = if inv_reads_store(relay, items) {
+        0
+    } else {
+        let Some(idx) = collect_inv_items_into(hub, session, items, gate, &mut state) else {
+            return Ok(state.out);
+        };
+        idx
+    };
+    let rest = &items[resume_from..];
     let Some(owned_hub) = hub.shared_arc() else {
         return std::thread::scope(|scope| {
             scope
                 .spawn(|| {
                     let _region = crate::reactor::BlockingRegion::enter();
-                    collect_inv_items(hub, session, items, gate)
+                    let stalled = collect_inv_items_into(hub, session, rest, gate, &mut state);
+                    debug_assert!(stalled.is_none(), "blocking inv job cannot be contended");
+                    state.out
                 })
                 .join()
         })
-        .map_err(|_| NetError::Protocol("txid inv job join failed"));
+        .map_err(|_| NetError::Protocol("tx inv job join failed"));
     };
     let owned_session = match session {
         None => None,
@@ -5793,20 +5811,30 @@ async fn collect_inv_items_job(
             Some(owned) => Some(owned),
             None => {
                 let gate = InvTxGate {
-                    relay,
+                    relay: false,
                     classify_txids: false,
                 };
-                return Ok(collect_inv_items(hub, session, items, gate));
+                let stalled = collect_inv_items_into(hub, session, rest, gate, &mut state);
+                debug_assert!(stalled.is_none(), "relay-disabled inv cannot be contended");
+                return Ok(state.out);
             }
         },
     };
-    let items = items.to_vec();
+    let rest = rest.to_vec();
     tokio::task::spawn_blocking(move || {
         let _region = crate::reactor::BlockingRegion::enter();
-        collect_inv_items(&owned_hub, owned_session.as_deref(), &items, gate)
+        let stalled = collect_inv_items_into(
+            &owned_hub,
+            owned_session.as_deref(),
+            &rest,
+            gate,
+            &mut state,
+        );
+        debug_assert!(stalled.is_none(), "blocking inv job cannot be contended");
+        state.out
     })
     .await
-    .map_err(|_| NetError::Protocol("txid inv job join failed"))
+    .map_err(|_| NetError::Protocol("tx inv job join failed"))
 }
 
 /// The tx gate of one `inv` message, read by [`inv_tx_gate`].
@@ -5818,30 +5846,30 @@ struct InvTxGate {
     classify_txids: bool,
 }
 
-fn collect_inv_items(
+/// Classify `items` into `state`. Returns `Some(idx)` when a `WTx` item hits
+/// lock contention on a Tokio worker outside [`crate::reactor::BlockingRegion`]
+/// so the caller can resume from `&items[idx..]` off the worker.
+fn collect_inv_items_into(
     hub: &ChainHub,
     session: Option<&crate::peers::LivePeer>,
     items: &[Inventory],
     gate: InvTxGate,
-) -> CollectedInv {
-    let mut blocks = Vec::new();
-    let mut want = Vec::new();
-    let mut inv_tx_n = 0u64;
-    let mut parent_capped = false;
-    let mut tx_inv_hex: Option<String> = None;
-    let mut seen_txids: HashSet<bitcoin::Txid> = HashSet::new();
-    let mut seen_wtxids: HashSet<bitcoin::Wtxid> = HashSet::new();
+    state: &mut InvCollectState,
+) -> Option<usize> {
     let wtxid_peer_scan = std::cell::OnceCell::new();
-    let mut backlog = session
-        .filter(|s| s.mempool_sync.sent())
-        .map(|s| (s.mempool_sync.backlog(), hub.peer_mempool_backlog_cap()));
-    let mut deferred = Vec::new();
-    for item in items {
+    let mut backlog = match session.filter(|s| s.mempool_sync.sent()) {
+        Some(s) => match s.mempool_sync.try_backlog() {
+            Some(b) => Some((b, hub.peer_mempool_backlog_cap())),
+            None => return Some(0),
+        },
+        None => None,
+    };
+    for (idx, item) in items.iter().enumerate() {
         match item {
-            Inventory::Block(h) | Inventory::WitnessBlock(h) => blocks.push(*h),
+            Inventory::Block(h) | Inventory::WitnessBlock(h) => state.out.blocks.push(*h),
             Inventory::Transaction(txid) | Inventory::WitnessTransaction(txid) => {
-                if tx_inv_hex.is_none() {
-                    tx_inv_hex = Some(txid.to_string());
+                if state.out.tx_inv_hex.is_none() {
+                    state.out.tx_inv_hex = Some(txid.to_string());
                 }
                 // A wtxid-relay peer announces by wtxid. Ignoring only a txid
                 // we already have, and fetching one we lack, is the same
@@ -5850,7 +5878,7 @@ fn collect_inv_items(
                 if session.is_some_and(|s| s.wtxid_relay()) {
                     continue;
                 }
-                if !seen_txids.insert(*txid) {
+                if !state.seen_txids.insert(*txid) {
                     continue;
                 }
                 let do_relay = gate.relay && gate.classify_txids;
@@ -5862,7 +5890,7 @@ fn collect_inv_items(
                 // `mempool` has it classified on the blocking pool, and every
                 // later entry behind it to keep arrival order.
                 if do_relay && backlog.is_some() {
-                    deferred.push(ann);
+                    state.out.deferred.push(ann);
                     continue;
                 }
                 if do_relay && wait_in_backlog(&mut backlog, ann) {
@@ -5872,16 +5900,16 @@ fn collect_inv_items(
                 if let Some(inv) =
                     on_inv_txid(hub, session, do_relay, txid, &mut capped, &wtxid_peer_scan)
                 {
-                    want.push(inv);
-                    inv_tx_n = inv_tx_n.saturating_add(1);
+                    state.out.want.push(inv);
+                    state.out.inv_tx_n = state.out.inv_tx_n.saturating_add(1);
                 }
-                note_capped(&mut backlog, capped, ann, &mut parent_capped);
+                note_capped(&mut backlog, capped, ann, &mut state.out.parent_capped);
             }
             Inventory::WTx(wtxid) => {
-                if tx_inv_hex.is_none() {
-                    tx_inv_hex = Some(wtxid.to_string());
+                if state.out.tx_inv_hex.is_none() {
+                    state.out.tx_inv_hex = Some(wtxid.to_string());
                 }
-                if !seen_wtxids.insert(*wtxid) {
+                if !state.seen_wtxids.insert(*wtxid) {
                     continue;
                 }
                 let do_relay = gate.relay;
@@ -5889,31 +5917,32 @@ fn collect_inv_items(
                     hash: wtxid.to_byte_array(),
                     wtxid: true,
                 };
-                if !deferred.is_empty() {
-                    deferred.push(ann);
+                if !state.out.deferred.is_empty() {
+                    state.out.deferred.push(ann);
                     continue;
                 }
                 if do_relay && wait_in_backlog(&mut backlog, ann) {
                     continue;
                 }
                 let mut capped = false;
-                if let Some(inv) = on_inv_wtxid(hub, session, do_relay, wtxid, &mut capped) {
-                    want.push(inv);
-                    inv_tx_n = inv_tx_n.saturating_add(1);
+                match on_inv_wtxid_step(hub, session, do_relay, wtxid, &mut capped) {
+                    WtxidInvStep::Action(inv) => {
+                        if let Some(inv) = inv {
+                            state.out.want.push(inv);
+                            state.out.inv_tx_n = state.out.inv_tx_n.saturating_add(1);
+                        }
+                        note_capped(&mut backlog, capped, ann, &mut state.out.parent_capped);
+                    }
+                    WtxidInvStep::Contended => {
+                        state.seen_wtxids.remove(wtxid);
+                        return Some(idx);
+                    }
                 }
-                note_capped(&mut backlog, capped, ann, &mut parent_capped);
             }
             _ => {}
         }
     }
-    CollectedInv {
-        blocks,
-        want,
-        inv_tx_n,
-        parent_capped,
-        tx_inv_hex,
-        deferred,
-    }
+    None
 }
 
 /// A peer we sent `mempool` has a backlog. Once it holds entries, a later
@@ -6331,6 +6360,76 @@ fn asks_back_local_tx(
     session_can_ask_back_local(session) && mp.skip_standing_inv(txid)
 }
 
+enum WtxidInvStep {
+    Action(Option<Inventory>),
+    Contended,
+}
+
+fn on_inv_wtxid_step(
+    hub: &ChainHub,
+    session: Option<&crate::peers::LivePeer>,
+    relay: bool,
+    wtxid: &bitcoin::Wtxid,
+    parent_capped: &mut bool,
+) -> WtxidInvStep {
+    if !relay {
+        return WtxidInvStep::Action(None);
+    }
+    let Some(mp) = hub.mempool() else {
+        return WtxidInvStep::Action(None);
+    };
+    match mp.classify_wtxid_inv(
+        wtxid,
+        session.map(|s| (s.id, s)),
+        session_can_ask_back_local(session),
+    ) {
+        crate::tx_relay::WtxidInvState::Contended => WtxidInvStep::Contended,
+        crate::tx_relay::WtxidInvState::Have => WtxidInvStep::Action(None),
+        crate::tx_relay::WtxidInvState::NewOrphanAnnouncer(s, missing) => {
+            // Schedule parents before recording the announcer: if `parent_req`
+            // is contended we have not mutated orphanage state yet, and if
+            // `inner` is contended after scheduling, `try_schedule_orphan_parents`
+            // is idempotent when the offloaded job retries this item.
+            let Some(scheduled) = mp.try_schedule_orphan_parents_nonblocking(
+                &missing,
+                s.id,
+                tx_download_preferred(s),
+                s.clock_now(),
+            ) else {
+                return WtxidInvStep::Contended;
+            };
+            if scheduled && mp.try_add_orphan_announcer(wtxid, s.id).is_none() {
+                return WtxidInvStep::Contended;
+            }
+            WtxidInvStep::Action(None)
+        }
+        crate::tx_relay::WtxidInvState::NeedFetch => {
+            if let Some(s) = session {
+                let Some(note) = mp.try_note_inv_tx_requested(
+                    tx_inv_source(s, false),
+                    wtxid.to_byte_array(),
+                    s.clock_now(),
+                    true,
+                ) else {
+                    return WtxidInvStep::Contended;
+                };
+                match note {
+                    crate::tx_relay::ParentNote::RequestNow => {}
+                    crate::tx_relay::ParentNote::Deferred => return WtxidInvStep::Action(None),
+                    crate::tx_relay::ParentNote::PeerCapped => {
+                        *parent_capped = true;
+                        return WtxidInvStep::Action(None);
+                    }
+                }
+            }
+            WtxidInvStep::Action(Some(Inventory::WTx(*wtxid)))
+        }
+    }
+}
+
+/// Classify one `WTx` inv item synchronously. Callers on a Tokio worker must
+/// enter [`crate::reactor::BlockingRegion`] or use [`on_inv`], which offloads
+/// contended `WTx` items automatically.
 #[doc(hidden)]
 pub fn on_inv_wtxid(
     hub: &ChainHub,
@@ -6339,44 +6438,14 @@ pub fn on_inv_wtxid(
     wtxid: &bitcoin::Wtxid,
     parent_capped: &mut bool,
 ) -> Option<Inventory> {
-    if !relay {
-        return None;
-    }
-    let mp = hub.mempool()?;
-    match mp.classify_wtxid_inv(
-        wtxid,
-        session.map(|s| (s.id, s)),
-        session_can_ask_back_local(session),
-    ) {
-        crate::tx_relay::WtxidInvState::Have => None,
-        crate::tx_relay::WtxidInvState::NewOrphanAnnouncer(s, missing) => {
-            if mp.try_schedule_orphan_parents(
-                &missing,
-                s.id,
-                tx_download_preferred(s),
-                s.clock_now(),
-            ) {
-                let _ = mp.add_orphan_announcer(wtxid, s.id);
-            }
+    match on_inv_wtxid_step(hub, session, relay, wtxid, parent_capped) {
+        WtxidInvStep::Action(inv) => inv,
+        WtxidInvStep::Contended => {
+            debug_assert!(
+                false,
+                "on_inv_wtxid called on Tokio worker without BlockingRegion"
+            );
             None
-        }
-        crate::tx_relay::WtxidInvState::NeedFetch => {
-            if let Some(s) = session {
-                match mp.note_inv_tx_requested(
-                    tx_inv_source(s, false),
-                    wtxid.to_byte_array(),
-                    s.clock_now(),
-                    true,
-                ) {
-                    crate::tx_relay::ParentNote::RequestNow => {}
-                    crate::tx_relay::ParentNote::Deferred => return None,
-                    crate::tx_relay::ParentNote::PeerCapped => {
-                        *parent_capped = true;
-                        return None;
-                    }
-                }
-            }
-            Some(Inventory::WTx(*wtxid))
         }
     }
 }
