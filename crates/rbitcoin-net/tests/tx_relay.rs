@@ -9666,3 +9666,45 @@ fn announcer_update_waiting_on_write_lock_leaves_parent_tracker_free() {
         "take_due_parent_getdata must not wait for the mempool write lock"
     );
 }
+
+/// A re-sent reconsiderable parent with no pooled orphan of its txid
+/// answers without the mempool write lock, so a held read lock does not
+/// hold it up.
+#[test]
+fn resent_reconsiderable_parent_needs_no_write_lock_without_pooled_orphans() {
+    let (_store, q, cbs) = pad_cbs(3);
+    let (_mp_dir, hub) = open_relay_hub(Arc::clone(&q));
+    let (parent, _) = cpfp_pair(cbs[0], 0, 0, false);
+    assert!(matches!(
+        peer_tx(&hub, &parent, 7),
+        Err(AcceptError::Policy("min relay fee"))
+    ));
+    assert!(hub.try_reconsiderable_reject(&parent.compute_wtxid()));
+
+    let (locked_tx, locked_rx) = std::sync::mpsc::channel();
+    let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+    let hold = Arc::clone(&hub);
+    let reader = std::thread::spawn(move || {
+        let _g = hold.lock_read();
+        locked_tx.send(()).unwrap();
+        release_rx.recv().unwrap();
+    });
+    locked_rx.recv().unwrap();
+    let (done_tx, done_rx) = std::sync::mpsc::channel();
+    let resend = {
+        let hub = Arc::clone(&hub);
+        let parent = parent.clone();
+        std::thread::spawn(move || {
+            let _ = done_tx.send(peer_tx(&hub, &parent, 7).err());
+        })
+    };
+    let answered = done_rx.recv_timeout(Duration::from_secs(5));
+    release_tx.send(()).unwrap();
+    reader.join().unwrap();
+    resend.join().unwrap();
+    assert_eq!(
+        answered,
+        Ok(Some(AcceptError::Policy("min relay fee"))),
+        "the resent parent is skipped without the write lock"
+    );
+}
