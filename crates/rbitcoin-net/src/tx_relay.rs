@@ -7266,8 +7266,10 @@ impl MempoolHub {
                 hook();
             }
         }
-        // A member that a block took meanwhile is no reason to roll back.
-        if absent.iter().any(|txid| !self.try_contains(txid)) {
+        // A member that is back, or that a block took, is no reason to roll
+        // back. `contains` waits for a busy pool, `try_contains` does not.
+        let gone = |txid: &Txid| !self.contains(txid) && !self.try_contains(txid);
+        if absent.iter().any(gone) {
             let us = t0.elapsed().as_micros() as u64;
             self.meter_accept_stages(lock_us, stages);
             return Err(self.note_accept_failure(us, AcceptError::Policy("mempool full")));
