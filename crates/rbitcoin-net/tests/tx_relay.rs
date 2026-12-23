@@ -11319,6 +11319,121 @@ fn package_with_a_returned_member_stays_while_the_pool_is_busy() {
     assert!(hub.contains(&last_id), "the package was rolled back");
 }
 
+/// A tx leaves the pool and its txid is back before the cleanup of the first
+/// admit runs. The second admit does not take over its broadcast.
+#[test]
+fn a_returning_tx_does_not_inherit_the_broadcast_of_the_first_admit() {
+    let (_store, _dir, _q, cbs, hub) = pad_relay_hub(12);
+    hub.set_isolated_broadcast(true);
+    let tx = spend_true(cbs[0], 10_000, op_true_script());
+    let txid = tx.compute_txid();
+    let leave = || {
+        let gone = hub
+            .lock_write()
+            .remove_txid_tree(&txid, rbitcoin_mempool::Removal::Undo);
+        assert_eq!(gone, vec![txid]);
+    };
+
+    hub.admit_from(&tx, TxOrigin::Local).expect("local");
+    hub.note_unbroadcast(txid);
+    assert_eq!(block_on(hub.next_isolated()).0, txid);
+    assert!(hub.isolated_turn_is_open(&txid));
+
+    // A second local submit gets a turn of its own.
+    leave();
+    hub.admit_from(&tx, TxOrigin::Local).expect("local again");
+    assert!(!hub.isolated_turn_is_open(&txid), "the first turn goes on");
+    assert_eq!(hub.isolated_queued(), 2, "the second submit is not sent");
+    assert_eq!(block_on(hub.next_isolated()).0, txid);
+    assert!(hub.isolated_turn_is_open(&txid));
+
+    // A peer's tx is no local one.
+    leave();
+    peer_tx(&hub, &tx, 7).expect("a peer brings it back");
+    hub.unindex_evicted(&[txid]);
+    assert!(!hub.isolated_turn_is_open(&txid), "the turn goes on");
+    assert!(!hub.is_local_origin(&txid), "a peer's tx counts as local");
+    assert!(!hub.is_unbroadcast(&txid), "a peer's tx is unbroadcast");
+}
+
+/// The isolated kick of a settled package waits for one member while another
+/// admit takes hold of an earlier one. That one is not sent yet.
+#[test]
+fn a_member_held_again_during_the_kick_is_not_broadcast() {
+    let (_store, _dir, _q, cbs, hub) = pad_relay_hub(12);
+    let first = spend_true(cbs[0], 10_000, op_true_script());
+    let last = spend_true(cbs[1], 10_000, op_true_script());
+    let (first_id, last_id) = (first.compute_txid(), last.compute_txid());
+    hub.admit_from(&first, TxOrigin::Local).expect("local");
+    hub.set_isolated_broadcast(true);
+    let holds_last = hub.begin_tentative();
+    block_on(hub.accept_tx_defer_trim_async(last.clone(), holds_last)).expect("the last member");
+
+    let hub_p = Arc::clone(&hub);
+    let members = vec![first.clone(), last];
+    let package = std::thread::spawn(move || block_on(hub_p.accept_package_async(members)));
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while hub.tentative_waiters() == 0 {
+        assert!(Instant::now() < deadline, "the kick did not wait");
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    hub.lock_write()
+        .remove_txid_tree(&first_id, rbitcoin_mempool::Removal::Undo);
+    let holds_first = hub.begin_tentative();
+    block_on(hub.accept_tx_defer_trim_async(first, holds_first)).expect("the first member");
+    hub.settle(holds_last);
+    let _ = package.join().unwrap();
+    assert_eq!(block_on(hub.next_isolated()).0, last_id);
+    assert_eq!(hub.isolated_queued(), 1, "an unsettled tx was queued");
+    hub.settle(holds_first);
+}
+
+/// A member replaced a conflict, left the pool, and another admit brought its
+/// txid back before the take-back. That admit does not know the conflict, so
+/// the take-back tells its subscribers.
+#[test]
+fn take_back_notifies_the_conflict_of_a_member_another_admit_brought_back() {
+    let (_store, q, cbs) = pad_cbs(3);
+    let (_mp_dir, hub) = open_relay_hub(Arc::clone(&q));
+    let victim = spend_true(cbs[0], 1_000, op_true_script());
+    let bump = spend_true(cbs[0], 50_000, op_true_script());
+    let (vid, bid) = (victim.compute_txid(), bump.compute_txid());
+    hub.admit(&victim).expect("victim");
+    let first = hub.admit(&bump).expect("the replacement");
+    assert_eq!(first.replaced, vec![vid]);
+    let coin = pay_true(COINBASE_SAT);
+    swap_in(&hub, &[bid], &bump, &coin);
+    let mut announces = hub.subscribe_announces();
+    block_on(hub.abandon_package_async(vec![bump], vec![first.clone()], vec![vec![coin]]));
+    assert!(hub.contains(&bid), "the take-back removed it");
+    let note = announces.try_recv().expect("the conflict is out");
+    assert_eq!(note.replaced, vec![vid]);
+    assert_eq!(note.replaced_scripthashes, first.replaced_scripthashes);
+
+    // The same for the parent of a pair.
+    let (_store, q, cbs) = pad_cbs(3);
+    let (_mp_dir, hub) = open_relay_hub(Arc::clone(&q));
+    let victim = spend_true(cbs[0], 1_000, op_true_script());
+    let vid = victim.compute_txid();
+    hub.admit(&victim).expect("victim");
+    let parent = spend_true(cbs[0], 50_000, ScriptBuf::from_bytes(vec![0x00]));
+    let pid = parent.compute_txid();
+    keep_on_pair_path(&hub, &parent, 50_000);
+    let child = spend_vout(OutPoint::new(pid, 0), 1);
+    assert!(peer_tx(&hub, &child, 7).is_err());
+    let (hub_h, again) = (Arc::clone(&hub), parent.clone());
+    hub.set_before_scripts(child.compute_txid(), move || {
+        assert!(hub_h.contains(&pid), "the parent committed");
+        swap_in(&hub_h, &[pid], &again, &pay_true(COINBASE_SAT));
+    });
+    let mut announces = hub.subscribe_announces();
+    let _ = peer_tx(&hub, &parent, 7);
+    assert!(hub.contains(&pid), "the pair removed it");
+    let note = announces.try_recv().expect("the conflict is out");
+    assert_eq!(note.replaced, vec![vid]);
+    assert!(!hub.relay_indexed(&vid), "the conflict keeps its rows");
+}
+
 /// The announcement goes out before a removal can take the tx: its receiver
 /// is woken inside the send, and no writer gets the pool at that point.
 #[test]

@@ -303,9 +303,10 @@ pub fn spawn_isolated_broadcast_loop(
                     continue;
                 }
             };
-            // `unindex_txid` drops the local-origin entry on every removal,
-            // and this check never waits on the mempool lock.
-            let in_pool = || mp.is_local_origin(&txid);
+            // `unindex_txid` drops the local-origin entry on every removal, a
+            // later admit of the txid replaces it, and this check never waits
+            // on the mempool lock.
+            let in_pool = || mp.isolated_turn_is_open(&txid);
             let outcome = isolated_broadcast_known_tx(
                 &proxies,
                 &net_totals,

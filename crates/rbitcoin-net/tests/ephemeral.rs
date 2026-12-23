@@ -666,11 +666,11 @@ async fn ephemeral_broadcast() {
         .txdata[0]
         .compute_txid();
     let mut fan = spend(OutPoint { txid: cb2, vout: 0 }, 90_000_000);
-    fan.output = vec![fan.output[0].clone(); BURST as usize + 10];
+    fan.output = vec![fan.output[0].clone(); BURST as usize + 11];
     let fan_id = fan.compute_txid();
     hub.mine(1, rbitcoin_consensus::testutil::op_true_script(), vec![fan])
         .expect("fan-out block");
-    let locals: Vec<Transaction> = (0..BURST + 10)
+    let locals: Vec<Transaction> = (0..BURST + 11)
         .map(|vout| spend(OutPoint { txid: fan_id, vout }, 89_990_000))
         .collect();
     let submit = async |tx: &Transaction| {
@@ -779,6 +779,60 @@ async fn ephemeral_broadcast() {
         [next_sent(&mut got_rx).await, next_sent(&mut got_rx).await],
         [kept.compute_txid(); 2],
         "a mined tx is not dialed to its second peer; a live one reaches both"
+    );
+    stop_task(sender).await;
+    stop_task(recipient).await;
+
+    // The same, but the tx is submitted again before the first send ends and
+    // before the cleanup of its first admit. The first turn stops, the second
+    // submit has one of its own.
+    let (socks, proxy) = rbitcoin_net::testutil::bind_loopback().await;
+    let mut am = AddrMan::new();
+    am.add(SocketAddr::from((Ipv4Addr::new(10, 0, 0, 1), 18444)));
+    am.add(SocketAddr::from((Ipv4Addr::new(10, 0, 0, 2), 18444)));
+    let (busy_tx, busy_rx) = tokio::sync::oneshot::channel();
+    let (gate_tx, gate_rx) = tokio::sync::oneshot::channel();
+    let (got_tx, mut got_rx) = mpsc::unbounded_channel();
+    let recipient = tokio::spawn(gated_recipient(socks, busy_tx, gate_rx, got_tx));
+    let sender = spawn_isolated_broadcast_loop(
+        mp.clone(),
+        Dialer::socks(proxy, true).into(),
+        Arc::new(rbitcoin_net::net_totals::NetTotals::new(Arc::default())),
+        Arc::new(Mutex::new(am)),
+        Magic::REGTEST,
+        ISOLATED_RESEND_SWEEP,
+    );
+    let back = &locals[BURST as usize + 10];
+    submit(back).await;
+    tokio::time::timeout(Duration::from_secs(30), busy_rx)
+        .await
+        .expect("the first send reaches the recipient")
+        .unwrap();
+    let (mp_l, back_id) = (mp.clone(), back.compute_txid());
+    std::thread::spawn(move || {
+        mp_l.lock_write()
+            .remove_txid_tree(&back_id, rbitcoin_mempool::Removal::Undo)
+    })
+    .join()
+    .unwrap();
+    submit(back).await;
+    let end = spend(
+        OutPoint {
+            txid: back_id,
+            vout: 0,
+        },
+        89_980_000,
+    );
+    submit(&end).await;
+    gate_tx.send(()).unwrap();
+    let mut sent = Vec::new();
+    while sent.last() != Some(&end.compute_txid()) {
+        sent.push(next_sent(&mut got_rx).await);
+    }
+    assert_eq!(
+        sent,
+        [back_id, back_id, back_id, end.compute_txid()],
+        "one send of the first turn, two of the second"
     );
     stop_task(sender).await;
     stop_task(recipient).await;

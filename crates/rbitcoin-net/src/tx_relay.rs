@@ -1536,8 +1536,10 @@ enum IsolatedTurn {
 }
 
 impl LocalOrigin {
+    /// A committed local tx. A row left by an earlier admit of the txid
+    /// starts over, so its turn does not go on for this one.
     fn mark(&mut self, txid: Txid) {
-        self.txs.entry(txid).or_insert(IsolatedTurn::Held);
+        self.txs.insert(txid, IsolatedTurn::Held);
     }
 
     /// Queue a held txid for the loop. False when it is not held: never
@@ -2973,12 +2975,24 @@ impl MempoolHub {
         self.sh_index.lock().unwrap().remove(txid);
         self.remove_relay_maps(txid);
         self.local_origin.lock().unwrap().txs.remove(txid);
+        self.drop_unbroadcast(txid);
+    }
+
+    fn drop_unbroadcast(&self, txid: &Txid) {
         let mut u = self.unbroadcast.lock().unwrap();
         if u.live.remove(txid) {
             persist_unbroadcast_file(&self.dir, &u.live);
             rbitcoin_log::info!("{}", Self::unbroadcast_removed_log(txid));
         }
         u.early.remove(txid);
+    }
+
+    /// A tx a peer relayed is broadcast, also when a local admit of its txid
+    /// was not yet. Runs after the write lock, since it may write the file.
+    fn note_peer_commit(&self, origin: TxOrigin, result: &Result<AcceptResult, AcceptError>) {
+        if let (TxOrigin::Relay(Some(_)), Ok(r)) = (origin, result) {
+            self.drop_unbroadcast(&r.txid);
+        }
     }
 
     pub fn relay_now_secs(&self) -> u64 {
@@ -4473,10 +4487,12 @@ impl MempoolHub {
     /// Hand each local tx still in the pool to the isolated broadcast loop.
     ///
     /// Runs once per submit, after its last trim: a member that trim drops
-    /// was already published, and must not reach the wire.
+    /// was already published, and must not reach the wire. A tx an unsettled
+    /// admit holds is left to the kick of that admit.
     fn kick_isolated_if_live(&self, txids: &[Txid]) {
+        let g = self.lock_read();
         for txid in txids {
-            if self.contains(txid) {
+            if g.graph.contains(txid) && !g.is_tentative(txid) {
                 self.kick_isolated(txid);
             }
         }
@@ -4500,7 +4516,8 @@ impl MempoolHub {
     /// erases the parked copy of the same wtxid, as Core's `MempoolAcceptedTx`
     /// on the peer path. A local admit is marked local. Neither it nor an
     /// admit with no peer (a `testmempoolaccept` member, a `mempool.dat`
-    /// load) touches the orphanage, as in Core.
+    /// load) touches the orphanage, as in Core. A peer's tx is not local, even
+    /// when an earlier admit of its txid was.
     fn note_committed(
         &self,
         g: &mut ActiveMempool,
@@ -4524,9 +4541,11 @@ impl MempoolHub {
         };
         match origin {
             TxOrigin::Local => self.local_origin.lock().unwrap().mark(r.txid),
-            TxOrigin::Relay(Some(_)) if remove_orphan => {
+            TxOrigin::Relay(Some(_)) => {
+                // A row here is from a local admit that left the pool.
+                self.local_origin.lock().unwrap().txs.remove(&r.txid);
                 let wtxid = tx.compute_wtxid();
-                if !g.orphanage.is_in_flight(&wtxid) {
+                if remove_orphan && !g.orphanage.is_in_flight(&wtxid) {
                     g.orphanage.remove_wtxid(&wtxid);
                 }
             }
@@ -4609,6 +4628,8 @@ impl MempoolHub {
             self.commit_rechecked(&mut g, Arc::clone(tx), prep, utxo, Some(admit), &sample);
         self.note_committed_inner(&mut g, tx, origin, &committed.result, remove_orphan);
         Self::hold_committed(&mut g, admit, &committed.result);
+        drop(g);
+        self.note_peer_commit(origin, &committed.result);
         committed
     }
 
@@ -4993,6 +5014,7 @@ impl MempoolHub {
             lock_us = lock_us.saturating_add(t_lock.elapsed().as_micros() as u64);
             committed
         };
+        self.note_peer_commit(origin, &committed.result);
         let us = t0.elapsed().as_micros() as u64;
         self.meter_accept_stages(lock_us, stages);
         (committed, us)
@@ -5325,8 +5347,10 @@ impl MempoolHub {
         let left = crate::reactor::off_pool(move || {
             note(&hub);
             let left = hub.unlink_1p1c_parent(&parent);
-            if left == ParentLeft::Kept {
-                hub.publish_indexed(&tx, &parent, &prevouts);
+            match left {
+                ParentLeft::Kept => hub.publish_indexed(&tx, &parent, &prevouts),
+                ParentLeft::OtherAdmit => hub.publish_replaced(&tx, &parent),
+                ParentLeft::Gone => {}
             }
             left
         })
@@ -5385,10 +5409,12 @@ impl MempoolHub {
         }
         let hub = Arc::clone(self);
         let (victims, kept) = crate::reactor::off_pool(move || {
-            let (victims, kept) = hub.unlink_package_accepted(&accepted);
+            let (victims, kept, others) = hub.unlink_package_accepted(&accepted);
             for ((tx, r), p) in txs.iter().zip(&accepted).zip(&prevouts) {
                 if kept.contains(&r.txid) {
                     hub.publish_indexed(tx, r, p);
+                } else if others.contains(&r.txid) {
+                    hub.publish_replaced(tx, r);
                 }
             }
             (victims, kept)
@@ -5400,16 +5426,21 @@ impl MempoolHub {
         }
     }
 
-    /// Drop the package members and return the conflicts they replaced, and
-    /// the members that stay. Does not put those conflicts back.
+    /// Drop the package members and return the conflicts they replaced, the
+    /// members that stay, and the members another admit brought back. Does
+    /// not put those conflicts back.
     ///
     /// A member whose txid another admit brought back belongs to that admit.
     /// It stays, and so do the members it descends from, because
     /// removing one takes its descendants along. The conflicts of a member
     /// that stays stay out.
-    fn unlink_package_accepted(&self, accepted: &[AcceptResult]) -> (Vec<Transaction>, Vec<Txid>) {
+    fn unlink_package_accepted(
+        &self,
+        accepted: &[AcceptResult],
+    ) -> (Vec<Transaction>, Vec<Txid>, Vec<Txid>) {
         let mut victims = Vec::new();
         let mut kept = Vec::new();
+        let brought_back: Vec<Txid>;
         let mut gone: Vec<Txid> = accepted
             .iter()
             .flat_map(|r| r.evicted.iter().copied())
@@ -5419,6 +5450,7 @@ impl MempoolHub {
             let (others, ours): (Vec<_>, Vec<_>) = accepted
                 .iter()
                 .partition(|r| pooled_by_another_admit(&g, r));
+            brought_back = others.iter().map(|r| r.txid).collect();
             let needed: HashSet<Txid> = others
                 .iter()
                 .filter_map(|r| g.graph.ancestor_set(&r.txid))
@@ -5438,7 +5470,7 @@ impl MempoolHub {
             g.forget_admits(accepted);
         }
         self.unindex_evicted(&gone);
-        (victims, kept)
+        (victims, kept, brought_back)
     }
 
     /// Put conflicts removed by a failed replacement back, with scripts off
@@ -5662,6 +5694,19 @@ impl MempoolHub {
         }
     }
 
+    /// The conflicts `r` took out stay out, though the pool no longer holds
+    /// `r` itself: drop their rows and tell their subscribers.
+    fn publish_replaced(&self, tx: &Transaction, r: &AcceptResult) {
+        self.unindex_absent(&r.replaced);
+        self.notify_replaced(tx, r);
+    }
+
+    fn notify_replaced(&self, tx: &Transaction, r: &AcceptResult) {
+        if !r.replaced.is_empty() {
+            self.notify_pool_change(tx, r, Vec::new());
+        }
+    }
+
     /// Index and announce. Orphan promotion is the caller's job: the sync
     /// path walks on this thread, the async path awaits scripts off it.
     #[doc(hidden)]
@@ -5699,9 +5744,7 @@ impl MempoolHub {
     fn publish_if_pooled(&self, tx: &Transaction, r: &AcceptResult, prevouts: &[TxOut]) -> bool {
         let g = self.lock_read();
         if !g.graph.contains_wtxid(&r.wtxid) {
-            if !r.replaced.is_empty() {
-                self.notify_pool_change(tx, r, Vec::new());
-            }
+            self.notify_replaced(tx, r);
             return false;
         }
         let seq = self.next_relay_seq.fetch_add(1, Ordering::Relaxed);
@@ -9866,6 +9909,16 @@ impl MempoolHub {
                 Ordering::Relaxed,
             );
         }
+    }
+
+    /// Whether the turn the isolated loop took for `txid` is still that of the
+    /// live tx. A later admit of the txid starts over ([`Self::note_committed`]).
+    #[doc(hidden)]
+    pub fn isolated_turn_is_open(&self, txid: &Txid) -> bool {
+        matches!(
+            self.local_origin.lock().unwrap().txs.get(txid),
+            Some(IsolatedTurn::Taken { .. })
+        )
     }
 
     pub fn is_local_origin(&self, txid: &Txid) -> bool {
