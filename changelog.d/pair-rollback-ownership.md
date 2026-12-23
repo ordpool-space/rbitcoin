@@ -16,3 +16,6 @@ Fixed
   right after it no longer looks like an eviction.
 - **A panic while an orphan is promoted does not leave it claimed.** The
   orphans of that promotion are dropped, and a peer can send them again.
+- **A local transaction that outlives its failed package is still sent.** With
+  isolated broadcast, a member that another transaction kept in the mempool
+  was never handed to the broadcast.

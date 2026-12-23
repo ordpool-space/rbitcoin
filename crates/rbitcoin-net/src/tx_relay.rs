@@ -6725,14 +6725,15 @@ impl MempoolHub {
         let hub = Arc::clone(self);
         crate::reactor::spawn_with_store_budget(async move {
             let _lane = hub.api_lane().await;
+            let ids: Vec<Txid> = txs.iter().map(Transaction::compute_txid).collect();
             let guard = hub.begin_tentative_guard();
             let accepted = hub.admit_package_work(txs, guard.admit()).await;
             guard.settle_async().await;
-            let accepted = accepted?;
-            let ids: Vec<Txid> = accepted.iter().map(|r| r.txid).collect();
+            // Also after a failure: a member that another admit's tx spends
+            // stays in the pool.
             let hub_k = Arc::clone(&hub);
             crate::reactor::off_pool(move || hub_k.kick_isolated_if_live(&ids)).await;
-            Ok(accepted)
+            accepted
         })
         .await
         .expect("package accept")
