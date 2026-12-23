@@ -11260,3 +11260,46 @@ fn panicking_promotion_leaves_no_claimed_orphan() {
     assert_eq!(hub.orphan_count(), 0, "the orphan stays claimed");
     peer_tx(&hub, &child, 8).expect("sent again, it enters");
 }
+
+/// A block's orphans are claimed during the connect and promoted once its
+/// template hold drops. A panic there drops the orphan too.
+#[cfg(debug_assertions)]
+#[test]
+fn panicking_promotion_after_a_block_leaves_no_claimed_orphan() {
+    let (dir, chain) = rbitcoin_net::chain::tiny_regtest_hub_labeled("panicking-block-orphan");
+    let chain = chain.into_arc();
+    chain.ensure_genesis().unwrap();
+    let mp = MempoolHub::open(dir.path().join("mp"), Arc::clone(&chain.query)).unwrap();
+    assert!(chain.attach_mempool(Arc::clone(&mp)).is_ok());
+    mp.set_relay_enabled(true);
+    let gen = chain.tip_hash().unwrap();
+    let now = chain.clock.now_secs() as u32;
+    let first = rbitcoin_consensus::mine_empty_regtest(gen, now, 1);
+    let cb = first.txdata[0].compute_txid();
+    chain.accept_block(first).unwrap();
+    chain.confirm_empty_regtest(100).unwrap();
+
+    let parent = spend_true(cb, 1_000, op_true_script());
+    let child = spend_vout(
+        OutPoint::new(parent.compute_txid(), 0),
+        parent.output[0].value.to_sat() - 1_000,
+    );
+    assert!(peer_tx(&mp, &child, 7).is_err());
+    assert_eq!(mp.orphan_count(), 1);
+    let (ran, hook_ran) = std::sync::mpsc::channel();
+    mp.set_before_scripts(child.compute_txid(), move || {
+        ran.send(()).unwrap();
+        panic!("promotion panics");
+    });
+
+    let prev = chain.tip_hash().unwrap();
+    let time = chain.tip_header().unwrap().time.saturating_add(1);
+    let height = chain.tip_height().unwrap().saturating_add(1);
+    let block =
+        rbitcoin_consensus::mine_regtest_paying(prev, time, height, op_true_script(), vec![parent]);
+    let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| chain.accept_block(block)));
+    hook_ran.try_recv().expect("the hook did not run");
+    // The claims are released in a queued job.
+    block_on(rbitcoin_net::reactor::off_pool(|| ()));
+    assert_eq!(mp.orphan_count(), 0, "the orphan stays claimed");
+}
