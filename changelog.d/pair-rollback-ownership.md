@@ -25,4 +25,5 @@ Fixed
 - **A transaction that comes back does not take over an old broadcast.** When
   a local transaction leaves the mempool and a peer or a second submit brings
   its txid back at once, the isolated broadcast of the first one stops instead
-  of sending on. A peer's transaction does not count as local or unbroadcast.
+  of sending on. A peer's transaction does not count as local or unbroadcast,
+  and the first admit does not announce the second one's transaction again.
