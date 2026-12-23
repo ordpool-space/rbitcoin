@@ -5664,22 +5664,35 @@ impl MempoolHub {
             "a successful admit is not in its own eviction set"
         );
         self.unindex_evicted(&r.evicted);
-        let seq = self.next_relay_seq.fetch_add(1, Ordering::Relaxed);
-        let w = tx.compute_wtxid();
-        self.insert_relay_maps(r.txid, w, seq, r.accept_secs);
-        self.reorg_servable.lock().unwrap().remove(&w);
+        let Some(shs) = self.insert_rows_if_pooled(tx, r, prevouts) else {
+            return;
+        };
+        self.reorg_servable.lock().unwrap().remove(&r.wtxid);
         self.push_recent(tx, r);
-        self.index_txid(r.txid, tx, prevouts);
-        let shs = self
-            .sh_index
-            .lock()
-            .unwrap()
-            .by_tx
-            .get(&r.txid)
-            .cloned()
-            .unwrap_or_default();
         self.publish_announce(tx, r, shs);
         self.note_template_update();
+    }
+
+    /// Insert the relay and scripthash rows of `tx` and return its
+    /// scripthashes. `None`, and no row, when the pool does not hold this
+    /// witness: a block or another admit took it out after its commit. The
+    /// read lock spans the check and the insert, so a removal comes either
+    /// before the check or after the rows, and then drops them.
+    fn insert_rows_if_pooled(
+        &self,
+        tx: &Transaction,
+        r: &AcceptResult,
+        prevouts: &[TxOut],
+    ) -> Option<Vec<[u8; 32]>> {
+        let g = self.lock_read();
+        if !g.graph.contains_wtxid(&r.wtxid) {
+            return None;
+        }
+        let seq = self.next_relay_seq.fetch_add(1, Ordering::Relaxed);
+        self.insert_relay_maps(r.txid, r.wtxid, seq, r.accept_secs);
+        self.index_txid(r.txid, tx, prevouts);
+        let ix = self.sh_index.lock().unwrap();
+        Some(ix.by_tx.get(&r.txid).cloned().unwrap_or_default())
     }
 
     /// One frame for every already-claimed orphan batch. Nested admits only
@@ -7296,25 +7309,14 @@ impl MempoolHub {
         let mut ids = Vec::with_capacity(accepted.len());
         for (i, (tx, r)) in txs.iter().zip(accepted.iter()).enumerate() {
             self.meter_accept_wall(per, true);
-            self.push_recent(tx, r);
             self.unindex_absent(&r.replaced);
             self.unindex_evicted(&r.evicted);
             // Same relay-age clock as an individual admit (`mempool_limit.py` INV).
-            let seq = self.next_relay_seq.fetch_add(1, Ordering::Relaxed);
-            self.insert_relay_maps(r.txid, tx.compute_wtxid(), seq, r.accept_secs);
-            self.index_txid(
-                r.txid,
-                tx,
-                prevouts.get(i).map(Vec::as_slice).unwrap_or(&[]),
-            );
-            let shs = self
-                .sh_index
-                .lock()
-                .unwrap()
-                .by_tx
-                .get(&r.txid)
-                .cloned()
-                .unwrap_or_default();
+            let prevouts = prevouts.get(i).map(Vec::as_slice).unwrap_or(&[]);
+            let Some(shs) = self.insert_rows_if_pooled(tx, r, prevouts) else {
+                continue;
+            };
+            self.push_recent(tx, r);
             self.publish_announce(tx, r, shs);
             ids.push(r.txid);
         }
