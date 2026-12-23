@@ -11303,6 +11303,51 @@ fn package_rollback_keeps_the_parent_of_a_member_with_another_witness() {
     assert!(hub.relay_indexed(&pid), "the kept parent has no relay rows");
 }
 
+/// A package fails after its second member came back with another witness.
+/// The first member stays for it, and a node with isolated broadcast sends it.
+#[test]
+fn package_rollback_queues_a_kept_member_for_isolated_broadcast() {
+    let (_store, q, cbs) = pad_cbs(3);
+    let (_mp_dir, hub) = open_relay_hub(Arc::clone(&q));
+    hub.set_isolated_broadcast(true);
+    let ws = drop_true_script();
+    let coin = tx_out(
+        COINBASE_SAT - 10_000,
+        ScriptBuf::new_p2wsh(&ws.wscript_hash()),
+    );
+    let parent = v2_spend(&[OutPoint::new(cbs[0], 0)], vec![coin.clone()]);
+    let mut child = v2_spend(
+        &[OutPoint::new(parent.compute_txid(), 0)],
+        vec![tx_out(
+            COINBASE_SAT - 20_000,
+            ScriptBuf::from_bytes(vec![0x00]),
+        )],
+    );
+    let mut other = child.clone();
+    child.input[0].witness = Witness::from_slice(&[vec![1], ws.to_bytes()]);
+    other.input[0].witness = Witness::from_slice(&[vec![2], ws.to_bytes()]);
+    let (pid, cid) = (parent.compute_txid(), child.compute_txid());
+    // Its coin is `OP_0`, so its scripts fail.
+    let last = v2_spend(
+        &[OutPoint::new(cid, 0)],
+        vec![pay_true(COINBASE_SAT - 30_000)],
+    );
+    let hub_h = Arc::clone(&hub);
+    let other_h = other.clone();
+    hub.set_before_scripts(last.compute_txid(), move || {
+        swap_in(&hub_h, &[cid], &other_h, &coin);
+    });
+
+    block_on(hub.accept_package_async(vec![parent, child, last])).expect_err("the last one fails");
+    assert!(
+        hub.lock_read().graph.contains_wtxid(&other.compute_wtxid()),
+        "the rollback removed the other witness"
+    );
+    assert!(hub.relay_indexed(&pid), "the kept parent was not published");
+    assert_eq!(hub.isolated_queued(), 1);
+    assert_eq!(block_on(hub.next_isolated()).0, pid);
+}
+
 /// A package member that stays did replace its conflict, so that row of
 /// `/mempool/removed` stays too, also when the conflict enters again later.
 #[test]
@@ -11449,16 +11494,10 @@ fn another_witness_leaves_no_relay_rows_of_the_first() {
     assert_eq!(hub.relay_seq_of(&second), Some(2));
 }
 
-/// A writer that takes the pool right after a package's trim does not make its
-/// members look evicted.
-#[test]
-fn package_is_not_rolled_back_while_the_pool_is_busy() {
-    let (_store, q, cbs) = pad_cbs(3);
-    let (_mp_dir, hub) = open_relay_hub(Arc::clone(&q));
-    let parent = spend_true(cbs[0], 10_000, op_true_script());
-    let out = OutPoint::new(parent.compute_txid(), 0);
-    let child = spend_vout(out, COINBASE_SAT - 20_000);
-    let writer = Arc::clone(&hub);
+/// The next package finds the pool held by a writer right after its trim, for
+/// 200 ms. The receiver has a message once the writer had it.
+fn hold_the_pool_after_the_trim(hub: &Arc<MempoolHub>) -> std::sync::mpsc::Receiver<()> {
+    let writer = Arc::clone(hub);
     let (ran_tx, ran_rx) = std::sync::mpsc::channel();
     hub.set_after_package_trim(move || {
         let (held_tx, held_rx) = std::sync::mpsc::channel();
@@ -11470,11 +11509,45 @@ fn package_is_not_rolled_back_while_the_pool_is_busy() {
         held_rx.recv().unwrap();
         ran_tx.send(()).unwrap();
     });
+    ran_rx
+}
+
+/// A writer that takes the pool right after a package's trim does not make its
+/// members look evicted.
+#[test]
+fn package_is_not_rolled_back_while_the_pool_is_busy() {
+    let (_store, q, cbs) = pad_cbs(3);
+    let (_mp_dir, hub) = open_relay_hub(Arc::clone(&q));
+    let parent = spend_true(cbs[0], 10_000, op_true_script());
+    let out = OutPoint::new(parent.compute_txid(), 0);
+    let child = spend_vout(out, COINBASE_SAT - 20_000);
+    let ran = hold_the_pool_after_the_trim(&hub);
     let accepted = block_on(hub.accept_package_async(vec![parent, child]))
         .expect("the package is in the pool");
     assert_eq!(accepted.len(), 2);
     assert!(accepted.iter().all(|r| hub.contains(&r.txid)));
-    ran_rx.try_recv().expect("the writer had the pool");
+    ran.try_recv().expect("the writer had the pool");
+}
+
+/// A block takes one member before the trim, and the pool is busy when the
+/// package looks for it. The package stays.
+#[test]
+fn package_with_a_mined_member_stays_while_the_pool_is_busy() {
+    let (_store, q, cbs) = pad_cbs(3);
+    let (_mp_dir, hub) = open_relay_hub(Arc::clone(&q));
+    let mined = spend_true(cbs[0], 10_000, op_true_script());
+    let last = spend_true(cbs[1], 10_000, op_true_script());
+    let (block_hub, block_tx) = (Arc::clone(&hub), mined.clone());
+    hub.set_before_scripts(last.compute_txid(), move || {
+        block_hub.note_recent_confirmed(std::slice::from_ref(&block_tx));
+        block_hub.remove_for_block(&[block_tx.compute_txid()]);
+    });
+    let ran = hold_the_pool_after_the_trim(&hub);
+    let (mined_id, last_id) = (mined.compute_txid(), last.compute_txid());
+    block_on(hub.accept_package_async(vec![mined, last])).expect("a mined member is no eviction");
+    ran.try_recv().expect("the writer had the pool");
+    assert!(!hub.contains(&mined_id), "the block took it");
+    assert!(hub.contains(&last_id), "the package was rolled back");
 }
 
 /// The announcement goes out before a removal can take the tx: its receiver
