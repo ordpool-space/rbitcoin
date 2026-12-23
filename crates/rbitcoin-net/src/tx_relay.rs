@@ -4486,9 +4486,9 @@ impl MempoolHub {
 
     /// Hand each local tx still in the pool to the isolated broadcast loop.
     ///
-    /// Runs once per submit, after its last trim: a member that trim drops
-    /// was already published, and must not reach the wire. A tx an unsettled
-    /// admit holds is left to the kick of that admit.
+    /// Runs after the last trim of a submit: a member that trim drops was
+    /// already published, and must not reach the wire. A tx an unsettled
+    /// admit holds is left to the [`Self::settle`] of that admit.
     fn kick_isolated_if_live(&self, txids: &[Txid]) {
         let g = self.lock_read();
         for txid in txids {
@@ -4496,20 +4496,6 @@ impl MempoolHub {
                 self.kick_isolated(txid);
             }
         }
-    }
-
-    /// [`Self::kick_isolated_if_live`] for a submit that has settled. A tx
-    /// that another unsettled admit holds waits for it, since that admit may
-    /// still take it back.
-    async fn kick_isolated_when_settled(self: &Arc<Self>, txids: Vec<Txid>) {
-        let mut live = Vec::with_capacity(txids.len());
-        for txid in txids {
-            if self.settled_in_pool(txid).await {
-                live.push(txid);
-            }
-        }
-        let hub = Arc::clone(self);
-        crate::reactor::off_pool(move || hub.kick_isolated_if_live(&live)).await;
     }
 
     /// Runs under the write lock that commits `result`. A tx a peer relayed
@@ -6772,9 +6758,9 @@ impl MempoolHub {
     }
 
     /// Package accept. Each member's scripts are awaited on the caller.
-    /// Isolated broadcast is queued after this function's trim.
+    /// The settle queues isolated broadcast after this function's trim.
     ///
-    /// The whole admit, including `abandon_package` and the isolated kick,
+    /// The whole admit, including `abandon_package` and the settle,
     /// runs on a task the request cannot cancel.
     pub async fn accept_package_async(
         self: &Arc<Self>,
@@ -6783,20 +6769,18 @@ impl MempoolHub {
         let hub = Arc::clone(self);
         crate::reactor::spawn_with_store_budget(async move {
             let _lane = hub.api_lane().await;
-            let ids: Vec<Txid> = txs.iter().map(Transaction::compute_txid).collect();
             let guard = hub.begin_tentative_guard();
             let accepted = hub.admit_package_work(txs, guard.admit()).await;
-            guard.settle_async().await;
             // Also after a failure: a member that another admit's tx spends
-            // stays in the pool.
-            hub.kick_isolated_when_settled(ids).await;
+            // stays in the pool, and the settle queues it.
+            guard.settle_async().await;
             accepted
         })
         .await
         .expect("package accept")
     }
 
-    /// [`Self::accept_package_async`] without the isolated kick, for a caller
+    /// [`Self::accept_package_async`] without the settle, for a caller
     /// that trims again afterwards. Callers spawn this with their own cleanup.
     async fn admit_package_work(
         self: &Arc<Self>,
@@ -8423,10 +8407,14 @@ impl MempoolHub {
     }
 
     /// `admit` is done: what it left in the pool stays. Wakes the local
-    /// broadcasts waiting on one of its members.
+    /// broadcasts waiting on one of its members, and queues the local ones
+    /// for isolated broadcast, a spender from another submit included.
     pub fn settle(&self, admit: Tentative) {
-        self.lock_write().settle_tentative(admit.id);
+        let freed = self.lock_write().settle_tentative(admit.id);
         self.tentative_settled.notify_waiters();
+        if self.isolated_broadcast() {
+            self.kick_isolated_if_live(&freed);
+        }
     }
 
     /// [`Self::settle`] off the reactor.
@@ -9446,21 +9434,19 @@ impl MempoolHub {
         let mut out = out;
         let mut reason = None;
         if package_eval && rest.len() >= 2 {
-            // `accept_package_async` kicks. This path trims once more below,
-            // so use the admit that does not kick and kick after that trim.
+            // `accept_package_async` settles. This path trims once more
+            // below, so its members stay held until after that trim.
             let admitted = self
                 .admit_package_work(rest.clone(), admit)
                 .await
                 .map_err(|r| r.error);
             reason = Self::note_package_eval(&txs, &rest, &mut out, admitted);
         }
-        let ids = txs.iter().map(Transaction::compute_txid).collect();
         let hub = Arc::clone(self);
         let rows =
             crate::reactor::off_pool(move || hub.package_rows_after_eval(&txs, out, rest, reason))
                 .await;
         guard.settle_async().await;
-        self.kick_isolated_when_settled(ids).await;
         rows
     }
 

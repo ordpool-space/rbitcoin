@@ -1041,12 +1041,20 @@ impl ActiveMempool {
         }
     }
 
-    /// `admit` is done. Its members still in the pool stay.
-    pub fn settle_tentative(&mut self, admit: u64) {
-        self.tentative.retain(|_, held_by| {
+    /// `admit` is done. Its members still in the pool stay. Returns those no
+    /// other admit holds, in the order they entered, so a parent comes before
+    /// its spenders.
+    pub fn settle_tentative(&mut self, admit: u64) -> Vec<Txid> {
+        let mut freed = Vec::new();
+        self.tentative.retain(|txid, held_by| {
             held_by.retain(|a| *a != admit);
+            if held_by.is_empty() {
+                freed.extend(self.graph.get(txid).map(|e| (e.seq, *txid)));
+            }
             !held_by.is_empty()
         });
+        freed.sort_unstable();
+        freed.into_iter().map(|(_, txid)| txid).collect()
     }
 
     /// Taking a tentative parent back takes its spenders with it, so a

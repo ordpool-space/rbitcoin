@@ -11356,8 +11356,17 @@ fn a_returning_tx_does_not_inherit_the_broadcast_of_the_first_admit() {
     assert!(!hub.is_unbroadcast(&txid), "a peer's tx is unbroadcast");
 }
 
-/// The isolated kick of a settled package waits for one member while another
-/// admit takes hold of an earlier one. That one is not sent yet.
+fn next_isolated_in_time(hub: &MempoolHub) -> Txid {
+    block_on(async {
+        tokio::time::timeout(Duration::from_secs(10), hub.next_isolated())
+            .await
+            .expect("a settled local tx is never broadcast")
+            .0
+    })
+}
+
+/// Two unsettled admits hold one member each of a package that is already done.
+/// Each member is broadcast when its own admit settles, not with the first.
 #[test]
 fn a_member_held_again_during_the_kick_is_not_broadcast() {
     let (_store, _dir, _q, cbs, hub) = pad_relay_hub(12);
@@ -11369,23 +11378,49 @@ fn a_member_held_again_during_the_kick_is_not_broadcast() {
     let holds_last = hub.begin_tentative();
     block_on(hub.accept_tx_defer_trim_async(last.clone(), holds_last)).expect("the last member");
 
-    let hub_p = Arc::clone(&hub);
-    let members = vec![first.clone(), last];
-    let package = std::thread::spawn(move || block_on(hub_p.accept_package_async(members)));
-    let deadline = Instant::now() + Duration::from_secs(10);
-    while hub.tentative_waiters() == 0 {
-        assert!(Instant::now() < deadline, "the kick did not wait");
-        std::thread::sleep(Duration::from_millis(1));
-    }
+    let _ = block_on(hub.accept_package_async(vec![first.clone(), last]));
+    assert_eq!(hub.isolated_queued(), 0, "an unsettled tx was queued");
     hub.lock_write()
         .remove_txid_tree(&first_id, rbitcoin_mempool::Removal::Undo);
     let holds_first = hub.begin_tentative();
     block_on(hub.accept_tx_defer_trim_async(first, holds_first)).expect("the first member");
     hub.settle(holds_last);
-    let _ = package.join().unwrap();
-    assert_eq!(block_on(hub.next_isolated()).0, last_id);
+    assert_eq!(next_isolated_in_time(&hub), last_id);
     assert_eq!(hub.isolated_queued(), 1, "an unsettled tx was queued");
     hub.settle(holds_first);
+    assert_eq!(next_isolated_in_time(&hub), first_id);
+}
+
+/// A local tx spends a member of an unsettled package, so it is unsettled too.
+/// It is broadcast once the package is done, after the member it spends.
+#[test]
+fn a_spender_of_an_unsettled_member_is_broadcast_after_the_settle() {
+    let (_store, _dir, _q, cbs, hub) = pad_relay_hub(12);
+    hub.set_isolated_broadcast(true);
+    let parent = spend_true(cbs[0], 10_000, op_true_script());
+    let child = spend_vout(
+        OutPoint::new(parent.compute_txid(), 0),
+        COINBASE_SAT - 30_000,
+    );
+    let ids = [parent.compute_txid(), child.compute_txid()];
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    rt.block_on(async {
+        let admit = hub.begin_tentative();
+        hub.accept_tx_defer_trim_async(parent, admit)
+            .await
+            .expect("the member");
+        hub.accept_tx_from_async(child, TxOrigin::Local)
+            .await
+            .expect("its spender");
+        assert_eq!(hub.isolated_queued(), 0, "an unsettled tx was queued");
+        hub.settle_async(admit).await;
+        for id in ids {
+            let (next, _) = tokio::time::timeout(Duration::from_secs(10), hub.next_isolated())
+                .await
+                .expect("a settled local tx is never broadcast");
+            assert_eq!(next, id);
+        }
+    });
 }
 
 /// A member replaced a conflict, left the pool, and another admit brought its
