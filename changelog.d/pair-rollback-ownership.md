@@ -9,6 +9,10 @@ Fixed
   transaction that is back in the pool keeps its relay and scripthash rows.
 - **A transaction that leaves the mempool right after its admit is not
   announced.** When a block or another witness takes it out before it is
-  published, it gets no relay or scripthash rows.
+  published, it gets no relay or scripthash rows. Subscribers of the
+  transactions it replaced still hear that those are gone.
+- **A package is not rolled back because the pool is busy.** Its check for
+  evicted members runs under the lock of the trim, so a writer that comes
+  right after it no longer looks like an eviction.
 - **A panic while an orphan is promoted does not leave it claimed.** The
   orphans of that promotion are dropped, and a peer can send them again.

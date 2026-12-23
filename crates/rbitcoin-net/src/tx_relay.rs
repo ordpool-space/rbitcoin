@@ -1790,6 +1790,10 @@ pub struct MempoolHub {
     /// between the two reads of [`Self::serves_unannounced`].
     #[cfg(debug_assertions)]
     between_relay_reads: Mutex<Option<crate::chain::TestHook>>,
+    /// Test hook. Runs once right after the trim of a package admit
+    /// ([`Self::set_after_package_trim`]). Production leaves it empty.
+    #[cfg(debug_assertions)]
+    after_package_trim: Mutex<Option<crate::chain::TestHook>>,
     /// Test hook. Runs once on the thread that verifies the scripts of the
     /// txid it names, right before that check ([`Self::set_before_scripts`]).
     /// Production leaves it empty.
@@ -2659,6 +2663,8 @@ impl MempoolHub {
             #[cfg(debug_assertions)]
             between_relay_reads: Mutex::new(None),
             #[cfg(debug_assertions)]
+            after_package_trim: Mutex::new(None),
+            #[cfg(debug_assertions)]
             before_scripts: Mutex::new(None),
             recent_rejects: Mutex::new(RecentRejects::default()),
             recent_rejects_reconsiderable: Mutex::new(RecentRejects::default()),
@@ -3029,15 +3035,21 @@ impl MempoolHub {
     }
 
     /// Index a live tx accepted at `at` (node seconds). The global INV
-    /// backlog decides when it is announced, not this index.
+    /// backlog decides when it is announced, not this index. The rows of
+    /// another witness of `txid` go.
     #[doc(hidden)]
     pub fn insert_relay_maps(&self, txid: Txid, wtxid: Wtxid, seq: u64, at: u64) {
         let gen = self.next_accept_gen.fetch_add(1, Ordering::Relaxed);
         let mut ix = self.relay_index.lock().unwrap();
         let ix = &mut *ix;
         if let Some(prev_w) = ix.wtxid_by_txid.insert(txid, wtxid) {
-            if let Some(prev_at) = ix.accept_at.get(&prev_w).copied() {
+            if let Some(prev_at) = ix.accept_at.remove(&prev_w) {
                 ix.expiry_order.remove(&(prev_at, prev_w));
+            }
+            ix.relay_seq.remove(&prev_w);
+            ix.accept_gen.remove(&prev_w);
+            if prev_w != wtxid {
+                self.inv_sizes.lock().unwrap().remove(&prev_w);
             }
         }
         ix.relay_seq.insert(wtxid, seq);
@@ -3989,6 +4001,13 @@ impl MempoolHub {
         r: &AcceptResult,
         scripthashes: Vec<[u8; 32]>,
     ) {
+        self.notify_pool_change(tx, r, scripthashes);
+        self.meter_announce.fetch_add(1, Ordering::Relaxed);
+        self.enqueue_inv(tx.compute_wtxid(), tx.total_size() as u32);
+    }
+
+    /// Tell the subscribers which scripthashes and outpoints `r` changed.
+    fn notify_pool_change(&self, tx: &Transaction, r: &AcceptResult, scripthashes: Vec<[u8; 32]>) {
         let mut outpoints: Vec<OutPoint> = std::iter::once(tx)
             .chain(r.replaced_txs.iter())
             .flat_map(|t| {
@@ -4006,8 +4025,6 @@ impl MempoolHub {
             scripthashes,
             outpoints: outpoints.into(),
         });
-        self.meter_announce.fetch_add(1, Ordering::Relaxed);
-        self.enqueue_inv(tx.compute_wtxid(), tx.total_size() as u32);
     }
 
     pub fn live_count(&self) -> usize {
@@ -4141,6 +4158,13 @@ impl MempoolHub {
     /// thread has it.
     fn kept_after_trim(&self, txid: &Txid) -> bool {
         self.contains(txid) || self.try_contains(txid)
+    }
+
+    /// Run `hook` once, right after the trim of the next package admit.
+    #[cfg(debug_assertions)]
+    #[doc(hidden)]
+    pub fn set_after_package_trim(&self, hook: impl FnOnce() + Send + 'static) {
+        *self.after_package_trim.lock().unwrap() = Some(Box::new(hook));
     }
 
     /// Run `hook` once, right after the next store read in
@@ -5678,9 +5702,15 @@ impl MempoolHub {
     /// read lock spans the check, the rows and the announcement, so a removal
     /// comes either before the check or after the announcement, and then drops
     /// the rows.
+    ///
+    /// The conflicts such a tx replaced are out all the same, so their
+    /// scripthashes and outpoints are still notified.
     fn publish_if_pooled(&self, tx: &Transaction, r: &AcceptResult, prevouts: &[TxOut]) -> bool {
         let g = self.lock_read();
         if !g.graph.contains_wtxid(&r.wtxid) {
+            if !r.replaced.is_empty() {
+                self.notify_pool_change(tx, r, Vec::new());
+            }
             return false;
         }
         let seq = self.next_relay_seq.fetch_add(1, Ordering::Relaxed);
@@ -7294,8 +7324,16 @@ impl MempoolHub {
         lock_us: u64,
         t0: Instant,
     ) -> Result<Vec<Txid>, AcceptError> {
-        self.trim_over_budget();
-        if accepted.iter().any(|r| !self.kept_after_trim(&r.txid)) {
+        let absent = self.trim_and_find_absent(accepted);
+        #[cfg(debug_assertions)]
+        {
+            let hook = self.after_package_trim.lock().unwrap().take();
+            if let Some(hook) = hook {
+                hook();
+            }
+        }
+        // A member that a block took meanwhile is no reason to roll back.
+        if absent.iter().any(|txid| !self.kept_after_trim(txid)) {
             let us = t0.elapsed().as_micros() as u64;
             self.meter_accept_stages(lock_us, stages);
             return Err(self.note_accept_failure(us, AcceptError::Policy("mempool full")));
@@ -9540,11 +9578,19 @@ impl MempoolHub {
     /// Core `LimitMempoolSize` after a package.
     #[doc(hidden)]
     pub fn trim_over_budget(&self) {
-        let gone = {
+        self.trim_and_find_absent(&[]);
+    }
+
+    /// Trim, and name the `members` the pool does not hold right after it.
+    fn trim_and_find_absent(&self, members: &[AcceptResult]) -> Vec<Txid> {
+        let (gone, absent) = {
             let mut g = self.lock_write();
-            g.evict_to_budget().unwrap_or_default()
+            let gone = g.evict_to_budget().unwrap_or_default();
+            let ids = members.iter().map(|r| r.txid);
+            (gone, ids.filter(|id| !g.graph.contains(id)).collect())
         };
         self.unindex_evicted(&gone);
+        absent
     }
 
     #[doc(hidden)]

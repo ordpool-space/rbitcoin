@@ -11405,6 +11405,78 @@ fn late_publication_of_a_gone_witness_adds_no_rows() {
     assert_eq!(announces.try_recv().expect("the live one").txid, pid);
 }
 
+/// A replacement that leaves before its publication still took its conflict
+/// out. Subscribers of the conflict's scripts hear of it.
+#[test]
+fn late_publication_of_a_gone_replacement_notifies_its_conflict() {
+    use rbitcoin_net::inv_bucket::InvDirection;
+    let (_store, q, cbs) = pad_cbs(3);
+    let (_mp_dir, hub) = open_relay_hub(Arc::clone(&q));
+    let victim = spend_true(cbs[0], 1_000, op_true_script());
+    let bump = spend_true(cbs[0], 50_000, op_true_script());
+    hub.admit(&victim).expect("victim");
+    let late = hub.admit(&bump).expect("the replacement");
+    assert!(!late.replaced_scripthashes.is_empty());
+    hub.remove_for_block(&[bump.compute_txid()]);
+
+    let mut announces = hub.subscribe_announces();
+    let queued = hub.inv_backlog_len(InvDirection::Inbound);
+    hub.publish_indexed(&bump, &late, std::slice::from_ref(&pay_true(COINBASE_SAT)));
+    let note = announces.try_recv().expect("the conflict is out");
+    assert_eq!(note.replaced, vec![victim.compute_txid()]);
+    assert_eq!(note.replaced_scripthashes, late.replaced_scripthashes);
+    assert_eq!(note.scripthashes, Vec::<[u8; 32]>::new());
+    assert_eq!(
+        hub.inv_backlog_len(InvDirection::Inbound),
+        queued,
+        "a gone tx was queued"
+    );
+    assert!(!hub.relay_indexed(&bump.compute_txid()));
+}
+
+/// Another witness of a txid takes over its relay rows. None of the first
+/// witness's stay behind.
+#[test]
+fn another_witness_leaves_no_relay_rows_of_the_first() {
+    let p = two_witness_pair();
+    let hub = &p.hub;
+    let txid = p.parent.compute_txid();
+    let (first, second) = (p.parent.compute_wtxid(), p.other.compute_wtxid());
+    hub.insert_relay_maps(txid, first, 1, 1);
+    hub.insert_relay_maps(txid, second, 2, 2);
+    assert_eq!(hub.relay_seq_of(&first), None);
+    assert_eq!(hub.accept_gen(&first), None);
+    assert_eq!(hub.relay_seq_of(&second), Some(2));
+}
+
+/// A writer that takes the pool right after a package's trim does not make its
+/// members look evicted.
+#[test]
+fn package_is_not_rolled_back_while_the_pool_is_busy() {
+    let (_store, q, cbs) = pad_cbs(3);
+    let (_mp_dir, hub) = open_relay_hub(Arc::clone(&q));
+    let parent = spend_true(cbs[0], 10_000, op_true_script());
+    let out = OutPoint::new(parent.compute_txid(), 0);
+    let child = spend_vout(out, COINBASE_SAT - 20_000);
+    let writer = Arc::clone(&hub);
+    let (ran_tx, ran_rx) = std::sync::mpsc::channel();
+    hub.set_after_package_trim(move || {
+        let (held_tx, held_rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let _g = writer.lock_write();
+            held_tx.send(()).unwrap();
+            std::thread::sleep(Duration::from_millis(200));
+        });
+        held_rx.recv().unwrap();
+        ran_tx.send(()).unwrap();
+    });
+    let accepted = block_on(hub.accept_package_async(vec![parent, child]))
+        .expect("the package is in the pool");
+    assert_eq!(accepted.len(), 2);
+    assert!(accepted.iter().all(|r| hub.contains(&r.txid)));
+    ran_rx.try_recv().expect("the writer had the pool");
+}
+
 /// The announcement goes out before a removal can take the tx: its receiver
 /// is woken inside the send, and no writer gets the pool at that point.
 #[test]
