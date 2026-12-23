@@ -5173,35 +5173,34 @@ impl MempoolHub {
             "a successful admit is not in its own eviction set"
         );
         self.unindex_evicted(&r.evicted);
-        let Some(shs) = self.insert_rows_if_pooled(tx, r, prevouts) else {
+        if !self.publish_if_pooled(tx, r, prevouts) {
             return;
-        };
+        }
         self.reorg_servable.lock().unwrap().remove(&r.wtxid);
         self.push_recent(tx, r);
-        self.publish_announce(tx, r, shs);
         self.note_template_update();
     }
 
-    /// Insert the relay and scripthash rows of `tx` and return its
-    /// scripthashes. `None`, and no row, when the pool does not hold this
+    /// Insert the relay and scripthash rows of `tx` and announce it. `false`,
+    /// with no row and no announcement, when the pool does not hold this
     /// witness: a block or another admit took it out after its commit. The
-    /// read lock spans the check and the insert, so a removal comes either
-    /// before the check or after the rows, and then drops them.
-    fn insert_rows_if_pooled(
-        &self,
-        tx: &Transaction,
-        r: &AcceptResult,
-        prevouts: &[TxOut],
-    ) -> Option<Vec<[u8; 32]>> {
+    /// read lock spans the check, the rows and the announcement, so a removal
+    /// comes either before the check or after the announcement, and then drops
+    /// the rows.
+    fn publish_if_pooled(&self, tx: &Transaction, r: &AcceptResult, prevouts: &[TxOut]) -> bool {
         let g = self.lock_read();
         if !g.graph.contains_wtxid(&r.wtxid) {
-            return None;
+            return false;
         }
         let seq = self.next_relay_seq.fetch_add(1, Ordering::Relaxed);
         self.insert_relay_maps(r.txid, r.wtxid, seq, r.accept_secs);
         self.index_txid(r.txid, tx, prevouts);
-        let ix = self.sh_index.lock().unwrap();
-        Some(ix.by_tx.get(&r.txid).cloned().unwrap_or_default())
+        let shs = {
+            let ix = self.sh_index.lock().unwrap();
+            ix.by_tx.get(&r.txid).cloned().unwrap_or_default()
+        };
+        self.publish_announce(tx, r, shs);
+        true
     }
 
     /// One frame for every orphan of `parent`. Nested admits only record
@@ -6737,11 +6736,10 @@ impl MempoolHub {
             self.unindex_evicted(&r.evicted);
             // Same relay-age clock as an individual admit (`mempool_limit.py` INV).
             let prevouts = prevouts.get(i).map(Vec::as_slice).unwrap_or(&[]);
-            let Some(shs) = self.insert_rows_if_pooled(tx, r, prevouts) else {
+            if !self.publish_if_pooled(tx, r, prevouts) {
                 continue;
-            };
+            }
             self.push_recent(tx, r);
-            self.publish_announce(tx, r, shs);
             ids.push(r.txid);
         }
         self.note_template_update();
