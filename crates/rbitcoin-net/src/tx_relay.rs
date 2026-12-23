@@ -5292,16 +5292,21 @@ impl MempoolHub {
     /// conflicts it replaced back. A parent a spender keeps is published
     /// instead: it stays in the pool, so it needs its relay rows, its
     /// announcement and its orphans promoted, and it still replaces them.
+    ///
+    /// `note` runs first in the same job, so no await lies between the child's
+    /// failure bookkeeping and the take-back.
     async fn drop_or_publish_pair_parent(
         self: &Arc<Self>,
         tx: Transaction,
         parent: AcceptResult,
         prevouts: Vec<TxOut>,
+        note: impl FnOnce(&Self) + Send + 'static,
     ) {
         let txid = parent.txid;
         let victims = parent.replaced_txs.clone();
         let hub = Arc::clone(self);
         let left = crate::reactor::off_pool(move || {
+            note(&hub);
             let left = hub.unlink_1p1c_parent(&parent);
             if left == ParentLeft::Kept {
                 hub.publish_indexed(&tx, &parent, &prevouts);
@@ -5349,32 +5354,61 @@ impl MempoolHub {
 
     /// Roll the package back, restoring replaced conflicts with scripts
     /// awaited. Each takes a store permit only around its coin read.
+    /// `txs` and `prevouts` are the members' in the order of `accepted`. A
+    /// member that stays because another admit's tx spends it is published.
     #[doc(hidden)]
-    pub async fn abandon_package_async(self: &Arc<Self>, accepted: Vec<AcceptResult>) {
+    pub async fn abandon_package_async(
+        self: &Arc<Self>,
+        txs: Vec<Transaction>,
+        accepted: Vec<AcceptResult>,
+        prevouts: Vec<Vec<TxOut>>,
+    ) {
         if accepted.is_empty() {
             return;
         }
         let hub = Arc::clone(self);
-        let victims =
-            crate::reactor::off_pool(move || hub.unlink_package_accepted(&accepted)).await;
+        let (victims, kept) = crate::reactor::off_pool(move || {
+            let (victims, kept) = hub.unlink_package_accepted(&accepted);
+            for ((tx, r), p) in txs.iter().zip(&accepted).zip(&prevouts) {
+                if kept.contains(&r.txid) {
+                    hub.publish_indexed(tx, r, p);
+                }
+            }
+            (victims, kept)
+        })
+        .await;
         self.restore_replaced_async(victims).await;
+        for id in kept {
+            self.promote_orphans_async(id).await;
+        }
     }
 
-    /// Drop the package members and return the conflicts they replaced.
-    /// Does not put those conflicts back. A member whose txid is back with
-    /// another witness stays, and the conflicts it replaced stay out.
-    fn unlink_package_accepted(&self, accepted: &[AcceptResult]) -> Vec<Transaction> {
+    /// Drop the package members and return the conflicts they replaced, and
+    /// the members that stay. Does not put those conflicts back.
+    ///
+    /// A member whose txid is back with another witness belongs to another
+    /// admit. It stays, and so do the members it descends from, because
+    /// removing one takes its descendants along. The conflicts of a member
+    /// that stays stay out.
+    fn unlink_package_accepted(&self, accepted: &[AcceptResult]) -> (Vec<Transaction>, Vec<Txid>) {
         let mut victims = Vec::new();
+        let mut kept = Vec::new();
         let mut gone: Vec<Txid> = accepted
             .iter()
             .flat_map(|r| r.evicted.iter().copied())
             .collect();
         {
             let mut g = self.lock_write();
-            let owned: Vec<&AcceptResult> = accepted
+            let (others, ours): (Vec<_>, Vec<_>) =
+                accepted.iter().partition(|r| other_witness_pooled(&g, r));
+            let needed: HashSet<Txid> = others
                 .iter()
-                .filter(|r| !other_witness_pooled(&g, r))
+                .filter_map(|r| g.graph.ancestor_set(&r.txid))
+                .flatten()
                 .collect();
+            let (stay, owned): (Vec<_>, Vec<_>) =
+                ours.into_iter().partition(|r| needed.contains(&r.txid));
+            kept.extend(stay.iter().map(|r| r.txid));
             for r in &owned {
                 victims.extend(r.replaced_txs.iter().cloned());
                 g.trust_kept.extend(r.replaced_trust.iter().copied());
@@ -5386,7 +5420,7 @@ impl MempoolHub {
             g.forget_admits(accepted);
         }
         self.unindex_evicted(&gone);
-        victims
+        (victims, kept)
     }
 
     /// Put conflicts removed by a failed replacement back, with scripts off
@@ -5520,10 +5554,7 @@ impl MempoolHub {
 
     #[doc(hidden)]
     pub fn unindex_if_absent(&self, tx: &Transaction) {
-        let txid = tx.compute_txid();
-        if !self.contains(&txid) {
-            self.unindex_txid(&txid);
-        }
+        self.unindex_absent(&[tx.compute_txid()]);
     }
 
     /// Drop relay maps for txs already removed from the live graph.
@@ -6522,7 +6553,7 @@ impl MempoolHub {
         let parent_pub_res = parent_res.clone();
         let child_pub_res = child_res.clone();
         let trimmed = crate::reactor::off_pool(move || {
-            !hub.finalize_and_index_1p1c(
+            let published = hub.finalize_and_index_1p1c(
                 &parent,
                 &child,
                 origin,
@@ -6530,16 +6561,17 @@ impl MempoolHub {
                 &child_pub_res,
                 &prevouts_p,
                 &prevouts_c,
-            )
+            );
+            (!published).then_some((parent, child, prevouts_p, prevouts_c))
         })
         .await;
-        if trimmed {
-            let hub = Arc::clone(self);
-            let victims = crate::reactor::off_pool(move || {
-                hub.unlink_package_accepted(&[parent_res, child_res])
-            })
+        if let Some((parent, child, prevouts_p, prevouts_c)) = trimmed {
+            self.abandon_package_async(
+                vec![parent, child],
+                vec![parent_res, child_res],
+                vec![prevouts_p, prevouts_c],
+            )
             .await;
-            self.restore_replaced_async(victims).await;
             let hub = Arc::clone(self);
             crate::reactor::off_pool(move || hub.publish_fee_floor()).await;
             return PairOutcome::ChildFailed(AcceptError::Policy("mempool min fee"));
@@ -6645,20 +6677,17 @@ impl MempoolHub {
         {
             Ok(p) => p,
             Err(e) => {
-                let hub = Arc::clone(self);
                 let stages_f = stages;
                 let lock_f = lock_us;
                 let child_f = child.clone();
-                let e = crate::reactor::off_pool(move || {
-                    if !matches!(e, AcceptError::MissingPrevout(_)) {
-                        hub.note_if_pair_child_failure(&child_f, &e, origin);
+                let e_f = e.clone();
+                self.drop_or_publish_pair_parent(parent, parent_res, prevouts_p, move |hub| {
+                    if !matches!(e_f, AcceptError::MissingPrevout(_)) {
+                        hub.note_if_pair_child_failure(&child_f, &e_f, origin);
                     }
                     hub.meter_accept_stages(lock_f, stages_f);
-                    e
                 })
                 .await;
-                self.drop_or_publish_pair_parent(parent, parent_res, prevouts_p)
-                    .await;
                 let hub = Arc::clone(self);
                 crate::reactor::off_pool(move || hub.publish_fee_floor()).await;
                 return PairOutcome::ChildFailed(e);
@@ -6700,7 +6729,7 @@ impl MempoolHub {
                 })
                 .await;
                 self.restore_replaced_async(undone).await;
-                self.drop_or_publish_pair_parent(parent, parent_res, prevouts_p)
+                self.drop_or_publish_pair_parent(parent, parent_res, prevouts_p, |_| ())
                     .await;
                 let hub = Arc::clone(self);
                 crate::reactor::off_pool(move || hub.publish_fee_floor()).await;
@@ -6790,7 +6819,8 @@ impl MempoolHub {
                     let hub = Arc::clone(self);
                     let stages_f = stages;
                     let lock_f = lock_us;
-                    self.abandon_package_async(accepted).await;
+                    self.abandon_package_async(txs.clone(), accepted, prevouts)
+                        .await;
                     let e = crate::reactor::off_pool(move || {
                         let us = t0.elapsed().as_micros() as u64;
                         hub.meter_accept_stages(lock_f, stages_f);
@@ -6841,7 +6871,8 @@ impl MempoolHub {
                     self.restore_replaced_async(undone).await;
                     let hub = Arc::clone(self);
                     crate::reactor::off_pool(move || hub.publish_fee_floor()).await;
-                    self.abandon_package_async(accepted).await;
+                    self.abandon_package_async(txs.clone(), accepted, prevouts)
+                        .await;
                     let hub = Arc::clone(self);
                     let e = crate::reactor::off_pool(move || {
                         let us = t0.elapsed().as_micros() as u64;
@@ -6854,15 +6885,15 @@ impl MempoolHub {
             }
         }
         let hub = Arc::clone(self);
-        let (indexed, accepted) = crate::reactor::off_pool(move || {
+        let (indexed, txs, accepted, prevouts) = crate::reactor::off_pool(move || {
             let indexed =
                 hub.index_accepted_package(&txs, &accepted, &prevouts, stages, lock_us, t0);
-            (indexed, accepted)
+            (indexed, txs, accepted, prevouts)
         })
         .await;
         match indexed {
             Err(e) => {
-                self.abandon_package_async(accepted).await;
+                self.abandon_package_async(txs, accepted, prevouts).await;
                 let hub = Arc::clone(self);
                 crate::reactor::off_pool(move || hub.publish_fee_floor()).await;
                 Err(PackageReject::whole(e))

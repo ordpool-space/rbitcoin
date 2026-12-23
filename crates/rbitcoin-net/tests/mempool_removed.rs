@@ -32,10 +32,15 @@ fn package_and_one_parent_rollbacks_write_no_row() {
 
     let victim = spend(cbs[1], 1_000);
     hub.admit(&victim).expect("victim");
-    let bump = hub.admit(&spend(cbs[1], 50_000)).expect("replacement");
+    let bump_tx = spend(cbs[1], 50_000);
+    let bump = hub.admit(&bump_tx).expect("replacement");
     let bump_id = bump.txid;
     let at = sequence(&hub);
-    super::tx_relay::block_on_test(hub.abandon_package_async(vec![bump]));
+    super::tx_relay::block_on_test(hub.abandon_package_async(
+        vec![bump_tx],
+        vec![bump],
+        vec![vec![]],
+    ));
     assert!(hub.contains(&victim.compute_txid()), "the victim is back");
     assert!(!hub.contains(&bump_id));
     assert_eq!(sequence(&hub), at + 2);
