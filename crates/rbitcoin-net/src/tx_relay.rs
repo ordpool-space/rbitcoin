@@ -1424,6 +1424,11 @@ fn pooled_by_another_admit(g: &ActiveMempool, r: &AcceptResult) -> bool {
     g.graph.get(&r.txid).is_some_and(|e| e.seq != r.seq)
 }
 
+/// Whether the pool still holds `r` from its own admit.
+fn pooled_by_own_admit(g: &ActiveMempool, r: &AcceptResult) -> bool {
+    g.graph.get(&r.txid).is_some_and(|e| e.seq == r.seq)
+}
+
 fn promote_outcome_of(
     result: &Result<AcceptResult, AcceptError>,
 ) -> rbitcoin_mempool::PromoteOutcome {
@@ -1778,6 +1783,10 @@ pub struct MempoolHub {
     /// between the two reads of [`Self::serves_unannounced`].
     #[cfg(debug_assertions)]
     between_relay_reads: Mutex<Option<crate::chain::TestHook>>,
+    /// Test hook. Runs once after a single admit's commit, when its write lock
+    /// is gone ([`Self::set_after_commit`]). Production leaves it empty.
+    #[cfg(debug_assertions)]
+    after_commit: Mutex<Option<crate::chain::TestHook>>,
     /// Test hook. Runs once right after the trim of a package admit
     /// ([`Self::set_after_package_trim`]). Production leaves it empty.
     #[cfg(debug_assertions)]
@@ -1840,7 +1849,10 @@ pub struct MempoolHub {
     /// `{datadir}/mempool` — sidecar `unbroadcast` lives here.
     pub dir: PathBuf,
     /// Local txs not yet requested by a peer, plus getdatas that beat the note.
+    /// Taken under the pool lock, so never held across the file write.
     pub unbroadcast: Mutex<Unbroadcast>,
+    /// Serializes the writes of the `unbroadcast` file.
+    unbroadcast_file: Mutex<()>,
     /// Core `ReattemptInitialBroadcast`: node second of the next pass. `0`
     /// schedules the first one.
     unbroadcast_reattempt_at: AtomicU64,
@@ -2642,6 +2654,8 @@ impl MempoolHub {
             #[cfg(debug_assertions)]
             between_relay_reads: Mutex::new(None),
             #[cfg(debug_assertions)]
+            after_commit: Mutex::new(None),
+            #[cfg(debug_assertions)]
             after_package_trim: Mutex::new(None),
             #[cfg(debug_assertions)]
             before_scripts: Mutex::new(None),
@@ -2683,6 +2697,7 @@ impl MempoolHub {
                 live: unbroadcast,
                 early: HashSet::new(),
             }),
+            unbroadcast_file: Mutex::new(()),
             unbroadcast_reattempt_at: AtomicU64::new(0),
             #[cfg(debug_assertions)]
             pause_before_unbroadcast_note: AtomicBool::new(false),
@@ -2970,29 +2985,35 @@ impl MempoolHub {
         p
     }
 
-    #[doc(hidden)]
-    pub fn unindex_txid(&self, txid: &Txid) {
+    /// Drop every row of `txid`. `true` when the `unbroadcast` file is out of
+    /// date: the caller writes it with [`Self::persist_unbroadcast`] once it
+    /// has released the pool.
+    #[must_use]
+    fn unindex_txid(&self, txid: &Txid) -> bool {
         self.sh_index.lock().unwrap().remove(txid);
         self.remove_relay_maps(txid);
         self.local_origin.lock().unwrap().txs.remove(txid);
-        self.drop_unbroadcast(txid);
+        self.drop_unbroadcast(txid)
     }
 
-    fn drop_unbroadcast(&self, txid: &Txid) {
+    /// In memory only. `true` as for [`Self::unindex_txid`].
+    #[must_use]
+    fn drop_unbroadcast(&self, txid: &Txid) -> bool {
         let mut u = self.unbroadcast.lock().unwrap();
-        if u.live.remove(txid) {
-            persist_unbroadcast_file(&self.dir, &u.live);
+        u.early.remove(txid);
+        let dropped = u.live.remove(txid);
+        if dropped {
             rbitcoin_log::info!("{}", Self::unbroadcast_removed_log(txid));
         }
-        u.early.remove(txid);
+        dropped
     }
 
-    /// A tx a peer relayed is broadcast, also when a local admit of its txid
-    /// was not yet. Runs after the write lock, since it may write the file.
-    fn note_peer_commit(&self, origin: TxOrigin, result: &Result<AcceptResult, AcceptError>) {
-        if let (TxOrigin::Relay(Some(_)), Ok(r)) = (origin, result) {
-            self.drop_unbroadcast(&r.txid);
-        }
+    /// Write the unbroadcast set as it is now. The write is synced to disk, so
+    /// no caller holds the pool or the set.
+    fn persist_unbroadcast(&self) {
+        let _file = self.unbroadcast_file.lock().unwrap();
+        let live = self.unbroadcast.lock().unwrap().live.clone();
+        persist_unbroadcast_file(&self.dir, &live);
     }
 
     pub fn relay_now_secs(&self) -> u64 {
@@ -3395,6 +3416,7 @@ impl MempoolHub {
                 }
             }
         }
+        let mut unsaved = false;
         let n = {
             let mut n = 0usize;
             let mut g = self.lock_write();
@@ -3406,14 +3428,14 @@ impl MempoolHub {
                     // Already gone from the graph (fee or slot eviction that
                     // did not unindex). Drop the relay maps so the scan can
                     // move past it.
-                    self.unindex_txid(t);
+                    unsaved |= self.unindex_txid(t);
                     n += 1;
                 }
             }
             let _ = g.remove_live_txids(&present, Removal::Committed(RemovalReason::Expiry));
             for t in &present {
                 if !g.graph.contains(t) {
-                    self.unindex_txid(t);
+                    unsaved |= self.unindex_txid(t);
                     n += 1;
                 }
             }
@@ -3422,6 +3444,9 @@ impl MempoolHub {
             }
             n
         };
+        if unsaved {
+            self.persist_unbroadcast();
+        }
         if n > 0 {
             self.publish_fee_floor();
         }
@@ -4159,6 +4184,14 @@ impl MempoolHub {
         *self.between_relay_reads.lock().unwrap() = Some(Box::new(hook));
     }
 
+    /// Run `hook` once after the next single admit has committed and released
+    /// the pool.
+    #[cfg(debug_assertions)]
+    #[doc(hidden)]
+    pub fn set_after_commit(&self, hook: impl FnOnce() + Send + 'static) {
+        *self.after_commit.lock().unwrap() = Some(Box::new(hook));
+    }
+
     /// Run `hook` once on the thread that next verifies `txid`'s scripts,
     /// right before that check.
     #[cfg(debug_assertions)]
@@ -4502,18 +4535,21 @@ impl MempoolHub {
     /// erases the parked copy of the same wtxid, as Core's `MempoolAcceptedTx`
     /// on the peer path. A local admit is marked local. Neither it nor an
     /// admit with no peer (a `testmempoolaccept` member, a `mempool.dat`
-    /// load) touches the orphanage, as in Core. A peer's tx is not local, even
-    /// when an earlier admit of its txid was.
+    /// load) touches the orphanage, as in Core. A peer's tx is neither local nor
+    /// unbroadcast, even when an earlier admit of its txid was. `true` as for
+    /// [`Self::unindex_txid`].
+    #[must_use]
     fn note_committed(
         &self,
         g: &mut ActiveMempool,
         tx: &Transaction,
         origin: TxOrigin,
         result: &Result<AcceptResult, AcceptError>,
-    ) {
-        self.note_committed_inner(g, tx, origin, result, true);
+    ) -> bool {
+        self.note_committed_inner(g, tx, origin, result, true)
     }
 
+    #[must_use]
     fn note_committed_inner(
         &self,
         g: &mut ActiveMempool,
@@ -4521,12 +4557,15 @@ impl MempoolHub {
         origin: TxOrigin,
         result: &Result<AcceptResult, AcceptError>,
         remove_orphan: bool,
-    ) {
+    ) -> bool {
         let Ok(r) = result else {
-            return;
+            return false;
         };
         match origin {
-            TxOrigin::Local => self.local_origin.lock().unwrap().mark(r.txid),
+            TxOrigin::Local => {
+                self.local_origin.lock().unwrap().mark(r.txid);
+                false
+            }
             TxOrigin::Relay(Some(_)) => {
                 // A row here is from a local admit that left the pool.
                 self.local_origin.lock().unwrap().txs.remove(&r.txid);
@@ -4534,8 +4573,9 @@ impl MempoolHub {
                 if remove_orphan && !g.orphanage.is_in_flight(&wtxid) {
                     g.orphanage.remove_wtxid(&wtxid);
                 }
+                self.drop_unbroadcast(&r.txid)
             }
-            TxOrigin::Relay(_) => {}
+            TxOrigin::Relay(_) => false,
         }
     }
 
@@ -4561,7 +4601,7 @@ impl MempoolHub {
         self.trim_over_budget();
         {
             let mut g = self.lock_write();
-            if !g.graph.contains_wtxid(&parent_res.wtxid) || !g.graph.contains_wtxid(&child_wtxid) {
+            if !pooled_by_own_admit(&g, parent_res) || !pooled_by_own_admit(&g, child_res) {
                 return false;
             }
             if matches!(origin, TxOrigin::Relay(Some(_))) && !g.orphanage.is_in_flight(&child_wtxid)
@@ -4612,10 +4652,13 @@ impl MempoolHub {
         let mut g = self.lock_write();
         let committed =
             self.commit_rechecked(&mut g, Arc::clone(tx), prep, utxo, Some(admit), &sample);
-        self.note_committed_inner(&mut g, tx, origin, &committed.result, remove_orphan);
+        let unsaved =
+            self.note_committed_inner(&mut g, tx, origin, &committed.result, remove_orphan);
         Self::hold_committed(&mut g, admit, &committed.result);
         drop(g);
-        self.note_peer_commit(origin, &committed.result);
+        if unsaved {
+            self.persist_unbroadcast();
+        }
         committed
     }
 
@@ -4987,20 +5030,29 @@ impl MempoolHub {
     ) -> (CommitOutcome, u64) {
         let sample = self.sample_chain_coins(tx, utxo);
         let body = Arc::new(tx.clone());
-        let committed = {
+        let (committed, unsaved) = {
             let t_lock = Instant::now();
             let mut g = self.lock_write();
             g.last_accept_stages = stages;
             let committed = self.commit_rechecked(&mut g, body, prep, utxo, admit, &sample);
-            self.note_committed(&mut g, tx, origin, &committed.result);
+            let unsaved = self.note_committed(&mut g, tx, origin, &committed.result);
             if let Some(admit) = admit {
                 Self::hold_committed(&mut g, admit, &committed.result);
             }
             stages = g.last_accept_stages;
             lock_us = lock_us.saturating_add(t_lock.elapsed().as_micros() as u64);
-            committed
+            (committed, unsaved)
         };
-        self.note_peer_commit(origin, &committed.result);
+        #[cfg(debug_assertions)]
+        {
+            let hook = self.after_commit.lock().unwrap().take();
+            if let Some(hook) = hook {
+                hook();
+            }
+        }
+        if unsaved {
+            self.persist_unbroadcast();
+        }
         let us = t0.elapsed().as_micros() as u64;
         self.meter_accept_stages(lock_us, stages);
         (committed, us)
@@ -5362,6 +5414,7 @@ impl MempoolHub {
                 .descendant_set(&parent.txid)
                 .is_some_and(|d| d.len() > 1);
             if pooled_by_another_admit(&g, parent) {
+                g.forget_admits(std::slice::from_ref(parent));
                 ParentLeft::OtherAdmit
             } else if spent {
                 ParentLeft::Kept
@@ -5610,9 +5663,15 @@ impl MempoolHub {
     /// back got its rows from the admit that brought it back. The read lock
     /// spans the check and the removal, so none enters in between.
     fn unindex_absent(&self, txids: &[Txid]) {
-        let g = self.lock_read();
-        for txid in txids.iter().filter(|t| !g.graph.contains(t)) {
-            self.unindex_txid(txid);
+        let mut unsaved = false;
+        {
+            let g = self.lock_read();
+            for txid in txids.iter().filter(|t| !g.graph.contains(t)) {
+                unsaved |= self.unindex_txid(txid);
+            }
+        }
+        if unsaved {
+            self.persist_unbroadcast();
         }
     }
 
@@ -5719,8 +5778,9 @@ impl MempoolHub {
     }
 
     /// Insert the relay and scripthash rows of `tx` and announce it. `false`,
-    /// with no row and no announcement, when the pool does not hold this
-    /// witness: a block or another admit took it out after its commit. The
+    /// with no row and no announcement, when the pool does not hold the tx of
+    /// this admit: it left after its commit. Another admit that brought the
+    /// txid back publishes it itself, also when the bytes are the same. The
     /// read lock spans the check, the rows and the announcement, so a removal
     /// comes either before the check or after the announcement, and then drops
     /// the rows.
@@ -5729,7 +5789,7 @@ impl MempoolHub {
     /// scripthashes and outpoints are still notified.
     fn publish_if_pooled(&self, tx: &Transaction, r: &AcceptResult, prevouts: &[TxOut]) -> bool {
         let g = self.lock_read();
-        if !g.graph.contains_wtxid(&r.wtxid) {
+        if !pooled_by_own_admit(&g, r) {
             self.notify_replaced(tx, r);
             return false;
         }
@@ -6863,7 +6923,8 @@ impl MempoolHub {
                     Some(admit),
                     &sample,
                 );
-                hub.note_committed(&mut g, &tx_c, TxOrigin::Local, &committed.result);
+                // A local admit drops no unbroadcast entry.
+                let _ = hub.note_committed(&mut g, &tx_c, TxOrigin::Local, &committed.result);
                 Self::hold_committed(&mut g, admit, &committed.result);
                 let stages = g.last_accept_stages;
                 (committed, stages, t_lock.elapsed().as_micros() as u64)
@@ -9725,8 +9786,8 @@ impl MempoolHub {
             return;
         }
         u.live.insert(txid);
-        persist_unbroadcast_file(&self.dir, &u.live);
         drop(u);
+        self.persist_unbroadcast();
         // A peer whose own relay flag is off may have read the accept-time
         // release before this note and skipped it. The note itself queues the
         // tx again; the backlog dedupe drops a duplicate still pending.
@@ -9970,11 +10031,12 @@ impl MempoolHub {
     /// put the tx back.
     pub fn mark_broadcast(&self, txid: &Txid) {
         let mut u = self.unbroadcast.lock().unwrap();
-        if u.live.remove(txid) {
-            persist_unbroadcast_file(&self.dir, &u.live);
+        if !u.live.remove(txid) {
+            u.early.insert(*txid);
             return;
         }
-        u.early.insert(*txid);
+        drop(u);
+        self.persist_unbroadcast();
     }
 
     /// Re-INV still-unbroadcast local txs (15m due-now).

@@ -11171,7 +11171,7 @@ fn late_publication_of_a_gone_witness_adds_no_rows() {
     let hub = &p.hub;
     let pid = p.parent.compute_txid();
     swap_in(hub, &[], &p.parent, &p.coin);
-    let late = hub.live_accept_result(&pid).expect("the admit");
+    let late = admit_of(hub, &pid);
     let mut announces = hub.subscribe_announces();
     let coins = std::slice::from_ref(&p.coin);
 
@@ -11188,7 +11188,7 @@ fn late_publication_of_a_gone_witness_adds_no_rows() {
         "a superseded one was announced"
     );
 
-    let live = hub.live_accept_result(&pid).expect("the other witness");
+    let live = admit_of(hub, &pid);
     hub.publish_indexed(&p.other, &live, coins);
     assert!(hub.relay_indexed(&pid));
     assert_eq!(announces.try_recv().expect("the live one").txid, pid);
@@ -11487,9 +11487,7 @@ fn announcement_goes_out_while_no_removal_can_run() {
     let p = two_witness_pair();
     let hub = &p.hub;
     swap_in(hub, &[], &p.parent, &p.coin);
-    let admit = hub
-        .live_accept_result(&p.parent.compute_txid())
-        .expect("the admit");
+    let admit = admit_of(hub, &p.parent.compute_txid());
     let probe = Arc::new(TryRemoval {
         hub: Arc::clone(hub),
         got_pool: Mutex::new(Vec::new()),
@@ -11502,6 +11500,56 @@ fn announcement_goes_out_while_no_removal_can_run() {
 
     hub.publish_indexed(&p.parent, &admit, std::slice::from_ref(&p.coin));
     assert_eq!(*probe.got_pool.lock().unwrap(), [false]);
+}
+
+/// A peer's tx leaves the pool right after its commit, and another admit
+/// brings the same bytes back as an unbroadcast tx. What is left of the first
+/// admit neither takes it off the unbroadcast set nor publishes it.
+#[test]
+fn a_late_admit_leaves_the_same_bytes_of_another_admit_alone() {
+    let (_store, _dir, _q, cbs, hub) = pad_relay_hub(12);
+    let tx = spend_true(cbs[0], 10_000, op_true_script());
+    let txid = tx.compute_txid();
+    let mut announces = hub.subscribe_announces();
+    let (hub_h, again) = (Arc::clone(&hub), tx.clone());
+    hub.set_after_commit(move || {
+        assert!(hub_h.contains(&txid), "the peer's tx committed");
+        swap_in(&hub_h, &[txid], &again, &pay_true(COINBASE_SAT));
+        hub_h.note_unbroadcast(txid);
+    });
+    peer_tx(&hub, &tx, 7).expect("the peer's tx enters");
+    assert!(hub.contains(&txid));
+    assert!(hub.is_unbroadcast(&txid), "the second admit is not resent");
+    // `swap_in` does not publish, so rows can only be the first admit's.
+    assert!(!hub.relay_indexed(&txid), "published for another admit");
+    assert!(announces.try_recv().is_err(), "announced for another admit");
+}
+
+/// A trim takes the pair's parent and another admit brings it back. The
+/// parent was never published, so its eviction is not reported either.
+#[test]
+fn pair_take_back_forgets_the_eviction_of_a_parent_that_is_back() {
+    let p = two_witness_pair();
+    assert!(peer_tx(&p.hub, &p.child, 7).is_err());
+    let pid = p.parent.compute_txid();
+    let (hub_h, again, coin) = (Arc::clone(&p.hub), p.parent.clone(), p.coin.clone());
+    let size_limit = rbitcoin_mempool::RemovalReason::SizeLimit;
+    p.hub.set_before_scripts(p.child.compute_txid(), move || {
+        let _ = hub_h
+            .lock_write()
+            .remove_live_txids(&[pid], rbitcoin_mempool::Removal::Committed(size_limit));
+        assert!(!hub_h.contains(&pid), "the parent is evicted");
+        swap_in(&hub_h, &[], &again, &coin);
+    });
+    let _ = peer_tx(&p.hub, &p.parent, 7);
+    assert!(p.hub.contains(&pid), "the pair removed it");
+    let rows = p.hub.lock_read().removed_rows().rows;
+    assert!(
+        !rows
+            .iter()
+            .any(|row| row.txid == pid && row.reason == size_limit),
+        "an unpublished parent is reported as evicted"
+    );
 }
 
 /// A panic while a promoted orphan is admitted drops the orphan instead of
