@@ -21,3 +21,7 @@ Fixed
   isolated broadcast, a member that another transaction kept in the mempool
   was never handed to the broadcast. A package that names a member of another
   unfinished package no longer sends it before that package is done.
+- **A transaction that comes back does not take over an old broadcast.** When
+  a local transaction leaves the mempool and a peer or a second submit brings
+  its txid back at once, the isolated broadcast of the first one stops instead
+  of sending on. A peer's transaction does not count as local or unbroadcast.
