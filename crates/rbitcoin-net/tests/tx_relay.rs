@@ -10715,6 +10715,38 @@ fn late_publication_keeps_the_rows_of_a_conflict_that_is_back() {
     assert!(hub.relay_indexed(&vid), "the cleanup took the rows");
 }
 
+/// A tx leaves the pool between its commit and its publication, through a
+/// block or for another witness. The late publication adds no rows and sends
+/// no announcement.
+#[test]
+fn late_publication_of_a_gone_witness_adds_no_rows() {
+    let p = two_witness_pair();
+    let hub = &p.hub;
+    let pid = p.parent.compute_txid();
+    swap_in(hub, &[], &p.parent, &p.coin);
+    let late = hub.live_accept_result(&pid).expect("the admit");
+    let mut announces = hub.subscribe_announces();
+    let coins = std::slice::from_ref(&p.coin);
+
+    hub.remove_for_block(&[pid]);
+    hub.publish_indexed(&p.parent, &late, coins);
+    assert!(!hub.relay_indexed(&pid), "rows for a mined tx");
+    assert!(announces.try_recv().is_err(), "a mined tx was announced");
+
+    swap_in(hub, &[], &p.other, &p.coin);
+    hub.publish_indexed(&p.parent, &late, coins);
+    assert!(!hub.relay_indexed(&pid), "rows for a superseded witness");
+    assert!(
+        announces.try_recv().is_err(),
+        "a superseded one was announced"
+    );
+
+    let live = hub.live_accept_result(&pid).expect("the other witness");
+    hub.publish_indexed(&p.other, &live, coins);
+    assert!(hub.relay_indexed(&pid));
+    assert_eq!(announces.try_recv().expect("the live one").txid, pid);
+}
+
 /// A panic while a promoted orphan is admitted drops the orphan instead of
 /// leaving it claimed, where no later parent or pair would take it.
 #[test]
