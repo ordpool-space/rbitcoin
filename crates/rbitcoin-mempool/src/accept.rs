@@ -2156,10 +2156,13 @@ impl ActiveMempool {
 
     /// The admits a rollback takes back did not stay. The `replaced` rows of
     /// their victims are marked and go as each victim is put back. The row
-    /// an admit took when a trim evicted it first goes now.
+    /// an admit took when a trim evicted it first goes now. An admit whose
+    /// txid the pool still holds did replace its victims, so their rows stay.
     pub fn forget_admits(&mut self, accepted: &[AcceptResult]) {
         for r in accepted {
-            self.sequence.note_replacer_gone(r.txid, r.began..r.seq);
+            if !self.graph.contains(&r.txid) {
+                self.sequence.note_replacer_gone(r.txid, r.began..r.seq);
+            }
             self.sequence.retract_evicted(r.txid, r.seq);
         }
     }
