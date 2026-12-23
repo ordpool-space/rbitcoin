@@ -10955,6 +10955,53 @@ fn package_rollback_keeps_the_parent_of_a_member_with_another_witness() {
     assert!(hub.relay_indexed(&pid), "the kept parent has no relay rows");
 }
 
+/// A package member that stays did replace its conflict, so that row of
+/// `/mempool/removed` stays too, also when the conflict enters again later.
+#[test]
+fn package_rollback_keeps_the_removed_row_of_a_kept_member() {
+    let (_store, q, cbs) = pad_cbs(3);
+    let (_mp_dir, hub) = open_relay_hub(Arc::clone(&q));
+    let ws = drop_true_script();
+    let coin = tx_out(
+        COINBASE_SAT - 50_000,
+        ScriptBuf::new_p2wsh(&ws.wscript_hash()),
+    );
+    let victim = spend_true(cbs[0], 1_000, op_true_script());
+    let parent = v2_spend(&[OutPoint::new(cbs[0], 0)], vec![coin.clone()]);
+    let (vid, pid) = (victim.compute_txid(), parent.compute_txid());
+    let mut child = v2_spend(
+        &[OutPoint::new(pid, 0)],
+        vec![pay_true(COINBASE_SAT - 60_000)],
+    );
+    let mut other = child.clone();
+    child.input[0].witness = Witness::from_slice(&[vec![1], ws.to_bytes()]);
+    other.input[0].witness = Witness::from_slice(&[vec![2], ws.to_bytes()]);
+    let cid = child.compute_txid();
+
+    hub.admit(&victim).expect("victim");
+    let first = hub.admit(&parent).expect("the parent");
+    assert_eq!(first.replaced, vec![vid]);
+    swap_in(&hub, &[], &child, &coin);
+    let second = hub.live_accept_result(&cid).expect("the child");
+    swap_in(&hub, &[cid], &other, &coin);
+    block_on(hub.abandon_package_async(
+        vec![parent, child],
+        vec![first, second],
+        vec![vec![pay_true(COINBASE_SAT)], vec![coin]],
+    ));
+    assert!(hub.contains(&pid), "the rollback removed the kept parent");
+    assert!(!hub.contains(&vid), "the conflict of a kept member is back");
+
+    hub.remove_for_block(&[pid, cid]);
+    hub.admit(&victim).expect("the conflict enters again");
+    assert!(
+        hub.lock_read().removed_rows().rows.iter().any(|row| {
+            row.txid == vid && row.reason == rbitcoin_mempool::RemovalReason::Replaced { by: pid }
+        }),
+        "the row of a replacement that stayed is gone"
+    );
+}
+
 /// A conflict that is back in the pool, with rows of its own, keeps them when
 /// the admit that replaced it is published or cleaned up late.
 #[test]
