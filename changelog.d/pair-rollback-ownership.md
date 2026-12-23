@@ -7,5 +7,8 @@ Fixed
   package that is taken back no longer removes a transaction whose txid came
   back with another witness in the meantime, and a replaced or evicted
   transaction that is back in the pool keeps its relay and scripthash rows.
+- **A transaction that leaves the mempool right after its admit is not
+  announced.** When a block or another witness takes it out before it is
+  published, it gets no relay or scripthash rows.
 - **A panic while an orphan is promoted does not leave it claimed.** The
   orphans of that promotion are dropped, and a peer can send them again.
