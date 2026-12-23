@@ -10638,13 +10638,58 @@ fn package_rollback_keeps_a_member_with_another_witness() {
         ),
         "a member with another witness was published"
     );
-    block_on(hub.abandon_package_async(vec![member]));
+    block_on(hub.abandon_package_async(
+        vec![p.parent.clone()],
+        vec![member],
+        vec![vec![p.coin.clone()]],
+    ));
     assert!(
         hub.lock_read()
             .graph
             .contains_wtxid(&p.other.compute_wtxid()),
         "the rollback removed the other witness"
     );
+}
+
+/// The package's child is back with another witness and spends the package's
+/// parent. The rollback leaves both, and the parent gets its relay rows.
+#[test]
+fn package_rollback_keeps_the_parent_of_a_member_with_another_witness() {
+    let (_store, q, cbs) = pad_cbs(3);
+    let (_mp_dir, hub) = open_relay_hub(Arc::clone(&q));
+    let ws = drop_true_script();
+    let coin = tx_out(
+        COINBASE_SAT - 10_000,
+        ScriptBuf::new_p2wsh(&ws.wscript_hash()),
+    );
+    let parent = v2_spend(&[OutPoint::new(cbs[0], 0)], vec![coin.clone()]);
+    let mut child = v2_spend(
+        &[OutPoint::new(parent.compute_txid(), 0)],
+        vec![pay_true(COINBASE_SAT - 20_000)],
+    );
+    let mut other = child.clone();
+    child.input[0].witness = Witness::from_slice(&[vec![1], ws.to_bytes()]);
+    other.input[0].witness = Witness::from_slice(&[vec![2], ws.to_bytes()]);
+    let (pid, cid) = (parent.compute_txid(), child.compute_txid());
+
+    let coinbase = pay_true(COINBASE_SAT);
+    swap_in(&hub, &[], &parent, &coinbase);
+    swap_in(&hub, &[], &child, &coin);
+    let accepted = [pid, cid].map(|id| hub.live_accept_result(&id).expect("a member"));
+    swap_in(&hub, &[cid], &other, &coin);
+    assert!(!hub.relay_indexed(&pid));
+
+    block_on(hub.abandon_package_async(
+        vec![parent, child],
+        accepted.to_vec(),
+        vec![vec![coinbase], vec![coin]],
+    ));
+    assert!(
+        hub.lock_read().graph.contains_wtxid(&other.compute_wtxid()),
+        "the rollback removed the other witness"
+    );
+    assert!(hub.contains(&pid), "the rollback removed its parent");
+    assert!(hub.relay_indexed(&pid), "the kept parent has no relay rows");
 }
 
 /// A conflict that is back in the pool, with rows of its own, keeps them when
