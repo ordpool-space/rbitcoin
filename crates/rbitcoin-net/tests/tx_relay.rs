@@ -11358,6 +11358,41 @@ fn late_publication_of_a_gone_witness_adds_no_rows() {
     assert_eq!(announces.try_recv().expect("the live one").txid, pid);
 }
 
+/// The announcement goes out before a removal can take the tx: its receiver
+/// is woken inside the send, and no writer gets the pool at that point.
+#[test]
+fn announcement_goes_out_while_no_removal_can_run() {
+    struct TryRemoval {
+        hub: Arc<MempoolHub>,
+        got_pool: Mutex<Vec<bool>>,
+    }
+    impl std::task::Wake for TryRemoval {
+        fn wake(self: Arc<Self>) {
+            let got = self.hub.inner.try_write().is_ok();
+            self.got_pool.lock().unwrap().push(got);
+        }
+    }
+
+    let p = two_witness_pair();
+    let hub = &p.hub;
+    swap_in(hub, &[], &p.parent, &p.coin);
+    let admit = hub
+        .live_accept_result(&p.parent.compute_txid())
+        .expect("the admit");
+    let probe = Arc::new(TryRemoval {
+        hub: Arc::clone(hub),
+        got_pool: Mutex::new(Vec::new()),
+    });
+    let waker = std::task::Waker::from(Arc::clone(&probe));
+    let mut announces = hub.subscribe_announces();
+    let mut next = std::pin::pin!(announces.recv());
+    let mut cx = std::task::Context::from_waker(&waker);
+    assert!(std::future::Future::poll(next.as_mut(), &mut cx).is_pending());
+
+    hub.publish_indexed(&p.parent, &admit, std::slice::from_ref(&p.coin));
+    assert_eq!(*probe.got_pool.lock().unwrap(), [false]);
+}
+
 /// A panic while a promoted orphan is admitted drops the orphan instead of
 /// leaving it claimed, where no later parent or pair would take it.
 #[test]
