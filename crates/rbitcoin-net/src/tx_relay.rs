@@ -1428,14 +1428,14 @@ enum ParentLeft {
     Gone,
     /// A spender from another admit keeps it in.
     Kept,
-    /// The pool holds its txid with another witness, from another admit.
-    OtherWitness,
+    /// The pool holds its txid, brought back by another admit.
+    OtherAdmit,
 }
 
-/// Whether the pool holds the txid of `r` with another witness: `r` left the
-/// pool and another admit brought the txid back.
-fn other_witness_pooled(g: &ActiveMempool, r: &AcceptResult) -> bool {
-    g.graph.contains(&r.txid) && !g.graph.contains_wtxid(&r.wtxid)
+/// Whether the pool holds the txid of `r` from another admit: `r` left the
+/// pool and the txid came back, with another witness or with the same bytes.
+fn pooled_by_another_admit(g: &ActiveMempool, r: &AcceptResult) -> bool {
+    g.graph.get(&r.txid).is_some_and(|e| e.seq != r.seq)
 }
 
 fn promote_outcome_of(
@@ -4531,6 +4531,20 @@ impl MempoolHub {
         }
     }
 
+    /// [`Self::kick_isolated_if_live`] for a submit that has settled. A tx
+    /// that another unsettled admit holds waits for it, since that admit may
+    /// still take it back.
+    async fn kick_isolated_when_settled(self: &Arc<Self>, txids: Vec<Txid>) {
+        let mut live = Vec::with_capacity(txids.len());
+        for txid in txids {
+            if self.settled_in_pool(txid).await {
+                live.push(txid);
+            }
+        }
+        let hub = Arc::clone(self);
+        crate::reactor::off_pool(move || hub.kick_isolated_if_live(&live)).await;
+    }
+
     /// Runs under the write lock that commits `result`. A tx a peer relayed
     /// erases the parked copy of the same wtxid, as Core's `MempoolAcceptedTx`
     /// on the peer path. A local admit is marked local. Neither it nor an
@@ -5341,7 +5355,7 @@ impl MempoolHub {
         match left {
             ParentLeft::Gone => self.restore_replaced_async(victims).await,
             ParentLeft::Kept => self.promote_orphans_async(txid).await,
-            ParentLeft::OtherWitness => {}
+            ParentLeft::OtherAdmit => {}
         }
     }
 
@@ -5349,7 +5363,7 @@ impl MempoolHub {
     /// still hold a store permit across this use [`Self::restore_replaced_async`]
     /// afterwards. A parent a concurrent spender kept is left in place, and
     /// its trust marks and replacement rows stay with it. So is a parent whose
-    /// txid is back with another witness, which another admit owns.
+    /// txid another admit brought back.
     fn unlink_1p1c_parent(&self, parent: &AcceptResult) -> ParentLeft {
         let mut gone = parent.evicted.clone();
         let left = {
@@ -5358,8 +5372,8 @@ impl MempoolHub {
                 .graph
                 .descendant_set(&parent.txid)
                 .is_some_and(|d| d.len() > 1);
-            if other_witness_pooled(&g, parent) {
-                ParentLeft::OtherWitness
+            if pooled_by_another_admit(&g, parent) {
+                ParentLeft::OtherAdmit
             } else if spent {
                 ParentLeft::Kept
             } else {
@@ -5410,8 +5424,8 @@ impl MempoolHub {
     /// Drop the package members and return the conflicts they replaced, and
     /// the members that stay. Does not put those conflicts back.
     ///
-    /// A member whose txid is back with another witness belongs to another
-    /// admit. It stays, and so do the members it descends from, because
+    /// A member whose txid another admit brought back belongs to that admit.
+    /// It stays, and so do the members it descends from, because
     /// removing one takes its descendants along. The conflicts of a member
     /// that stays stay out.
     fn unlink_package_accepted(&self, accepted: &[AcceptResult]) -> (Vec<Transaction>, Vec<Txid>) {
@@ -5423,8 +5437,9 @@ impl MempoolHub {
             .collect();
         {
             let mut g = self.lock_write();
-            let (others, ours): (Vec<_>, Vec<_>) =
-                accepted.iter().partition(|r| other_witness_pooled(&g, r));
+            let (others, ours): (Vec<_>, Vec<_>) = accepted
+                .iter()
+                .partition(|r| pooled_by_another_admit(&g, r));
             let needed: HashSet<Txid> = others
                 .iter()
                 .filter_map(|r| g.graph.ancestor_set(&r.txid))
@@ -6798,8 +6813,7 @@ impl MempoolHub {
             guard.settle_async().await;
             // Also after a failure: a member that another admit's tx spends
             // stays in the pool.
-            let hub_k = Arc::clone(&hub);
-            crate::reactor::off_pool(move || hub_k.kick_isolated_if_live(&ids)).await;
+            hub.kick_isolated_when_settled(ids).await;
             accepted
         })
         .await
@@ -9494,11 +9508,13 @@ impl MempoolHub {
                 .map_err(|r| r.error);
             reason = Self::note_package_eval(&txs, &rest, &mut out, admitted);
         }
+        let ids = txs.iter().map(Transaction::compute_txid).collect();
         let hub = Arc::clone(self);
         let rows =
             crate::reactor::off_pool(move || hub.package_rows_after_eval(&txs, out, rest, reason))
                 .await;
         guard.settle_async().await;
+        self.kick_isolated_when_settled(ids).await;
         rows
     }
 
@@ -9542,8 +9558,6 @@ impl MempoolHub {
         mut reason: Option<&'static str>,
     ) -> SubmitPackage {
         self.trim_over_budget();
-        let live: Vec<Txid> = txs.iter().map(|tx| tx.compute_txid()).collect();
-        self.kick_isolated_if_live(&live);
         let kept = |txid: &Txid| self.kept_after_trim(txid);
         let package_kept = rest.len() >= 2 && rest.iter().all(|tx| kept(&tx.compute_txid()));
         let fee_with = package_kept.then(|| rest.iter().map(|tx| tx.compute_txid()).collect());
