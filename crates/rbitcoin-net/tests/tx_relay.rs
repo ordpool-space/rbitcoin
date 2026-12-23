@@ -11497,9 +11497,18 @@ fn another_witness_leaves_no_relay_rows_of_the_first() {
 /// The next package finds the pool held by a writer right after its trim, for
 /// 200 ms. The receiver has a message once the writer had it.
 fn hold_the_pool_after_the_trim(hub: &Arc<MempoolHub>) -> std::sync::mpsc::Receiver<()> {
+    hold_the_pool_after_the_trim_and(hub, || ())
+}
+
+/// The same, with `first` run before the writer takes the pool.
+fn hold_the_pool_after_the_trim_and(
+    hub: &Arc<MempoolHub>,
+    first: impl FnOnce() + Send + 'static,
+) -> std::sync::mpsc::Receiver<()> {
     let writer = Arc::clone(hub);
     let (ran_tx, ran_rx) = std::sync::mpsc::channel();
     hub.set_after_package_trim(move || {
+        first();
         let (held_tx, held_rx) = std::sync::mpsc::channel();
         std::thread::spawn(move || {
             let _g = writer.lock_write();
@@ -11547,6 +11556,31 @@ fn package_with_a_mined_member_stays_while_the_pool_is_busy() {
     block_on(hub.accept_package_async(vec![mined, last])).expect("a mined member is no eviction");
     ran.try_recv().expect("the writer had the pool");
     assert!(!hub.contains(&mined_id), "the block took it");
+    assert!(hub.contains(&last_id), "the package was rolled back");
+}
+
+/// A member the trim did not find is back in the pool before the package looks
+/// for it, and the pool is busy at that point. The package stays.
+#[test]
+fn package_with_a_returned_member_stays_while_the_pool_is_busy() {
+    let (_store, q, cbs) = pad_cbs(3);
+    let (_mp_dir, hub) = open_relay_hub(Arc::clone(&q));
+    let back = spend_true(cbs[0], 10_000, op_true_script());
+    let last = spend_true(cbs[1], 10_000, op_true_script());
+    let (back_id, last_id) = (back.compute_txid(), last.compute_txid());
+    let gone_hub = Arc::clone(&hub);
+    hub.set_before_scripts(last_id, move || {
+        assert_eq!(gone_hub.remove_for_block(&[back_id]), 1);
+    });
+    let (back_hub, again) = (Arc::clone(&hub), back.clone());
+    let ran = hold_the_pool_after_the_trim_and(&hub, move || {
+        assert!(!back_hub.contains(&back_id), "the trim found it");
+        let coin = tx_out(COINBASE_SAT, op_true_script());
+        swap_in(&back_hub, &[], &again, &coin);
+    });
+    block_on(hub.accept_package_async(vec![back, last])).expect("the member is in the pool");
+    ran.try_recv().expect("the writer had the pool");
+    assert!(hub.contains(&back_id), "the member is gone");
     assert!(hub.contains(&last_id), "the package was rolled back");
 }
 

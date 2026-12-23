@@ -7333,7 +7333,8 @@ impl MempoolHub {
                 hook();
             }
         }
-        // A member that a block took meanwhile is no reason to roll back.
+        // A member that is back, or that a block took, is no reason to roll
+        // back.
         if absent.iter().any(|txid| !self.kept_after_trim(txid)) {
             let us = t0.elapsed().as_micros() as u64;
             self.meter_accept_stages(lock_us, stages);
