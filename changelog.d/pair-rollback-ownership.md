@@ -4,18 +4,20 @@ Fixed
   pair's child fails while another spender keeps its parent in the mempool,
   the parent is announced and served instead of staying in the pool without
   relay or scripthash rows, and the conflicts it replaced stay out. A pair or
-  package that is taken back no longer removes a transaction whose txid came
-  back with another witness in the meantime, and a replaced or evicted
-  transaction that is back in the pool keeps its relay and scripthash rows.
+  package that is taken back no longer removes a transaction that another
+  admit brought back in the meantime, and a replaced or evicted transaction
+  that is back in the pool keeps its relay and scripthash rows.
 - **A transaction that leaves the mempool right after its admit is not
   announced.** When a block or another witness takes it out before it is
   published, it gets no relay or scripthash rows. Subscribers of the
   transactions it replaced still hear that those are gone.
 - **A package is not rolled back because the pool is busy.** Its check for
   evicted members runs under the lock of the trim, so a writer that comes
-  right after it no longer looks like an eviction.
+  right after it no longer looks like an eviction. A member that is back in
+  the pool by then does not count as evicted either.
 - **A panic while an orphan is promoted does not leave it claimed.** The
   orphans of that promotion are dropped, and a peer can send them again.
 - **A local transaction that outlives its failed package is still sent.** With
   isolated broadcast, a member that another transaction kept in the mempool
-  was never handed to the broadcast.
+  was never handed to the broadcast. A package that names a member of another
+  unfinished package no longer sends it before that package is done.

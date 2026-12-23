@@ -10746,6 +10746,13 @@ fn drop_true_script() -> bitcoin::ScriptBuf {
         .into_script()
 }
 
+/// The result of the admit that brought the live `txid` in.
+fn admit_of(hub: &MempoolHub, txid: &Txid) -> rbitcoin_mempool::accept::AcceptResult {
+    let mut r = hub.live_accept_result(txid).expect("the admit");
+    r.seq = hub.lock_read().graph.get(txid).expect("live").seq;
+    r
+}
+
 /// Take `gone` out of the pool, then admit `other`, a spend of `coin`, with
 /// no relay rows.
 fn swap_in(hub: &Arc<MempoolHub>, gone: &[Txid], other: &Transaction, coin: &TxOut) {
@@ -10885,7 +10892,7 @@ fn package_rollback_keeps_a_member_with_another_witness() {
     let hub = &p.hub;
     let pid = p.parent.compute_txid();
     swap_in(hub, &[], &p.parent, &p.coin);
-    let member = hub.live_accept_result(&pid).expect("the member");
+    let member = admit_of(hub, &pid);
     swap_in(hub, &[pid], &p.other, &p.coin);
 
     let coins = std::slice::from_ref(&p.coin);
@@ -10938,7 +10945,7 @@ fn package_rollback_keeps_the_parent_of_a_member_with_another_witness() {
     let coinbase = pay_true(COINBASE_SAT);
     swap_in(&hub, &[], &parent, &coinbase);
     swap_in(&hub, &[], &child, &coin);
-    let accepted = [pid, cid].map(|id| hub.live_accept_result(&id).expect("a member"));
+    let accepted = [pid, cid].map(|id| admit_of(&hub, &id));
     swap_in(&hub, &[cid], &other, &coin);
     assert!(!hub.relay_indexed(&pid));
 
@@ -10953,6 +10960,91 @@ fn package_rollback_keeps_the_parent_of_a_member_with_another_witness() {
     );
     assert!(hub.contains(&pid), "the rollback removed its parent");
     assert!(hub.relay_indexed(&pid), "the kept parent has no relay rows");
+}
+
+/// The same for a member that came back with the same bytes: the entry is the
+/// other admit's, so a failed pair and a failed package leave it.
+#[test]
+fn take_back_keeps_a_member_another_admit_brought_back() {
+    let p = two_witness_pair();
+    assert!(peer_tx(&p.hub, &p.child, 7).is_err());
+    let pid = p.parent.compute_txid();
+    let (hub_h, again, coin) = (Arc::clone(&p.hub), p.parent.clone(), p.coin.clone());
+    p.hub.set_before_scripts(p.child.compute_txid(), move || {
+        assert!(hub_h.contains(&pid), "the parent committed");
+        swap_in(&hub_h, &[pid], &again, &coin);
+    });
+    let _ = peer_tx(&p.hub, &p.parent, 7);
+    assert!(p.hub.contains(&pid), "the pair removed it");
+
+    let (_store, q, cbs) = pad_cbs(3);
+    let (_mp_dir, hub) = open_relay_hub(Arc::clone(&q));
+    let first = spend_true(cbs[0], 10_000, op_true_script());
+    let fid = first.compute_txid();
+    // `OP_0`, so the spend of it fails its scripts.
+    let second = spend_true(cbs[1], 10_000, ScriptBuf::from_bytes(vec![0x00]));
+    let last = v2_spend(
+        &[OutPoint::new(second.compute_txid(), 0)],
+        vec![pay_true(COINBASE_SAT - 20_000)],
+    );
+    let (hub_h, again) = (Arc::clone(&hub), first.clone());
+    hub.set_before_scripts(last.compute_txid(), move || {
+        assert!(hub_h.contains(&fid), "the member committed");
+        let coin = tx_out(COINBASE_SAT, op_true_script());
+        swap_in(&hub_h, &[fid], &again, &coin);
+    });
+    let second_id = second.compute_txid();
+    block_on(hub.accept_package_async(vec![first, second, last])).expect_err("the last one fails");
+    assert!(hub.contains(&fid), "the package removed it");
+    assert!(!hub.contains(&second_id), "its own member stays");
+}
+
+/// A package that names a member of an unsettled package does not hand it to
+/// the isolated broadcast. The first package fails and takes the member back,
+/// so nothing may be sent.
+#[test]
+fn duplicate_package_does_not_broadcast_an_unsettled_member() {
+    for submit_rpc in [false, true] {
+        let (_store, _dir, _q, cbs, hub) = pad_relay_hub(12);
+        hub.set_isolated_broadcast(true);
+        // `OP_0`, so the child fails its scripts.
+        let parent = spend_true(cbs[0], 10_000, ScriptBuf::from_bytes(vec![0x00]));
+        let pid = parent.compute_txid();
+        let child = spend_vout(OutPoint::new(pid, 0), COINBASE_SAT - 30_000);
+
+        // The parked package takes one permit of the API script lane.
+        hub.api_script_lane().add_permits(1);
+        hub.pause_after_tentative_commit
+            .store(true, Ordering::Release);
+        let (hub_a, a) = (Arc::clone(&hub), vec![parent.clone(), child]);
+        let first = std::thread::spawn(move || block_on(hub_a.accept_package_async(a)));
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while !hub.contains(&pid) || !hub.tentative_commit_parked.load(Ordering::Acquire) {
+            assert!(Instant::now() < deadline, "the package did not commit");
+            std::thread::yield_now();
+        }
+
+        let hub_b = Arc::clone(&hub);
+        let second = std::thread::spawn(move || {
+            if submit_rpc {
+                let _ = block_on(hub_b.submit_package_rpc_eval_async(vec![parent], true));
+            } else {
+                let _ = block_on(hub_b.accept_package_async(vec![parent]));
+            }
+        });
+        while !second.is_finished() && hub.tentative_waiters() == 0 {
+            assert!(Instant::now() < deadline, "it neither answered nor waited");
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        assert_eq!(hub.isolated_queued(), 0, "submit_rpc={submit_rpc}");
+
+        hub.pause_after_tentative_commit
+            .store(false, Ordering::Release);
+        first.join().unwrap().expect_err("the child fails");
+        second.join().unwrap();
+        assert!(!hub.contains(&pid));
+        assert_eq!(hub.isolated_queued(), 0, "submit_rpc={submit_rpc}");
+    }
 }
 
 /// A package fails after its second member came back with another witness.
