@@ -233,7 +233,8 @@ fn even(q: &Query, g: &mut Gen, n: u32) {
 /// A page at an `asof` view of a script that went on for many windows since
 /// costs what it cost before them, in both orders, and is the same page as
 /// with the cap lifted. Oldest first with fewer rows than the page at or
-/// below the view it ends at the view.
+/// below the view it ends at the view, and a page at an offset, past the
+/// last row too, walks between the same ends.
 #[test]
 fn a_page_at_an_old_view_reads_between_its_own_ends() {
     let (_dir, q) = new_query("shrb-asof");
@@ -243,9 +244,16 @@ fn a_page_at_an_old_view_reads_between_its_own_ends() {
     done(&q);
     let (_, rec) = q.header_at_height(Height(12)).unwrap().unwrap();
     let old = q.pin_sh_chain_view_at(&rec.hash).unwrap().expect("view");
+    // Short offset walk reads, so that each later entry read shows.
+    let _chunk = rbitcoin_query::scripthash::set_offset_walk_chunk(64);
     let asked: Vec<HistoryFilter> = ORDERS
         .iter()
-        .flat_map(|o| [5, 25, 1_000].map(|k| page(None, *o, k)))
+        .flat_map(|o| {
+            [(0, 5), (0, 25), (0, 1_000), (9, 5), (500, 5)].map(|(offset, k)| HistoryFilter {
+                offset,
+                ..page(None, *o, k)
+            })
+        })
         .collect();
     let before: Vec<u64> = asked
         .iter()
@@ -262,7 +270,7 @@ fn a_page_at_an_old_view_reads_between_its_own_ends() {
                 .rows
         };
         let k = f.limit.unwrap();
-        assert_eq!(want.len(), k.min(23), "{:?}", f.order);
+        assert_eq!(want.len(), k.min(23usize.saturating_sub(f.offset)));
         let (got, pages) = read(&q, f, &old, u64::MAX);
         assert_eq!(got.unwrap().1, want, "{:?} k={k}", f.order);
         assert!(

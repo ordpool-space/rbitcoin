@@ -457,7 +457,8 @@ pub fn with_sh_spend_index(
 /// The spend index's state as JSON: `null` without `--sh-spend-index`, else
 /// `ready`, `phase`, `scan_done`, `tracked`, `history_done`,
 /// `history_pending`, `done`, `total`, `percent`, `eta_secs`,
-/// `disabled_reason` and `totals`
+/// `disabled_reason`, `unspent_sets` (`seeded`, `tracked` and `bytes` of
+/// the kept unspent sets, `null` without `--sh-unspent`) and `totals`
 /// (`kept`, the scripts the kept totals hold, and `skipped`, the tracked
 /// scripts left out as electrs does not index them; `null` without
 /// `--sh-totals`).
@@ -483,6 +484,11 @@ fn sh_spend_status_json(
         "percent": percent,
         "eta_secs": s.eta.map(|d| d.as_secs()),
         "disabled_reason": s.disabled_reason,
+        "unspent_sets": s.unspent_sets.map(|u| serde_json::json!({
+            "seeded": u.seeded,
+            "tracked": u.tracked,
+            "bytes": u.bytes,
+        })),
         "totals": s.totals.map(|t| serde_json::json!({
             "kept": t.kept,
             "skipped": t.skipped,

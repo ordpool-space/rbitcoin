@@ -105,6 +105,25 @@ pub fn sh_spend_reader_page_budget(cap: u32) -> u64 {
     u64::from(cap).saturating_mul(crate::sh_spend_index::SH_SPEND_RANDOM_PAGES_PER_CREATE)
 }
 
+/// Fewest fks a scripthash list page holds: its stream after the longest
+/// header (an extent's last page, 24 bytes) in ulebs of at most 5 bytes,
+/// which holds while fks, one per transaction, stay below 2^35.
+pub const SH_PAGE_MIN_FKS: u64 = ((rbitcoin_store::scripthash_pages::SH_PAGE_SIZE
+    - rbitcoin_store::scripthash_pages::SH_PAGE_EXTENT_HEADER_LEN)
+    / 5) as u64;
+
+/// Largest history `offset` a page takes: the rows whose skip reads no more
+/// list pages than [`sh_spend_reader_page_budget`] holds at
+/// [`SH_PAGE_MIN_FKS`] per page. A skip below it can still pass the budget
+/// (several lists, the search for each read's page); it then stops as any
+/// page does. `cap` 0 has no bound.
+pub fn sh_history_offset_max(cap: u32) -> u64 {
+    if cap == 0 {
+        return u64::MAX;
+    }
+    sh_spend_reader_page_budget(cap).saturating_mul(SH_PAGE_MIN_FKS)
+}
+
 #[cfg(debug_assertions)]
 thread_local! {
     /// The entry bound and the page budget set on this thread.
@@ -221,6 +240,9 @@ pub struct ShSpendReader {
     pub listed: u64,
     history_key: [u8; 32],
     live_key: [u8; 32],
+    /// Pages of the history and live lists named by the script's row
+    /// checkpoints, ascending.
+    hints: [Vec<rbitcoin_store::scripthash_range::ShPageHint>; 2],
     /// Creates plus history and live entries, counted before the lists are
     /// read.
     pub entries: u64,
@@ -412,6 +434,10 @@ impl Query {
             listed: entries - u64::from(creates),
             history_key,
             live_key,
+            hints: [
+                self.sh_rows_hints(scripthash, crate::sh_rows::ShRowsList::History),
+                self.sh_rows_hints(scripthash, crate::sh_rows::ShRowsList::Live),
+            ],
             entries,
             shared: shared || self.sh_shares_create_list(scripthash)?,
             values: true,
@@ -503,8 +529,8 @@ impl Query {
     ) -> Result<Vec<Fk>, QueryError> {
         let lists = self.sh_spend_read(|table| {
             Ok((
-                table.create_fks_before(&reader.history_key, hi, n)?,
-                table.create_fks_before(&reader.live_key, hi, n)?,
+                table.create_fks_before_hints(&reader.history_key, hi, n, &reader.hints[0])?,
+                table.create_fks_before_hints(&reader.live_key, hi, n, &reader.hints[1])?,
             ))
         })?;
         let (history, live) = lists.ok_or(StoreError::ShSpendUnavailable(
@@ -529,8 +555,8 @@ impl Query {
     ) -> Result<Vec<Fk>, QueryError> {
         let lists = self.sh_spend_read(|table| {
             Ok((
-                table.create_fks_from(&reader.history_key, lo, n)?,
-                table.create_fks_from(&reader.live_key, lo, n)?,
+                table.create_fks_from_hints(&reader.history_key, lo, n, &reader.hints[0])?,
+                table.create_fks_from_hints(&reader.live_key, lo, n, &reader.hints[1])?,
             ))
         })?;
         let (history, live) = lists.ok_or(StoreError::ShSpendUnavailable(

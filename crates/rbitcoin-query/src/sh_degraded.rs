@@ -501,7 +501,12 @@ impl Query {
         hi: u64,
         n: usize,
     ) -> Result<Vec<Fk>, QueryError> {
-        self.sh_read_latching(|| self.store.scripthash.create_fks_before(scripthash, hi, n))
+        let hints = self.sh_rows_hints(scripthash, crate::sh_rows::ShRowsList::Creates);
+        self.sh_read_latching(|| {
+            self.store
+                .scripthash
+                .create_fks_before_hints(scripthash, hi, n, &hints)
+        })
     }
 
     /// `ScriptHashTable::create_fks_from` for a request, latching like
@@ -512,7 +517,12 @@ impl Query {
         lo: u64,
         n: usize,
     ) -> Result<Vec<Fk>, QueryError> {
-        self.sh_read_latching(|| self.store.scripthash.create_fks_from(scripthash, lo, n))
+        let hints = self.sh_rows_hints(scripthash, crate::sh_rows::ShRowsList::Creates);
+        self.sh_read_latching(|| {
+            self.store
+                .scripthash
+                .create_fks_from_hints(scripthash, lo, n, &hints)
+        })
     }
 
     /// `ScriptHashTable::last_create_fk` for a request, latching like
