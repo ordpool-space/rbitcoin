@@ -253,6 +253,7 @@ fn progress_body_carries_the_spend_index_state() {
             done: Some(1),
             total: Some(3),
             disabled_reason: None,
+            totals: None,
         }),
     );
     assert_eq!(
@@ -268,7 +269,38 @@ fn progress_body_carries_the_spend_index_state() {
             "total": 3,
             "percent": 33.33,
             "disabled_reason": null,
+            "totals": null,
         })
+    );
+}
+
+/// `/progress` carries the kept totals under `sh_spend_index.totals`: the
+/// scripts kept and the tracked scripts electrs does not index.
+#[test]
+fn progress_body_carries_the_totals() {
+    use rbitcoin_query::sh_totals::ShTotalsProgress;
+    let mut on = progress_body(Phase::Following, None, None);
+    with_sh_spend_index(
+        &mut on,
+        Some(rbitcoin_query::sh_spend_index::ShSpendStatus {
+            ready: true,
+            phase: None,
+            scan_done: true,
+            tracked: 4,
+            history_done: 4,
+            history_pending: 0,
+            done: None,
+            total: None,
+            disabled_reason: None,
+            totals: Some(ShTotalsProgress {
+                kept: 1,
+                skipped: 2,
+            }),
+        }),
+    );
+    assert_eq!(
+        on["sh_spend_index"]["totals"],
+        serde_json::json!({ "kept": 1, "skipped": 2 })
     );
 }
 

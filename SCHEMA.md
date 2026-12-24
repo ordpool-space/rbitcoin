@@ -274,6 +274,7 @@ itself changed.
     scripthash_spend.applied         # optional: u32 LE height + 32-byte hash of the block through which the live lists hold every block and every script that crossed the threshold is tracked; a start with the block off the best chain takes the lists back to the fork, one with an unreadable file builds the index again
     scripthash_spend.dirty           # optional: as scripthash.dirty, for the spend table; a start that finds it builds the index again
     scripthash_spend.pass/           # optional: state (SHSPPAS1) and sorted 12 B runs of the sequential history pass; removed when it ends
+    scripthash.totals                # optional (--sh-totals): SHTOTAL1, height u32 + block hash, count u32, then per script scripthash + tx/funded/spent counts (u32) + funded/spent sums (i64). Loaded when the store holds that block: one a reorg took out is subtracted back to the fork, and the blocks after it are added. A file that does not read or names an unknown block is dropped, and the totals are seeded again. No SCHEMA_VERSION bump
     scripthash.unsorted/keys/NN/  # pass 1 dir of SHKSP01 spills (000000…); merge identity-map fold + one walk to head+multi fuse, unlinks; DONE.keys=SHKEYS02 last_fk marker
     scripthash.unsorted/multi/NN.fuse8  # throwaway fuse8 of 0xFFFF keys for pass 2
     scripthash.unsorted/post/NN/  # pass 2 dir of SHPST01 spills (000000…); pack folds to one map then slot_for_key16 + 2+ body; DONE.post=SHPOST02 last_fk; unlinked after pack

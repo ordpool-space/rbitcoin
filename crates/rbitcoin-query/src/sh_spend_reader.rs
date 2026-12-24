@@ -335,12 +335,7 @@ impl Query {
         let start = rbitcoin_store::read_count::now();
         let history_key = sh_spend_history_key(scripthash);
         let live_key = sh_spend_live_key(scripthash);
-        let entries = self.sh_spend_read(|table| {
-            Ok(u64::from(creates)
-                + u64::from(table.create_count(&history_key)?)
-                + u64::from(table.create_count(&live_key)?))
-        })?;
-        let Some(entries) = entries else {
+        let Some(entries) = self.sh_spend_entries(scripthash, creates)? else {
             return Ok(Err(ShSpendMiss::Unused));
         };
         let limit = match bound {
@@ -434,6 +429,16 @@ impl Query {
         }))
     }
 
+    /// `creates` plus the entries of the script's history and live lists;
+    /// `None` with the index off.
+    fn sh_spend_entries(&self, sh: &[u8; 32], creates: u32) -> Result<Option<u64>, QueryError> {
+        self.sh_spend_read(|table| {
+            Ok(u64::from(creates)
+                + u64::from(table.create_count(&sh_spend_history_key(sh))?)
+                + u64::from(table.create_count(&sh_spend_live_key(sh))?))
+        })
+    }
+
     /// The transactions of a block (`tx_fks`) that spend from `sh`, and
     /// whether the block pays another script on `sh`'s create list: one the
     /// spend index has not applied yet is not tracked, so
@@ -456,6 +461,19 @@ impl Query {
         }
         self.sh_epoch_holds(epoch)?;
         Ok((spenders, shared))
+    }
+
+    /// This caller's unpaged read of `sh`, whose history is complete, is
+    /// within the bound of [`ShSpendBound::Entries`].
+    pub(crate) fn sh_spend_reader_serves(
+        &self,
+        sh: &[u8; 32],
+        creates: u32,
+    ) -> Result<bool, QueryError> {
+        Ok(!self.sh_spend_reader_unused()
+            && self
+                .sh_spend_entries(sh, creates)?
+                .is_some_and(|n| n <= sh_spend_reader_entry_limit(self.max_sh_creates())))
     }
 
     /// Whether another tracked script reads its creates from `sh`'s list
