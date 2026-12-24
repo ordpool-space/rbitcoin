@@ -2579,7 +2579,7 @@ fn restored_victims_keep_their_trust_across_a_compaction() {
             .unwrap();
         mp.store.mark_slot_dead(slot).unwrap();
         mp.trust_kept.insert(txid);
-        victims.push(tx);
+        victims.push(victim_of(tx));
     }
     assert!(
         mp.store.body_compaction_due().unwrap(),
@@ -2774,7 +2774,7 @@ fn restored_conflict_is_spared_by_the_weight_trim() {
     assert!(!fresh.graph.contains(&restored.compute_txid()));
 
     // Spared, it stays and the trim drops the next worst chunk instead.
-    mp.reaccept_already_admitted(&restored, None, &utxos, TIP_OK)
+    mp.reaccept_already_admitted(&victim_of(restored.clone()), None, &utxos, TIP_OK)
         .expect("a restored conflict is not trimmed");
     assert!(
         mp.graph.contains(&restored.compute_txid()),
@@ -2790,7 +2790,7 @@ fn restored_conflict_is_spared_by_the_weight_trim() {
     tight.accept_tx(&better, &utxos, TIP_OK).unwrap();
     tight.max_weight = restored.weight().to_wu() - 1;
     let err = tight
-        .reaccept_already_admitted(&restored, None, &utxos, TIP_OK)
+        .reaccept_already_admitted(&victim_of(restored.clone()), None, &utxos, TIP_OK)
         .unwrap_err();
     assert!(
         matches!(err, AcceptError::Policy("mempool full")),
@@ -2824,7 +2824,7 @@ fn spared_tail_trim_takes_its_lower_feerate_sibling() {
     }
     mp.max_weight = mp.graph.total_weight() + restored.weight().to_wu() - 1;
 
-    mp.reaccept_already_admitted(&restored, None, &utxos, TIP_OK)
+    mp.reaccept_already_admitted(&victim_of(restored.clone()), None, &utxos, TIP_OK)
         .expect("a restored conflict is not trimmed");
     assert!(
         mp.graph.contains(&restored.compute_txid()),
@@ -3302,7 +3302,7 @@ fn review_trust_rollback_failed_restore_and_victim_reaccept() {
     let victim_id = victim.compute_txid();
     mp.store.fail_next_append = true;
     let noted = mp.restore_victims(
-        &[victim],
+        &[victim_of(victim)],
         &HashMap::new(),
         &utxos,
         TIP_OK,
@@ -3312,6 +3312,54 @@ fn review_trust_rollback_failed_restore_and_victim_reaccept() {
     assert!(mp.graph.contains(&pool_id));
     assert_eq!(noted, vec![pool_id]);
     assert!(mp.undone_replacements.is_empty());
+}
+
+/// A conflict carries the `seq` of the entry the replacement took out, both
+/// on a commit that stays and on one that fails.
+#[test]
+fn a_replaced_tx_carries_the_seq_of_its_entry() {
+    let dir = tmp_dir();
+    let (ops, utxos) = chain_coins(&[100_000]);
+    let mut mp = ActiveMempool::open_or_create(&dir).unwrap();
+    let old = spend_tx(ops[0], 90_000);
+    let was = mp.accept_tx(&old, &utxos, TIP_OK).unwrap().seq;
+    let mid = spend_tx(ops[0], 70_000);
+    let r = mp.accept_tx(&mid, &utxos, TIP_OK).unwrap();
+    assert_ne!(r.seq, was);
+    assert_eq!(r.replaced_txs, vec![ReplacedTx { tx: old, seq: was }]);
+
+    let new = spend_tx(ops[0], 40_000);
+    let prep = mp
+        .prepare_admit(
+            &new,
+            &utxos,
+            TIP_OK,
+            PrepareOpts {
+                fee_delta: 0,
+                report_orphans: false,
+                min_relay: None,
+                waive: false,
+                sibling_eviction: SiblingEviction::Off,
+                tested: None,
+            },
+        )
+        .expect("a paying replacement");
+    mp.store.fail_next_append = true;
+    mp.commit_after_script(Arc::new(new), prep).unwrap_err();
+    let undone = mp.take_undone_replacements();
+    assert_eq!(
+        undone,
+        vec![ReplacedTx {
+            tx: mid,
+            seq: r.seq
+        }]
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// `tx` as a victim whose old entry no admit holds.
+fn victim_of(tx: Transaction) -> ReplacedTx {
+    ReplacedTx { tx, seq: 0 }
 }
 
 /// A marked tx is not mined, and neither is a child that needs it.
@@ -3899,7 +3947,7 @@ mod accept_mutant_pins {
         let child = tx_spending(parent.compute_txid(), 2);
         let grand = tx_spending(child.compute_txid(), 3);
         assert_eq!(
-            ActiveMempool::ancestor_first_order(&[parent, grand, child]),
+            ActiveMempool::ancestor_first_order(&[parent, grand, child].map(victim_of)),
             vec![0, 2, 1]
         );
 
@@ -3982,9 +4030,9 @@ mod accept_mutant_pins {
         assert!(mp.last_evicted.is_empty());
 
         let tx2 = tx_spending(Txid::from_byte_array([0x92; 32]), 2);
-        mp.undone_replacements = vec![tx2.clone()];
+        mp.undone_replacements = vec![victim_of(tx2.clone())];
         mp.undone_accept_secs.insert(tx2.compute_txid(), 4);
-        assert_eq!(mp.take_undone_replacements(), vec![tx2]);
+        assert_eq!(mp.take_undone_replacements(), vec![victim_of(tx2)]);
         assert!(mp.undone_replacements.is_empty());
         assert!(mp.undone_accept_secs.is_empty());
 
@@ -4002,7 +4050,7 @@ mod accept_mutant_pins {
             map: HashMap::new(),
         };
         mp.restore_victims(
-            &[tx3],
+            &[victim_of(tx3)],
             &HashMap::new(),
             &empty,
             ChainTipCtx::default(),

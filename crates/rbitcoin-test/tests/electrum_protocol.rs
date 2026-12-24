@@ -1468,7 +1468,10 @@ async fn electrum_tip_restatuses_spent_and_freed_outpoints_on() {
     for tx in &silent {
         mp.insert_relay_maps(tx.compute_txid(), tx.compute_wtxid(), 0, 0);
     }
-    mp.restore_replaced_async(silent.to_vec()).await;
+    let victims = silent
+        .clone()
+        .map(|tx| rbitcoin_net::ReplacedTx { tx, seq: 0 });
+    mp.restore_replaced_async(victims.to_vec()).await;
 
     let confirmed = spend(coin(1), 1);
     let confirmed_txid = confirmed.compute_txid().to_string();

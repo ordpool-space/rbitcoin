@@ -21,7 +21,8 @@ use rbitcoin_mempool::{
     hold_defined_then_monotone, min_rate_for_capacity, percentile_sat, published_depth_rate,
     weight_above_from_chunks, AcceptError, AcceptResult, ActiveMempool, ChainPrevout, ChainTipCtx,
     Chunk, Coin, FeeFlowMeter, OrphanSnapshot, PackageMembers, PrepareOpts, Removal, RemovalReason,
-    SelectBudget, Selected, StockAbove, UtxoProvider, BLOCK_WEIGHT_WU, MAX_PACKAGE_COUNT,
+    ReplacedTx, SelectBudget, Selected, StockAbove, UtxoProvider, BLOCK_WEIGHT_WU,
+    MAX_PACKAGE_COUNT,
 };
 use rbitcoin_primitives::{Fk, Height};
 use rbitcoin_query::{ConnectedOutputs, Query};
@@ -1426,7 +1427,8 @@ fn pooled_by_another_admit(g: &ActiveMempool, r: &AcceptResult) -> bool {
     g.graph.get(&r.txid).is_some_and(|e| e.seq != r.seq) && !g.is_restored_entry(&r.txid, r.seq)
 }
 
-/// Whether the pool still holds `r` from its own admit.
+/// Whether the pool holds the very entry `r` committed, not one restored
+/// since: the restore publishes that one.
 fn pooled_by_own_admit(g: &ActiveMempool, r: &AcceptResult) -> bool {
     g.graph.get(&r.txid).is_some_and(|e| e.seq == r.seq)
 }
@@ -2064,7 +2066,7 @@ impl SampledCoins {
 pub struct CommitOutcome {
     pub result: Result<AcceptResult, AcceptError>,
     pub failed_evict: Vec<Txid>,
-    pub undone: Vec<Transaction>,
+    pub undone: Vec<ReplacedTx>,
     pub prevouts: Vec<TxOut>,
 }
 
@@ -4041,7 +4043,7 @@ impl MempoolHub {
         scripthashes: Vec<[u8; 32]>,
     ) {
         let mut outpoints: Vec<OutPoint> = std::iter::once(tx)
-            .chain(r.replaced_txs.iter())
+            .chain(r.replaced_txs.iter().map(|v| &v.tx))
             .flat_map(|t| {
                 let txid = t.compute_txid();
                 let created = (0..t.output.len() as u32).map(move |vout| OutPoint { txid, vout });
@@ -4657,7 +4659,9 @@ impl MempoolHub {
         self.trim_over_budget();
         {
             let mut g = self.lock_write();
-            if !pooled_by_own_admit(&g, parent_res) || !pooled_by_own_admit(&g, child_res) {
+            let ours =
+                |r: &AcceptResult| g.graph.contains(&r.txid) && !pooled_by_another_admit(&g, r);
+            if !ours(parent_res) || !ours(child_res) {
                 return false;
             }
             if matches!(origin, TxOrigin::Relay(Some(_))) && !g.orphanage.is_in_flight(&child_wtxid)
@@ -5163,7 +5167,7 @@ impl MempoolHub {
         });
     }
 
-    fn restore_replaced_blocking(self: &Arc<Self>, undone: Vec<Transaction>) {
+    fn restore_replaced_blocking(self: &Arc<Self>, undone: Vec<ReplacedTx>) {
         if undone.is_empty() {
             return;
         }
@@ -5526,7 +5530,7 @@ impl MempoolHub {
     fn unlink_package_accepted(
         &self,
         accepted: &[AcceptResult],
-    ) -> (Vec<Transaction>, Vec<Txid>, Vec<Txid>) {
+    ) -> (Vec<ReplacedTx>, Vec<Txid>, Vec<Txid>) {
         let mut victims = Vec::new();
         let mut kept = Vec::new();
         let brought_back: Vec<Txid>;
@@ -5574,7 +5578,7 @@ impl MempoolHub {
     #[doc(hidden)]
     pub fn restore_replaced_async<'a>(
         self: &'a Arc<Self>,
-        victims: Vec<Transaction>,
+        victims: Vec<ReplacedTx>,
     ) -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send + 'a>> {
         Box::pin(async move {
             if victims.is_empty() {
@@ -5598,14 +5602,14 @@ impl MempoolHub {
     /// be an infinitely sized future.
     fn restore_all_async<'a>(
         self: &'a Arc<Self>,
-        victims: Vec<Transaction>,
+        victims: Vec<ReplacedTx>,
         back: &'a mut Vec<Txid>,
     ) -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send + 'a>> {
         Box::pin(async move {
             let order = rbitcoin_mempool::ActiveMempool::ancestor_first_order(&victims);
             for i in order {
-                let tx = victims[i].clone();
-                match self.reaccept_waived_async(&tx, back).await {
+                let ReplacedTx { tx, seq } = victims[i].clone();
+                match self.reaccept_waived_async(&tx, seq, back).await {
                     Ok((result, prevouts)) => {
                         let hub = Arc::clone(self);
                         let tx_pub = tx.clone();
@@ -5643,10 +5647,12 @@ impl MempoolHub {
     }
 
     /// Re-insert one already-admitted conflict without holding a store permit across scripts.
-    /// Conflicts its own failure puts back go to `back`.
+    /// `was` is the `seq` its entry had. Conflicts its own failure puts back
+    /// go to `back`.
     async fn reaccept_waived_async(
         self: &Arc<Self>,
         tx: &Transaction,
+        was: u64,
         back: &mut Vec<Txid>,
     ) -> Result<(AcceptResult, Vec<TxOut>), AcceptError> {
         let hub = Arc::clone(self);
@@ -5672,7 +5678,7 @@ impl MempoolHub {
             .await?;
         prep.keep_mark = waive;
         prep.keep_accept_secs = keep_secs;
-        prep.restoring = true;
+        prep.restoring = Some(was);
         let hub = Arc::clone(self);
         let tx_c = Arc::new(tx.clone());
         let committed = crate::reactor::off_pool_budgeted(move || {
