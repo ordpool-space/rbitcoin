@@ -21,6 +21,7 @@ use rbitcoin_net::{
 };
 use rbitcoin_primitives::Network;
 use rbitcoin_query::connect::ShWritebehind;
+use rbitcoin_query::sh_spend_index::{ShSpendPhase, SH_SPEND_RETRY};
 use rbitcoin_query::{spawn_sh_writebehind, Query, SpendSync};
 use rbitcoin_rpc::{gbt_template_from_hub, run_rpc, HubRegtest, RpcConfig, RpcHandle, RpcRegtest};
 use rbitcoin_store::durability::Durable as _;
@@ -1298,6 +1299,7 @@ pub async fn run_p2p(config: NodeConfig) -> Result<(), NodeError> {
     // tip_follow_ready ≠ sh_tip_ready: follow/relay do not wait on SH materialize.
     let mut tip_follow_ready = false;
     let mut sh_tip_ready = false;
+    let mut sh_spend_scan = None;
     let mut index_writebehind = None;
     if catch_up.is_complete() && !shutdown.requested() {
         status.enter(Phase::Indexing);
@@ -1370,14 +1372,17 @@ pub async fn run_p2p(config: NodeConfig) -> Result<(), NodeError> {
                 Err(e) => Err(e),
             };
             match live {
-                Ok(mp_live) => info!(
-                    "node: catch-up complete tip={:?} — tip tracking + block/tx relay \
-                     (mempool live={}, shindex={}, sh_tip_ready={})",
-                    node.tip_height(),
-                    mp_live,
-                    config.shindex,
-                    sh_tip_ready
-                ),
+                Ok(mp_live) => {
+                    info!(
+                        "node: catch-up complete tip={:?} — tip tracking + block/tx relay \
+                         (mempool live={}, shindex={}, sh_tip_ready={})",
+                        node.tip_height(),
+                        mp_live,
+                        config.shindex,
+                        sh_tip_ready
+                    );
+                    sh_spend_scan = spawn_sh_spend_scan(&node.hub.query, &config, &shutdown.flag);
+                }
                 Err(e) => shutdown.fail(e),
             }
         } else if shutdown.requested() {
@@ -2033,6 +2038,9 @@ pub async fn run_p2p(config: NodeConfig) -> Result<(), NodeError> {
         let _ = h.join();
     }
     if let Some(h) = sh_rebuild {
+        let _ = h.join();
+    }
+    if let Some(h) = sh_spend_scan {
         let _ = h.join();
     }
     if let Some(h) = index_writebehind {
@@ -2817,6 +2825,11 @@ pub fn apply_startup_index_mode(
     query.set_genesis_coinbase_txid(config.chain_params()?.genesis_coinbase_txid);
     query.set_max_sh_creates(config.max_sh_creates);
     query.set_heavy_sh_creates(config.heavy_sh_creates);
+    // The query turns the index off with the error, and reads above the cap
+    // are refused as without the flag.
+    if let Err(e) = query.set_sh_spend_index(config.sh_spend_index) {
+        warn!("sh-spend-index: {e}; the node runs without the index");
+    }
     query.set_seqsigwit_ram_threshold_bytes(config.prune_seqsigwit_ram_threshold_bytes)?;
     startup_seqsigwit_keep(query, config, taproot_height)?;
     if config.prune_seqsigwit {
@@ -3039,6 +3052,53 @@ fn save_peer_book(shared_peers: &std::sync::Mutex<AddrMan>, path: &Path) -> Addr
         Err(e) => warn!("peers: save {}: {e}", path.display()),
     }
     book
+}
+
+/// `--sh-spend-index`: the index's background steps
+/// ([`Query::sh_spend_step`]) at the backfill's read budget, on a thread of
+/// its own, until `stop` or an error turns the index off: closing a gap to
+/// the scripthash index, the scan for scripts above the threshold, and a
+/// history backfill round every
+/// [`rbitcoin_query::sh_spend_index::SH_SPEND_BACKFILL_EVERY`] for scripts
+/// tracked since. A step stopped by the shutdown resumes at the next start.
+/// Between rounds the progress line keeps its
+/// [`rbitcoin_query::sh_spend_index::SH_SPEND_PROGRESS_EVERY`] beat. No
+/// thread without the flag.
+pub fn spawn_sh_spend_scan(
+    query: &Arc<Query>,
+    config: &NodeConfig,
+    stop: &Arc<AtomicBool>,
+) -> Option<std::thread::JoinHandle<()>> {
+    if !config.sh_spend_index || !query.sh_spend_index_enabled() {
+        return None;
+    }
+    let (query, stop) = (Arc::clone(query), Arc::clone(stop));
+    let throttle = config.sh_spend_backfill_throttle;
+    let spawned = std::thread::Builder::new()
+        .name("sh-spend-scan".into())
+        .spawn(move || {
+            while query.sh_spend_index_enabled() && !stop.load(Ordering::Relaxed) {
+                let wait = query.sh_spend_step(throttle, &stop);
+                let round_done = wait > SH_SPEND_RETRY;
+                let until = Instant::now() + wait;
+                while Instant::now() < until && !stop.load(Ordering::Relaxed) {
+                    if round_done {
+                        if query.sh_spend_behind() {
+                            break;
+                        }
+                        query.sh_spend_progress_now(ShSpendPhase::Wait, None);
+                    }
+                    std::thread::sleep(SH_SPEND_RETRY);
+                }
+            }
+        });
+    match spawned {
+        Ok(handle) => Some(handle),
+        Err(e) => {
+            warn!("sh-spend-index: scan spawn: {e}");
+            None
+        }
+    }
 }
 
 #[doc(hidden)]
