@@ -62,6 +62,7 @@ fn the_status_shows_readiness_phase_and_position() {
             done: Some(300),
             total: Some(1000),
             disabled_reason: None,
+            totals: None,
         })
     );
     q.sh_spend_progress(

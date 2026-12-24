@@ -1588,6 +1588,27 @@ impl Query {
         }
     }
 
+    /// This thread's [`heavy_turn_job`] holds the heavy turn, or the turn is
+    /// off (`--heavy-sh-creates 0`).
+    pub(crate) fn heavy_turn_held(&self) -> bool {
+        self.heavy_sh_creates() == 0 || HEAVY_TURN_GRANTED.with(std::cell::Cell::get)
+    }
+
+    /// Hold the heavy turn for the rest of this thread's job: `Ok` when
+    /// [`Self::heavy_turn_held`]; otherwise `heavy turn busy`, marked so the
+    /// job runs again holding the turn for all of the request, the answer
+    /// built after the read included ([`heavy_turn_job`]).
+    pub(crate) fn require_heavy_turn(&self) -> Result<(), QueryError> {
+        if self.heavy_turn_held() {
+            return Ok(());
+        }
+        HEAVY_TURN_REFUSED.with(|c| c.set(true));
+        #[cfg(debug_assertions)]
+        self.heavy_turn_refusals
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        Err(StoreError::Rejected("heavy turn busy"))
+    }
+
     /// A `from_height` above 0 scans that window and never fills the join.
     /// Any `to_height` also skips the stored join. A limited newest-first
     /// page never fills it. A height-ascending page skips it when the
@@ -2378,7 +2399,7 @@ impl Query {
                 None => query.sh_last_create_fk(scripthash)?,
             };
             if let Some(fk) = any {
-                if query.sh_script_skipped(scripthash, fk)? {
+                if query.sh_script_skipped(scripthash, fk)? == Some(true) {
                     return Ok((Vec::new(), Vec::new()));
                 }
             }
@@ -2393,8 +2414,9 @@ impl Query {
 
     /// Whether the outputs paying `scripthash` have a script electrs does
     /// not index ([`electrs_skips_script`]), read from `fk`, one of its
-    /// creates. Every output of a scripthash has the same script.
-    fn sh_script_skipped(&self, scripthash: &[u8; 32], fk: Fk) -> Result<bool, QueryError> {
+    /// creates. Every output of a scripthash has the same script. `None` when
+    /// no output of `fk` pays it: a create of another script on its list.
+    fn sh_script_skipped(&self, scripthash: &[u8; 32], fk: Fk) -> Result<Option<bool>, QueryError> {
         let loaded = super::load_creates_once(&self.store, &[fk], IdxBodyMode::Outs)?;
         let Some((_tx, outs, _rels)) = loaded.first().and_then(|c| c.decoded_outs.as_ref()) else {
             return Err(StoreError::Corrupt(
@@ -2404,7 +2426,7 @@ impl Query {
         Ok(outs
             .iter()
             .find(|o| script_hash(&o.script) == *scripthash)
-            .is_some_and(|o| electrs_skips_script(&o.script)))
+            .map(|o| electrs_skips_script(&o.script)))
     }
 
     /// Best-chain creates of `scripthash` at `view`, oldest fk first,
@@ -2461,8 +2483,9 @@ impl Query {
     /// [`Self::stable_sh_create_fks_before`] from fk `lo` up.
     ///
     /// Both list the creates of any script. Their callers leave out a
-    /// script electrs does not index before the first window, through its
-    /// create count of 0. A check here would read a create per window.
+    /// script electrs does not index before the first window: the views
+    /// through its create count of 0, the background seeds through
+    /// [`Self::sh_seed_skips`]. A check here would read a create per window.
     pub(crate) fn stable_sh_create_fks_from(
         &self,
         scripthash: &[u8; 32],
@@ -3714,16 +3737,60 @@ impl Query {
             Ok((durable.saturating_add(pending.len() as u32), any))
         })?;
         if let Some(fk) = any {
-            if self.sh_script_skipped(scripthash, fk)? {
+            if self.sh_script_skipped(scripthash, fk)? == Some(true) {
                 return Ok(0);
             }
         }
         Ok(count)
     }
 
+    /// Whether `scripthash` is a script electrs does not index
+    /// ([`electrs_skips_script`]), for the background seeds: the kept
+    /// totals ([`crate::sh_totals`]). No route
+    /// reads anything kept for such a script, as its create count is 0, so
+    /// the seeds leave it out before they read its lists. Read from one
+    /// create (a pending one, or the newest durable one) the first time
+    /// and remembered in [`Query::sh_seed_skipped`]; `false`, and not
+    /// remembered, without a create that pays it.
+    pub(crate) fn sh_seed_skips(&self, scripthash: &[u8; 32]) -> Result<bool, QueryError> {
+        if let Some(&skips) = self.sh_seed_skipped_lock().get(scripthash) {
+            return Ok(skips);
+        }
+        let any = self.read_stable_sh_publish(|query| {
+            match query.pending_sh_create_fks(scripthash).first() {
+                Some(&fk) => Ok(Some(fk)),
+                None => query.sh_last_create_fk(scripthash),
+            }
+        })?;
+        let Some(fk) = any else {
+            return Ok(false);
+        };
+        let Some(skips) = self.sh_script_skipped(scripthash, fk)? else {
+            return Ok(false);
+        };
+        self.sh_seed_skipped_lock().insert(*scripthash, skips);
+        Ok(skips)
+    }
+
+    /// A background seed found `scripthash` to be a script electrs does not
+    /// index ([`Self::sh_seed_skips`]). No read.
+    pub(crate) fn sh_seed_skip_known(&self, scripthash: &[u8; 32]) -> bool {
+        self.sh_seed_skipped_lock().get(scripthash) == Some(&true)
+    }
+
+    pub(crate) fn sh_seed_skipped_lock(
+        &self,
+    ) -> std::sync::MutexGuard<'_, HashMap<[u8; 32], bool>> {
+        self.sh_seed_skipped
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+    }
+
     /// Confirmed chain_stats for Esplora address/scripthash routes.
     ///
-    /// One expand+spend join (same walk as history / balance / listunspent).
+    /// The kept totals when `--sh-totals` holds them for this script
+    /// (`sh_totals_stats`, which refuses while they are seeded), else one
+    /// expand+spend join (same walk as history / balance / listunspent).
     pub fn scripthash_chain_stats(
         &self,
         scripthash: &[u8; 32],
@@ -3740,6 +3807,9 @@ impl Query {
         scripthash: &[u8; 32],
         view: &ChainView,
     ) -> Result<ScriptHashChainStats, QueryError> {
+        if let Some(stats) = self.sh_totals_stats(scripthash, view)? {
+            return Ok(stats);
+        }
         let joined = self.sh_join(scripthash, ShJoinNeed::CHAIN_STATS, None, view)?;
         self.chain_stats_from_joined(&joined)
     }
@@ -3750,20 +3820,24 @@ impl Query {
         scripthash: &[u8; 32],
         slot: &mut Option<Arc<ShJoinSlot>>,
     ) -> Result<ScriptHashChainStats, QueryError> {
-        self.ensure_sh_join_slot(scripthash, slot)?;
-        let Some(recs) = slot.as_ref() else {
+        let Some(view) = self.pin_sh_chain_view()? else {
+            *slot = None;
             return Ok(ScriptHashChainStats::default());
         };
-        self.chain_stats_from_joined(&recs.joined)
+        self.scripthash_chain_stats_slot_in(scripthash, slot, &view)
     }
 
     /// Slot-aware [`Self::scripthash_chain_stats`] at a caller-pinned view.
+    /// Kept totals answer without filling the slot.
     pub fn scripthash_chain_stats_slot_in(
         &self,
         scripthash: &[u8; 32],
         slot: &mut Option<Arc<ShJoinSlot>>,
         view: &ChainView,
     ) -> Result<ScriptHashChainStats, QueryError> {
+        if let Some(stats) = self.sh_totals_stats(scripthash, view)? {
+            return Ok(stats);
+        }
         self.ensure_sh_join_slot_in(scripthash, slot, view)?;
         let Some(recs) = slot.as_ref() else {
             return Ok(ScriptHashChainStats::default());

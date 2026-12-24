@@ -81,6 +81,25 @@ fn the_per_script_backfill_tracks_a_script_with_the_same_head_word() {
     assert_live_is_join(&q, Q);
 }
 
+/// Whether electrs leaves Q out is read from a create that pays Q: P's
+/// create at the end of the shared list says nothing about it.
+#[test]
+fn a_siblings_create_does_not_say_whether_a_script_is_skipped() {
+    let (_dir, q, mut g) = shared_slot("shsb-skips");
+    assert!(!round(&q).stopped);
+    assert!(!round(&q).stopped);
+    q.set_sh_totals(true);
+    let s = script_hash(Q);
+    let known = |q: &Query| {
+        q.sh_totals.queue_seed(&s);
+        q.sh_totals_seed_next(Default::default(), &mut free())
+            .unwrap();
+        q.sh_seed_skipped.lock().unwrap().get(&s).copied()
+    };
+    g.pay_each(&q, P, 1);
+    assert_eq!(known(&q), None);
+}
+
 /// The sequential pass with P among its scripts meets Q's outputs and
 /// tracks Q.
 #[test]

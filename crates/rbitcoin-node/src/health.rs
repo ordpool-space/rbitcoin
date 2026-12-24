@@ -456,8 +456,10 @@ pub fn with_sh_spend_index(
 
 /// The spend index's state as JSON: `null` without `--sh-spend-index`, else
 /// `ready`, `phase`, `scan_done`, `tracked`, `history_done`,
-/// `history_pending`, `done`, `total`, `percent` and
-/// `disabled_reason`.
+/// `history_pending`, `done`, `total`, `percent`, `disabled_reason` and `totals`
+/// (`kept`, the scripts the kept totals hold, and `skipped`, the tracked
+/// scripts left out as electrs does not index them; `null` without
+/// `--sh-totals`).
 fn sh_spend_status_json(
     status: Option<rbitcoin_query::sh_spend_index::ShSpendStatus>,
 ) -> serde_json::Value {
@@ -479,6 +481,10 @@ fn sh_spend_status_json(
         "total": s.total,
         "percent": percent,
         "disabled_reason": s.disabled_reason,
+        "totals": s.totals.map(|t| serde_json::json!({
+            "kept": t.kept,
+            "skipped": t.skipped,
+        })),
     })
 }
 

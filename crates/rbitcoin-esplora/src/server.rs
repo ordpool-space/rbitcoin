@@ -2243,6 +2243,15 @@ pub fn store_err(e: rbitcoin_query::QueryError) -> Response {
             (StatusCode::SERVICE_UNAVAILABLE, e.to_string()).into_response()
         }
         StoreError::ShSpendUnavailable(r) => sh_spend_refusal(r),
+        e @ StoreError::ShTotalsSeeding => (
+            StatusCode::SERVICE_UNAVAILABLE,
+            [(
+                header::RETRY_AFTER,
+                rbitcoin_store::error::SH_TOTALS_SEEDING_RETRY_SECS.to_string(),
+            )],
+            e.to_string(),
+        )
+            .into_response(),
         other => (StatusCode::INTERNAL_SERVER_ERROR, other.to_string()).into_response(),
     }
 }
