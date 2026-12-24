@@ -11391,6 +11391,61 @@ fn a_restored_member_is_broadcast() {
     }
 }
 
+/// Another entry of the txid took the place of a restored one before that was
+/// published. The restore does not queue it: its own submit does.
+#[test]
+fn a_restore_does_not_broadcast_another_entry_of_its_txid() {
+    let (_store, _dir, _q, cbs, hub) = pad_relay_hub(3);
+    hub.set_isolated_broadcast(true);
+    let tx = spend_true(cbs[0], 10_000, op_true_script());
+    let txid = tx.compute_txid();
+    let admit = hub.begin_tentative();
+    block_on(hub.accept_tx_defer_trim_async(tx.clone(), admit)).expect("the member");
+    hub.remove_relay_maps(&txid);
+    hub.lock_write()
+        .remove_txid_tree(&txid, rbitcoin_mempool::Removal::Undo);
+    let before = hub.isolated_queued();
+    let (hub_h, other) = (Arc::clone(&hub), tx.clone());
+    hub.set_after_commit(move || {
+        hub_h
+            .lock_write()
+            .remove_txid_tree(&txid, rbitcoin_mempool::Removal::Undo);
+        swap_in(&hub_h, &[], &other, &tx_out(COINBASE_SAT, op_true_script()));
+    });
+    block_on(hub.restore_replaced_async(vec![tx]));
+    assert!(hub.contains(&txid), "the other entry is live");
+    assert!(!hub.relay_indexed(&txid), "and not published");
+    assert_eq!(hub.isolated_queued(), before);
+}
+
+/// A child parked while its parent was out enters when the parent is restored,
+/// with or without the parent's relay rows.
+#[test]
+fn a_restored_parent_promotes_its_orphan() {
+    let (_store, _dir, _q, cbs, hub) = pad_relay_hub(3);
+    for (coin, indexed) in [(cbs[0], false), (cbs[1], true)] {
+        let parent = spend_true(coin, 10_000, op_true_script());
+        let pid = parent.compute_txid();
+        let child = spend_vout(OutPoint::new(pid, 0), COINBASE_SAT - 30_000);
+        hub.admit_from(&parent, TxOrigin::Relay(Some(7)))
+            .expect("the parent");
+        if !indexed {
+            hub.remove_relay_maps(&pid);
+        }
+        assert_eq!(hub.relay_indexed(&pid), indexed);
+        hub.lock_write()
+            .remove_txid_tree(&pid, rbitcoin_mempool::Removal::Undo);
+        assert!(matches!(
+            peer_tx(&hub, &child, 7),
+            Err(AcceptError::Orphaned { .. })
+        ));
+        block_on(hub.restore_replaced_async(vec![parent]));
+        assert!(hub.contains(&pid));
+        assert!(hub.contains(&child.compute_txid()), "indexed: {indexed}");
+        assert_eq!(hub.orphan_count(), 0);
+    }
+}
+
 /// A member left, and a submit of its own brought it back. A local tx that
 /// spends it is not held by the package, whose settle does not queue it.
 #[test]
