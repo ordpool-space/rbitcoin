@@ -1419,6 +1419,7 @@ impl Query {
 
         unindex_sh_ram_head(&mut self.sh.ram_head.lock().unwrap(), job);
         drop(publish);
+        self.advance_sh_totals(job.height);
         self.sh_spend_apply(job.height, job.header_fk, &job.records);
         self.set_sh_indexed_through_height(Some(job.height.0));
         self.sh
@@ -1467,6 +1468,7 @@ impl Query {
         let st = self.confirm_stats();
         crate::note_confirm(&st.sh_sync_ns, t0.elapsed().as_nanos() as u64);
         crate::note_confirm(&st.sh_sync_n, 1);
+        self.persist_sh_totals();
         self.persist_sh_spend();
         self.store.scripthash.note_include_hwm(want)?;
         self.sh_run.publish_seal_watermark(want)?;

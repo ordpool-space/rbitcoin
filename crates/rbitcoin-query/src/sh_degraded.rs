@@ -255,6 +255,35 @@ impl Query {
         Ok(())
     }
 
+    /// Begin a fold over a script's lists at a view: the create lists as
+    /// they are now ([`Self::sh_epoch`]) and the disconnects so far.
+    /// [`StoreError::Stale`] while a disconnect rewrites the lists.
+    pub(crate) fn sh_fold_start(&self) -> Result<(u64, u64), QueryError> {
+        let disconnects = self.disconnect_gen.load(Ordering::Acquire);
+        let epoch = self.sh_epoch()?;
+        if self.sh_frozen() {
+            return Err(StoreError::Stale(SCRIPTHASH_INDEX_UPDATING));
+        }
+        Ok((epoch, disconnects))
+    }
+
+    /// The lists read since `start` ([`Self::sh_fold_start`]) hold every
+    /// entry at or below `view`. A disconnect above it changes none of them;
+    /// one of a block at or below it takes that block's entries out for a
+    /// while, also when the same block connects again and the view reads as
+    /// live. [`StoreError::Stale`] otherwise.
+    pub(crate) fn sh_fold_holds(
+        &self,
+        (epoch, mut disconnects): (u64, u64),
+        view: &ChainView,
+    ) -> Result<(), QueryError> {
+        let low = self.take_disconnect(&mut disconnects);
+        if low.is_some_and(|h| h <= view.height.0) || !view.still_live(self)? {
+            return Err(StoreError::Stale("chain view moved"));
+        }
+        self.sh_epoch_holds(epoch)
+    }
+
     fn sh_bump_generation(&self) {
         self.sh_degraded
             .readers
