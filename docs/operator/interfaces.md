@@ -78,6 +78,8 @@ Extra operator RAM is the kernel page cache of Class A `txout` / SH heads. Publi
 
 A page, in either order, of a script with no more creates than the page limit (at most 25), is still served. Any other page, including the first page of a script above the cap, takes the cap and, above it, Esplora answers **503**. An Electrum `from_height` window takes the same cap and returns that refusal as a JSON-RPC error.
 
+`--sh-spend-index` answers those pages, `/utxo` and the stats on Esplora above the cap ([`COMPAT.md`](../../COMPAT.md#scripthash-spend-index)). Electrum keeps the cap.
+
 Re-measure fat keys on the operator host (`rbitcoin-bench --suite casa --passes 1 --warmup 1`).
 
 Do not treat agent-VM times as product numbers.
@@ -205,7 +207,7 @@ Compact `/address|scripthash/…/txs/summary` is a mempool.space-shaped dialect 
 
 Conf: `sh_index=1` and `esplora_listen=127.0.0.1:3000`. Default is **disabled**.
 
-For explorer backends, keep `--max-sh-creates` at **10000** unless the public listener must serve the first newest-first page of an address with more creates than that: such an address needs a cap above its create count, or **0**. A newest-first page of a script with more creates than the page limit takes the cap, at any cursor.
+For explorer backends, keep `--max-sh-creates` at **10000** unless the public listener must serve the first newest-first page of an address with more creates than that: such an address needs `--sh-spend-index`, a cap above its create count, or **0**. Without the spend index, a newest-first page of a script with more creates than the page limit takes the cap, at any cursor.
 
 The unix `/internal/*` totals and history routes stay available above the cap to the trusted local process. An explorer on the unix socket can read one script's totals above the cap with `GET /internal/address/:address` or `/internal/scripthash/:hash`, and its whole confirmed history with the same paths plus `/history`, without raising the cap for Electrum or TCP Esplora ([`storage.md`](storage.md)).
 

@@ -263,9 +263,9 @@ A create is a transaction that pays the script: the index keeps one transaction 
 
 A page, in either order, of a script with no more creates than the page limit (at most Esplora's 25) is served above the create-count cap. It takes the same output bounds as the join, on its rows and on its spend read: a transaction paying the script with more than N outputs in total is refused before it is decoded, and the page is refused once its transactions pay the script more than N times beyond once each (`at least <outputs> outputs, cap <N>`).
 
-One with more creates, at any cursor, and an Electrum `from_height` window take the same cap and heavy-join turn as an unpaged join, checked from the create count before the list is read.
+One with more creates, at any cursor, and an Electrum `from_height` window take the same cap and heavy-join turn as an unpaged join, checked from the create count before the list is read. With `--sh-spend-index` Esplora answers such a page above the cap from the index.
 
-An explorer that must page a busy address above the cap needs a higher `--max-sh-creates` or **0**; without that, every newest-first page of that address is refused even when its newest rows are recent.
+An explorer that must page a busy address above the cap needs `--sh-spend-index`, which answers its pages from the script's spending transactions ([operations](operations.md#scripthash-spend-index)), or a higher `--max-sh-creates` or **0**; without either, a page of that address is refused even when its newest rows are recent.
 
 On the Esplora unix socket, `GET /internal/address/:address` and `GET /internal/scripthash/:hash` answer the totals of `/address/:address` and `/scripthash/:hash` (same JSON, `?asof=`, and chain-tip headers) with no `--max-sh-creates`.
 

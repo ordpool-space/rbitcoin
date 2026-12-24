@@ -37,13 +37,48 @@ impl FenceRun {
 pub struct HeightFence {
     /// Sorted by `first_fk` (Class A assign is increasing; reorgs append higher).
     pub runs: Arc<Vec<FenceRun>>,
+    /// Empty unless a block was stored again under blocks that kept their
+    /// rows: its new fks are above theirs.
+    mixed: Vec<MixedHeights>,
+}
+
+/// Heights `low..=high` whose runs are not in height order. Every run below
+/// `low` has lower fks and every run above `high` higher ones.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct MixedHeights {
+    pub low: u32,
+    pub high: u32,
+    /// The lowest fk at these heights.
+    pub first_fk: u64,
+}
+
+fn mixed_heights(runs: &[FenceRun]) -> Vec<MixedHeights> {
+    if runs.windows(2).all(|w| w[0].height < w[1].height) {
+        return Vec::new();
+    }
+    let mut lowest_from = vec![u32::MAX; runs.len() + 1];
+    for (i, r) in runs.iter().enumerate().rev() {
+        lowest_from[i] = lowest_from[i + 1].min(r.height);
+    }
+    let mut mixed = Vec::new();
+    let mut open: Option<MixedHeights> = None;
+    for (r, rest) in runs.iter().zip(&lowest_from[1..]) {
+        let m = open.get_or_insert(MixedHeights {
+            low: r.height,
+            high: r.height,
+            first_fk: r.first_fk,
+        });
+        (m.low, m.high) = (m.low.min(r.height), m.high.max(r.height));
+        if m.high < *rest {
+            mixed.extend(open.take().filter(|m| m.low < m.high));
+        }
+    }
+    mixed
 }
 
 impl HeightFence {
     pub fn empty() -> Self {
-        Self {
-            runs: Arc::new(Vec::new()),
-        }
+        Self::default()
     }
 
     /// Sort disjoint runs by `first_fk` and drop empty counts.
@@ -55,6 +90,7 @@ impl HeightFence {
         runs.retain(|r| r.count > 0 && r.first_fk > 0);
         runs.sort_unstable_by_key(|r| r.first_fk);
         Self {
+            mixed: mixed_heights(&runs),
             runs: Arc::new(runs),
         }
     }
@@ -121,6 +157,7 @@ impl HeightFence {
             let n = runs.len();
             if runs[n - 1].first_fk < runs[n - 2].first_fk {
                 runs.sort_unstable_by_key(|r| r.first_fk);
+                self.mixed = mixed_heights(runs);
             }
         }
     }
@@ -129,7 +166,16 @@ impl HeightFence {
     pub fn pop_height(&mut self, height: u32) {
         if let Some(i) = self.runs.iter().position(|r| r.height == height) {
             Arc::make_mut(&mut self.runs).remove(i);
+            if !self.mixed.is_empty() {
+                self.mixed = mixed_heights(&self.runs);
+            }
         }
+    }
+
+    /// The mixed heights `height` is one of, `None` when fks ascend there.
+    pub fn mixed_at(&self, height: u32) -> Option<MixedHeights> {
+        let holds = |m: &&MixedHeights| (m.low..=m.high).contains(&height);
+        self.mixed.iter().find(holds).copied()
     }
 
     /// Connected create height, or `None` if `fk` sits in a hole / unconfirmed.

@@ -1710,6 +1710,9 @@ fn sh_confirmed<T>(
     ) -> Result<T, rbitcoin_query::QueryError>,
     missing: T,
 ) -> Result<T, rbitcoin_query::QueryError> {
+    // Above `--max-sh-creates`, a script with a complete spend history
+    // answers from the spend index. Electrum keeps the cap.
+    let _reader = rbitcoin_query::sh_spend_reader::allow_sh_spend_reader();
     match read.pin(ChainViewKind::ScriptHash)? {
         Some(view) if read.is_at_block() => asof_fn(&st.query, &view),
         Some(view) => st.with_sh_join(client, sh, |slot| live_fn(&st.query, slot, &view)),
@@ -1795,6 +1798,8 @@ pub fn utxo_response(
         if read.pin(ChainViewKind::ScriptHash)?.is_none() {
             return Ok((Vec::new(), None));
         }
+        // From the spend index above the cap, as `sh_confirmed`.
+        let _reader = rbitcoin_query::sh_spend_reader::allow_sh_spend_reader();
         st.with_sh_join(client, sh, |slot| {
             rbitcoin_electrum::scripthash_utxos(read, sh, slot)
         })
@@ -1850,6 +1855,9 @@ pub fn sh_stats_json(
     // One join serves both: the mempool stats read the confirmed coins from
     // the slot the chain stats filled at the same pinned view.
     let (chain, pooled, view) = joined(st, ChainViewKind::ScriptHash, asof, |read| {
+        // Above `--max-sh-creates`, a script with a complete spend history
+        // answers from the spend index.
+        let _reader = rbitcoin_query::sh_spend_reader::allow_sh_spend_reader();
         let (chain, pooled) = match read.pin(ChainViewKind::ScriptHash)? {
             Some(view) if read.is_at_block() => (
                 st.query.scripthash_chain_stats_in(sh, &view)?,

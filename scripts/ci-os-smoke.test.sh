@@ -58,6 +58,8 @@ assert_ok "Windows dry-run still confirms a few blocks" \
   grep -q "chain_view_pin_asof_reorg" <<<"$out"
 assert_ok "Windows dry-run lists IOCP session tests" \
   grep -q "io_session_iocp" <<<"$out"
+assert_ok "Windows dry-run counts IOCP reads" \
+  grep -q "read_count::an_iocp_read" <<<"$out"
 assert_ok "Windows dry-run pins the IOCP default session kind" \
   grep -q "uring_session::default_kind_follows_os" <<<"$out"
 assert_ok "Windows dry-run lists the exclusive listen bind" \

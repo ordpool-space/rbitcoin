@@ -43,5 +43,9 @@ path = "tests/suite.rs"
 name = "sh_join_outputs_peak"
 path = "tests/sh_join_outputs_peak.rs"
 
+[[test]]
+name = "sh_reader_outputs_peak"
+path = "tests/sh_reader_outputs_peak.rs"
+
 [lints]
 workspace = true
