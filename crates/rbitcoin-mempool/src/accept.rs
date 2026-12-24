@@ -978,17 +978,29 @@ pub struct ActiveMempool {
     rules: rbitcoin_consensus::TxRules,
     /// Live members an admit committed and may still take back, with the
     /// holds on each one. See [`Self::is_tentative`].
-    tentative: std::collections::HashMap<Txid, Vec<TentativeHold>>,
+    tentative: std::collections::HashMap<Txid, TentativeHolds>,
     sequence: PoolSequence,
     compact_stats: CompactStats,
 }
 
 /// An unsettled `admit` holds the pool entry with this `seq`. Another entry
-/// of the same txid is not the admit's to take back.
+/// of the same txid is not the admit's to take back, unless it is that entry
+/// restored after a failed replacement.
 #[derive(Clone, Copy, PartialEq, Eq)]
 struct TentativeHold {
     admit: u64,
     seq: u64,
+    /// The `seq` the entry had when it was first held.
+    made: u64,
+}
+
+/// The holds on one txid.
+#[derive(Default)]
+struct TentativeHolds {
+    holds: Vec<TentativeHold>,
+    /// The `seq` of the last entry the pool had for the txid: the one a
+    /// restore brings back.
+    last: u64,
 }
 
 impl ActiveMempool {
@@ -1043,11 +1055,38 @@ impl ActiveMempool {
     /// `admit` committed `txid` as the entry `seq` and may still take it back:
     /// a package or a 1p1c pair.
     pub fn hold_tentative(&mut self, txid: Txid, seq: u64, admit: u64) {
-        let hold = TentativeHold { admit, seq };
-        let holds = self.tentative.entry(txid).or_default();
-        if !holds.contains(&hold) {
-            holds.push(hold);
+        let t = self.tentative.entry(txid).or_default();
+        t.last = seq;
+        if !t.holds.iter().any(|h| h.admit == admit && h.seq == seq) {
+            t.holds.push(TentativeHold {
+                admit,
+                seq,
+                made: seq,
+            });
         }
+    }
+
+    /// The pool has a new entry `seq` for `txid`. One a restore put back is
+    /// the entry before it, so the holds on that one move along.
+    fn move_tentative(&mut self, txid: Txid, seq: u64, restored: bool) {
+        let Some(t) = self.tentative.get_mut(&txid) else {
+            return;
+        };
+        let last = std::mem::replace(&mut t.last, seq);
+        if restored {
+            for h in t.holds.iter_mut().filter(|h| h.seq == last) {
+                h.seq = seq;
+            }
+        }
+    }
+
+    /// The live entry of `txid` is the entry `made` of an unsettled admit,
+    /// restored after a failed replacement.
+    pub fn is_restored_entry(&self, txid: &Txid, made: u64) -> bool {
+        let (Some(t), Some(e)) = (self.tentative.get(txid), self.graph.get(txid)) else {
+            return false;
+        };
+        t.holds.iter().any(|h| h.made == made && h.seq == e.seq)
     }
 
     /// `admit` is done. Its members still in the pool stay. Returns those no
@@ -1055,9 +1094,9 @@ impl ActiveMempool {
     /// its spenders. An entry another admit brought back is not returned.
     pub fn settle_tentative(&mut self, admit: u64) -> Vec<Txid> {
         let mut freed = Vec::new();
-        self.tentative.retain(|txid, holds| {
+        self.tentative.retain(|txid, TentativeHolds { holds, .. }| {
             if let Some(seq) = self.graph.get(txid).map(|e| e.seq) {
-                let held = holds.contains(&TentativeHold { admit, seq });
+                let held = holds.iter().any(|h| h.admit == admit && h.seq == seq);
                 if held && !holds.iter().any(|h| h.admit != admit && h.seq == seq) {
                     freed.push((seq, *txid));
                 }
@@ -1082,7 +1121,7 @@ impl ActiveMempool {
             .filter_map(|i| {
                 let parent = &i.previous_output.txid;
                 let holds = self.tentative.get(parent)?;
-                Some((holds, self.graph.get(parent)?.seq))
+                Some((&holds.holds, self.graph.get(parent)?.seq))
             })
             .flat_map(|(holds, live)| holds.iter().filter(move |h| h.seq == live))
             .map(|h| h.admit)
@@ -1101,12 +1140,12 @@ impl ActiveMempool {
     /// The entry the pool holds for `txid` now is one an unsettled admit may
     /// take back.
     pub fn holds_tentative_entry(&self, txid: &Txid) -> bool {
-        let Some(holds) = self.tentative.get(txid) else {
+        let Some(t) = self.tentative.get(txid) else {
             return false;
         };
         self.graph
             .get(txid)
-            .is_some_and(|e| holds.iter().any(|h| h.seq == e.seq))
+            .is_some_and(|e| t.holds.iter().any(|h| h.seq == e.seq))
     }
 
     /// Unsettled admits that still hold at least one txid.
@@ -2231,8 +2270,10 @@ impl ActiveMempool {
             }
             compacted?;
         }
+        let restoring = prep.restoring;
         let committed = self.insert_after_script(&body, prep, trim, deltas);
         if let Ok(r) = &committed {
+            self.move_tentative(r.txid, r.seq, restoring);
             self.inherit_tentative(r.txid, r.seq, tx);
         }
         committed

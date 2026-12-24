@@ -1435,8 +1435,9 @@ enum ParentLeft {
 
 /// Whether the pool holds the txid of `r` from another admit: `r` left the
 /// pool and the txid came back, with another witness or with the same bytes.
+/// The entry of `r` restored after a failed replacement is still its own.
 fn pooled_by_another_admit(g: &ActiveMempool, r: &AcceptResult) -> bool {
-    g.graph.get(&r.txid).is_some_and(|e| e.seq != r.seq)
+    g.graph.get(&r.txid).is_some_and(|e| e.seq != r.seq) && !g.is_restored_entry(&r.txid, r.seq)
 }
 
 /// Whether the pool still holds `r` from its own admit.
@@ -5570,8 +5571,8 @@ impl MempoolHub {
     /// the store permit. Each conflict's coin read takes a permit and drops
     /// it before script verify.
     ///
-    /// A local one no broadcast has queued yet is queued here: it is a new
-    /// entry, so the settle of the admit that held the old one skips it. Its
+    /// A local one no broadcast has queued yet is queued here, unless an
+    /// unsettled admit holds it: its settle queues it then. Its
     /// orphans are promoted once every conflict is back, also when its relay
     /// rows were still there. Both are left to the other admit when that
     /// brought the txid back since.
@@ -9998,10 +9999,13 @@ impl MempoolHub {
     /// Not on a reactor thread: there a busy pool hides the entry, and the tx
     /// is noted although a peer has fetched it.
     pub fn note_unbroadcast(&self, txid: Txid) {
-        let entry = self
-            .read_or_contended()
-            .and_then(|g| g.graph.get(&txid).map(|e| e.seq));
-        if self.insert_unbroadcast(txid, entry) {
+        let noted = {
+            // Held over the insert, so no other entry comes in between.
+            let g = self.read_or_contended();
+            let entry = g.as_ref().and_then(|g| g.graph.get(&txid).map(|e| e.seq));
+            self.insert_unbroadcast(txid, entry)
+        };
+        if noted {
             self.publish_unbroadcast_note(&txid);
         }
     }

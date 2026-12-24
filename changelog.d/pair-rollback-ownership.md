@@ -37,3 +37,7 @@ Fixed
   the mempool and came back through another submit, for example an Electrum
   broadcast, no longer inherits the note of the first one, which let it out to
   peers that did not ask for transactions.
+- **A restored package member stays with its package.** When a member was
+  replaced and restored while its package was still being checked, the
+  isolated broadcast could send it before the package was done, and it stayed
+  in the mempool when the package failed.

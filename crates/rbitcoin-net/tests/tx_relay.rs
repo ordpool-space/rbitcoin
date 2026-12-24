@@ -11711,8 +11711,8 @@ fn a_settle_queues_under_the_lock_that_frees() {
 }
 
 /// A local member was replaced before its package was done, and came back when
-/// the replacement was undone. It is queued then, with or without relay rows,
-/// and not a second time by the settle.
+/// the replacement was undone. The package still holds it, with or without
+/// relay rows, and its settle queues it.
 #[test]
 fn a_restored_member_is_broadcast() {
     let (_store, _dir, _q, cbs, hub) = pad_relay_hub(3);
@@ -11731,10 +11731,52 @@ fn a_restored_member_is_broadcast() {
             .remove_txid_tree(&txid, rbitcoin_mempool::Removal::Undo);
         block_on(hub.restore_replaced_async(vec![tx]));
         assert!(hub.contains(&txid));
-        assert_eq!(hub.isolated_queued(), before + 1, "indexed: {indexed}");
+        assert_eq!(
+            hub.isolated_queued(),
+            before,
+            "queued before its package is done, indexed: {indexed}"
+        );
         hub.settle(admit);
-        assert_eq!(hub.isolated_queued(), before + 1, "queued twice");
+        assert_eq!(hub.isolated_queued(), before + 1, "indexed: {indexed}");
     }
+}
+
+/// A local tx no package holds was replaced before its broadcast was queued.
+/// The restore queues it, since no settle will.
+#[test]
+fn a_restored_tx_without_a_package_is_queued_by_the_restore() {
+    let (_store, _dir, _q, cbs, hub) = pad_relay_hub(3);
+    let tx = spend_true(cbs[0], 10_000, op_true_script());
+    let txid = tx.compute_txid();
+    hub.admit_from(&tx, TxOrigin::Local).expect("local");
+    hub.set_isolated_broadcast(true);
+    hub.lock_write()
+        .remove_txid_tree(&txid, rbitcoin_mempool::Removal::Undo);
+    let before = hub.isolated_queued();
+    block_on(hub.restore_replaced_async(vec![tx]));
+    assert_eq!(hub.isolated_queued(), before + 1);
+}
+
+/// A member was replaced and restored, and then its package failed. The
+/// restored entry is still the package's, so the rollback takes it out.
+#[test]
+fn a_failed_package_takes_its_restored_member_back() {
+    let (_store, _dir, _q, cbs, hub) = pad_relay_hub(3);
+    let tx = spend_true(cbs[0], 10_000, op_true_script());
+    let txid = tx.compute_txid();
+    let admit = hub.begin_tentative();
+    let member = block_on(hub.accept_tx_defer_trim_async(tx.clone(), admit)).expect("the member");
+    hub.lock_write()
+        .remove_txid_tree(&txid, rbitcoin_mempool::Removal::Undo);
+    block_on(hub.restore_replaced_async(vec![tx.clone()]));
+    assert!(hub.contains(&txid), "restored");
+    block_on(hub.abandon_package_async(
+        vec![tx],
+        vec![member],
+        vec![vec![tx_out(COINBASE_SAT, op_true_script())]],
+    ));
+    hub.settle(admit);
+    assert!(!hub.contains(&txid), "it outlived its package");
 }
 
 /// Another entry of the txid took the place of a restored one before that was
