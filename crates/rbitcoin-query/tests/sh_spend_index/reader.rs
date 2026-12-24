@@ -1555,6 +1555,29 @@ fn a_stop_before_the_unlink_changes_no_answer() {
     }
 }
 
+/// The totals fold takes no spend a stop before the unlink left in the
+/// lists, and takes one in both lists once.
+#[test]
+fn a_stop_before_the_unlink_changes_no_totals() {
+    for (label, in_history) in [
+        ("shsr-stop-fold-live", false),
+        ("shsr-stop-fold-history", true),
+    ] {
+        across_a_stop_before_the_unlink(label, in_history, &|q, at| {
+            let view = q.pin_sh_chain_view().unwrap().expect("sh view");
+            let fold = q
+                .sh_totals_fold(
+                    &script_hash(A),
+                    &view,
+                    Default::default(),
+                    &mut crate::sh_totals::Free(false),
+                )
+                .unwrap();
+            assert_eq!(fold, Some(unpaged_joined(q, A).1.unwrap()), "{label}: {at}");
+        });
+    }
+}
+
 /// A list of the spend index that does not read turns the index off, as a
 /// failed write does, instead of failing every read of the script: the
 /// read is refused as building, the next one gets the cap's refusal, and

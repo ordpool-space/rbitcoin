@@ -1044,6 +1044,22 @@ async fn transaction_past_the_output_cap_is_503() {
     handle.shutdown().await;
 }
 
+/// A pacer without a clock or read counters that never sleeps.
+struct NoPace;
+
+impl rbitcoin_query::sh_spend_backfill::ShSpendPacer for NoPace {
+    fn io(&mut self) -> Option<rbitcoin_query::sh_spend_backfill::ProcIo> {
+        None
+    }
+    fn elapsed(&mut self) -> std::time::Duration {
+        std::time::Duration::ZERO
+    }
+    fn sleep(&mut self, _: std::time::Duration) {}
+    fn cancelled(&self) -> bool {
+        false
+    }
+}
+
 /// What [`tracked_address`] built.
 struct Tracked {
     dir: rbitcoin_query::testutil::TempDir,
@@ -1913,4 +1929,157 @@ async fn each_spend_index_refusal_has_its_text_and_retry_after() {
         let body = axum::body::to_bytes(resp.into_body(), 1024).await.unwrap();
         assert_eq!(&body[..], text.as_bytes(), "{r:?}");
     }
+}
+
+/// With `--sh-totals`, the stats of a script above `--max-sh-creates`
+/// without kept totals are 503 `text/plain` with exactly `scripthash totals
+/// not yet kept, seeding` and `Retry-After: 60` on `/address` and
+/// `/scripthash`. A full seed queue answers the same and queues nothing;
+/// with room, both reads queue the script once and no read seeds. After
+/// the background seed the same reads are 200 with the body the uncapped
+/// node gives.
+#[tokio::test]
+async fn stats_above_the_cap_without_kept_totals_are_503_seeding() {
+    use rbitcoin_query::sh_totals::SH_TOTALS_SEED_QUEUE;
+    use rbitcoin_store::error::SH_TOTALS_SEEDING;
+    let (addr, spk) = regtest_p2wpkh();
+    let script = script_hash(spk.as_bytes());
+    let sh = hex_encode(script);
+    let Tracked { dir, q, .. } = tracked_address("esplora-sh-totals-seeding", &spk, 31, 14);
+    q.set_sh_totals(true);
+    let q = Arc::new(q);
+    let cfg = EsploraConfig::with_network("127.0.0.1:0".parse().unwrap(), Network::Regtest);
+    let handle = run_esplora(cfg, Arc::clone(&q), None).await.expect("listen");
+    let reads = [format!("/address/{addr}"), format!("/scripthash/{sh}")];
+    let seeding = |r: &str, (st, ct, retry, body): (u16, Option<String>, Option<String>, String)| {
+        assert_eq!(
+            (st, body.as_str(), retry.as_deref()),
+            (503, "scripthash totals not yet kept, seeding", Some("60")),
+            "{r}"
+        );
+        assert!(ct.as_deref().is_some_and(|c| c.starts_with("text/plain")), "{r}: {ct:?}");
+    };
+    assert_eq!(SH_TOTALS_SEEDING, "scripthash totals not yet kept, seeding");
+
+    // A queue full of other scripts.
+    for i in 0..SH_TOTALS_SEED_QUEUE {
+        assert!(q.sh_totals.queue_seed(&[i as u8; 32]), "room for {i}");
+    }
+    for r in &reads {
+        seeding(r, refusal_get(handle.local_addr, r).await);
+    }
+    assert_eq!(q.sh_totals.seeds_pending(), SH_TOTALS_SEED_QUEUE, "not queued");
+    // Untracked scripts leave the queue without a seed.
+    for _ in 0..SH_TOTALS_SEED_QUEUE {
+        assert!(q.sh_totals_seed_next(Default::default(), &mut NoPace).unwrap().is_some());
+    }
+    assert_eq!(q.sh_totals.seeds_pending(), 0);
+    assert!(q.sh_totals.snapshot().records.is_empty());
+
+    for r in &reads {
+        seeding(r, refusal_get(handle.local_addr, r).await);
+    }
+    assert_eq!(q.sh_totals.seeds_pending(), 1, "queued once");
+    assert!(q.sh_totals.snapshot().records.is_empty(), "no read seeds");
+    let seeded = q
+        .sh_totals_seed_next(Default::default(), &mut NoPace)
+        .unwrap();
+    assert_eq!(seeded, Some(script));
+    assert_eq!(q.sh_totals.seeds_pending(), 0);
+    let mut bodies = Vec::new();
+    for r in &reads {
+        let (st, body) = http_get(handle.local_addr, r).await;
+        assert_eq!(st, 200, "{r}: {body}");
+        bodies.push(body);
+    }
+    q.set_sh_totals(false);
+    q.set_max_sh_creates(0);
+    for (r, kept) in reads.iter().zip(&bodies) {
+        let (st, joined) = http_get(handle.local_addr, r).await;
+        assert_eq!((st, &joined), (200, kept), "{r}: same body as the uncapped join");
+    }
+    let stats: Value = serde_json::from_str(&bodies[0]).unwrap();
+    assert_eq!(stats["chain_stats"]["funded_txo_count"], 31, "{stats}");
+    assert_eq!(stats["chain_stats"]["spent_txo_count"], 3, "{stats}");
+    handle.shutdown().await;
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// With `--sh-totals`, the background seed keeps the totals of a tracked
+/// script above `--max-sh-creates` before any read asks for them: the first
+/// `/address` and `/scripthash` reads are 200 with the body the uncapped
+/// node gives.
+#[tokio::test]
+async fn tracked_stats_above_the_cap_answer_without_an_earlier_read() {
+    let (addr, spk) = regtest_p2wpkh();
+    let script = script_hash(spk.as_bytes());
+    let sh = hex_encode(script);
+    let Tracked { dir, q, .. } = tracked_address("esplora-sh-totals-pass", &spk, 31, 14);
+    q.set_sh_totals(true);
+    let q = Arc::new(q);
+    while q.sh_totals_seed_next(Default::default(), &mut NoPace).unwrap().is_some() {}
+    let cfg = EsploraConfig::with_network("127.0.0.1:0".parse().unwrap(), Network::Regtest);
+    let handle = run_esplora(cfg, Arc::clone(&q), None).await.expect("listen");
+    let reads = [format!("/address/{addr}"), format!("/scripthash/{sh}")];
+    let mut bodies = Vec::new();
+    for r in &reads {
+        let (st, body) = http_get(handle.local_addr, r).await;
+        assert_eq!(st, 200, "{r}: {body}");
+        bodies.push(body);
+    }
+    assert_eq!(q.sh_totals.seeds_pending(), 0, "no read queued a seed");
+    q.set_sh_totals(false);
+    q.set_max_sh_creates(0);
+    for (r, kept) in reads.iter().zip(&bodies) {
+        let (st, joined) = http_get(handle.local_addr, r).await;
+        assert_eq!((st, &joined), (200, kept), "{r}: same body as the uncapped join");
+    }
+    let stats: Value = serde_json::from_str(&bodies[0]).unwrap();
+    assert_eq!(stats["chain_stats"]["funded_txo_count"], 31, "{stats}");
+    assert_eq!(stats["chain_stats"]["spent_txo_count"], 3, "{stats}");
+    handle.shutdown().await;
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// With `--sh-totals`, stats reads of a script above `--max-sh-creates`
+/// that the client abandons after 50 ms, and one more it waits for, decode
+/// no transaction, so they start no scripthash join: no work keeps running
+/// for a client that has gone, and abandoned reads cannot pile joins up side by side.
+#[cfg(debug_assertions)]
+#[tokio::test(flavor = "multi_thread")]
+async fn abandoned_stats_reads_start_no_join() {
+    let (addr, spk) = regtest_p2wpkh();
+    let sh = hex_encode(script_hash(spk.as_bytes()));
+    let Tracked { dir, q, .. } = tracked_address("esplora-sh-totals-abandoned", &spk, 31, 14);
+    q.set_sh_totals(true);
+    let q = Arc::new(q);
+    let cfg = EsploraConfig::with_network("127.0.0.1:0".parse().unwrap(), Network::Regtest);
+    let handle = run_esplora(cfg, Arc::clone(&q), None).await.expect("listen");
+    let _ = q.sample_reset_sh_decode_wave_peak();
+    let reads = [format!("/address/{addr}"), format!("/scripthash/{sh}")];
+    for _ in 0..4 {
+        for r in &reads {
+            let abandoned = tokio::time::timeout(
+                std::time::Duration::from_millis(50),
+                http_get(handle.local_addr, r),
+            )
+            .await;
+            drop(abandoned);
+        }
+    }
+    let (st, body) = http_get(handle.local_addr, &reads[0]).await;
+    assert_eq!(q.sample_reset_sh_decode_wave_peak(), 0, "decoded");
+    assert_eq!(
+        (st, body.as_str()),
+        (503, rbitcoin_store::error::SH_TOTALS_SEEDING)
+    );
+    q.set_max_sh_creates(0);
+    let (st, body) = http_get(handle.local_addr, &reads[0]).await;
+    assert_eq!(st, 200, "{body}");
+    assert!(
+        q.sample_reset_sh_decode_wave_peak() > 0,
+        "a join decodes its transactions"
+    );
+    handle.shutdown().await;
+    let _ = std::fs::remove_dir_all(&dir);
 }

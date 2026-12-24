@@ -1284,7 +1284,7 @@ components:
       description: Height of the pinned chain view.
       schema: { type: integer }
     RetryAfter:
-      description: "Seconds to wait before asking again. Sent with `chain view moved` (1), `scripthash spend index: view too far ahead` (10) and `scripthash spend index: building` (60)."
+      description: "Seconds to wait before asking again. Sent with `chain view moved` (1), `scripthash spend index: view too far ahead` (10), `scripthash spend index: building` (60) and `scripthash totals not yet kept, seeding` (60)."
       schema: { type: integer, example: 1 }
     PoweredBy:
       description: |
@@ -1427,6 +1427,7 @@ components:
       description: |
         No tip, mempool unavailable, scripthash index disabled, `--max-sh-creates` exceeded, or `chain view moved`.
         Address and scripthash routes also answer `scripthash index rebuilding` while the index is rebuilt after a fault (every script, until the replacement is published) and `scripthash index updating` while a reorg's disconnect rewrites it (once per disconnected block, briefly, and for a request that was already running when it began). Both mean retry; neither is a reason to rescan.
+        With `--sh-totals`, `scripthash totals not yet kept, seeding` means the script's stats are being read in the background.
       headers: { Retry-After: { $ref: "#/components/headers/RetryAfter" }, X-Powered-By: { $ref: "#/components/headers/PoweredBy" } }
       content: { text/plain: { schema: { type: string } } }
     StoreError:
