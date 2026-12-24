@@ -107,9 +107,12 @@ Clean smoke:
 | `--max-sh-creates N` | `max_sh_creates=` | **10000**: unpaged SH join above N is refused (503 / JSON-RPC error). **0** is unlimited. A page, in either order, of a script with no more creates than the page limit (at most 25) still returns above the create count; that page still takes the output bounds (a transaction with more than N outputs, or more than N outputs paying the script beyond one per transaction, is refused). Any other page, including the first page of a script above the cap, and a `from_height` window, take the cap and, above it, are refused, except that Esplora answers them from `--sh-spend-index`. |
 | `--heavy-sh-creates N` | `heavy_sh_creates=` | **10000**: SH joins, paged history reads, and streaming history walks whose creates or accumulated decoded outputs pass N wait until no other such read runs, across every Electrum and Esplora client. **0** turns the wait off. NixOS `services.rbitcoin.heavyShCreates` (null omits the flag) |
 | `--sh-spend-index` | `sh_spend_index=` | **off**: keep the spending transactions of each script above `--max-sh-creates` ([Scripthash spend index](#scripthash-spend-index)). Needs `--sh-index` and a cap above 0 |
-| `--sh-spend-backfill-read-kib-s N` | `sh_spend_backfill_read_kib_s=` | **1024**: KiB/s of disk reads that the spend index's background scan and backfill and the background seeds of `--sh-totals` may take (>= 1) |
+| `--sh-spend-backfill-read-kib-s N` | `sh_spend_backfill_read_kib_s=` | **1024**: KiB/s of disk reads that the spend index's background scan and backfill and the background seeds of `--sh-totals` and `--sh-unspent` may take (>= 1) |
 | `--sh-spend-backfill-pause-ms N` | `sh_spend_backfill_pause_ms=` | **0**: extra sleep after each wave of that backfill |
 | `--sh-totals` | `sh_totals=` | **off**: keep the chain stats of the tracked scripts, so Esplora answers them above the cap. Needs `--sh-spend-index` |
+| `--sh-unspent` | `sh_unspent=` | **off**: keep the unspent outputs of the tracked scripts, so Esplora `/utxo` answers them at a cost bounded by the unspent outputs. Needs `--sh-spend-index` |
+| `--sh-unspent-max-bytes N` | `sh_unspent_max_bytes=` | **2147483648**: bytes the kept unspent sets may take on disk. A new set removes the least recently read ones. At least 137 + 56 × `--utxos-limit` |
+| `--utxos-limit N` | `utxos_limit=` | **500**: an Esplora `/utxo` of a script above the cap with more than N unspent outputs is 400. NixOS `services.rbitcoin.utxosLimit` (null omits the flag) |
 | `--sp-tweaks` | `sp_tweaks=` | **off** — thin BIP-352 tweak index (`sp_tweaks.*`). IBD seals it from the taproot origin when the flag is on from the start. A later enable still materializes after catch-up on `rbtc-idx-wb` (with block filters, one read of Class A). New tips are sealed on the confirm write thread once the watermark has caught the chain. Heights not yet sealed are served by the naive walk. With `--prune-seqsigwit`, a later enable is allowed before taproot, and after taproot once every height from that origin through the dropped range is sealed or still inside the keep window (`--prune-seqsigwit-keep-heights`, default 288). It is refused when the watermark does not already cover every height that has been dropped or will be dropped. Prune can be turned on after the index is built when that watermark already covers every height the cut will drop. Confirm then seals tweaks from the wire block even when the filter watermark is behind. Omitting this flag while the index files exist and `--prune-seqsigwit` is on logs how many blocks remain before the index cannot be enabled again. A caught-up index has the keep depth (default 288). The error that refuses a first enable over a short index says to delete `store/sp_tweaks.idx` and `store/sp_tweaks.body`, to catch the index up without `--prune-seqsigwit` and then turn prune on, or to raise `--prune-seqsigwit-keep-heights` until the index covers the drop. An interrupted cut, while the witness stem still names rows, says to restart with a wider keep or to delete those index files. A proposed advance on a stem that is already cut, when the witness that the index still covers is on disk, says to raise `--prune-seqsigwit-keep-heights` until the index covers the drop, or to delete those index files. Raising the keep does not bring back witness the recorded prune height already dropped. Once the index is at or below that recorded height, the error says only to delete the index. An unpruned node logs a tweak enable failure and still starts. With prune on, a silent-payment scan and `blockchain.tweaks.subscribe` read the sealed index. An unsealed tip still in the keep window is built from that window. A height the index does not cover is an error. Neither falls through to the witness walk. Unpruned, a later enable still backfills on `rbtc-idx-wb` from `seqsigwit.body` |
 | `--sp-tweaks-dust SATS` | `sp_tweaks_dust=` | **1000** — omit served P2TR outs with `value <= SATS` (`0` = serve all; **545** matches Cake electrs at its 546 floor) |
 | `--electrum-listen [ADDR]` | `electrum_listen=` | disabled; omit ADDR → `127.0.0.1:50001`. Address/scripthash methods need `--sh-index` |
@@ -655,6 +658,10 @@ its history.
   that left it subtracted and the missing ones added; only a file whose block
   the store does not hold is dropped. The thread `sh-totals-seed` seeds them
   one script after another; a seed that a stop interrupts starts again.
+- **`--sh-unspent`:** the kept unspent sets are in
+  `store/scripthash.unspent/`, one file per script. The thread
+  `sh-unspent-seed` seeds them and moves them forward. After a reorg that took
+  a set's block out, `/utxo` of that script is 503 until its next seed.
 
 The thread logs `sh-spend-index: progress phase=…` when its phase changes
 (`scan`, `script`, `pass`, `merge`, `wait` between rounds) and every 10 minutes
@@ -967,6 +974,7 @@ the flag):
 | `done`, `total`, `percent` | position in the scan (8-byte head words), in the pass (bytes) or in the merge (scripts), `null` in the other phases |
 | `disabled_reason` | why the index is off for the rest of the run, or `null` |
 | `totals` | `null` without `--sh-totals`; else `kept`, the scripts with kept stats, and `skipped`, the tracked scripts electrs does not index |
+| `unspent_sets` | `null` without `--sh-unspent`; else `seeded` of `tracked` scripts with a set, and the `bytes` they take |
 
 `/readyz` still answers with the phase alone (`not ready: indexing`); poll
 `/progress` for how far along it is. With `--metrics`, every running stage is

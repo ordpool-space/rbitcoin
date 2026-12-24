@@ -2264,3 +2264,62 @@ fn print_run_err_names_startup_failures_on_stderr() {
     );
     assert!(!locked.status.success(), "{locked_err}");
 }
+
+/// `--sh-unspent` is a switch and `--sh-unspent-max-bytes` takes a
+/// value; both default as the config does.
+#[test]
+fn sh_unspent_cli_flags() {
+    let omitted = ready_config(["rbitcoin-node"]);
+    assert!(!omitted.sh_unspent);
+    assert_eq!(
+        omitted.sh_unspent_max_bytes,
+        rbitcoin_query::sh_unspent::DEFAULT_SH_UNSPENT_MAX_BYTES
+    );
+    let kept = ready_config([
+        "rbitcoin-node",
+        "--sh-index",
+        "--sh-spend-index",
+        "--sh-unspent",
+        "--sh-unspent-max-bytes",
+        "65536",
+    ]);
+    assert!(kept.sh_unspent);
+    assert_eq!(kept.sh_unspent_max_bytes, 65536);
+}
+
+/// `--utxos-limit` defaults to Blockstream electrs' 500 and takes a value.
+#[test]
+fn utxos_limit_cli() {
+    let omitted = ready_config(["rbitcoin-node"]);
+    assert_eq!(omitted.utxos_limit, rbitcoin_query::DEFAULT_UTXOS_LIMIT);
+    assert_eq!(omitted.utxos_limit, 500);
+    assert_eq!(
+        ready_config(["rbitcoin-node", "--utxos-limit", "7"]).utxos_limit,
+        7
+    );
+    assert_eq!(
+        ready_config(["rbitcoin-node", "--utxos-limit=8"]).utxos_limit,
+        8
+    );
+}
+
+/// Startup hands `--heavy-sh-creates` and `--utxos-limit` to the query,
+/// each as given and each to its own setting.
+#[test]
+fn startup_hands_heavy_sh_creates_and_utxos_limit_to_the_query() {
+    let (_dir, q) = rbitcoin_query::testutil::tiny_query_labeled("node-sh-limits");
+    q.set_heavy_sh_creates(1);
+    q.set_utxos_limit(2);
+    let cfg = ready_config([
+        "rbitcoin-node",
+        "--network",
+        "regtest",
+        "--heavy-sh-creates",
+        "4321",
+        "--utxos-limit",
+        "765",
+    ]);
+    rbitcoin_node::run::apply_startup_index_mode(&q, &cfg, 0).unwrap();
+    assert_eq!(q.heavy_sh_creates(), 4321);
+    assert_eq!(q.utxos_limit(), 765);
+}

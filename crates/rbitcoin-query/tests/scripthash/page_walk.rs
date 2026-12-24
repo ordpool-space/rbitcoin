@@ -151,6 +151,30 @@ fn a_list_that_grows_past_the_page_after_its_count_takes_the_cap() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// A height-ascending page at an offset holds the rows after it: 100
+/// creates, each its own wave with spend slots off, and the walk stops once
+/// `offset + limit` rows are settled.
+#[test]
+fn height_asc_page_at_an_offset_stops_past_its_rows() {
+    let (dir, q, fks, _) = chain(100);
+    q.set_spend_index(false);
+    let view = q.pin_sh_chain_view().unwrap().expect("view");
+    let mut filter = HistoryFilter::open();
+    filter.limit = Some(10);
+    filter.offset = 80;
+    filter.order = HistoryOrder::HeightAsc;
+    let (out, _, _) = q
+        .join_page_waves(&sh(), &fks, ShJoinNeed::HISTORY, &view, &filter)
+        .unwrap();
+    assert_eq!(out.len(), 90);
+    let page = rbitcoin_query::scripthash::history_items_from_joined(&out, &filter).rows;
+    assert_eq!(
+        page.iter().map(|i| i.height).collect::<Vec<_>>(),
+        (80..90).collect::<Vec<i64>>()
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// Cap 0 never skips the join. A cap below the create count does. Deleting
 /// either `if` would skip an uncapped script or fill a capped one.
 #[test]

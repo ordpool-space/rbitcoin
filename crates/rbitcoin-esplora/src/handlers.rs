@@ -1837,9 +1837,22 @@ pub fn utxo_response(
         st,
         sh,
         asof,
-        |q, view| q.scripthash_listunspent_in(sh, view),
+        |q, view| {
+            q.sh_utxos_limit_from_totals(sh, view)?;
+            // `asof` reads the confirmed list alone: no mempool overlay,
+            // no join slot kept.
+            rbitcoin_electrum::scripthash_utxos_limited_slot_in(
+                q,
+                None,
+                sh,
+                &mut None,
+                view,
+                || Ok(()),
+            )
+        },
         |q, slot, view| {
-            rbitcoin_electrum::scripthash_utxos_with_mempool_slot_in(
+            q.sh_utxos_limit_from_totals(sh, view)?;
+            rbitcoin_electrum::scripthash_utxos_limited_slot_in(
                 q,
                 st.mempool.as_deref(),
                 sh,
@@ -1977,7 +1990,7 @@ pub async fn scripthash_txs_chain(
     AxumQuery(pq): AxumQuery<PageParams>,
     JoinClient(client): JoinClient,
 ) -> Response {
-    let spec = match parse_page_params(&pq, HISTORY_TXS_MAX_LIMIT) {
+    let spec = match parse_chain_params(&st, &pq, false) {
         Ok(v) => v,
         Err(r) => return r,
     };
@@ -1991,7 +2004,7 @@ pub async fn scripthash_txs_chain_cursor(
     AxumQuery(pq): AxumQuery<PageParams>,
     JoinClient(client): JoinClient,
 ) -> Response {
-    let spec = match parse_page_params(&pq, HISTORY_TXS_MAX_LIMIT) {
+    let spec = match parse_chain_params(&st, &pq, true) {
         Ok(v) => v,
         Err(r) => return r,
     };
@@ -2012,7 +2025,7 @@ pub async fn address_txs_chain(
     AxumQuery(pq): AxumQuery<PageParams>,
     JoinClient(client): JoinClient,
 ) -> Response {
-    let spec = match parse_page_params(&pq, HISTORY_TXS_MAX_LIMIT) {
+    let spec = match parse_chain_params(&st, &pq, false) {
         Ok(v) => v,
         Err(r) => return r,
     };
@@ -2031,7 +2044,7 @@ pub async fn address_txs_chain_cursor(
     AxumQuery(pq): AxumQuery<PageParams>,
     JoinClient(client): JoinClient,
 ) -> Response {
-    let spec = match parse_page_params(&pq, HISTORY_TXS_MAX_LIMIT) {
+    let spec = match parse_chain_params(&st, &pq, true) {
         Ok(v) => v,
         Err(r) => return r,
     };
@@ -3495,6 +3508,7 @@ pub fn mempool_txs_for_sh(st: &AppState, sh: &[u8; 32]) -> Response {
 pub struct PageParams {
     pub limit: Option<String>,
     pub order: Option<String>,
+    pub offset: Option<String>,
 }
 
 /// Largest `limit` of the full-transaction pages (`/txs`, `/txs/chain`):
@@ -3528,6 +3542,8 @@ pub struct PageSpec {
     /// Oldest first (height, then txid ascending): the exact reverse of
     /// the default newest first.
     pub asc: bool,
+    /// Rows skipped before the page (`/txs/chain?offset=`).
+    pub offset: usize,
 }
 
 impl PageSpec {
@@ -3540,15 +3556,25 @@ impl PageSpec {
         if self.asc {
             filter.order = rbitcoin_query::scripthash::HistoryOrder::HeightAsc;
         }
+        filter.offset = self.offset;
         filter
     }
 }
 
-/// 400 for a `limit` outside 1 to `max` or not a decimal integer, and for
-/// an `order` other than `asc` or `desc`.
+/// 400 for a `limit` outside 1 to `max` or not a decimal integer, for an
+/// `order` other than `asc` or `desc`, and for an `offset`, which only
+/// `/txs/chain` takes ([`parse_chain_params`]).
 #[allow(clippy::result_large_err)] // axum Response
 #[doc(hidden)]
 pub fn parse_page_params(q: &PageParams, max: usize) -> Result<PageSpec, Response> {
+    if q.offset.is_some() {
+        return Err(bad_request("offset is supported on /txs/chain only"));
+    }
+    parse_limit_order(q, max)
+}
+
+#[allow(clippy::result_large_err)] // axum Response
+fn parse_limit_order(q: &PageParams, max: usize) -> Result<PageSpec, Response> {
     let limit = match q.limit.as_deref() {
         None => None,
         Some(s) => match s.parse::<usize>() {
@@ -3567,7 +3593,57 @@ pub fn parse_page_params(q: &PageParams, max: usize) -> Result<PageSpec, Respons
         Some("asc") => true,
         Some(_) => return Err(bad_request("order must be asc or desc")),
     };
-    Ok(PageSpec { limit, asc })
+    Ok(PageSpec {
+        limit,
+        asc,
+        offset: 0,
+    })
+}
+
+/// [`parse_page_params`] of `/txs/chain`, the one route with an `offset`
+/// ([`parse_chain_offset`]).
+#[allow(clippy::result_large_err)] // axum Response
+#[doc(hidden)]
+pub fn parse_chain_params(
+    st: &AppState,
+    q: &PageParams,
+    cursor: bool,
+) -> Result<PageSpec, Response> {
+    let mut spec = parse_limit_order(q, HISTORY_TXS_MAX_LIMIT)?;
+    spec.offset = parse_chain_offset(st, q.offset.as_deref(), cursor)?;
+    Ok(spec)
+}
+
+/// The rows `/txs/chain` skips before its page: 400 for an `offset` that
+/// is not a decimal integer from 0 to the bound, and for an `offset` beside
+/// a cursor. The bound is
+/// [`rbitcoin_query::sh_spend_reader::sh_history_offset_max`] at the
+/// node's `--max-sh-creates`; the reader's page budget bounds what a skip
+/// below it reads.
+#[allow(clippy::result_large_err)] // axum Response
+#[doc(hidden)]
+pub fn parse_chain_offset(
+    st: &AppState,
+    offset: Option<&str>,
+    cursor: bool,
+) -> Result<usize, Response> {
+    let Some(s) = offset else {
+        return Ok(0);
+    };
+    if cursor {
+        return Err(bad_request("offset does not combine with a cursor"));
+    }
+    let max = rbitcoin_query::sh_spend_reader::sh_history_offset_max(st.query.max_sh_creates());
+    match s.parse::<u64>() {
+        Ok(n) if n <= max && s.bytes().all(|b| b.is_ascii_digit()) => {
+            Ok(usize::try_from(n).unwrap_or(usize::MAX))
+        }
+        _ => Err((
+            StatusCode::BAD_REQUEST,
+            format!("offset must be an integer from 0 to {max}"),
+        )
+            .into_response()),
+    }
 }
 
 #[derive(Deserialize, Default, Clone)]
