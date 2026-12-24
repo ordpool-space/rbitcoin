@@ -1062,8 +1062,8 @@ pub enum TxOrigin {
 /// counts as success, as Core `BroadcastTransaction` does.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum LocalBroadcast {
-    /// Admitted now.
-    Admitted,
+    /// Admitted now, as the pool entry with this `seq`.
+    Admitted(u64),
     /// These bytes were already pooled.
     InPool,
     /// The txid was already pooled under another witness, which stays.
@@ -1074,7 +1074,7 @@ impl LocalBroadcast {
     /// Read a [`TxOrigin::Local`] admit: a txid already pooled is success.
     fn of(accepted: Result<AcceptResult, AcceptError>) -> Result<Self, AcceptError> {
         match accepted {
-            Ok(_) => Ok(Self::Admitted),
+            Ok(r) => Ok(Self::Admitted(r.seq)),
             Err(AcceptError::Duplicate(_)) => Ok(Self::InPool),
             Err(AcceptError::Policy("txn-same-nonwitness-data-in-mempool")) => {
                 Ok(Self::OtherWitnessInPool)
@@ -1518,6 +1518,9 @@ fn test_accept_spec(package: bool) -> AdmitSpec {
 #[derive(Default)]
 struct LocalOrigin {
     txs: HashMap<Txid, IsolatedTurn>,
+    /// The `seq` of the pool entry the submit of each row made. A restored
+    /// entry has a new `seq` and keeps the row of its submit.
+    submits: HashMap<Txid, u64>,
     next: u64,
 }
 
@@ -1544,8 +1547,19 @@ enum IsolatedTurn {
 impl LocalOrigin {
     /// A committed local tx. A row left by an earlier admit of the txid
     /// starts over, so its turn does not go on for this one.
-    fn mark(&mut self, txid: Txid) {
+    fn mark(&mut self, txid: Txid, seq: u64) {
         self.txs.insert(txid, IsolatedTurn::Held);
+        self.submits.insert(txid, seq);
+    }
+
+    fn forget(&mut self, txid: &Txid) {
+        self.txs.remove(txid);
+        self.submits.remove(txid);
+    }
+
+    /// Whether the row of `txid` is from the submit that made the entry `seq`.
+    fn is_from(&self, txid: &Txid, seq: u64) -> bool {
+        self.submits.get(txid) == Some(&seq)
     }
 
     /// Queue a held txid for the loop. False when it is not held: never
@@ -2999,7 +3013,7 @@ impl MempoolHub {
     fn unindex_txid(&self, txid: &Txid) -> bool {
         self.sh_index.lock().unwrap().remove(txid);
         self.remove_relay_maps(txid);
-        self.local_origin.lock().unwrap().txs.remove(txid);
+        self.local_origin.lock().unwrap().forget(txid);
         self.drop_unbroadcast(txid)
     }
 
@@ -4574,7 +4588,8 @@ impl MempoolHub {
     /// on the peer path. A local admit is marked local. Neither it nor an
     /// admit with no peer (a `testmempoolaccept` member, a `mempool.dat`
     /// load) touches the orphanage, as in Core. A peer's tx is neither local nor
-    /// unbroadcast, even when an earlier admit of its txid was. `true` as for
+    /// unbroadcast, even when an earlier admit of its txid was. A local one is
+    /// unbroadcast only once its own submit notes it. `true` as for
     /// [`Self::unindex_txid`].
     #[must_use]
     fn note_committed(
@@ -4601,12 +4616,14 @@ impl MempoolHub {
         };
         match origin {
             TxOrigin::Local => {
-                self.local_origin.lock().unwrap().mark(r.txid);
-                false
+                self.local_origin.lock().unwrap().mark(r.txid, r.seq);
+                // A note here is from an admit that left the pool. This one
+                // is noted by its submit, if at all.
+                self.drop_unbroadcast(&r.txid)
             }
             TxOrigin::Relay(Some(_)) => {
                 // A row here is from a local admit that left the pool.
-                self.local_origin.lock().unwrap().txs.remove(&r.txid);
+                self.local_origin.lock().unwrap().forget(&r.txid);
                 let wtxid = tx.compute_wtxid();
                 if remove_orphan && !g.orphanage.is_in_flight(&wtxid) {
                     g.orphanage.remove_wtxid(&wtxid);
@@ -5550,11 +5567,9 @@ impl MempoolHub {
     ///
     /// A local one no broadcast has queued yet is queued here: it is a new
     /// entry, so the settle of the admit that held the old one skips it. Its
-    /// orphans are promoted, also when its relay rows were still there. Both
-    /// are left to the other admit when that brought the txid back since.
-    ///
-    /// Boxed because a failed re-admit calls this again. An `async fn` would
-    /// be an infinitely sized future.
+    /// orphans are promoted once every conflict is back, also when its relay
+    /// rows were still there. Both are left to the other admit when that
+    /// brought the txid back since.
     #[doc(hidden)]
     pub fn restore_replaced_async<'a>(
         self: &'a Arc<Self>,
@@ -5564,10 +5579,32 @@ impl MempoolHub {
             if victims.is_empty() {
                 return;
             }
+            let mut back = Vec::new();
+            self.restore_all_async(victims, &mut back).await;
+            for txid in back {
+                self.promote_orphans_async(txid).await;
+            }
+            let hub = Arc::clone(self);
+            crate::reactor::off_pool(move || hub.publish_fee_floor()).await;
+        })
+    }
+
+    /// Restore `victims` and push each one that is back to `back`. The caller
+    /// promotes their orphans after the last one: an orphan that conflicts
+    /// with a later one must pay to replace it, not find its place free.
+    ///
+    /// Boxed because a failed re-admit calls this again. An `async fn` would
+    /// be an infinitely sized future.
+    fn restore_all_async<'a>(
+        self: &'a Arc<Self>,
+        victims: Vec<Transaction>,
+        back: &'a mut Vec<Txid>,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send + 'a>> {
+        Box::pin(async move {
             let order = rbitcoin_mempool::ActiveMempool::ancestor_first_order(&victims);
             for i in order {
                 let tx = victims[i].clone();
-                match self.reaccept_waived_async(&tx).await {
+                match self.reaccept_waived_async(&tx, back).await {
                     Ok((result, prevouts)) => {
                         let hub = Arc::clone(self);
                         let tx_pub = tx.clone();
@@ -5588,7 +5625,7 @@ impl MempoolHub {
                         })
                         .await;
                         if live {
-                            self.promote_orphans_async(txid).await;
+                            back.push(txid);
                         }
                     }
                     Err(_) => {
@@ -5601,15 +5638,15 @@ impl MempoolHub {
                     }
                 }
             }
-            let hub = Arc::clone(self);
-            crate::reactor::off_pool(move || hub.publish_fee_floor()).await;
         })
     }
 
     /// Re-insert one already-admitted conflict without holding a store permit across scripts.
+    /// Conflicts its own failure puts back go to `back`.
     async fn reaccept_waived_async(
         self: &Arc<Self>,
         tx: &Transaction,
+        back: &mut Vec<Txid>,
     ) -> Result<(AcceptResult, Vec<TxOut>), AcceptError> {
         let hub = Arc::clone(self);
         let txid = tx.compute_txid();
@@ -5655,7 +5692,7 @@ impl MempoolHub {
                 let failed = committed.failed_evict;
                 let undone = committed.undone;
                 crate::reactor::off_pool(move || hub.unindex_evicted(&failed)).await;
-                self.restore_replaced_async(undone).await;
+                self.restore_all_async(undone, back).await;
                 let hub = Arc::clone(self);
                 crate::reactor::off_pool(move || hub.publish_fee_floor()).await;
                 Err(e)
@@ -6996,11 +7033,15 @@ impl MempoolHub {
                     Some(admit),
                     &sample,
                 );
-                // A local admit drops no unbroadcast entry.
-                let _ = hub.note_committed(&mut g, &tx_c, TxOrigin::Local, &committed.result);
+                let unsaved = hub.note_committed(&mut g, &tx_c, TxOrigin::Local, &committed.result);
                 Self::hold_committed(&mut g, admit, &committed.result);
                 let stages = g.last_accept_stages;
-                (committed, stages, t_lock.elapsed().as_micros() as u64)
+                drop(g);
+                let lock_us = t_lock.elapsed().as_micros() as u64;
+                if unsaved {
+                    hub.persist_unbroadcast();
+                }
+                (committed, stages, lock_us)
             })
             .await;
             let (committed, stages_c, lock_add) = committed;
@@ -9570,6 +9611,7 @@ impl MempoolHub {
         .await;
         let mut out = out;
         let mut reason = None;
+        let mut own: HashMap<Txid, u64> = out.iter().flatten().map(|r| (r.txid, r.seq)).collect();
         if package_eval && rest.len() >= 2 {
             // `accept_package_async` settles. This path trims once more
             // below, so its members stay held until after that trim.
@@ -9577,12 +9619,14 @@ impl MempoolHub {
                 .admit_package_work(rest.clone(), admit)
                 .await
                 .map_err(|r| r.error);
+            own.extend(admitted.iter().flatten().map(|r| (r.txid, r.seq)));
             reason = Self::note_package_eval(&txs, &rest, &mut out, admitted);
         }
         let hub = Arc::clone(self);
-        let rows =
-            crate::reactor::off_pool(move || hub.package_rows_after_eval(&txs, out, rest, reason))
-                .await;
+        let rows = crate::reactor::off_pool(move || {
+            hub.package_rows_after_eval(&txs, out, rest, &own, reason)
+        })
+        .await;
         guard.settle_async().await;
         rows
     }
@@ -9619,11 +9663,15 @@ impl MempoolHub {
         package_eval_reason(&e)
     }
 
+    /// `own` has the `seq` of each pool entry this submit made. A member that
+    /// another admit brought back since keeps the `seq` of this submit, so the
+    /// unbroadcast note does not go to that entry.
     fn package_rows_after_eval(
         &self,
         txs: &[Transaction],
         out: Vec<Result<AcceptResult, AcceptError>>,
         rest: Vec<Transaction>,
+        own: &HashMap<Txid, u64>,
         mut reason: Option<&'static str>,
     ) -> SubmitPackage {
         self.trim_over_budget();
@@ -9638,6 +9686,9 @@ impl MempoolHub {
                 .is_some_and(|ids: &Vec<Txid>| ids.contains(&id));
             if self.try_contains(&id) {
                 if let Some(mut ok) = self.live_accept_result(&id) {
+                    if let Some(seq) = own.get(&id) {
+                        (ok.began, ok.seq) = (*seq, *seq);
+                    }
                     // `live_accept_result` only rebuilds fee and weight. The
                     // individual admit already named who it replaced.
                     if let Ok(prev) = &slot {
@@ -9689,10 +9740,10 @@ impl MempoolHub {
                 e.fee_sat,
                 e.adjusted_weight(g.graph.bytes_per_sigop()),
                 e.slot,
-                // Already live: no row before now belongs to this result.
-                g.mempool_sequence(),
+                e.seq,
             )
         };
+        // It took no conflicts out, so the range of its victims is empty.
         let began = seq;
         Some(AcceptResult {
             txid,
@@ -9854,7 +9905,10 @@ impl MempoolHub {
         }
     }
 
-    /// `sendrawtransaction` origin: rebroadcast until a peer getdata's it.
+    /// Note whichever entry of `txid` the pool holds, as a `mempool.dat`
+    /// import does: rebroadcast until a peer getdata's it. A submit notes its
+    /// own entry with [`Self::note_admit_unbroadcast`].
+    ///
     /// A getdata that already won the publish-to-note race is not put back.
     /// One that fetched an earlier pool entry of the txid does not count.
     ///
@@ -9864,18 +9918,49 @@ impl MempoolHub {
         let entry = self
             .read_or_contended()
             .and_then(|g| g.graph.get(&txid).map(|e| e.seq));
+        if self.insert_unbroadcast(txid, entry) {
+            self.publish_unbroadcast_note(&txid);
+        }
+    }
+
+    /// [`Self::note_unbroadcast`] by the submit that made the pool entry `seq`.
+    ///
+    /// Nothing is noted when the txid left the pool, or when another submit
+    /// or a peer brought it back. An entry restored after a failed
+    /// replacement still belongs to the local submit whose row it kept.
+    ///
+    /// Not on a reactor thread: it reads the pool.
+    pub fn note_admit_unbroadcast(&self, txid: Txid, seq: u64) {
+        {
+            let g = self.lock_read();
+            let Some(entry) = g.graph.get(&txid).map(|e| e.seq) else {
+                return;
+            };
+            let own = entry == seq || self.local_origin.lock().unwrap().is_from(&txid, seq);
+            if !own || !self.insert_unbroadcast(txid, Some(entry)) {
+                return;
+            }
+        }
+        self.publish_unbroadcast_note(&txid);
+    }
+
+    /// `false` when a peer has fetched the pool entry `entry` before its note.
+    fn insert_unbroadcast(&self, txid: Txid, entry: Option<u64>) -> bool {
         let mut u = self.unbroadcast.lock().unwrap();
         let fetched = u.early.remove(&txid);
         if fetched.is_some() && fetched == entry {
-            return;
+            return false;
         }
         u.live.insert(txid, entry);
-        drop(u);
+        true
+    }
+
+    fn publish_unbroadcast_note(&self, txid: &Txid) {
         self.persist_unbroadcast();
         // A peer whose own relay flag is off may have read the accept-time
         // release before this note and skipped it. The note itself queues the
         // tx again; the backlog dedupe drops a duplicate still pending.
-        let _ = self.enqueue_inv_txid(&txid);
+        let _ = self.enqueue_inv_txid(txid);
     }
 
     fn kick_isolated(&self, txid: &Txid) {
@@ -9888,7 +9973,7 @@ impl MempoolHub {
     /// admit. Tests only: a txid the loop must skip.
     #[doc(hidden)]
     pub fn queue_isolated(&self, txid: Txid) {
-        self.local_origin.lock().unwrap().mark(txid);
+        self.local_origin.lock().unwrap().mark(txid, 0);
         self.kick_isolated(&txid);
     }
 
@@ -10000,7 +10085,7 @@ impl MempoolHub {
         let removed = {
             let mut origin = self.local_origin.lock().unwrap();
             if matches!(origin.txs.get(txid), Some(IsolatedTurn::Sent { .. })) {
-                origin.txs.remove(txid);
+                origin.forget(txid);
                 true
             } else {
                 false

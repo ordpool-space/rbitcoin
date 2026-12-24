@@ -9,6 +9,7 @@ use rbitcoin_net::tx_relay::MempoolAnnounce;
 use rbitcoin_net::MempoolHub;
 use rbitcoin_rpc::methods::RpcContext;
 use serde_json::{json, Value};
+use std::sync::atomic::Ordering;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tokio::sync::broadcast;
@@ -72,13 +73,33 @@ fn drain_isolated(mp: &MempoolHub) -> Vec<Txid> {
     }
 }
 
+/// Holds submits before their unbroadcast note. Released on drop, so a failed
+/// assert does not leave the submit parked.
+struct NotePaused<'a>(&'a MempoolHub);
+
+impl<'a> NotePaused<'a> {
+    fn new(mp: &'a MempoolHub) -> Self {
+        mp.pause_before_unbroadcast_note
+            .store(true, Ordering::Release);
+        Self(mp)
+    }
+}
+
+impl Drop for NotePaused<'_> {
+    fn drop(&mut self) {
+        self.0
+            .pause_before_unbroadcast_note
+            .store(false, Ordering::Release);
+    }
+}
+
 /// Submit `txs` through `method` with isolated broadcast on, and act as two
 /// standing outbound sessions on each accept announce: one runs the
 /// announce arm, the other a forced heartbeat walk.
 ///
-/// The test holds `unbroadcast` across the submit. The RPC notes the tx
-/// unbroadcast right after accept returns, so the submitter parks there:
-/// the last point a mark taken after accept could still be pending. Each
+/// The submit parks at the test latch before its unbroadcast note, right
+/// after accept returns: the last point a mark taken after accept could
+/// still be pending. Each
 /// announce is therefore read while the submitter is provably stopped, and
 /// the result does not depend on scheduling.
 fn isolated_submit_reaches_no_standing_peer(
@@ -101,7 +122,7 @@ fn isolated_submit_reaches_no_standing_peer(
 
     let ours: Vec<Txid> = txs.iter().map(Transaction::compute_txid).collect();
     let reply = std::thread::scope(|s| {
-        let held = mp.unbroadcast.lock().unwrap();
+        let held = NotePaused::new(&mp);
         let submit = s.spawn(|| dispatch(&ctx, method, params));
         for _ in txs {
             let ann = recv_announce(&mut ann_rx);

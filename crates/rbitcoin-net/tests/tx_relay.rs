@@ -2618,10 +2618,10 @@ fn local_and_pooled_child_max_fee_cap_checks() {
         OutPoint::new(mid, 0),
         modest.output[0].value.to_sat() - 5_000,
     );
-    assert_eq!(
+    assert!(matches!(
         block_on(hub.broadcast_local_async(ok.clone(), Some(cap))).expect("under cap"),
-        LocalBroadcast::Admitted
-    );
+        LocalBroadcast::Admitted(_)
+    ));
     assert!(hub.contains(&ok.compute_txid()));
 
     let missing = spend_vout(OutPoint::new(Txid::from_byte_array([8u8; 32]), 0), 1);
@@ -4360,10 +4360,10 @@ fn broadcast_replaces_the_conflict_a_failed_package_restores() {
         .store(false, Ordering::Release);
     assert!(pkg.join().expect("join the package").is_err());
     let sent = send.join().expect("join the broadcast");
-    assert_eq!(
+    assert!(matches!(
         sent.expect("C replaces A after the rollback"),
-        LocalBroadcast::Admitted
-    );
+        LocalBroadcast::Admitted(_)
+    ));
     assert!(hub.contains(&c_id));
     assert!(!hub.contains(&a_id));
     assert!(!hub.contains(&b_id));
@@ -4467,10 +4467,10 @@ fn broadcast_waits_for_settle_after_its_tx_left() {
 
     hub.settle(admit);
     let sent = send.join().expect("join the broadcast");
-    assert_eq!(
+    assert!(matches!(
         sent.expect("the parent is pooled"),
-        LocalBroadcast::Admitted
-    );
+        LocalBroadcast::Admitted(_)
+    ));
     assert!(hub.contains(&child_id));
 }
 
@@ -10748,9 +10748,7 @@ fn drop_true_script() -> bitcoin::ScriptBuf {
 
 /// The result of the admit that brought the live `txid` in.
 fn admit_of(hub: &MempoolHub, txid: &Txid) -> rbitcoin_mempool::accept::AcceptResult {
-    let mut r = hub.live_accept_result(txid).expect("the admit");
-    r.seq = hub.lock_read().graph.get(txid).expect("live").seq;
-    r
+    hub.live_accept_result(txid).expect("the admit")
 }
 
 /// Take `gone` out of the pool, then admit `other`, a spend of `coin`, with
@@ -11475,6 +11473,92 @@ fn a_spender_of_a_returned_member_is_not_held_by_its_first_admit() {
         "the settle queued it"
     );
     assert_eq!(hub.isolated_queued(), before + 1);
+}
+
+/// A parent and its child come back while an orphan that conflicts with the
+/// child waits for the parent. The child is back before the orphan is judged,
+/// and the orphan does not pay enough to replace it.
+#[test]
+fn a_restored_child_is_back_before_a_conflicting_orphan() {
+    let (_store, _dir, _q, cbs, hub) = pad_relay_hub(3);
+    let parent = spend_true(cbs[0], 10_000, op_true_script());
+    let pid = parent.compute_txid();
+    let child = spend_vout(OutPoint::new(pid, 0), COINBASE_SAT - 30_000);
+    let mut orphan = child.clone();
+    orphan.lock_time = bitcoin::absolute::LockTime::from_consensus(1);
+    for tx in [&parent, &child] {
+        hub.admit_from(tx, TxOrigin::Relay(Some(7))).expect("admit");
+    }
+    hub.lock_write()
+        .remove_txid_tree(&pid, rbitcoin_mempool::Removal::Undo);
+    assert!(matches!(
+        peer_tx(&hub, &orphan, 8),
+        Err(AcceptError::Orphaned { .. })
+    ));
+    block_on(hub.restore_replaced_async(vec![parent, child.clone()]));
+    assert!(hub.contains(&pid));
+    assert!(
+        hub.contains(&child.compute_txid()),
+        "the orphan took its place"
+    );
+    assert!(!hub.contains(&orphan.compute_txid()));
+    assert_eq!(hub.orphan_count(), 0, "the orphan was judged");
+}
+
+/// A tx noted as unbroadcast left the pool, and a submit without a note
+/// brought its txid back. The note does not count for that one, also when it
+/// comes late.
+#[test]
+fn an_unbroadcast_note_does_not_pass_to_another_submit() {
+    let (_store, _dir, _q, cbs, hub) = pad_relay_hub(3);
+    let tx = spend_true(cbs[0], 10_000, op_true_script());
+    let txid = tx.compute_txid();
+    let submit = || {
+        hub.lock_write()
+            .remove_txid_tree(&txid, rbitcoin_mempool::Removal::Undo);
+        hub.admit_from(&tx, TxOrigin::Local).expect("local").seq
+    };
+    let first = submit();
+    hub.note_admit_unbroadcast(txid, first);
+    assert!(hub.is_unbroadcast(&txid));
+    let second = submit();
+    assert!(!hub.is_unbroadcast(&txid), "the note passed on");
+    hub.note_admit_unbroadcast(txid, first);
+    assert!(!hub.is_unbroadcast(&txid), "the late note counts");
+    hub.note_admit_unbroadcast(txid, second);
+    assert!(hub.is_unbroadcast(&txid), "its own note does not count");
+}
+
+/// The result a 1p1c pair or a package row gives for a pooled tx names its
+/// pool entry, also after later admits. A submit notes that entry.
+#[test]
+fn a_live_accept_result_names_the_pool_entry() {
+    let (_store, _dir, _q, cbs, hub) = pad_relay_hub(3);
+    let tx = spend_true(cbs[0], 10_000, op_true_script());
+    let txid = tx.compute_txid();
+    let seq = hub.admit(&tx).expect("the tx").seq;
+    hub.admit(&spend_true(cbs[1], 10_000, op_true_script()))
+        .expect("a later one");
+    let live = hub.live_accept_result(&txid).expect("live");
+    assert_eq!(live.seq, seq);
+    hub.note_admit_unbroadcast(txid, live.seq);
+    assert!(hub.is_unbroadcast(&txid));
+}
+
+/// A local tx was replaced before its note, and came back when the
+/// replacement was undone. It is still that submit's, so the note counts.
+#[test]
+fn a_restored_tx_takes_the_note_of_its_submit() {
+    let (_store, _dir, _q, cbs, hub) = pad_relay_hub(3);
+    let tx = spend_true(cbs[0], 10_000, op_true_script());
+    let txid = tx.compute_txid();
+    let seq = hub.admit_from(&tx, TxOrigin::Local).expect("local").seq;
+    hub.lock_write()
+        .remove_txid_tree(&txid, rbitcoin_mempool::Removal::Undo);
+    block_on(hub.restore_replaced_async(vec![tx]));
+    assert_ne!(admit_of(&hub, &txid).seq, seq, "a new entry");
+    hub.note_admit_unbroadcast(txid, seq);
+    assert!(hub.is_unbroadcast(&txid));
 }
 
 /// Another witness of a txid takes over its relay rows. None of the first
