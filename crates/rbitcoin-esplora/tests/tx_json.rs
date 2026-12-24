@@ -1309,3 +1309,54 @@ fn vin_prevout_is_null_for_coinbase_and_unknown_parent() {
     );
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// A page of more than 25 full transactions is built up to one block's
+/// bytes; past them it is refused at the row that goes over. A page of 25
+/// is answered whatever its size.
+#[test]
+fn a_page_of_full_transactions_stops_at_a_block_of_bytes() {
+    use rbitcoin_query::testutil::{fixture_header, fixture_pay, tiny_query_labeled};
+    let (_dir, q) = tiny_query_labeled("esplora-page-bytes");
+    let script = vec![0x51u8; 9_000];
+    let mut txs = Vec::new();
+    for i in 0..40u32 {
+        let mut tx = fixture_pay(i + 1, &script);
+        tx.outputs = vec![tx.outputs[0].clone(); 20];
+        tx.tx.output_count = 20;
+        txs.push(tx);
+    }
+    let header = fixture_header(0, 0, Fk::NULL, None, &txs);
+    q.connect_block(Height(0), &header, &txs).unwrap();
+    q.apply_sh_pending().unwrap();
+    let view = q.pin_sh_chain_view().unwrap().expect("view");
+    let items: Vec<_> = txs
+        .iter()
+        .enumerate()
+        .map(|(i, tx)| rbitcoin_query::ScriptHashHistoryItem {
+            txid: tx.tx.txid,
+            fee: None,
+            height: 0,
+            tx_fk: Fk(i as u64 + 1),
+        })
+        .collect();
+    let page = |n: usize| {
+        history_items_to_tx_json(&q, &items[..n], Network::Regtest, &view)
+            .unwrap()
+            .map(|rows| rows.len())
+    };
+    assert_eq!(page(25), Some(25));
+    assert_eq!(page(40), None, "40 transactions of 180 kB");
+}
+
+/// A pruned transaction without a `txstat` row has no `size`: its outputs
+/// and inputs count for the page's bytes, so the page is refused as one of
+/// whole transactions is.
+#[test]
+fn a_transaction_without_a_size_counts_its_outputs_and_inputs() {
+    use serde_json::json;
+    let vout = json!([{ "scriptpubkey": "51".repeat(9_000) }, { "scriptpubkey": "" }]);
+    let tx = json!({ "vout": vout, "vin": [{}, {}] });
+    assert_eq!(page_tx_bytes(&tx), 10 + (9 + 9_000) + 9 + 2 * 41);
+    let tx = json!({ "vout": vout, "size": 77 });
+    assert_eq!(page_tx_bytes(&tx), 77);
+}

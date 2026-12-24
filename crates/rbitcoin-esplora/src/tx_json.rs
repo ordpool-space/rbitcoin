@@ -236,21 +236,52 @@ pub fn utxo_list_body(
     Ok(UtxoListBody { list, by_h })
 }
 
+/// Most serialized transaction bytes a page of more than
+/// [`HISTORY_TXS_PAGE`] full transactions holds: what one block can hold.
+pub const HISTORY_TXS_MAX_BYTES: u64 = 4_000_000;
+
+/// Esplora's page of full transactions, answered whatever its size.
+pub const HISTORY_TXS_PAGE: usize = 25;
+
 /// Confirmed history rows → Esplora tx JSON using join fks (no `tx.head`).
+/// `None` for more than [`HISTORY_TXS_PAGE`] rows whose transactions are
+/// over [`HISTORY_TXS_MAX_BYTES`]: the reply is built in memory, prevouts
+/// included, so the build stops at the row that goes over.
 pub fn history_items_to_tx_json(
     query: &Query,
     items: &[ScriptHashHistoryItem],
     network: Network,
     view: &ChainView,
-) -> Result<Vec<Value>, QueryError> {
+) -> Result<Option<Vec<Value>>, QueryError> {
     let mut out = Vec::with_capacity(items.len());
+    let mut bytes = 0u64;
     for item in items {
         if item.tx_fk.is_null() {
             continue;
         }
-        out.push(build_tx_json(query, item.tx_fk, network, Some(view))?);
+        let tx = build_tx_json(query, item.tx_fk, network, Some(view))?;
+        bytes = bytes.saturating_add(page_tx_bytes(&tx));
+        out.push(tx);
+        if out.len() > HISTORY_TXS_PAGE && bytes > HISTORY_TXS_MAX_BYTES {
+            return Ok(None);
+        }
     }
-    Ok(out)
+    Ok(Some(out))
+}
+
+/// Serialized bytes of a page's transaction: its `size`, or, for a pruned
+/// one stored without it, the least its outputs and inputs take.
+#[doc(hidden)]
+pub fn page_tx_bytes(tx: &Value) -> u64 {
+    if let Some(size) = tx["size"].as_u64() {
+        return size;
+    }
+    let outs = tx["vout"].as_array().into_iter().flatten();
+    let outs: usize = outs
+        .map(|o| 9 + o["scriptpubkey"].as_str().map_or(0, str::len) / 2)
+        .sum();
+    let ins = tx["vin"].as_array().map_or(0, |v| 41 * v.len());
+    (10 + outs + ins) as u64
 }
 
 fn status_for(query: &Query, tx_fk: Fk, view: Option<&ChainView>) -> Result<Value, QueryError> {
