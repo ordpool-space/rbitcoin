@@ -5615,7 +5615,8 @@ impl MempoolHub {
                         let tx_pub = tx.clone();
                         let txid = result.txid;
                         let live = crate::reactor::off_pool(move || {
-                            if hub.relay_indexed(&txid) {
+                            // Rows of another witness are not this entry's.
+                            if hub.relay_indexed_as(&txid, &result.wtxid) {
                                 hub.unindex_evicted(&result.evicted);
                                 hub.unindex_absent(&result.replaced);
                             } else {
@@ -5714,6 +5715,12 @@ impl MempoolHub {
             .unwrap()
             .wtxid_by_txid
             .contains_key(txid)
+    }
+
+    /// The relay rows of `txid` name the witness `wtxid`.
+    #[doc(hidden)]
+    pub fn relay_indexed_as(&self, txid: &Txid, wtxid: &Wtxid) -> bool {
+        self.relay_index.lock().unwrap().wtxid_by_txid.get(txid) == Some(wtxid)
     }
 
     /// A failed re-admit keeps the trust mark when the tx is still in the pool.

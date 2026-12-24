@@ -11529,6 +11529,21 @@ fn a_restore_does_not_broadcast_another_entry_of_its_txid() {
     assert_eq!(hub.isolated_queued(), before);
 }
 
+/// The relay rows of a txid name another witness than the restored one. The
+/// restore publishes its entry, so the rows name what the pool serves.
+#[test]
+fn a_restore_replaces_the_relay_rows_of_another_witness() {
+    let (_store, _dir, _q, cbs, hub) = pad_relay_hub(3);
+    let tx = spend_true(cbs[0], 10_000, op_true_script());
+    let (txid, wtxid) = (tx.compute_txid(), tx.compute_wtxid());
+    let other = Wtxid::from_byte_array([7; 32]);
+    hub.insert_relay_maps(txid, other, 1, 1);
+    block_on(hub.restore_replaced_async(vec![victim_of(tx)]));
+    assert!(hub.contains(&txid), "restored");
+    assert!(hub.relay_indexed_as(&txid, &wtxid));
+    assert!(!hub.relay_indexed_as(&txid, &other));
+}
+
 /// A child parked while its parent was out enters when the parent is restored,
 /// with or without the parent's relay rows.
 #[test]
