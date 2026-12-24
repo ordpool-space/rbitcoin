@@ -192,11 +192,19 @@ pub(crate) fn write_run(path: &Path, edges: &mut Vec<u128>) -> Result<u64, Query
 
 /// Remove the files of a finished pass, its state first: while the state
 /// is on disk, so is every run it names.
-fn remove_pass(dir: &Path) -> Result<(), QueryError> {
-    let state = dir.join(SH_SPEND_PASS_STATE);
-    std::fs::remove_file(&state).map_err(|e| StoreError::io(&state, e))?;
-    rbitcoin_store::file::fsync_parent_dir(dir).map_err(|e| StoreError::io(dir, e))?;
-    std::fs::remove_dir_all(dir).map_err(|e| StoreError::io(dir, e))
+pub(crate) fn remove_pass(dir: &Path, state: &str) -> Result<(), QueryError> {
+    let state = dir.join(state);
+    match std::fs::remove_file(&state) {
+        Ok(()) => {
+            rbitcoin_store::file::fsync_parent_dir(dir).map_err(|e| StoreError::io(&state, e))?
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => return Err(StoreError::io(&state, e)),
+    }
+    match std::fs::remove_dir_all(dir) {
+        Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(StoreError::io(dir, e)),
+        _ => Ok(()),
+    }
 }
 
 /// A run file whose reads count as this thread's, for its pace
@@ -532,7 +540,7 @@ impl Query {
         }
         if !cancelled {
             self.sh_spend_persist_marks()?;
-            remove_pass(&dir)?;
+            remove_pass(&dir, SH_SPEND_PASS_STATE)?;
             run.done = true;
         }
         run.elapsed = t0.elapsed();

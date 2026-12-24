@@ -456,8 +456,12 @@ pub fn with_sh_spend_index(
 
 /// The spend index's state as JSON: `null` without `--sh-spend-index`, else
 /// `ready`, `phase`, `scan_done`, `tracked`, `history_done`,
-/// `history_pending`, `done`, `total`, `percent`, `eta_secs` and
-/// `disabled_reason`.
+/// `history_pending`, `done`, `total`, `percent`, `eta_secs`,
+/// `disabled_reason` and `totals`
+/// (`kept`, the scripts the kept totals hold, `skipped`, the tracked
+/// scripts left out as electrs does not index them, and `pass`, the shared seed
+/// pass under way with `scripts`, `done`, `total`, `percent`, `eta_secs`
+/// and `merging`, or `null`; `totals` is `null` without `--sh-totals`).
 fn sh_spend_status_json(
     status: Option<rbitcoin_query::sh_spend_index::ShSpendStatus>,
 ) -> serde_json::Value {
@@ -480,6 +484,18 @@ fn sh_spend_status_json(
         "percent": percent,
         "eta_secs": s.eta.map(|d| d.as_secs()),
         "disabled_reason": s.disabled_reason,
+        "totals": s.totals.map(|t| serde_json::json!({
+            "kept": t.kept,
+            "skipped": t.skipped,
+            "pass": t.pass.map(|p| serde_json::json!({
+                "scripts": p.scripts,
+                "done": p.done,
+                "total": p.total,
+                "percent": percent_of(p.done, p.total),
+                "eta_secs": p.eta.map(|d| d.as_secs()),
+                "merging": p.merging,
+            })),
+        })),
     })
 }
 
