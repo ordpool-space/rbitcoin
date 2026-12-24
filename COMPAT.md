@@ -166,7 +166,20 @@ Electrum and the multi-script `POST` routes keep the cap.
 
 `/utxo` and the stats of the same script are answered from the index as well, under the same 8-block gap and heavy turn.
 They read every create and every spending transaction, so their bound is on entries: at most `N * 3 * 10 / 13` creates plus spending transactions (23076 at the default cap).
-Above it they are `page read budget exceeded`, before any spending transaction is read.
+Above it they are `page read budget exceeded`, before any spending transaction is read, except the stats that `--sh-totals` keeps.
+
+`--sh-totals` (default **off**, needs `--sh-spend-index`) keeps the chain stats of the scripts the spend index tracks, so Esplora `/address/:address` and `/scripthash/:hash` answer them above the cap, whatever the size of the script, with the body of an uncapped join.
+No request computes them: one background thread seeds them at the backfill's read budget, once a script's spend history is complete.
+Without being asked it goes over every tracked script, one after another; a script a read asks for goes first.
+A read of a script before its seed is answered from the spend index when the script is within its bound.
+Above it the read is **503** `scripthash totals not yet kept, seeding` with `Retry-After: 60`.
+Either way the script is seeded next.
+The kept totals then move with the chain, and catch up with blocks they missed.
+A read at most 8 blocks from the kept height adds or subtracts those blocks, holding the heavy turn. The first block is read whatever it costs, each further one only while the reads so far are within a page's read budget; past it the answer is `page read budget exceeded` below the kept height and `view too far ahead` above it.
+A farther `?asof=` view is answered as without the flag.
+`mempool_stats` of a script the spend index does not answer count the confirmed coins a pooled tx spends from that tx's prevouts, under the heavy turn when they are of more than `--heavy-sh-creates` transactions.
+At most 65536 scripts are kept; beyond that the stats are refused with the cap's 503.
+A script electrs does not index gets no kept totals.
 
 **Coins only.** Scripthash balance, Electrum `listunspent`, Esplora `/utxo`,
 the funded and spent counts in Esplora `chain_stats` and `mempool_stats`,

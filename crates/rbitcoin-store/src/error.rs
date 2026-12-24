@@ -54,6 +54,10 @@ pub enum StoreError {
         outputs: u32,
         cap: u32,
     },
+    /// The chain stats of a script above `--max-sh-creates` are not kept
+    /// yet: the script is queued for the background seed, or the queue is
+    /// full. The text is [`SH_TOTALS_SEEDING`].
+    ShTotalsSeeding,
     /// Class A seqsigwit dropped at/below the prune watermark. Not corruption.
     Pruned {
         height: u32,
@@ -75,6 +79,14 @@ pub enum ShSpendRefusal {
     /// a read fills in.
     ViewAhead,
 }
+
+/// The text of [`StoreError::ShTotalsSeeding`]. Clients match on it, so
+/// it stays as it is.
+pub const SH_TOTALS_SEEDING: &str = "scripthash totals not yet kept, seeding";
+
+/// Seconds after which a read refused with [`StoreError::ShTotalsSeeding`]
+/// is worth asking again: the cadence of [`ShSpendRefusal::Building`].
+pub const SH_TOTALS_SEEDING_RETRY_SECS: u32 = 60;
 
 /// The start of every [`ShSpendRefusal`] text.
 pub const SH_SPEND_REFUSAL_PREFIX: &str = "scripthash spend index: ";
@@ -176,6 +188,7 @@ impl fmt::Display for StoreError {
                 f,
                 "scripthash join exceeds --max-sh-creates (a transaction paying the script has {outputs} outputs, cap {cap})"
             ),
+            StoreError::ShTotalsSeeding => f.write_str(SH_TOTALS_SEEDING),
             StoreError::Pruned { height } => write!(f, "pruned data at height {height}"),
             StoreError::ShSpendUnavailable(r) => {
                 write!(f, "{SH_SPEND_REFUSAL_PREFIX}{}", r.cause())
