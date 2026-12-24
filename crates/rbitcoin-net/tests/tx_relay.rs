@@ -11596,20 +11596,89 @@ fn a_replacement_that_leaves_unpublished_names_the_script_its_conflict_spent() {
     assert_eq!(note.replaced_scripthashes, rows);
 }
 
-/// A peer fetched a local tx before its note ran, and the tx left the pool.
-/// Submitted again, it is resent until a peer fetches it.
+/// A peer fetched a local tx, and the tx left the pool. Submitted again, it
+/// is resent until a peer fetches it, whether the getdata is marked before the
+/// second submit, before its note or after it.
 #[test]
-fn a_getdata_before_a_local_submit_does_not_end_its_resending() {
+fn a_getdata_for_an_earlier_submit_does_not_end_the_resending() {
     let (_store, _dir, _q, cbs, hub) = pad_relay_hub(3);
     let tx = spend_true(cbs[0], 10_000, op_true_script());
     let txid = tx.compute_txid();
-    hub.admit_from(&tx, TxOrigin::Local).expect("the first");
-    hub.mark_broadcast(&txid);
-    hub.lock_write()
-        .remove_txid_tree(&txid, rbitcoin_mempool::Removal::Undo);
-    hub.admit_from(&tx, TxOrigin::Local).expect("the second");
+    let submit = || {
+        hub.lock_write()
+            .remove_txid_tree(&txid, rbitcoin_mempool::Removal::Undo);
+        hub.admit_from(&tx, TxOrigin::Local).expect("local");
+        admit_of(&hub, &txid).seq
+    };
+    let first = submit();
+    hub.mark_broadcast(&txid, first);
+    let second = submit();
+    hub.mark_broadcast(&txid, first);
     hub.note_unbroadcast(txid);
     assert!(hub.is_unbroadcast(&txid), "the old getdata counts for it");
+    hub.mark_broadcast(&txid, first);
+    assert!(hub.is_unbroadcast(&txid), "the late old getdata counts");
+    hub.mark_broadcast(&txid, second);
+    assert!(!hub.is_unbroadcast(&txid), "its own getdata does not count");
+
+    let third = submit();
+    hub.note_unbroadcast(txid);
+    let fourth = submit();
+    assert!(third < fourth);
+    hub.mark_broadcast(&txid, fourth);
+    hub.note_unbroadcast(txid);
+    assert!(!hub.is_unbroadcast(&txid), "fetched before its note");
+}
+
+/// A rebroadcast between a getdata and the note is no new submit.
+#[test]
+fn a_rebroadcast_keeps_an_early_getdata() {
+    let (_store, _dir, _q, cbs, hub) = pad_relay_hub(3);
+    let tx = spend_true(cbs[0], 10_000, op_true_script());
+    let txid = tx.compute_txid();
+    hub.admit_from(&tx, TxOrigin::Local).expect("local");
+    let seq = admit_of(&hub, &txid).seq;
+    hub.mark_broadcast(&txid, seq);
+    hub.set_isolated_broadcast(true);
+    hub.note_returned(&txid);
+    hub.note_unbroadcast(txid);
+    assert!(!hub.is_unbroadcast(&txid), "the getdata is forgotten");
+}
+
+/// A member left the pool, and a submit of its own brought it back before the
+/// package was done. That submit queues it, and the settle does not.
+#[test]
+fn a_settle_leaves_a_tx_another_submit_brought_back_to_that_submit() {
+    let (_store, _dir, _q, cbs, hub) = pad_relay_hub(3);
+    hub.set_isolated_broadcast(true);
+    let tx = spend_true(cbs[0], 10_000, op_true_script());
+    let txid = tx.compute_txid();
+    let hold = || {
+        let admit = hub.begin_tentative();
+        block_on(hub.accept_tx_defer_trim_async(tx.clone(), admit)).expect("the member");
+        hub.lock_write()
+            .remove_txid_tree(&txid, rbitcoin_mempool::Removal::Undo);
+        admit
+    };
+    // Settled between the commit of the submit and its own queueing.
+    let admit = hold();
+    let at_settle = Arc::new(Mutex::new(None));
+    let (hub_h, seen) = (Arc::clone(&hub), Arc::clone(&at_settle));
+    hub.set_after_commit(move || {
+        hub_h.settle(admit);
+        *seen.lock().unwrap() = Some(hub_h.isolated_queued());
+    });
+    hub.admit_from(&tx, TxOrigin::Local).expect("local");
+    assert_eq!(*at_settle.lock().unwrap(), Some(0), "the settle queued it");
+    assert_eq!(hub.isolated_queued(), 1, "its own submit queues it");
+
+    hub.lock_write()
+        .remove_txid_tree(&txid, rbitcoin_mempool::Removal::Undo);
+    let admit = hold();
+    hub.admit_from(&tx, TxOrigin::Local).expect("local");
+    assert_eq!(hub.isolated_queued(), 2, "held for an entry that is gone");
+    hub.settle(admit);
+    assert_eq!(hub.isolated_queued(), 2, "queued twice");
 }
 
 /// The settle queues what it frees under the lock that freed it. Between two

@@ -4414,10 +4414,10 @@ pub async fn serve_mempool_getdata(
     if !announced && !mp.serves_unannounced(&txid, &wtxid, last_inv) {
         return Ok(false);
     }
-    let Some(tx) = pool_read(mp, move |mp| mp.pool_tx_or_busy(&wtxid)).await? else {
+    let Some((tx, seq)) = pool_read(mp, move |mp| mp.pool_tx_or_busy(&wtxid)).await? else {
         return Ok(false);
     };
-    mp.mark_broadcast(&txid);
+    mp.mark_broadcast(&txid, seq);
     out_tx.send(NetworkMessage::Tx(getdata_tx(item, tx)))?;
     Ok(true)
 }
@@ -9151,7 +9151,8 @@ pub async fn on_tx(
                         .await;
                     if let Ok(r) = &result {
                         if !mp_task.relay_enabled() {
-                            mp_task.note_unbroadcast(r.txid);
+                            let (mp_note, txid) = (Arc::clone(&mp_task), r.txid);
+                            crate::reactor::off_pool(move || mp_note.note_unbroadcast(txid)).await;
                             mp_task.notify_inv_flush();
                             if let (Some(h), Some(ph)) = (hub_arc.as_ref(), peers.as_ref()) {
                                 flush_tx_invs(h, ph.as_ref());

@@ -827,7 +827,8 @@ fn relay_on_inbound_age_gate(
         vec![txs[0].compute_txid()],
         "a relay=false inbound gets only the unbroadcast tx"
     );
-    mp.mark_broadcast(&txs[0].compute_txid());
+    let seq = mp.lock_read().graph.get(&txs[0].compute_txid()).unwrap().seq;
+    mp.mark_broadcast(&txs[0].compute_txid(), seq);
     let _ = mp.sample_reset_perf();
     queue_due_tx_invs(hub, block_only.as_ref(), &CappedSet::new(), &out_tx);
     assert!(
