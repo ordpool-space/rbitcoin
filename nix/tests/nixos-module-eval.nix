@@ -125,6 +125,7 @@ let
           health.enable = true;
           metrics = true;
           heavyShCreates = 20000;
+          utxosLimit = 1500;
           storeReadBudget = 8;
           walletTrustedProxies = [
             "203.0.113.7"
@@ -170,6 +171,7 @@ let
           electrum.idleTimeout = 3600;
           electrum.maxConnPerSource = 4;
           heavyShCreates = 0;
+          utxosLimit = 0;
           esplora.maxInflight = 1024;
           esplora.maxConnPerSource = 8;
           esplora.minDrainRate = 8192;
@@ -663,6 +665,7 @@ assert defaultCfg.electrum.maxSpSubs == null;
 assert defaultCfg.electrum.idleTimeout == null;
 assert defaultCfg.electrum.maxConnPerSource == null;
 assert defaultCfg.heavyShCreates == null;
+assert defaultCfg.utxosLimit == null;
 assert defaultCfg.storeReadBudget == null;
 assert defaultCfg.walletTrustedProxies == [ ];
 assert defaultCfg.esplora.hiddenService == false;
@@ -793,6 +796,11 @@ assert builtins.match ".*--wallet-trusted-proxy.*" (
 assert builtins.match ".*--heavy-sh-creates 20000.*" execStart != null;
 assert builtins.match ".*--heavy-sh-creates 0.*" listenOffExec != null;
 assert builtins.match ".*--heavy-sh-creates.*" (
+  defaultSystem.config.systemd.services.rbitcoin.serviceConfig.ExecStart
+) == null;
+assert builtins.match ".*--utxos-limit 1500.*" execStart != null;
+assert builtins.match ".*--utxos-limit 0.*" listenOffExec != null;
+assert builtins.match ".*--utxos-limit.*" (
   defaultSystem.config.systemd.services.rbitcoin.serviceConfig.ExecStart
 ) == null;
 assert builtins.match ".*--store-read-budget 8.*" execStart != null;
