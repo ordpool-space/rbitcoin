@@ -8,7 +8,8 @@ use rbitcoin_consensus::testutil::{
     tx_in_rbf, tx_out, tx_v2,
 };
 use rbitcoin_mempool::{
-    fee_at_target_sat_kvb, AcceptError, ChainPrevout, Coin, CoreDatTx, CoreMempoolDat, UtxoProvider,
+    fee_at_target_sat_kvb, AcceptError, AcceptResult, ChainPrevout, Coin, CoreDatTx,
+    CoreMempoolDat, ReplacedTx, UtxoProvider,
 };
 use rbitcoin_net::fee_history::HistoricalFeeBlock;
 use rbitcoin_net::fee_history_file;
@@ -2789,7 +2790,7 @@ fn eviction_priority_and_relay_map_unindexing() {
     gone.input[0].previous_output.vout = 99;
     let gone_id = gone.compute_txid();
     hub.lock_write().trust_kept.insert(gone_id);
-    block_on_test(hub.restore_replaced_async(vec![gone]));
+    block_on_test(hub.restore_replaced_async(vec![victim_of(gone)]));
     assert!(!hub.lock_read().trust_kept.contains(&gone_id));
 
     // 2. Weight-budget eviction unindexes relay maps, preserves fee delta until mined,
@@ -11710,6 +11711,11 @@ fn a_settle_queues_under_the_lock_that_frees() {
     assert_eq!(*probe.got_pool.lock().unwrap(), [false]);
 }
 
+/// `tx` as a victim whose old entry no admit holds.
+fn victim_of(tx: Transaction) -> rbitcoin_mempool::ReplacedTx {
+    rbitcoin_mempool::ReplacedTx { tx, seq: 0 }
+}
+
 /// A local member was replaced before its package was done, and came back when
 /// the replacement was undone. The package still holds it, with or without
 /// relay rows, and its settle queues it.
@@ -11722,14 +11728,16 @@ fn a_restored_member_is_broadcast() {
         let txid = tx.compute_txid();
         let before = hub.isolated_queued();
         let admit = hub.begin_tentative();
-        block_on(hub.accept_tx_defer_trim_async(tx.clone(), admit)).expect("the member");
+        let seq = block_on(hub.accept_tx_defer_trim_async(tx.clone(), admit))
+            .expect("the member")
+            .seq;
         if !indexed {
             hub.remove_relay_maps(&txid);
         }
         assert_eq!(hub.relay_indexed(&txid), indexed);
         hub.lock_write()
             .remove_txid_tree(&txid, rbitcoin_mempool::Removal::Undo);
-        block_on(hub.restore_replaced_async(vec![tx]));
+        block_on(hub.restore_replaced_async(vec![ReplacedTx { tx, seq }]));
         assert!(hub.contains(&txid));
         assert_eq!(
             hub.isolated_queued(),
@@ -11753,30 +11761,93 @@ fn a_restored_tx_without_a_package_is_queued_by_the_restore() {
     hub.lock_write()
         .remove_txid_tree(&txid, rbitcoin_mempool::Removal::Undo);
     let before = hub.isolated_queued();
-    block_on(hub.restore_replaced_async(vec![tx]));
+    block_on(hub.restore_replaced_async(vec![victim_of(tx)]));
     assert_eq!(hub.isolated_queued(), before + 1);
 }
 
 /// A member was replaced and restored, and then its package failed. The
-/// restored entry is still the package's, so the rollback takes it out.
+/// restored entry is still the package's, so the rollback takes it out, also
+/// when another entry of the txid came and went before the restore. An entry
+/// of another admit stays, restored or not.
 #[test]
-fn a_failed_package_takes_its_restored_member_back() {
+fn a_failed_package_takes_only_its_restored_member_back() {
     let (_store, _dir, _q, cbs, hub) = pad_relay_hub(3);
-    let tx = spend_true(cbs[0], 10_000, op_true_script());
-    let txid = tx.compute_txid();
-    let admit = hub.begin_tentative();
-    let member = block_on(hub.accept_tx_defer_trim_async(tx.clone(), admit)).expect("the member");
-    hub.lock_write()
-        .remove_txid_tree(&txid, rbitcoin_mempool::Removal::Undo);
-    block_on(hub.restore_replaced_async(vec![tx.clone()]));
-    assert!(hub.contains(&txid), "restored");
-    block_on(hub.abandon_package_async(
-        vec![tx],
-        vec![member],
-        vec![vec![tx_out(COINBASE_SAT, op_true_script())]],
-    ));
-    hub.settle(admit);
-    assert!(!hub.contains(&txid), "it outlived its package");
+    let undo = |txid: &Txid| {
+        hub.lock_write()
+            .remove_txid_tree(txid, rbitcoin_mempool::Removal::Undo);
+    };
+    for (coin, between, own) in [
+        (cbs[0], false, true),
+        (cbs[1], true, true),
+        (cbs[2], true, false),
+    ] {
+        let tx = spend_true(coin, 10_000, op_true_script());
+        let txid = tx.compute_txid();
+        let admit = hub.begin_tentative();
+        let member =
+            block_on(hub.accept_tx_defer_trim_async(tx.clone(), admit)).expect("the member");
+        undo(&txid);
+        let mut seq = member.seq;
+        if between {
+            let other = hub
+                .admit_from(&tx, TxOrigin::Relay(Some(7)))
+                .expect("another admit");
+            undo(&txid);
+            if !own {
+                seq = other.seq;
+            }
+        }
+        block_on(hub.restore_replaced_async(vec![ReplacedTx {
+            tx: tx.clone(),
+            seq,
+        }]));
+        assert!(hub.contains(&txid), "restored");
+        block_on(hub.abandon_package_async(
+            vec![tx],
+            vec![member],
+            vec![vec![tx_out(COINBASE_SAT, op_true_script())]],
+        ));
+        hub.settle(admit);
+        assert_eq!(hub.contains(&txid), !own, "between: {between}");
+    }
+}
+
+/// Both members of a pair were replaced and restored before the pair was
+/// finalized. They are still its own, so the pair is not reported as trimmed.
+/// A parent another admit brought back is not.
+#[test]
+fn a_pair_with_restored_members_is_finalized() {
+    let (_store, _dir, _q, cbs, hub) = pad_relay_hub(3);
+    for (coin, own) in [(cbs[0], true), (cbs[1], false)] {
+        let parent = spend_true(coin, 10_000, op_true_script());
+        let pid = parent.compute_txid();
+        let child = spend_vout(OutPoint::new(pid, 0), COINBASE_SAT - 30_000);
+        let admit = hub.begin_tentative();
+        let commit = |tx: &Transaction| {
+            block_on(hub.accept_tx_defer_trim_async(tx.clone(), admit)).expect("a member")
+        };
+        let (p, c) = (commit(&parent), commit(&child));
+        hub.lock_write()
+            .remove_txid_tree(&pid, rbitcoin_mempool::Removal::Undo);
+        let was = |tx: &Transaction, r: &AcceptResult| ReplacedTx {
+            tx: tx.clone(),
+            seq: if own { r.seq } else { 0 },
+        };
+        block_on(hub.restore_replaced_async(vec![was(&parent, &p), was(&child, &c)]));
+        assert!(hub.contains(&pid) && hub.contains(&c.txid));
+        let published = hub.finalize_and_index_1p1c(
+            &parent,
+            &child,
+            TxOrigin::Relay(Some(7)),
+            &p,
+            &c,
+            &[tx_out(COINBASE_SAT, op_true_script())],
+            &parent.output,
+        );
+        assert_eq!(published, own);
+        hub.settle(admit);
+        assert!(hub.relay_indexed(&pid) && hub.relay_indexed(&c.txid));
+    }
 }
 
 /// Another entry of the txid took the place of a restored one before that was
@@ -11800,7 +11871,7 @@ fn a_restore_does_not_broadcast_another_entry_of_its_txid() {
             .remove_txid_tree(&txid, rbitcoin_mempool::Removal::Undo);
         swap_in(&hub_h, &[], &other, &tx_out(COINBASE_SAT, op_true_script()));
     });
-    block_on(hub.restore_replaced_async(vec![tx]));
+    block_on(hub.restore_replaced_async(vec![victim_of(tx)]));
     assert!(hub.contains(&txid), "the other entry is live");
     assert!(!hub.relay_indexed(&txid), "and not published");
     assert_eq!(hub.isolated_queued(), before);
@@ -11827,7 +11898,7 @@ fn a_restored_parent_promotes_its_orphan() {
             peer_tx(&hub, &child, 7),
             Err(AcceptError::Orphaned { .. })
         ));
-        block_on(hub.restore_replaced_async(vec![parent]));
+        block_on(hub.restore_replaced_async(vec![victim_of(parent)]));
         assert!(hub.contains(&pid));
         assert!(hub.contains(&child.compute_txid()), "indexed: {indexed}");
         assert_eq!(hub.orphan_count(), 0);
@@ -11885,7 +11956,7 @@ fn a_restored_child_is_back_before_a_conflicting_orphan() {
         peer_tx(&hub, &orphan, 8),
         Err(AcceptError::Orphaned { .. })
     ));
-    block_on(hub.restore_replaced_async(vec![parent, child.clone()]));
+    block_on(hub.restore_replaced_async(vec![victim_of(parent), victim_of(child.clone())]));
     assert!(hub.contains(&pid));
     assert!(
         hub.contains(&child.compute_txid()),
@@ -11945,7 +12016,7 @@ fn a_restored_tx_takes_the_note_of_its_submit() {
     let seq = hub.admit_from(&tx, TxOrigin::Local).expect("local").seq;
     hub.lock_write()
         .remove_txid_tree(&txid, rbitcoin_mempool::Removal::Undo);
-    block_on(hub.restore_replaced_async(vec![tx]));
+    block_on(hub.restore_replaced_async(vec![victim_of(tx)]));
     assert_ne!(admit_of(&hub, &txid).seq, seq, "a new entry");
     hub.note_admit_unbroadcast(txid, seq);
     assert!(hub.is_unbroadcast(&txid));

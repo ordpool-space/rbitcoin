@@ -193,7 +193,7 @@ pub struct AcceptResult {
     /// even when the old body is gone from the hub.
     pub replaced_scripthashes: Vec<[u8; 32]>,
     /// Replaced bodies, for package rollback to restore victims.
-    pub replaced_txs: Vec<Transaction>,
+    pub replaced_txs: Vec<ReplacedTx>,
     /// Accept times of [`Self::replaced_txs`], so a rollback restores each
     /// with its own time.
     pub replaced_accept_secs: std::collections::HashMap<Txid, u64>,
@@ -207,6 +207,21 @@ pub struct AcceptResult {
     /// Distinct from [`Self::replaced`]. The admitted tx is not in this list
     /// when the commit succeeds.
     pub evicted: Vec<Txid>,
+}
+
+/// A conflict a replacement took out of the pool, with the `seq` its entry
+/// had. A restore puts back that entry, not a later one of the same txid.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ReplacedTx {
+    pub tx: Transaction,
+    pub seq: u64,
+}
+
+impl std::ops::Deref for ReplacedTx {
+    type Target = Transaction;
+    fn deref(&self) -> &Transaction {
+        &self.tx
+    }
 }
 
 /// Why accept failed (policy / graph / durable / consensus script).
@@ -685,12 +700,13 @@ pub struct PreparedAdmit {
     /// Accept time to persist instead of now. Set when a failed replacement
     /// puts an already-admitted conflict back, so it keeps its own time.
     pub keep_accept_secs: Option<u64>,
-    /// Set when a failed replacement puts an already-admitted conflict back.
-    /// The weight trim after its insert spares it when its chunk is the
+    /// Set when a failed replacement puts an already-admitted conflict back,
+    /// to the `seq` its entry had. The holds on that entry move along, and
+    /// the weight trim after its insert spares it when its chunk is the
     /// worst, so a conflict removed for a replacement that did not stay is
     /// not lost to admissions that ran while it was out (#1923). A new
     /// admit leaves this off and is trimmed unprotected, as in Core.
-    pub restoring: bool,
+    pub restoring: Option<u64>,
     /// Warn-and-apply script faults. Logged only after [`ActiveMempool::finish_commit`]
     /// inserts the tx. Empty on the flag-off path.
     pub trust_warn: Option<Vec<String>>,
@@ -959,7 +975,7 @@ pub struct ActiveMempool {
     pub last_evicted: Vec<Txid>,
     /// Bodies removed for replacement when `finish_commit` later returns
     /// `Err`. Success moves them onto [`AcceptResult::replaced_txs`].
-    pub undone_replacements: Vec<Transaction>,
+    pub undone_replacements: Vec<ReplacedTx>,
     /// Accept times of `undone_replacements`, read before their slots died.
     pub undone_accept_secs: std::collections::HashMap<Txid, u64>,
     /// Entry heights of replaced txs a failed commit or a rollback is
@@ -978,7 +994,7 @@ pub struct ActiveMempool {
     rules: rbitcoin_consensus::TxRules,
     /// Live members an admit committed and may still take back, with the
     /// holds on each one. See [`Self::is_tentative`].
-    tentative: std::collections::HashMap<Txid, TentativeHolds>,
+    tentative: std::collections::HashMap<Txid, Vec<TentativeHold>>,
     sequence: PoolSequence,
     compact_stats: CompactStats,
 }
@@ -992,15 +1008,6 @@ struct TentativeHold {
     seq: u64,
     /// The `seq` the entry had when it was first held.
     made: u64,
-}
-
-/// The holds on one txid.
-#[derive(Default)]
-struct TentativeHolds {
-    holds: Vec<TentativeHold>,
-    /// The `seq` of the last entry the pool had for the txid: the one a
-    /// restore brings back.
-    last: u64,
 }
 
 impl ActiveMempool {
@@ -1047,7 +1054,7 @@ impl ActiveMempool {
     }
 
     /// Conflicts a failed `finish_commit` already removed. Empty after a success.
-    pub fn take_undone_replacements(&mut self) -> Vec<Transaction> {
+    pub fn take_undone_replacements(&mut self) -> Vec<ReplacedTx> {
         self.undone_accept_secs.clear();
         std::mem::take(&mut self.undone_replacements)
     }
@@ -1055,10 +1062,9 @@ impl ActiveMempool {
     /// `admit` committed `txid` as the entry `seq` and may still take it back:
     /// a package or a 1p1c pair.
     pub fn hold_tentative(&mut self, txid: Txid, seq: u64, admit: u64) {
-        let t = self.tentative.entry(txid).or_default();
-        t.last = seq;
-        if !t.holds.iter().any(|h| h.admit == admit && h.seq == seq) {
-            t.holds.push(TentativeHold {
+        let holds = self.tentative.entry(txid).or_default();
+        if !holds.iter().any(|h| h.admit == admit && h.seq == seq) {
+            holds.push(TentativeHold {
                 admit,
                 seq,
                 made: seq,
@@ -1066,15 +1072,11 @@ impl ActiveMempool {
         }
     }
 
-    /// The pool has a new entry `seq` for `txid`. One a restore put back is
-    /// the entry before it, so the holds on that one move along.
-    fn move_tentative(&mut self, txid: Txid, seq: u64, restored: bool) {
-        let Some(t) = self.tentative.get_mut(&txid) else {
-            return;
-        };
-        let last = std::mem::replace(&mut t.last, seq);
-        if restored {
-            for h in t.holds.iter_mut().filter(|h| h.seq == last) {
+    /// A restore put the entry `was` of `txid` back as `seq`: the holds on it
+    /// move along. A hold on any other entry of the txid stays where it is.
+    fn move_tentative(&mut self, txid: &Txid, was: u64, seq: u64) {
+        for h in self.tentative.get_mut(txid).into_iter().flatten() {
+            if h.seq == was {
                 h.seq = seq;
             }
         }
@@ -1083,10 +1085,10 @@ impl ActiveMempool {
     /// The live entry of `txid` is the entry `made` of an unsettled admit,
     /// restored after a failed replacement.
     pub fn is_restored_entry(&self, txid: &Txid, made: u64) -> bool {
-        let (Some(t), Some(e)) = (self.tentative.get(txid), self.graph.get(txid)) else {
+        let (Some(holds), Some(e)) = (self.tentative.get(txid), self.graph.get(txid)) else {
             return false;
         };
-        t.holds.iter().any(|h| h.made == made && h.seq == e.seq)
+        holds.iter().any(|h| h.made == made && h.seq == e.seq)
     }
 
     /// `admit` is done. Its members still in the pool stay. Returns those no
@@ -1094,7 +1096,7 @@ impl ActiveMempool {
     /// its spenders. An entry another admit brought back is not returned.
     pub fn settle_tentative(&mut self, admit: u64) -> Vec<Txid> {
         let mut freed = Vec::new();
-        self.tentative.retain(|txid, TentativeHolds { holds, .. }| {
+        self.tentative.retain(|txid, holds| {
             if let Some(seq) = self.graph.get(txid).map(|e| e.seq) {
                 let held = holds.iter().any(|h| h.admit == admit && h.seq == seq);
                 if held && !holds.iter().any(|h| h.admit != admit && h.seq == seq) {
@@ -1121,7 +1123,7 @@ impl ActiveMempool {
             .filter_map(|i| {
                 let parent = &i.previous_output.txid;
                 let holds = self.tentative.get(parent)?;
-                Some((&holds.holds, self.graph.get(parent)?.seq))
+                Some((holds, self.graph.get(parent)?.seq))
             })
             .flat_map(|(holds, live)| holds.iter().filter(move |h| h.seq == live))
             .map(|h| h.admit)
@@ -1140,12 +1142,12 @@ impl ActiveMempool {
     /// The entry the pool holds for `txid` now is one an unsettled admit may
     /// take back.
     pub fn holds_tentative_entry(&self, txid: &Txid) -> bool {
-        let Some(t) = self.tentative.get(txid) else {
+        let Some(holds) = self.tentative.get(txid) else {
             return false;
         };
         self.graph
             .get(txid)
-            .is_some_and(|e| t.holds.iter().any(|h| h.seq == e.seq))
+            .is_some_and(|e| holds.iter().any(|h| h.seq == e.seq))
     }
 
     /// Unsettled admits that still hold at least one txid.
@@ -2022,7 +2024,7 @@ impl ActiveMempool {
             chain_coins,
             utxo_us,
             keep_accept_secs: None,
-            restoring: false,
+            restoring: None,
             trust_warn: None,
             trust_structural,
             keep_mark: false,
@@ -2273,7 +2275,9 @@ impl ActiveMempool {
         let restoring = prep.restoring;
         let committed = self.insert_after_script(&body, prep, trim, deltas);
         if let Ok(r) = &committed {
-            self.move_tentative(r.txid, r.seq, restoring);
+            if let Some(was) = restoring {
+                self.move_tentative(&r.txid, was, r.seq);
+            }
             self.inherit_tentative(r.txid, r.seq, tx);
         }
         committed
@@ -2298,7 +2302,7 @@ impl ActiveMempool {
         let weight = prep.weight;
 
         let mut replaced_scripthashes: Vec<[u8; 32]> = Vec::new();
-        let mut replaced_txs: Vec<Transaction> = Vec::new();
+        let mut replaced_txs: Vec<ReplacedTx> = Vec::new();
         let mut replaced_heights = std::collections::HashMap::new();
         for c in &conflict_set {
             if let Some(e) = self.graph.get(c) {
@@ -2311,14 +2315,14 @@ impl ActiveMempool {
             {
                 self.undone_accept_secs.insert(*c, at);
             }
-            if let Some(old) = self.bodies.get(c) {
-                let old_tx = (**old).clone();
+            if let (Some(old), Some(e)) = (self.bodies.get(c), self.graph.get(c)) {
+                let (old_tx, seq) = ((**old).clone(), e.seq);
                 self.note_extra(&old_tx);
                 for o in &old_tx.output {
                     replaced_scripthashes
                         .push(rbitcoin_store::script_hash(o.script_pubkey.as_bytes()));
                 }
-                replaced_txs.push(old_tx);
+                replaced_txs.push(ReplacedTx { tx: old_tx, seq });
             }
         }
         replaced_scripthashes.sort_unstable();
@@ -2354,7 +2358,7 @@ impl ActiveMempool {
         self.last_evicted.clear();
         // A spared insert (see the weight trim below) is not refused for a
         // trim that would not drop it.
-        let spare = prep.restoring || !conflict_set.is_empty();
+        let spare = prep.restoring.is_some() || !conflict_set.is_empty();
         // The trim ranks on the delta set now, which can be newer than `deltas`.
         let ranked_fee = policy::modified_fee_sat(fee_sat, self.graph.fee_delta(txid));
         let mut evicted = match self.ensure_free_slot(
@@ -3401,7 +3405,7 @@ impl ActiveMempool {
         utxos: &impl UtxoProvider,
         tip: ChainTipCtx,
     ) {
-        let victims: Vec<Transaction> = accepted
+        let victims: Vec<ReplacedTx> = accepted
             .iter()
             .flat_map(|r| r.replaced_txs.iter().cloned())
             .collect();
@@ -3424,7 +3428,7 @@ impl ActiveMempool {
     }
 
     /// Parents before children, so a restored descendant can see its in-set parent.
-    pub fn ancestor_first_order(txs: &[Transaction]) -> Vec<usize> {
+    pub fn ancestor_first_order(txs: &[ReplacedTx]) -> Vec<usize> {
         let n = txs.len();
         let mut index = BTreeMap::new();
         for (i, tx) in txs.iter().enumerate() {
@@ -3467,11 +3471,12 @@ impl ActiveMempool {
     #[doc(hidden)]
     pub fn reaccept_already_admitted(
         &mut self,
-        tx: &Transaction,
+        victim: &ReplacedTx,
         accept_secs: Option<u64>,
         utxos: &impl UtxoProvider,
         tip: ChainTipCtx,
     ) -> Result<AcceptResult, AcceptError> {
+        let tx = &victim.tx;
         let waive = self.trust_kept.contains(&tx.compute_txid());
         let mut prep = self.prepare_admit(
             tx,
@@ -3488,7 +3493,7 @@ impl ActiveMempool {
         )?;
         prep.keep_mark = waive;
         prep.keep_accept_secs = accept_secs;
-        prep.restoring = true;
+        prep.restoring = Some(victim.seq);
         if let Err(e) = verify_tx_scripts(tx, prep.prevouts.clone(), prep.rules) {
             match trust_script_reason(waive, &e) {
                 Some(reason) => push_trust_warn(&mut prep.trust_warn, reason),
@@ -3501,7 +3506,7 @@ impl ActiveMempool {
     #[doc(hidden)]
     pub fn restore_victims(
         &mut self,
-        victims: &[Transaction],
+        victims: &[ReplacedTx],
         accept_secs: &std::collections::HashMap<Txid, u64>,
         utxos: &impl UtxoProvider,
         tip: ChainTipCtx,

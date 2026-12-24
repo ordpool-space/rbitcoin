@@ -141,7 +141,7 @@ pub use perf_meter::RequestMeter;
 pub use rbitcoin_mempool::MempoolGraphStats;
 pub use rbitcoin_mempool::{
     check_transaction, AcceptError, AcceptResult, CoreDatTx, CoreMempoolDat, Removal,
-    RemovalReason, RemovedRow, RemovedRows, SelectBudget, Selected, UtxoProvider,
+    RemovalReason, RemovedRow, RemovedRows, ReplacedTx, SelectBudget, Selected, UtxoProvider,
 };
 pub use reactor::{
     acquire_armed_store_budget, armed_blocking, blocking_heavy_turn, finish_join,

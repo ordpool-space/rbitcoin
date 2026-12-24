@@ -66,7 +66,7 @@ mod trim;
 pub use accept::{
     check_mempool_structural, check_transaction, trust_keeps_structural, AcceptError,
     AcceptFailureRecord, AcceptResult, AcceptStageUs, ActiveMempool, ChainPrevout, ChainTipCtx,
-    Coin, IncomingDelta, PackageFloorCheck, PackageMembers, PrepareOpts, PreparedAdmit,
+    Coin, IncomingDelta, PackageFloorCheck, PackageMembers, PrepareOpts, PreparedAdmit, ReplacedTx,
     SiblingEviction, TestedMembers, UtxoProvider, DEFAULT_MAX_MEMPOOL_WEIGHT, MAX_PACKAGE_COUNT,
     MAX_PACKAGE_WEIGHT,
 };
