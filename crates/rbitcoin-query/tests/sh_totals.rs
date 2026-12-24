@@ -112,6 +112,32 @@ impl Chain {
         self.tip = Some((h, hfk, header.hash));
     }
 
+    /// A block on the tip between the publish of its height and the write
+    /// of its spend slots, as a confirm write leaves it meanwhile. The
+    /// returned call writes them.
+    pub(crate) fn block_unannotated(&mut self, txs: &[TxApply]) -> impl FnOnce(&Query) + use<> {
+        let (h, prev_fk, prev_hash) = self.tip.map(|(h, fk, hash)| (h + 1, fk, hash)).unwrap();
+        let header = fixture_header(h, 0, prev_fk, Some(prev_hash), txs);
+        self.q.commit_class_a_only(&header, txs).unwrap();
+        let (header_fk, _) = self.q.get_header_by_hash(&header.hash).unwrap().unwrap();
+        let prepared = rbitcoin_query::ConfirmPrepared {
+            height: Height(h),
+            header_fk,
+            tx_fks: self.q.header_tx_fks(header_fk, None).unwrap().unwrap(),
+            hash: header.hash,
+        };
+        let token = self.q.store().note_spend_annotate_pending(h);
+        self.q
+            .confirm_blocks_run(std::slice::from_ref(&prepared))
+            .unwrap();
+        self.tip = Some((h, header_fk, header.hash));
+        self.q.apply_sh_pending().unwrap();
+        move |q| {
+            q.annotate_spends_for_confirmed(&[prepared]).unwrap();
+            q.store().clear_spend_annotate_pending(token);
+        }
+    }
+
     pub(crate) fn disconnect(&mut self) {
         self.q.disconnect_tip().unwrap();
         let h = self.q.tip_height().unwrap();
@@ -610,6 +636,12 @@ impl rbitcoin_query::sh_spend_backfill::ShSpendPacer for Free {
 /// Turn the spend index on with `cap` as `--max-sh-creates` and its
 /// threshold, track every script above it and fill their histories.
 pub(crate) fn track(c: &Chain, cap: u32) {
+    scan(c, cap);
+    fill(c);
+}
+
+/// The spend index on and its scan run: scripts above `cap` are tracked.
+pub(crate) fn scan(c: &Chain, cap: u32) {
     use rbitcoin_query::sh_spend_backfill::ShSpendBackfillThrottle;
     c.q.set_max_sh_creates(cap);
     c.q.set_sh_spend_index(true).unwrap();
@@ -617,7 +649,6 @@ pub(crate) fn track(c: &Chain, cap: u32) {
     c.q.sh_spend_activate(ShSpendBackfillThrottle::default(), &stop)
         .unwrap()
         .expect("scan ran");
-    fill(c);
 }
 
 /// A history round on the per-script path.

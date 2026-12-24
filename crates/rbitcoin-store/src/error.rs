@@ -59,6 +59,13 @@ pub enum StoreError {
     Pruned {
         height: u32,
     },
+    /// More unspent outputs than `--utxos-limit` in a `/utxo` answered from
+    /// the spend index. The text is the display of Blockstream electrs'
+    /// `TooManyUtxos` (`src/errors.rs`).
+    TooManyUtxos {
+        utxos: usize,
+        limit: u32,
+    },
     /// A read above `--max-sh-creates` the spend index cannot answer now.
     ShSpendUnavailable(ShSpendRefusal),
 }
@@ -181,6 +188,10 @@ impl fmt::Display for StoreError {
             ),
             StoreError::ShTotalsSeeding => f.write_str(SH_TOTALS_SEEDING),
             StoreError::Pruned { height } => write!(f, "pruned data at height {height}"),
+            StoreError::TooManyUtxos { limit, .. } => write!(
+                f,
+                "Too many unspent transaction outputs (>{limit}). Contact support to raise limits."
+            ),
             StoreError::ShSpendUnavailable(r) => {
                 write!(f, "{SH_SPEND_REFUSAL_PREFIX}{}", r.cause())
             }
