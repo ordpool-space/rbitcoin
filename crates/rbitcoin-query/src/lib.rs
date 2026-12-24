@@ -42,6 +42,7 @@ pub mod sh_spend_history;
 pub mod sh_spend_index;
 pub mod sh_spend_reader;
 #[doc(hidden)]
+pub mod sh_totals;
 #[doc(hidden)]
 pub mod soft_densify;
 #[doc(hidden)]
@@ -703,6 +704,12 @@ pub struct Query {
     pub sh_force_rebuild: std::sync::atomic::AtomicBool,
     /// SH index fault state. See [`sh_degraded`].
     pub sh_degraded: sh_degraded::ShDegraded,
+    /// Kept chain stats of large scripts (`--sh-totals`). See [`sh_totals`].
+    pub sh_totals: sh_totals::ShTotals,
+    /// Whether each script a background seed met is one electrs does not
+    /// index ([`scripthash::electrs_skips_script`]). A scripthash names one
+    /// script, so an entry never changes.
+    pub sh_seed_skipped: Mutex<HashMap<[u8; 32], bool>>,
     pub sh_spend: sh_spend_index::ShSpendIndex,
     pub block_filter_enabled: std::sync::atomic::AtomicBool,
     /// Confirm appends filter and tweak rows. Set by `prepare_live_indexes`
@@ -1177,6 +1184,8 @@ impl Query {
             sh_index_enabled: std::sync::atomic::AtomicBool::new(true),
             sh_force_rebuild: std::sync::atomic::AtomicBool::new(false),
             sh_degraded: sh_degraded::ShDegraded::default(),
+            sh_totals: sh_totals::ShTotals::default(),
+            sh_seed_skipped: Mutex::new(HashMap::new()),
             sh_spend: sh_spend_index::ShSpendIndex::default(),
             block_filter_enabled: std::sync::atomic::AtomicBool::new(false),
             index_live: std::sync::atomic::AtomicBool::new(false),
