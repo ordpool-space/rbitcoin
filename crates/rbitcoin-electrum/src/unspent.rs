@@ -4,9 +4,9 @@ use bitcoin::hashes::Hash;
 use bitcoin::OutPoint;
 use rbitcoin_net::JoinedRead;
 use rbitcoin_primitives::Fk;
-use rbitcoin_query::{QueryError, ScriptHashUtxo, ShJoinSlot};
+use rbitcoin_query::{ChainView, ChainViewKind, Query, QueryError, ScriptHashUtxo, ShJoinSlot};
 use rbitcoin_store::script_hash;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 /// The script's coins as `read` sees them: the confirmed ones at its view,
@@ -71,6 +71,43 @@ fn pays_coin_to(o: &bitcoin::TxOut, sh: &[u8; 32]) -> bool {
     script_hash(script) == *sh && !rbitcoin_consensus::policy::is_unspendable(script)
 }
 
+/// Confirmed coins of `sh` that mempool txs spend, for a script whose
+/// listunspent is refused above `--max-sh-creates`: the inputs of the
+/// mempool txs that touch `sh` whose prevout is a confirmed coin of `sh` at
+/// `view`. `live` holds the txids of those txs, the ones the
+/// view does not cover, and `inputs` their input outpoints; a tx the view
+/// covers spent its coins in a block. A parent in `live` is not confirmed at
+/// the view, and its spend counts with the pool. A parent still in the pool
+/// that the view covers is confirmed and counts here. The pool holds no
+/// conflicts, so each coin counts once.
+fn mempool_spent_of_confirmed(
+    query: &Query,
+    sh: &[u8; 32],
+    view: &ChainView,
+    live: &HashSet<bitcoin::Txid>,
+    inputs: &[OutPoint],
+    stats: &mut MempoolShStats,
+) -> Result<(), QueryError> {
+    // Saves store reads only: a parent in `live` is not confirmed at the
+    // view, so `Query::sh_confirmed_coin` (rbitcoin-query `sh_totals.rs`)
+    // returns `None` for it anyway. The outpoints of all the pooled txs go
+    // in one call, so a parent several of them spend is read once.
+    let prevs: Vec<([u8; 32], u32)> = inputs
+        .iter()
+        .filter(|prev| !live.contains(&prev.txid))
+        .map(|prev| (prev.txid.to_byte_array(), prev.vout))
+        .collect();
+    for value in query
+        .sh_confirmed_coins(sh, &prevs, view)?
+        .into_iter()
+        .flatten()
+    {
+        stats.spent_txo_count = stats.spent_txo_count.saturating_add(1);
+        stats.spent_txo_sum = stats.spent_txo_sum.saturating_add(value);
+    }
+    Ok(())
+}
+
 /// Esplora `mempool_stats` for a scripthash, counted as electrs counts its
 /// mempool history: every coin a pooled tx pays the script is funded, and
 /// every pooled input that spends a coin of the script is spent, whether that
@@ -92,14 +129,23 @@ pub fn scripthash_mempool_stats_slot(
     let query = read.query();
     let items = read.pool_script_txs(sh);
     let mut stats = MempoolShStats::default();
-    for u in query.scripthash_listunspent_slot(sh, slot)? {
-        let op = OutPoint {
-            txid: bitcoin::Txid::from_byte_array(u.tx_hash),
-            vout: u.tx_pos,
-        };
-        if read.pool_spender(&op).is_some() {
-            stats.spent_txo_count = stats.spent_txo_count.saturating_add(1);
-            stats.spent_txo_sum = stats.spent_txo_sum.saturating_add(u.value);
+    // Above the cap the confirmed coins are read at the view of `read`, as the
+    // chain stats: a block that connects meanwhile moves the pool's
+    // generation, and the reply is read again.
+    let over_cap = query.sh_totals_over_cap(sh)?;
+    let mut confirmed_view = None;
+    if over_cap {
+        confirmed_view = read.pin(ChainViewKind::ScriptHash)?;
+    } else {
+        for u in query.scripthash_listunspent_slot(sh, slot)? {
+            let op = OutPoint {
+                txid: bitcoin::Txid::from_byte_array(u.tx_hash),
+                vout: u.tx_pos,
+            };
+            if read.pool_spender(&op).is_some() {
+                stats.spent_txo_count = stats.spent_txo_count.saturating_add(1);
+                stats.spent_txo_sum = stats.spent_txo_sum.saturating_add(u.value);
+            }
         }
     }
     let visible = if items.is_empty() {
@@ -108,9 +154,10 @@ pub fn scripthash_mempool_stats_slot(
         query.sh_visible_through_height()
     };
     // Pooled txs of `sh` the view does not cover. A coin one of them pays is
-    // not in the confirmed listunspent above, so its pooled spend counts here.
-    // Each body is dropped once its coins of `sh` and its input outpoints are
-    // taken: the spend pass needs nothing else.
+    // not confirmed at the view, so its pooled spend counts with the pool.
+    // Each body is dropped once its txid, its coins of `sh` and its input
+    // outpoints are taken: the spend passes need nothing else.
+    let mut live = HashSet::with_capacity(items.len());
     let mut coins = HashMap::new();
     let mut inputs = Vec::new();
     for item in items {
@@ -124,6 +171,7 @@ pub fn scripthash_mempool_stats_slot(
         let Some(tx) = read.pool_tx(&txid) else {
             continue;
         };
+        live.insert(txid);
         for (vout, o) in tx.output.iter().enumerate() {
             if !pays_coin_to(o, sh) {
                 continue;
@@ -135,6 +183,9 @@ pub fn scripthash_mempool_stats_slot(
             coins.insert(OutPoint { txid, vout }, value);
         }
         inputs.extend(tx.input.iter().map(|input| input.previous_output));
+    }
+    if let Some(view) = confirmed_view {
+        mempool_spent_of_confirmed(query, sh, &view, &live, &inputs, &mut stats)?;
     }
     for prev in &inputs {
         if let Some(&value) = coins.get(prev) {

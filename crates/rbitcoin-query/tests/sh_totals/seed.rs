@@ -1,0 +1,234 @@
+//! Seeds of the kept totals against the lifted join, and their read budget.
+
+use super::*;
+use rbitcoin_query::sh_spend_backfill::ShSpendPacer;
+
+/// A chain with scripts A, B, C and the unspendable U above the cap of 1,
+/// tracked with a complete spend history, and kept totals on: a coin spent
+/// long after its create, a tx that spends and pays the same script,
+/// several outputs to one script in one tx, a tx spending two outputs of
+/// one script, a tx spending outputs of two scripts, a spend in the same
+/// block as its create, unspendable outputs, the genesis coinbase, and a
+/// disconnect with its replacement. Returns the chain, the
+/// scripts, and a tx with two unspent coins of A.
+fn rich_chain(label: &str) -> (Chain, Vec<[u8; 32]>, [u8; 32]) {
+    let mut c = Chain::new(label);
+    let g = c.coinbase(&[(50, A)]);
+    c.q.set_genesis_coinbase_txid(g.tx.txid);
+    c.block(&[g], 0);
+    let cb1 = c.coinbase(&[(50, A), (0, U)]);
+    let cb1_txid = cb1.tx.txid;
+    c.block(&[cb1], 0);
+    let cb2 = c.coinbase(&[(30, B), (0, U), (11, A), (12, A)]);
+    let cb2_txid = cb2.tx.txid;
+    c.block(&[cb2], 0);
+    let cb3 = c.coinbase(&[(1, C)]);
+    let t3 = c.spend(&[(cb1_txid, 0)], &[(20, A), (25, B)]);
+    let t3_txid = t3.tx.txid;
+    c.block(&[cb3, t3], 0);
+    let cb4 = c.coinbase(&[(7, A), (1, C)]);
+    let cb4_txid = cb4.tx.txid;
+    let pay = c.spend(&[(t3_txid, 1)], &[(24, A)]);
+    let same = c.spend(&[(pay.tx.txid, 0)], &[(23, C)]);
+    c.block(&[cb4, pay, same], 0);
+    let cb5 = c.coinbase(&[(1, C)]);
+    let both = c.spend(&[(cb2_txid, 2), (cb2_txid, 3)], &[(22, B), (1, A)]);
+    c.block(&[cb5, both], 0);
+    let cb6 = c.coinbase(&[(1, C)]);
+    let t6 = c.spend(&[(cb2_txid, 0), (cb4_txid, 0)], &[(36, C)]);
+    c.block(&[cb6, t6], 0);
+    c.disconnect();
+    let cb6b = c.coinbase(&[(2, B)]);
+    let t6b = c.spend(&[(cb4_txid, 0), (cb2_txid, 0)], &[(6, A)]);
+    c.block(&[cb6b, t6b], 9);
+    let spare = c.coinbase(&[(40, A), (41, A), (3, C)]);
+    let spare_txid = spare.tx.txid;
+    c.block(&[spare], 0);
+    track(&c, 1);
+    c.q.set_sh_totals(true);
+    let keys: Vec<[u8; 32]> = [A, B, C, U].iter().map(|s| script_hash(s)).collect();
+    for sh in &keys {
+        assert_eq!(c.q.sh_spend.history_complete(sh), Some(true));
+    }
+    (c, keys, spare_txid)
+}
+
+/// More blocks: a block spending a coin of A to A and B
+/// with a spend of that in the same block, disconnected and replaced by
+/// one spending both coins of `spare` to C, then a block paying A.
+fn more_blocks(c: &mut Chain, spare: [u8; 32]) {
+    let cb = c.coinbase(&[(1, C)]);
+    let t1 = c.spend(&[(spare, 0)], &[(3, A), (2, B)]);
+    let t2 = c.spend(&[(t1.tx.txid, 0)], &[(1, C)]);
+    c.block(&[cb, t1, t2], 0);
+    c.disconnect();
+    let cb = c.coinbase(&[(2, C)]);
+    let t = c.spend(&[(spare, 0), (spare, 1)], &[(80, C)]);
+    c.block(&[cb, t], 4);
+    let cb = c.coinbase(&[(9, A), (8, A)]);
+    c.block(&[cb], 0);
+}
+
+/// The seeds keep the lifted join for every tracked script: two seeded
+/// before blocks that a disconnect and its replacement change, and moved
+/// over them, the others seeded after.
+#[test]
+fn every_seed_equals_the_join() {
+    let (mut c, keys, spare) = rich_chain("sh-totals-seeds");
+    for _ in 0..2 {
+        c.q.sh_totals_seed_next(Default::default(), &mut Free(false))
+            .unwrap()
+            .expect("seeded");
+    }
+    assert_eq!(c.q.sh_totals.snapshot().records.len(), 2);
+    more_blocks(&mut c, spare);
+    seed_queue(&c);
+    let got = c.q.sh_totals.snapshot();
+    for sh in &keys {
+        assert_eq!(got.records.get(sh), Some(&c.lifted(sh)));
+    }
+    let a = &got.records[&keys[0]];
+    assert_eq!(
+        (a.funded_txo_count, a.spent_txo_count),
+        (12, 7),
+        "genesis left out; multi-output txs, same-block spends and two-output spends counted"
+    );
+    let u = &got.records[&keys[3]];
+    assert_eq!(
+        (u.tx_count, u.funded_txo_count),
+        (2, 0),
+        "unspendable: history only"
+    );
+}
+
+/// A pacer whose clock stood at 1000 s at its first reading and moves only
+/// by its sleeps, with this thread's own reads as the process's.
+struct LateClock {
+    slept: std::time::Duration,
+}
+
+impl ShSpendPacer for LateClock {
+    fn io(&mut self) -> Option<rbitcoin_query::sh_spend_backfill::ProcIo> {
+        Some(rbitcoin_query::sh_spend_backfill::ProcIo {
+            read_bytes: self.own_bytes(),
+            ..Default::default()
+        })
+    }
+    fn elapsed(&mut self) -> std::time::Duration {
+        std::time::Duration::from_secs(1000) + self.slept
+    }
+    fn sleep(&mut self, d: std::time::Duration) {
+        self.slept += d;
+    }
+    fn cancelled(&self) -> bool {
+        false
+    }
+}
+
+/// A seed is held to the read budget from its own first read, not by the
+/// time its thread has run before it.
+#[test]
+fn a_seed_keeps_the_read_budget() {
+    let (c, first, _second) = two_tracked("sh-totals-seed-pace");
+    let throttle = rbitcoin_query::sh_spend_backfill::ShSpendBackfillThrottle {
+        read_kib_s: 1,
+        ..Default::default()
+    };
+    let mut pacer = LateClock {
+        slept: Default::default(),
+    };
+    let before = pacer.own_bytes();
+    let seeded = c.q.sh_totals_seed_next(throttle, &mut pacer).unwrap();
+    assert_eq!(seeded, Some(first));
+    let due = (pacer.own_bytes() - before) / 1024;
+    let slept = pacer.slept.as_secs();
+    // The few reads before the paced ones are not slept for.
+    assert!(
+        slept > due * 3 / 4 && slept <= due,
+        "slept {slept} s for reads of {due} s"
+    );
+}
+
+/// The blocks a fold reads above the applied height count against its read
+/// budget, as the lists do.
+#[test]
+fn a_fold_keeps_the_read_budget_in_the_blocks_above_the_applied_height() {
+    let (mut c, _genesis, _coin) = over_cap_chain("sh-totals-gap-pace");
+    track(&c, 2);
+    let cb = c.coinbase(&[(1, C); 200]);
+    let from = cb.tx.txid;
+    let spends: Vec<_> = (0..200)
+        .map(|vout| c.spend(&[(from, vout)], &[(1, B)]))
+        .collect();
+    c.block_unapplied(&[cb], 0);
+    let cb = c.coinbase(&[(1, C)]);
+    let txs: Vec<_> = std::iter::once(cb).chain(spends).collect();
+    c.block_unapplied(&txs, 0);
+    let view = c.q.pin_sh_chain_view().unwrap().expect("sh view");
+    let throttle = rbitcoin_query::sh_spend_backfill::ShSpendBackfillThrottle {
+        read_kib_s: 1,
+        ..Default::default()
+    };
+    let mut pacer = LateClock {
+        slept: Default::default(),
+    };
+    let before = pacer.own_bytes();
+    c.q.sh_totals_fold(&script_hash(A), &view, throttle, &mut pacer)
+        .unwrap()
+        .expect("not cancelled");
+    let due = (pacer.own_bytes() - before) / 1024;
+    let slept = pacer.slept.as_secs();
+    assert!(
+        slept > due * 3 / 4 && slept <= due,
+        "slept {slept} s for reads of {due} s"
+    );
+}
+
+/// A script of the pass that is looked up and not seeded, here one at the
+/// cap, is paced as a seed is: a run of them does not go at full speed.
+#[test]
+fn a_looked_up_script_is_paced() {
+    let (c, _genesis, _coin) = over_cap_chain("sh-totals-lookup-pace");
+    track(&c, 2);
+    c.q.set_max_sh_creates(3);
+    c.q.set_sh_totals(true);
+    let throttle = rbitcoin_query::sh_spend_backfill::ShSpendBackfillThrottle {
+        pause: std::time::Duration::from_secs(3),
+        ..Default::default()
+    };
+    let mut pacer = LateClock {
+        slept: Default::default(),
+    };
+    let seeded = c.q.sh_totals_seed_next(throttle, &mut pacer).unwrap();
+    assert_eq!(seeded, None, "at the cap");
+    assert!(pacer.slept >= throttle.pause, "slept {:?}", pacer.slept);
+}
+
+/// A tracked script electrs leaves out (`OP_RETURN` first,
+/// [`rbitcoin_query::scripthash::electrs_skips_script`]) has a create count
+/// of 0, so a seed keeps no totals for it and its stats stay the empty
+/// join; a spendable script of the same blocks is kept as usual.
+#[test]
+fn a_script_electrs_leaves_out_gets_no_kept_totals() {
+    const R: &[u8] = &[0x6a, 0x01, 0x02];
+    let mut c = Chain::new("sh-totals-skipped-script");
+    let g = c.coinbase(&[(50, A)]);
+    c.q.set_genesis_coinbase_txid(g.tx.txid);
+    c.block(&[g], 0);
+    let cb1 = c.coinbase(&[(50, A), (0, R)]);
+    c.block(&[cb1], 0);
+    let cb2 = c.coinbase(&[(30, A), (0, R)]);
+    c.block(&[cb2], 0);
+    let cb3 = c.coinbase(&[(20, A), (0, R)]);
+    c.block(&[cb3], 0);
+    track(&c, 2);
+    c.q.set_sh_totals(true);
+    let (a, r) = (script_hash(A), script_hash(R));
+    assert_eq!(c.q.sh_spend.history_complete(&r), Some(true), "tracked");
+    assert_eq!(c.q.scripthash_create_count(&r).unwrap(), 0);
+    seed_queue(&c);
+    let kept = c.q.sh_totals.snapshot();
+    assert_eq!(kept.records.get(&a), Some(&c.lifted(&a)));
+    assert_eq!(kept.records.get(&r), None);
+    assert_eq!(c.joined(&r), ScriptHashChainStats::default());
+}
