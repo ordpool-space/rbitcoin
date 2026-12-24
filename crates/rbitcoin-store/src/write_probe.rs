@@ -299,10 +299,11 @@ pub(crate) fn created_leading(path: &Path) -> Arc<ProbeFile> {
 }
 
 /// The leading header end `file` holds: bytes 8..16, read through the
-/// store's portable positional read.
+/// store's portable positional read. The probe's own read is not the
+/// caller's, so [`crate::read_count`] leaves it out.
 pub(crate) fn header_on(file: &std::fs::File, path: &Path) -> Option<u64> {
     let mut b = [0u8; 8];
-    crate::file::handle_pread_all(file, path, 8, &mut b).ok()?;
+    crate::read_count::uncounted(|| crate::file::handle_pread_all(file, path, 8, &mut b)).ok()?;
     Some(u64::from_le_bytes(b))
 }
 

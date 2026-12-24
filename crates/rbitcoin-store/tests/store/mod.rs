@@ -802,9 +802,7 @@ fn assert_first_header_row_indexed(s: &Store, first: &HeaderRecord) {
 /// request a rebuild instead of failing open.
 #[test]
 fn open_scripthash_corrupt_mark_and_dirty_torn_index_rebuilds() {
-    use rbitcoin_store::scripthash::{
-        sh_dirty_marked, sh_ovf_body_path, SH_DIRTY_NAME, SH_REBUILD_NAME,
-    };
+    use rbitcoin_store::scripthash::{sh_dirty_marked, SH_DIRTY_NAME, SH_REBUILD_NAME};
     use std::io::{Seek, SeekFrom, Write};
 
     // 1. Corrupt sh mark alone marks dirty, removes mark, keeps decodable index.
@@ -834,7 +832,7 @@ fn open_scripthash_corrupt_mark_and_dirty_torn_index_rebuilds() {
         }
         let mut f = std::fs::OpenOptions::new()
             .write(true)
-            .open(sh_ovf_body_path(&dir))
+            .open(rbitcoin_store::scripthash::ShFiles::CREATES.ovf_body(&dir))
             .unwrap();
         f.seek(SeekFrom::Start(off)).unwrap();
         f.write_all(&bytes).unwrap();

@@ -19,7 +19,7 @@ fn open_marks_a_leftover_sh_mark_dirty_without_copying_it() {
         let s = Store::create_tiny(&dir).unwrap();
         s.flush().unwrap();
     }
-    let body = sh_ovf_body_path(&dir);
+    let body = ShFiles::CREATES.ovf_body(&dir);
     let before = std::fs::read(&body).unwrap();
     let rel = body
         .strip_prefix(&*dir)
