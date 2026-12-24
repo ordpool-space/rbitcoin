@@ -1,7 +1,7 @@
 use crate::Admit;
 use bitcoin::hashes::Hash;
 use bitcoin::script::ScriptBuf;
-use bitcoin::{OutPoint, Transaction, TxOut};
+use bitcoin::{Amount, OutPoint, Transaction, TxIn, TxOut};
 use rbitcoin_consensus::testutil::{
     op_true_out, op_true_script, regtest_genesis, tx_in_rbf, tx_out, tx_v2,
 };
@@ -1735,4 +1735,331 @@ fn output_cap_counts_outputs_not_transactions() {
     // so it takes the same output-counting path as balance and listunspent.
     let hist = call("blockchain.scripthash.get_history", at).unwrap();
     assert_eq!(hist.as_array().unwrap().len(), 2, "{hist}");
+}
+
+/// Above `--max-sh-creates` with `--sh-totals`, the mempool stats count the
+/// confirmed coins a pooled tx spends from that tx's prevouts, and match
+/// the listunspent walk the same script gets with no cap. Without totals the
+/// listunspent is refused.
+#[test]
+fn mempool_stats_over_the_cap_read_the_spenders_prevouts() {
+    let (dir, q) = tmp_store();
+    let params = ChainParams::regtest();
+    let genesis = bitcoin::blockdata::constants::genesis_block(bitcoin::Network::Regtest);
+    accept_and_connect_block(&q, &params, Height::GENESIS, &genesis, Milestone::NONE).unwrap();
+    let (_tip, _tip_time, cbs) = rbitcoin_query::pad_empty_from(
+        &q,
+        &params,
+        genesis.block_hash(),
+        genesis.header.time,
+        1,
+        params.coinbase_maturity() + 1,
+        1,
+    );
+    let q = Arc::new(q);
+    let hub = MempoolHub::open(dir.join("mempool"), Arc::clone(&q)).unwrap();
+    hub.set_relay_enabled(true);
+    hub.admit(&spend_coinbase(cbs[0], 1_000))
+        .expect("accept spend");
+    let sh = rbitcoin_store::script_hash(&[rbitcoin_primitives::OP_TRUE]);
+    let stats =
+        |q: &Query| rbitcoin_electrum::scripthash_mempool_stats_slot(q, &hub, &sh, &mut None);
+
+    q.set_max_sh_creates(0);
+    let walked = stats(&q).unwrap();
+    assert_eq!(walked.spent_txo_count, 1, "{walked:?}");
+    assert!(walked.spent_txo_sum > 0, "{walked:?}");
+    q.set_max_sh_creates(2);
+    let err = stats(&q).unwrap_err().to_string();
+    assert!(err.contains("exceeds --max-sh-creates"), "{err}");
+    q.set_sh_totals(true);
+    assert_eq!(stats(&q).unwrap(), walked);
+}
+
+/// Above `--max-sh-creates` with `--sh-totals`, a pooled spend of a coin
+/// whose parent is still in the pool but already in a block the view covers
+/// counts once, as it does with no cap: the coin is confirmed at the view.
+#[test]
+fn mempool_stats_over_the_cap_count_a_spend_of_a_covered_pooled_parent() {
+    const FEE: u64 = 1_000;
+    let (dir, q) = tmp_store();
+    let params = ChainParams::regtest();
+    let genesis = bitcoin::blockdata::constants::genesis_block(bitcoin::Network::Regtest);
+    accept_and_connect_block(&q, &params, Height::GENESIS, &genesis, Milestone::NONE).unwrap();
+    let maturity = params.coinbase_maturity();
+    let (tip, tip_time, cbs) = rbitcoin_query::pad_empty_from(
+        &q,
+        &params,
+        genesis.block_hash(),
+        genesis.header.time,
+        1,
+        maturity + 1,
+        1,
+    );
+    let q = Arc::new(q);
+    let hub = MempoolHub::open(dir.join("mempool"), Arc::clone(&q)).unwrap();
+    hub.set_relay_enabled(true);
+    let parent = spend_coinbase(cbs[0], FEE);
+    let parent_id = parent.compute_txid();
+    hub.admit(&parent).expect("accept parent");
+    let block = rbitcoin_consensus::mine_regtest_paying(
+        tip,
+        tip_time + 600,
+        maturity + 2,
+        ScriptBuf::from_bytes(vec![0x51]),
+        vec![parent.clone()],
+    );
+    accept_and_connect_block(&q, &params, Height(maturity + 2), &block, Milestone::NONE).unwrap();
+    let sh = rbitcoin_store::script_hash(&[rbitcoin_primitives::OP_TRUE]);
+    assert!(
+        hub.scripthash_mempool(&sh)
+            .iter()
+            .any(|row| row.txid == parent_id.to_byte_array()),
+        "the covered parent stays in the pool when connect does not strip"
+    );
+    let child = tx_spending(parent_id, parent.output[0].value.to_sat() - FEE, &[0x51]);
+    hub.admit(&child)
+        .expect("accept spend of a covered parent that is still in the pool");
+    let stats =
+        |q: &Query| rbitcoin_electrum::scripthash_mempool_stats_slot(q, &hub, &sh, &mut None);
+
+    q.set_max_sh_creates(0);
+    let walked = stats(&q).unwrap();
+    assert_eq!(
+        (walked.spent_txo_count, walked.spent_txo_sum),
+        (1, parent.output[0].value.to_sat() as i64),
+        "{walked:?}"
+    );
+    q.set_max_sh_creates(2);
+    q.set_sh_totals(true);
+    assert_eq!(stats(&q).unwrap(), walked);
+}
+
+/// Above `--max-sh-creates` with `--sh-totals`, the confirmed coins the
+/// pooled txs of a script spend are read once per parent for the whole
+/// request: two and then four pooled txs spending one parent read its body
+/// once, and a tx that adds a second parent reads two. The stats match the
+/// listunspent walk the same script gets with no cap. Outpoints of ten
+/// parents read ten bodies, with the answers of the outpoint-by-outpoint
+/// lookup, and a parent whose read fails ends the lookup with that error
+/// after one read.
+#[cfg(debug_assertions)]
+#[test]
+fn mempool_stats_over_the_cap_read_each_parent_once() {
+    const FEE: u64 = 1_000;
+    let (dir, q) = tmp_store();
+    let params = ChainParams::regtest();
+    let genesis = bitcoin::blockdata::constants::genesis_block(bitcoin::Network::Regtest);
+    accept_and_connect_block(&q, &params, Height::GENESIS, &genesis, Milestone::NONE).unwrap();
+    let maturity = params.coinbase_maturity();
+    let (tip, tip_time, cbs) = rbitcoin_query::pad_empty_from(
+        &q,
+        &params,
+        genesis.block_hash(),
+        genesis.header.time,
+        1,
+        maturity + 10,
+        10,
+    );
+    let pay = |cb: bitcoin::Txid, n: u64| {
+        let mut tx = spend_coinbase(cb, 0);
+        tx.output = (0..n)
+            .map(|v| TxOut {
+                value: Amount::from_sat(1_000_000 + v),
+                script_pubkey: ScriptBuf::from_bytes(vec![0x51]),
+            })
+            .collect();
+        tx
+    };
+    let p1 = pay(cbs[0], 6);
+    let p2 = pay(cbs[1], 1);
+    let more: Vec<Transaction> = cbs[2..].iter().map(|cb| pay(*cb, 2)).collect();
+    let mut txs = vec![p1.clone(), p2.clone()];
+    txs.extend(more.iter().cloned());
+    let block = rbitcoin_consensus::mine_regtest_paying(
+        tip,
+        tip_time + 600,
+        maturity + 11,
+        ScriptBuf::from_bytes(vec![0x51]),
+        txs.clone(),
+    );
+    accept_and_connect_block(&q, &params, Height(maturity + 11), &block, Milestone::NONE).unwrap();
+    let q = Arc::new(q);
+    let hub = MempoolHub::open(dir.join("mempool"), Arc::clone(&q)).unwrap();
+    hub.set_relay_enabled(true);
+    let spend = |prevs: &[(&Transaction, u32)]| {
+        let value: u64 = prevs
+            .iter()
+            .map(|(tx, v)| tx.output[*v as usize].value.to_sat())
+            .sum();
+        let mut tx = spend_coinbase(p1.compute_txid(), 0);
+        tx.input = prevs
+            .iter()
+            .map(|(parent, vout)| TxIn {
+                previous_output: OutPoint {
+                    txid: parent.compute_txid(),
+                    vout: *vout,
+                },
+                ..tx.input[0].clone()
+            })
+            .collect();
+        tx.output[0].value = Amount::from_sat(value - FEE);
+        tx
+    };
+    let sh = rbitcoin_store::script_hash(&[rbitcoin_primitives::OP_TRUE]);
+    q.set_sh_totals(true);
+    let stats_and_reads = || {
+        q.set_max_sh_creates(0);
+        let walked =
+            rbitcoin_electrum::scripthash_mempool_stats_slot(&q, &hub, &sh, &mut None).unwrap();
+        q.set_max_sh_creates(2);
+        let _budget = rbitcoin_query::sh_spend_reader::set_sh_spend_reader_page_budget(u64::MAX);
+        let _ = q.store().txs.sample_reset_body_decodes();
+        let capped =
+            rbitcoin_electrum::scripthash_mempool_stats_slot(&q, &hub, &sh, &mut None).unwrap();
+        let reads = q.store().txs.sample_reset_body_decodes();
+        assert_eq!(capped, walked);
+        (capped.spent_txo_count, capped.spent_txo_sum, reads)
+    };
+    let coin = |tx: &Transaction, v: usize| tx.output[v].value.to_sat() as i64;
+    let mut want_sum = 0;
+    for v in 0..2 {
+        hub.admit(&spend(&[(&p1, v)])).expect("accept spend");
+        want_sum += coin(&p1, v as usize);
+    }
+    assert_eq!(
+        stats_and_reads(),
+        (2, want_sum, 1),
+        "two pooled txs, one parent"
+    );
+    for v in 2..4 {
+        hub.admit(&spend(&[(&p1, v)])).expect("accept spend");
+        want_sum += coin(&p1, v as usize);
+    }
+    assert_eq!(
+        stats_and_reads(),
+        (4, want_sum, 1),
+        "four pooled txs, one parent"
+    );
+    hub.admit(&spend(&[(&p1, 4), (&p1, 5), (&p2, 0)]))
+        .expect("accept spend of two parents");
+    want_sum += coin(&p1, 4) + coin(&p1, 5) + coin(&p2, 0);
+    assert_eq!(stats_and_reads(), (7, want_sum, 2), "a second parent");
+
+    // Ten parents, outpoints interleaved across them.
+    let view = q.pin_sh_chain_view().unwrap().expect("sh view");
+    let mut prevs = Vec::new();
+    for v in 0..6u32 {
+        for tx in &txs {
+            if (v as usize) < tx.output.len() {
+                prevs.push((tx.compute_txid().to_byte_array(), v));
+            }
+        }
+    }
+    // The pooled txs bound the lookup, not the page budget, which a busy
+    // script would pass until they are mined. More parents than
+    // `--heavy-sh-creates` take the heavy turn.
+    let txs_store = &q.store().txs;
+    let _ = txs_store.sample_reset_outputs_at_calls();
+    let _budget = rbitcoin_query::sh_spend_reader::set_sh_spend_reader_page_budget(4);
+    q.set_heavy_sh_creates(9);
+    let held = Arc::clone(&q.heavy_sh_join).try_acquire_owned().unwrap();
+    let err = q.sh_confirmed_coins(&sh, &prevs, &view).unwrap_err();
+    assert_eq!(err.to_string(), "heavy turn busy");
+    drop(held);
+    let coins = q.sh_confirmed_coins(&sh, &prevs, &view).unwrap();
+    assert_eq!(txs_store.sample_reset_outputs_at_calls(), 10, "ten parents");
+    let alone: Vec<Option<i64>> = prevs
+        .iter()
+        .map(|(txid, vout)| q.sh_confirmed_coin(&sh, txid, *vout, &view).unwrap())
+        .collect();
+    assert_eq!(coins, alone);
+    assert_eq!(coins.iter().flatten().count(), prevs.len());
+
+    // A parent whose read fails: one read, then its error.
+    let p1_id = p1.compute_txid().to_byte_array();
+    let p1_fk = q.tx_fk_by_txid(&p1_id).unwrap().unwrap();
+    let prevs = [
+        (p1_id, 0),
+        (p1_id, 1),
+        (p1_id, 2),
+        (p2.compute_txid().to_byte_array(), 0),
+    ];
+    let refuse = &txs_store.refuse_outputs_at_fk;
+    refuse.store(p1_fk.0, std::sync::atomic::Ordering::Relaxed);
+    let _ = txs_store.sample_reset_outputs_at_calls();
+    let err = q.sh_confirmed_coins(&sh, &prevs, &view).unwrap_err();
+    assert_eq!(txs_store.sample_reset_outputs_at_calls(), 1, "{err}");
+    assert_eq!(
+        err.to_string(),
+        "corrupt record: outputs read refused for a test"
+    );
+    refuse.store(0, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// Electrum keeps `--max-sh-creates` for a script whose spend history is
+/// complete: balance, listunspent and history are refused, while the
+/// same unspent list on a thread holding the Esplora guard answers from
+/// the spend index.
+#[test]
+fn a_done_script_stays_capped_on_electrum() {
+    use rbitcoin_query::testutil::{fixture_header, fixture_pay};
+    let (_dir, q) = tmp_store();
+    let script = [0x51, 0x60];
+    let (mut prev, mut parent) = (Fk::NULL, None);
+    for h in 0u32..=12 {
+        let txs = vec![fixture_pay(1000 + h, &script)];
+        let hdr = fixture_header(h, 0, prev, parent, &txs);
+        prev = q.connect_block(Height(h), &hdr, &txs).unwrap();
+        parent = Some(hdr.hash);
+    }
+    q.set_max_sh_creates(10);
+    q.set_sh_spend_index(true).unwrap();
+    let stop = std::sync::atomic::AtomicBool::new(false);
+    q.sh_spend_activate(
+        rbitcoin_query::sh_spend_backfill::ShSpendBackfillThrottle::default(),
+        &stop,
+    )
+    .unwrap()
+    .expect("scan ran");
+    let mut pacer = rbitcoin_query::sh_spend_backfill::ProcPacer::new(&stop);
+    q.sh_spend_backfill_round(Default::default(), &mut pacer);
+    let sh = rbitcoin_store::script_hash(&script);
+    assert!(q.sh_spend_history(&sh).unwrap().unwrap().2, "history done");
+    let view = q.pin_sh_chain_view().unwrap().unwrap();
+    let served = {
+        let _allow = rbitcoin_query::sh_spend_reader::allow_sh_spend_reader();
+        q.scripthash_listunspent_in(&sh, &view).unwrap()
+    };
+    assert_eq!(served.len(), 13, "the Esplora guard reads the spend index");
+
+    let params = ChainParams::regtest();
+    let cfg = ElectrumConfig::for_params("127.0.0.1:0".parse().unwrap(), &params);
+    let hex = electrum_scripthash_hex(&script);
+    for method in [
+        "blockchain.scripthash.get_balance",
+        "blockchain.scripthash.listunspent",
+        "blockchain.scripthash.get_history",
+    ] {
+        let mut conn = ElectrumConn::new();
+        let err = dispatch_with_join(method, &json!([hex]), &q, &cfg, &params, None, &mut conn)
+            .unwrap_err();
+        assert!(
+            err.contains("scripthash join exceeds --max-sh-creates (13 creates, cap 10)"),
+            "{method}: {err}"
+        );
+    }
+    q.set_max_sh_creates(0);
+    let mut conn = ElectrumConn::new();
+    let list = dispatch_with_join(
+        "blockchain.scripthash.listunspent",
+        &json!([hex]),
+        &q,
+        &cfg,
+        &params,
+        None,
+        &mut conn,
+    )
+    .unwrap();
+    assert_eq!(list.as_array().map(Vec::len), Some(13), "{list}");
 }
