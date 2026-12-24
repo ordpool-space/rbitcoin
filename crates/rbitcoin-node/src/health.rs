@@ -444,15 +444,64 @@ pub async fn readyz(State(health): State<Health>) -> (StatusCode, String) {
 }
 
 /// `GET /progress`: the bring-up phase plus the long stage running now
-/// (index build, rebuild, backfill), at any log level. Reads one lock and a
-/// few atomics, so it needs no gate.
+/// (index build, rebuild, backfill), at any log level. Reads counts
+/// under a few locks that are held for memory work only, so it needs no gate.
 pub async fn progress_json(State(health): State<Health>) -> axum::Json<serde_json::Value> {
     let (running, finished) = progress::view();
-    axum::Json(progress_body(
-        health.status.phase(),
-        running.as_ref(),
-        finished.as_ref(),
-    ))
+    let mut body = progress_body(health.status.phase(), running.as_ref(), finished.as_ref());
+    let sh_spend = health
+        .status
+        .chain
+        .get()
+        .and_then(|hub| hub.query.sh_spend_status());
+    with_sh_spend_index(&mut body, sh_spend);
+    axum::Json(body)
+}
+
+/// Add `sh_spend_index` to a `/progress` body: [`sh_spend_status_json`],
+/// `null` without `--sh-spend-index` or before the chain is open.
+#[doc(hidden)]
+pub fn with_sh_spend_index(
+    body: &mut serde_json::Value,
+    status: Option<rbitcoin_query::sh_spend_index::ShSpendStatus>,
+) {
+    if let Some(map) = body.as_object_mut() {
+        map.insert("sh_spend_index".into(), sh_spend_status_json(status));
+    }
+}
+
+/// The spend index's state as JSON: `null` without `--sh-spend-index`, else
+/// `ready`, `phase`, `scan_done`, `tracked`, `history_done`,
+/// `history_pending`, `done`, `total`, `percent` and
+/// `disabled_reason`.
+fn sh_spend_status_json(
+    status: Option<rbitcoin_query::sh_spend_index::ShSpendStatus>,
+) -> serde_json::Value {
+    let Some(s) = status else {
+        return serde_json::Value::Null;
+    };
+    let percent = match (s.done, s.total) {
+        (Some(d), Some(t)) => percent_of(d, t),
+        _ => None,
+    };
+    serde_json::json!({
+        "ready": s.ready,
+        "phase": s.phase,
+        "scan_done": s.scan_done,
+        "tracked": s.tracked,
+        "history_done": s.history_done,
+        "history_pending": s.history_pending,
+        "done": s.done,
+        "total": s.total,
+        "percent": percent,
+        "disabled_reason": s.disabled_reason,
+    })
+}
+
+/// `done` of `total` in percent, rounded down to hundredths as the health
+/// stage's `percent`; `None` for a total of 0.
+fn percent_of(done: u64, total: u64) -> Option<f64> {
+    (total > 0).then(|| (u128::from(done) * 10_000 / u128::from(total)) as f64 / 100.0)
 }
 
 #[doc(hidden)]

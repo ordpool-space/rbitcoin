@@ -5,16 +5,18 @@ use std::marker::PhantomData;
 use std::path::Path;
 
 use crate::error::StoreError;
-use crate::scripthash::{sh_dirty_marked, SH_DIRTY_NAME};
+use crate::scripthash::ShFiles;
+#[cfg(doc)]
+use crate::scripthash::{ScriptHashTable, SH_DIRTY_NAME};
 
 /// Sync the directories whose files index writes and wipes create or
 /// remove (ingest seal, sealed and packed heads, compaction), so those
 /// entries are durable before [`SH_DIRTY_NAME`] goes.
-fn fsync_sh_dirs(store_dir: &Path) -> Result<(), StoreError> {
+fn fsync_sh_dirs(store_dir: &Path, files: ShFiles) -> Result<(), StoreError> {
     for d in [
-        store_dir.join("scripthash.body"),
-        store_dir.join("scripthash.head"),
-        store_dir.join(crate::scripthash_overflow::OVERFLOW_DIR),
+        files.body_dir(store_dir),
+        files.head(store_dir),
+        files.ovf_dir(store_dir),
     ] {
         if d.is_dir() {
             crate::file::fsync_parent_dir(&d).map_err(|e| StoreError::io(&d, e))?;
@@ -57,6 +59,7 @@ impl ShMarked<'static> {
 /// That full flush is what clears `flush_owed`. It never clears `held`:
 /// a mark found at open, or one a failed write left, stays until a wipe.
 pub(crate) struct ShDirty {
+    files: ShFiles,
     scope: crate::sync::RwLock<()>,
     state: crate::sync::Mutex<ShDirtyState>,
 }
@@ -72,9 +75,10 @@ struct ShDirtyState {
 }
 
 impl ShDirty {
-    pub(crate) fn open(store_dir: &Path) -> Self {
-        let marked = sh_dirty_marked(store_dir);
+    pub(crate) fn open(store_dir: &Path, files: ShFiles) -> Self {
+        let marked = files.dirty(store_dir).is_file();
         Self {
+            files,
             scope: crate::sync::RwLock::new(()),
             state: crate::sync::Mutex::new(ShDirtyState {
                 marked,
@@ -119,7 +123,7 @@ impl ShDirty {
         s.gen = s.gen.wrapping_add(1);
         let gen = s.gen;
         if !s.marked {
-            crate::file::write_synced_tmp_rename(&store_dir.join(SH_DIRTY_NAME), &[1])?;
+            crate::file::write_synced_tmp_rename(&self.files.dirty(store_dir), &[1])?;
             s.marked = true;
         }
         Ok(ShMarked {
@@ -161,9 +165,9 @@ impl ShDirty {
     /// distrust.
     pub(crate) fn clear_after_wipe(&self, store_dir: &Path) -> Result<(), StoreError> {
         let _quiet = self.lock_write();
-        fsync_sh_dirs(store_dir)?;
+        fsync_sh_dirs(store_dir, self.files)?;
         let mut s = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        Self::remove_marker(&mut s, store_dir)?;
+        self.remove_marker(&mut s, store_dir)?;
         s.held = false;
         s.flush_owed = false;
         Ok(())
@@ -172,8 +176,8 @@ impl ShDirty {
     /// Remove the file and sync its directory. `marked` follows the file:
     /// once the unlink lands it is false even if the sync then fails, so the
     /// next write creates the mark again instead of trusting a missing one.
-    fn remove_marker(s: &mut ShDirtyState, store_dir: &Path) -> Result<(), StoreError> {
-        let path = store_dir.join(SH_DIRTY_NAME);
+    fn remove_marker(&self, s: &mut ShDirtyState, store_dir: &Path) -> Result<(), StoreError> {
+        let path = self.files.dirty(store_dir);
         match std::fs::remove_file(&path) {
             Ok(()) => {}
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
@@ -200,8 +204,8 @@ impl ShDirty {
             s.flush_owed = false;
         }
         if s.marked && !s.held && !s.flush_owed && s.gen == gen {
-            fsync_sh_dirs(store_dir)?;
-            Self::remove_marker(&mut s, store_dir)?;
+            fsync_sh_dirs(store_dir, self.files)?;
+            self.remove_marker(&mut s, store_dir)?;
         }
         Ok(())
     }

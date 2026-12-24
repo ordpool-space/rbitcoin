@@ -3,7 +3,7 @@
 //! leaves, then opens again.
 
 use rbitcoin_store::file::FILE_HEADER_LEN;
-use rbitcoin_store::scripthash::{sh_ovf_body_path, sh_shard_body_path, ScriptHashTable};
+use rbitcoin_store::scripthash::{ScriptHashTable, ShFiles};
 use rbitcoin_store::spend_durable::SpendDurable;
 use rbitcoin_store::spender_table::{SpenderTable, SPENT_OVF_NAME};
 use rbitcoin_store::store::Store;
@@ -31,8 +31,8 @@ fn zero_file(path: &Path) {
 }
 
 fn bare_shard_and_ovf(dir: &Path) {
-    set_header_len(&sh_shard_body_path(dir, 0), FILE_HEADER_LEN as u64);
-    set_header_len(&sh_ovf_body_path(dir), FILE_HEADER_LEN as u64);
+    set_header_len(&ShFiles::CREATES.shard_body(dir, 0), FILE_HEADER_LEN as u64);
+    set_header_len(&ShFiles::CREATES.ovf_body(dir), FILE_HEADER_LEN as u64);
 }
 
 /// A shard body whose length is the bare header has no record a flush
@@ -71,13 +71,30 @@ fn a_bare_shard_header_under_a_dirty_mark_is_rebuilt() {
     assert!(rbitcoin_store::scripthash::sh_rebuild_marked(&dir));
 }
 
+/// The spend table looks at its own dirty mark, not at the create table's:
+/// its bare header stays unread under `scripthash_spend.dirty` and is set up
+/// empty beside a create table whose write a crash cut.
+#[test]
+fn a_bare_spend_table_header_reads_its_own_dirty_mark() {
+    use rbitcoin_store::HeadScale;
+    let spends = ShFiles::SPENDS;
+    let open = |dir: &Path| ScriptHashTable::open_with_scale(dir, spends, HeadScale::Tiny);
+    for (mark, opens) in [(ShFiles::CREATES, true), (spends, false)] {
+        let dir = tmp();
+        drop(ScriptHashTable::create_with_scale(&dir, spends, HeadScale::Tiny).unwrap());
+        set_header_len(&spends.shard_body(&dir, 0), FILE_HEADER_LEN as u64);
+        std::fs::write(mark.dirty(&dir), [1]).unwrap();
+        assert_eq!(open(&dir).is_ok(), opens);
+    }
+}
+
 /// Shard creation syncs the length that names the SHAL page, after the
 /// page itself.
 #[cfg(debug_assertions)]
 #[test]
 fn create_syncs_each_shard_length_after_its_alloc_page() {
     let dir = tmp();
-    let shard = sh_shard_body_path(&dir, 0);
+    let shard = ShFiles::CREATES.shard_body(&dir, 0);
     rbitcoin_store::file::arm_sync_barrier_trace(std::slice::from_ref(&shard));
     drop(ScriptHashTable::create_tiny(&dir).unwrap());
     let lens: Vec<u64> = rbitcoin_store::file::take_sync_barrier_trace()

@@ -126,6 +126,13 @@ A create is a transaction that pays the script, not an output. The unix-socket
 `--max-sh-creates` (still under `--heavy-sh-creates`), and so do their
 `/history` lists; see the `/internal/*` row.
 
+`--sh-spend-index` (default **off**, needs `--sh-index` and a cap above 0) keeps the spending transactions of every script above `--max-sh-creates`.
+The index keeps the cap it was first built with: after a start with a lower one, a script between the two is not tracked.
+A background scan after catch-up finds the scripts already above it, and a script that crosses it later is tracked from that block.
+A background backfill fills each tracked script's history, at the read budget `--sh-spend-backfill-read-kib-s`.
+Health `GET /progress` carries its state as `sh_spend_index` ([`docs/operator/operations.md`](./docs/operator/operations.md#scripthash-spend-index)).
+No route reads the index: every read above the cap is refused with or without it.
+
 **Coins only.** Scripthash balance, Electrum `listunspent`, Esplora `/utxo`,
 the funded and spent counts in Esplora `chain_stats` and `mempool_stats`,
 and the `/txs/summary` `value` skip an output Core never adds to the coins view.

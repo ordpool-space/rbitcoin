@@ -100,7 +100,7 @@ impl IoHandle {
         };
         #[cfg(unix)]
         {
-            self.retry_eintr(|| {
+            let n = self.retry_eintr(|| {
                 // SAFETY: `buf` is the caller's mutable slice. `self.fd` is open.
                 unsafe {
                     libc::pread(
@@ -110,11 +110,19 @@ impl IoHandle {
                         offset as libc::off_t,
                     )
                 }
-            })
+            });
+            if n >= 0 {
+                crate::read_count::note(offset, n as u64);
+            }
+            n
         }
         #[cfg(windows)]
         {
-            win_pread(self.handle, offset, buf)
+            let n = win_pread(self.handle, offset, buf);
+            if n > 0 {
+                crate::read_count::note(offset, n as u64);
+            }
+            n
         }
     }
 
