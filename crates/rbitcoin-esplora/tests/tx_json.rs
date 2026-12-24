@@ -1309,3 +1309,88 @@ fn vin_prevout_is_null_for_coinbase_and_unknown_parent() {
     );
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// A page of more than 25 full transactions is built up to one block's
+/// bytes; past them it is refused at the row that goes over. A page of 25
+/// is answered whatever its size.
+#[test]
+fn a_page_of_full_transactions_stops_at_a_block_of_bytes() {
+    use rbitcoin_query::testutil::{fixture_header, fixture_pay, tiny_query_labeled};
+    let (_dir, q) = tiny_query_labeled("esplora-page-bytes");
+    let script = vec![0x51u8; 9_000];
+    let mut txs = Vec::new();
+    for i in 0..40u32 {
+        let mut tx = fixture_pay(i + 1, &script);
+        tx.outputs = vec![tx.outputs[0].clone(); 20];
+        tx.tx.output_count = 20;
+        txs.push(tx);
+    }
+    let header = fixture_header(0, 0, Fk::NULL, None, &txs);
+    q.connect_block(Height(0), &header, &txs).unwrap();
+    q.apply_sh_pending().unwrap();
+    let view = q.pin_sh_chain_view().unwrap().expect("view");
+    let items: Vec<_> = txs
+        .iter()
+        .enumerate()
+        .map(|(i, tx)| rbitcoin_query::ScriptHashHistoryItem {
+            txid: tx.tx.txid,
+            fee: None,
+            height: 0,
+            tx_fk: Fk(i as u64 + 1),
+        })
+        .collect();
+    let page = |n: usize| {
+        history_items_to_tx_json(&q, &[], &items[..n], Network::Regtest, &view)
+            .unwrap()
+            .map(|rows| rows.len())
+    };
+    assert_eq!(page(25), Some(25));
+    assert_eq!(page(40), None, "40 transactions of 180 kB");
+}
+
+/// The bytes of a page are those of its reply, prevouts included: small
+/// transactions that spend outputs with long scripts fill it.
+#[test]
+fn a_page_counts_the_prevouts_it_holds() {
+    use rbitcoin_query::testutil::{fixture_header, fixture_pay, tiny_query_labeled};
+    let (_dir, q) = tiny_query_labeled("esplora-page-prevouts");
+    let mut parent = fixture_pay(1, &[0x51u8; 9_000]);
+    parent.outputs = vec![parent.outputs[0].clone(); 600];
+    parent.tx.output_count = 600;
+    let mut txs = vec![parent];
+    for i in 0..30u32 {
+        let mut tx = fixture_pay(i + 2, &[0x51]);
+        let input = tx.inputs[0].clone();
+        tx.inputs = (0..20)
+            .map(|n| rbitcoin_store::InputRecord {
+                prev_txid: txs[0].tx.txid,
+                parent: rbitcoin_store::InputParent::Prevout {
+                    create_fk: Fk(1),
+                    vout: i * 20 + n,
+                },
+                ..input.clone()
+            })
+            .collect();
+        tx.tx.input_count = 20;
+        txs.push(tx);
+    }
+    let header = fixture_header(0, 0, Fk::NULL, None, &txs);
+    q.connect_block(Height(0), &header, &txs).unwrap();
+    q.apply_sh_pending().unwrap();
+    let view = q.pin_sh_chain_view().unwrap().expect("view");
+    let items: Vec<_> = (1..=30u64)
+        .map(|i| rbitcoin_query::ScriptHashHistoryItem {
+            txid: txs[i as usize].tx.txid,
+            fee: None,
+            height: 0,
+            tx_fk: Fk(i + 1),
+        })
+        .collect();
+    let page = |n: usize| {
+        history_items_to_tx_json(&q, &[], &items[..n], Network::Regtest, &view)
+            .unwrap()
+            .map(|rows| rows.len())
+    };
+    assert_eq!(page(25), Some(25));
+    assert_eq!(page(30), None, "600 prevouts of 9 kB");
+}
