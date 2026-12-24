@@ -51,5 +51,9 @@ path = "tests/sh_reader_outputs_peak.rs"
 name = "sh_totals_peak"
 path = "tests/sh_totals_peak.rs"
 
+[[test]]
+name = "sh_unspent_peak"
+path = "tests/sh_unspent_peak.rs"
+
 [lints]
 workspace = true

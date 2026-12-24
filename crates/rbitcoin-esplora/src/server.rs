@@ -2251,6 +2251,12 @@ pub fn store_err(e: rbitcoin_query::QueryError) -> Response {
         | StoreError::ShTxOutputsCap { .. }) => {
             (StatusCode::SERVICE_UNAVAILABLE, e.to_string()).into_response()
         }
+        // A property of the script, not a server fault: 400, as Blockstream
+        // electrs answers its `TooManyUtxos` (`src/rest.rs`, `From<errors::Error>
+        // for HttpError`).
+        e @ StoreError::TooManyUtxos { .. } => {
+            (StatusCode::BAD_REQUEST, e.to_string()).into_response()
+        }
         StoreError::ShSpendUnavailable(r) => sh_spend_refusal(r),
         e @ StoreError::ShTotalsSeeding => (
             StatusCode::SERVICE_UNAVAILABLE,

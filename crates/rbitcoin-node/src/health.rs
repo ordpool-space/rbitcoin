@@ -444,16 +444,20 @@ pub async fn readyz(State(health): State<Health>) -> (StatusCode, String) {
 }
 
 /// `GET /progress`: the bring-up phase plus the long stage running now
-/// (index build, rebuild, backfill), at any log level. Reads counts
-/// under a few locks that are held for memory work only, so it needs no gate.
+/// (index build, rebuild, backfill), at any log level. Counts the kept sets
+/// of the tracked scripts under a few locks held for memory work only, off
+/// the reactor and without a gate.
 pub async fn progress_json(State(health): State<Health>) -> axum::Json<serde_json::Value> {
     let (running, finished) = progress::view();
     let mut body = progress_body(health.status.phase(), running.as_ref(), finished.as_ref());
-    let sh_spend = health
-        .status
-        .chain
-        .get()
-        .and_then(|hub| hub.query.sh_spend_status());
+    let status = Arc::clone(&health.status);
+    let sh_spend = tokio::task::spawn_blocking(move || {
+        let _g = BlockingRegion::enter();
+        status.chain.get().and_then(|h| h.query.sh_spend_status())
+    })
+    .await
+    .ok()
+    .flatten();
     with_sh_spend_index(&mut body, sh_spend);
     axum::Json(body)
 }
@@ -472,7 +476,9 @@ pub fn with_sh_spend_index(
 
 /// The spend index's state as JSON: `null` without `--sh-spend-index`, else
 /// `ready`, `phase`, `scan_done`, `tracked`, `history_done`,
-/// `history_pending`, `done`, `total`, `percent`, `disabled_reason` and `totals`
+/// `history_pending`, `done`, `total`, `percent`, `disabled_reason`,
+/// `unspent_sets` (`seeded`, `tracked` and `bytes` of the kept unspent
+/// sets, `null` without `--sh-unspent`) and `totals`
 /// (`kept`, the scripts the kept totals hold, and `skipped`, the tracked
 /// scripts left out as electrs does not index them; `null` without
 /// `--sh-totals`).
@@ -497,6 +503,11 @@ fn sh_spend_status_json(
         "total": s.total,
         "percent": percent,
         "disabled_reason": s.disabled_reason,
+        "unspent_sets": s.unspent_sets.map(|u| serde_json::json!({
+            "seeded": u.seeded,
+            "tracked": u.tracked,
+            "bytes": u.bytes,
+        })),
         "totals": s.totals.map(|t| serde_json::json!({
             "kept": t.kept,
             "skipped": t.skipped,

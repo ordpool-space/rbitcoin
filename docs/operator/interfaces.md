@@ -78,7 +78,7 @@ Extra operator RAM is the kernel page cache of Class A `txout` / SH heads. Publi
 
 A page, in either order, of a script with no more creates than the page limit (at most 25), is still served. Any other page, including the first page of a script above the cap, takes the cap and, above it, Esplora answers **503**. An Electrum `from_height` window takes the same cap and returns that refusal as a JSON-RPC error.
 
-`--sh-spend-index` answers those pages, `/utxo` and the stats on Esplora above the cap, and `--sh-totals` keeps the stats of scripts too large for it ([`COMPAT.md`](../../COMPAT.md#scripthash-spend-index)). Electrum keeps the cap.
+`--sh-spend-index` answers those pages, `/utxo` and the stats on Esplora above the cap; `--sh-totals` keeps the stats and `--sh-unspent` the unspent outputs of scripts too large for it ([`COMPAT.md`](../../COMPAT.md#scripthash-spend-index)). Electrum keeps the cap.
 
 Re-measure fat keys on the operator host (`rbitcoin-bench --suite casa --passes 1 --warmup 1`).
 
