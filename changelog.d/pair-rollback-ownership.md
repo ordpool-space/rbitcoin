@@ -41,3 +41,6 @@ Fixed
   replaced and restored while its package was still being checked, the
   isolated broadcast could send it before the package was done, and it stayed
   in the mempool when the package failed.
+- **A restored transaction is announced under its own witness.** When the relay
+  rows of its txid still named another witness, peers were offered one the
+  mempool no longer served.
