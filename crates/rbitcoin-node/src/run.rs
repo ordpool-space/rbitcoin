@@ -1405,6 +1405,7 @@ pub async fn run_p2p(config: NodeConfig) -> Result<(), NodeError> {
                     let (query, stop) = (&node.hub.query, &shutdown.flag);
                     sh_background.extend(spawn_sh_spend_scan(query, &config, stop));
                     sh_background.extend(spawn_sh_totals_seeder(query, &config, stop));
+                    sh_background.extend(spawn_sh_unspent_seeder(query, &config, stop));
                 }
                 Err(e) => shutdown.fail(e),
             }
@@ -2870,7 +2871,9 @@ pub fn apply_startup_index_mode(
     query.set_genesis_coinbase_txid(config.chain_params()?.genesis_coinbase_txid);
     query.set_max_sh_creates(config.max_sh_creates);
     query.set_heavy_sh_creates(config.heavy_sh_creates);
+    query.set_utxos_limit(config.utxos_limit);
     query.set_sh_totals(config.sh_totals);
+    query.set_sh_unspent(config.sh_unspent, config.sh_unspent_max_bytes);
     // The query turns the index off with the error, and reads above the cap
     // are refused as without the flag.
     if let Err(e) = query.set_sh_spend_index(config.sh_spend_index) {
@@ -3167,6 +3170,31 @@ pub fn spawn_sh_totals_seeder(
     }
     spawn_seeder(SH_TOTALS_SEEDER, query, config, stop)
 }
+
+/// `--sh-unspent`: the one thread that seeds and moves forward kept
+/// unspent sets, as [`spawn_sh_totals_seeder`] does for kept totals. With
+/// its queue empty it queues every tracked script whose set is missing
+/// or stale ([`Query::sh_unspent_wait`]), so every tracked script is
+/// seeded without being asked for.
+pub fn spawn_sh_unspent_seeder(
+    query: &Arc<Query>,
+    config: &NodeConfig,
+    stop: &Arc<AtomicBool>,
+) -> Option<std::thread::JoinHandle<()>> {
+    if !config.sh_unspent {
+        return None;
+    }
+    spawn_seeder(SH_UNSPENT_SEEDER, query, config, stop)
+}
+
+#[doc(hidden)]
+pub const SH_UNSPENT_SEEDER: Seeder = Seeder {
+    name: "sh-unspent",
+    wait: Query::sh_unspent_wait,
+    next: |q, t, p| q.sh_unspent_seed_next(t, p),
+    off: |q| q.set_sh_unspent(false, 0),
+    retry: SEED_RETRY,
+};
 
 #[doc(hidden)]
 pub const SH_TOTALS_SEEDER: Seeder = Seeder {
