@@ -43,6 +43,27 @@ fn pread_file_exact_reports_the_pread_errno() {
     assert!(short_err.to_string().contains("pread short"), "{short_err}");
 }
 
+/// The `.mphf` gets its name once the words are on disk too: a write that
+/// cannot stage its `.val` leaves neither name.
+#[test]
+fn a_pack_that_cannot_write_its_words_names_no_mphf() {
+    let dir = tmp("sh-mphf-words-first");
+    let base = dir.join("00");
+    let recs = [(key(1), pack8(&ShHeadValue::inline_one(Fk(11))).unwrap())];
+    // The staging name of the words is taken by a directory.
+    std::fs::create_dir_all(dir.join("00.val.tmp")).unwrap();
+    assert!(MphfHead::write_pack8(&base, &recs).is_err());
+    assert!(!mphf_path(&base).exists());
+    assert!(!val_path(&base).exists());
+    std::fs::remove_dir(dir.join("00.val.tmp")).unwrap();
+    let h = MphfHead::write_pack8(&base, &recs).unwrap();
+    assert_eq!(
+        h.get(&key(1)).unwrap(),
+        Some(ShHeadValue::inline_one(Fk(11)))
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 #[test]
 fn sh_mphf_two_keys_get_and_miss() {
     let dir = tmp("sh-mphf");

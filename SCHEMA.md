@@ -268,6 +268,12 @@ itself changed.
     scripthash.runs              # leftover catalog (key_len=40); discarded at tip
     scripthash.include_hwm       # max create_fk fully in the durable SH index
     scripthash.cold_progress     # SHCOLDP1 cold-materialize resume marker
+    scripthash_spend.{body,head,ovf} # optional (--sh-spend-index): a second scripthash table, same layout as scripthash.*; per tracked script a live list and a history list of spending tx fks, keyed by sha256 of a tag and the scripthash. No SCHEMA_VERSION bump
+    scripthash_spend.keys            # optional: SHSPKEY1, threshold u32, scan done u8, count u32, then per tracked script scripthash + live_from u32 + history done u8
+    scripthash_spend.scan            # optional: SHSPSCN1, the position of a scan that has not ended; removed when it ends
+    scripthash_spend.applied         # optional: u32 LE height + 32-byte hash of the block through which each tracked script's live list holds its spends above its `live_from`; those at or below it are in the history list. Once the scan has ended all scripts above the threshold are tracked, except one on another script's create list, which the history backfill tracks when it reads that list. A start with the block off the best chain takes the lists back to the fork, one with a file that does not decode builds the index again
+    scripthash_spend.dirty           # optional: as scripthash.dirty, for the spend table; a start that finds it builds the index again
+    scripthash_spend.pass/           # optional: state (SHSPPAS1) and sorted 12 B runs of the sequential history pass; removed when it ends
     scripthash.unsorted/keys/NN/  # pass 1 dir of SHKSP01 spills (000000…); merge identity-map fold + one walk to head+multi fuse, unlinks; DONE.keys=SHKEYS02 last_fk marker
     scripthash.unsorted/multi/NN.fuse8  # throwaway fuse8 of 0xFFFF keys for pass 2
     scripthash.unsorted/post/NN/  # pass 2 dir of SHPST01 spills (000000…); pack folds to one map then slot_for_key16 + 2+ body; DONE.post=SHPOST02 last_fk; unlinked after pack

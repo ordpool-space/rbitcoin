@@ -6,7 +6,6 @@
 //! **Main shards** are idx-only (misses pay one 4 KiB data pread). **Sealed
 //! ovf** still writes BF8R so a miss walk can skip the page.
 
-use crate::durability::Durable as _;
 use crate::error::StoreError;
 use crate::fuse8_filter::{fuse_key_from_mixed, SealedFuse8};
 use crate::io_handle::IoHandle;
@@ -60,6 +59,8 @@ impl SortedHead {
     }
 
     /// Write a sealed sorted head. `recs` must be unique and sorted by key16.
+    /// The file gets its name when it is whole, so a reader without a lock
+    /// never meets a part of it.
     pub fn write(
         path: impl AsRef<Path>,
         recs: &[(ShHeadKey, [u8; SH_HEAD_VALUE_LEN])],
@@ -79,15 +80,14 @@ impl SortedHead {
         header[6..14].copy_from_slice(&count.to_le_bytes());
         header[14..16].copy_from_slice(&(SH_SORTED_RECS_PER_PAGE as u16).to_le_bytes());
 
-        {
-            let mut f = File::create(path).map_err(|e| StoreError::io(path, e))?;
+        crate::file::write_synced_tmp_file(path, |f| {
             f.write_all(&header).map_err(|e| StoreError::io(path, e))?;
             for (k, v) in recs {
                 f.write_all(k).map_err(|e| StoreError::io(path, e))?;
                 f.write_all(v).map_err(|e| StoreError::io(path, e))?;
             }
-            f.durable_sync_all().map_err(|e| StoreError::io(path, e))?;
-        }
+            Ok(())
+        })?;
 
         let mut idx: Vec<(ShHeadKey, u64)> = Vec::new();
         let mut i = 0usize;

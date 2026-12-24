@@ -32,10 +32,16 @@ pub mod resolved_wire;
 pub mod run_builder_core;
 #[doc(hidden)]
 pub mod scripthash;
+pub(crate) mod sh_block;
 #[doc(hidden)]
 pub mod sh_builder;
 #[doc(hidden)]
 pub mod sh_degraded;
+pub mod sh_spend_backfill;
+#[doc(hidden)]
+pub mod sh_spend_history;
+pub mod sh_spend_index;
+#[doc(hidden)]
 #[doc(hidden)]
 pub mod soft_densify;
 #[doc(hidden)]
@@ -697,6 +703,7 @@ pub struct Query {
     pub sh_force_rebuild: std::sync::atomic::AtomicBool,
     /// SH index fault state. See [`sh_degraded`].
     pub sh_degraded: sh_degraded::ShDegraded,
+    pub sh_spend: sh_spend_index::ShSpendIndex,
     pub block_filter_enabled: std::sync::atomic::AtomicBool,
     /// Confirm appends filter and tweak rows. Set by `prepare_live_indexes`
     /// when every enabled index is contiguous with the tip. Load reads it;
@@ -1241,6 +1248,7 @@ impl Query {
             sh_index_enabled: std::sync::atomic::AtomicBool::new(true),
             sh_force_rebuild: std::sync::atomic::AtomicBool::new(false),
             sh_degraded: sh_degraded::ShDegraded::default(),
+            sh_spend: sh_spend_index::ShSpendIndex::default(),
             block_filter_enabled: std::sync::atomic::AtomicBool::new(false),
             index_live: std::sync::atomic::AtomicBool::new(false),
             tweak_follow: std::sync::atomic::AtomicBool::new(false),

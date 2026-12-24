@@ -2121,6 +2121,33 @@ fn startup_index_mode_query_flags_and_prune_guard() {
     );
 }
 
+/// `--sh-spend-index` is optional: when its files cannot be opened or
+/// written the node starts with a warning and without the index.
+#[test]
+fn a_spend_index_that_does_not_open_does_not_stop_the_start() {
+    let dir = scratch("sh-spend-start-io");
+    let q = Query::open_or_create_tiny(dir.path()).unwrap();
+    let blocked = dir
+        .path()
+        .join(rbitcoin_query::sh_spend_index::SH_SPEND_KEYS_NAME);
+    std::fs::create_dir(&blocked).unwrap();
+    std::fs::write(blocked.join("blocker"), b"x").unwrap();
+    let mut cfg = NodeConfig::default();
+    cfg.shindex = true;
+    cfg.sh_spend_index = true;
+    rbitcoin_log::capture_logs(true);
+    let started = apply_startup_index_mode(&q, &cfg, 0);
+    let logs = rbitcoin_log::take_logs();
+    rbitcoin_log::capture_logs(false);
+    started.unwrap();
+    assert!(!q.sh_spend_index_enabled());
+    assert!(
+        logs.iter()
+            .any(|(l, m)| *l == rbitcoin_log::Level::Warn && m.contains("sh-spend-index")),
+        "{logs:?}"
+    );
+}
+
 /// The store-read budget is split across the API surfaces this config
 /// turns on. A surface that is off has no minimum, so one surface alone may
 /// use the whole budget; with fewer permits than surfaces each still has a
@@ -2226,7 +2253,7 @@ fn sh_force_rebuild_opens_past_an_index_that_does_not_decode() {
     plant_regtest_genesis(dir.path());
     let mut cfg = tiny_regtest(dir.path());
     let store = cfg.store_layout().dir;
-    let shard = rbitcoin_store::scripthash::sh_shard_body_path(&store, 0);
+    let shard = rbitcoin_store::scripthash::ShFiles::CREATES.shard_body(&store, 0);
     // Keep the table header; zero the SHAL page under it.
     let mut raw = std::fs::read(&shard).unwrap();
     raw[rbitcoin_store::file::FILE_HEADER_LEN..].fill(0);
@@ -4331,4 +4358,80 @@ fn trim_prealloc_at_tip_releases_slab_headroom() {
     assert!(len < 64 * 1024, "txout.body not trimmed: {len}");
     // Second call with nothing to trim is a no-op.
     trim_prealloc_at_tip(&hub, true);
+}
+
+#[test]
+fn sh_spend_thread_scans_once_then_backfills_until_stopped() {
+    use rbitcoin_query::testutil::FixtureChain;
+    let (dir, q) = rbitcoin_query::testutil::tiny_query_labeled("node-sh-scan");
+    let q = Arc::new(q);
+    let stop = Arc::new(AtomicBool::new(false));
+    let mut config = NodeConfig::default();
+    assert!(
+        spawn_sh_spend_scan(&q, &config, &stop).is_none(),
+        "no flag, no thread"
+    );
+    config.sh_spend_index = true;
+    let txs = vec![rbitcoin_query::testutil::fixture_pay(1, &[0x52])];
+    let null = rbitcoin_primitives::Fk::NULL;
+    let header = rbitcoin_query::testutil::fixture_header(0, 0, null, None, &txs);
+    q.connect_block(rbitcoin_primitives::Height(0), &header, &txs)
+        .unwrap();
+    q.set_sh_index_enabled(true);
+    q.set_sh_indexed_through_height(None);
+    q.set_sh_spend_index(true).unwrap();
+    let waiting = spawn_sh_spend_scan(&q, &config, &stop).expect("the flag starts the scan");
+    stop.store(true, std::sync::atomic::Ordering::SeqCst);
+    waiting.join().unwrap();
+    assert!(
+        !q.sh_spend.snapshot().unwrap().scan_done,
+        "no watermark yet: the scan waits, and a stop ends the wait"
+    );
+    stop.store(false, std::sync::atomic::Ordering::SeqCst);
+    let scan = spawn_sh_spend_scan(&q, &config, &stop).expect("the flag starts the scan");
+    q.set_sh_indexed_through_height(Some(0));
+    let t0 = std::time::Instant::now();
+    while !q.sh_spend.snapshot().expect("on").scan_done {
+        assert!(t0.elapsed() < Duration::from_secs(30), "the scan ends");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    // After the scan the thread runs backfill rounds until the stop.
+    // Between rounds it keeps the progress beat in the wait phase: a wait
+    // line now falls inside the ten minutes of its own.
+    let waits = || {
+        let t0 = std::time::Instant::now();
+        while q.sh_spend_status().expect("on").phase != Some("wait") {
+            assert!(t0.elapsed() < Duration::from_secs(30), "a round ends");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    };
+    waits();
+    assert!(!scan.is_finished(), "the backfill keeps the thread");
+    use rbitcoin_query::sh_spend_index::{ShSpendPhase, ShSpendPosition};
+    let wait = |phase| ShSpendPosition {
+        phase,
+        at_bytes: None,
+        read_bytes: None,
+        scan: None,
+    };
+    // The thread names the phase before it keeps the time of the line, so
+    // the check waits for its end.
+    stop.store(true, std::sync::atomic::Ordering::SeqCst);
+    scan.join().unwrap();
+    let now = std::time::Instant::now();
+    assert_eq!(q.sh_spend_progress(wait(ShSpendPhase::Wait), now), None);
+    let keys = q.sh_spend.snapshot().expect("on");
+    assert!(keys.scan_done && keys.keys.is_empty(), "{keys:?}");
+    // A start after the scan goes straight to the backfill rounds.
+    q.sh_spend_progress(wait(ShSpendPhase::Scan), now);
+    stop.store(false, std::sync::atomic::Ordering::SeqCst);
+    let again = spawn_sh_spend_scan(&q, &config, &stop)
+        .expect("after the scan the flag starts the backfill thread");
+    waits();
+    assert!(!again.is_finished(), "the backfill keeps the thread");
+    stop.store(true, std::sync::atomic::Ordering::SeqCst);
+    again.join().unwrap();
+    assert_eq!(q.sh_spend.snapshot().expect("on"), keys, "no second scan");
+    drop(q);
+    drop(dir);
 }
