@@ -75,6 +75,7 @@ pub mod open_address;
 pub mod page_guard;
 #[doc(hidden)]
 pub mod point_table;
+pub mod read_count;
 #[doc(hidden)]
 pub mod readonly_map;
 #[doc(hidden)]
@@ -92,6 +93,7 @@ pub mod scripthash_overflow;
 #[doc(hidden)]
 pub mod scripthash_pages;
 #[doc(hidden)]
+#[doc(hidden)]
 pub mod scripthash_slabs;
 #[doc(hidden)]
 pub mod scripthash_sorted_head;
@@ -99,6 +101,7 @@ pub mod scripthash_sorted_head;
 pub mod seg_pair;
 #[doc(hidden)]
 pub mod segmented_head;
+pub mod sh_census;
 #[doc(hidden)]
 pub mod sorted_run;
 #[doc(hidden)]

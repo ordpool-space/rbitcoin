@@ -274,7 +274,7 @@ pub fn history_items_to_tx_json(
         let tx = build_tx_json(query, item.tx_fk, network, Some(view))?;
         bytes = bytes.saturating_add(size(&tx));
         out.push(tx);
-        if out.len() > HISTORY_TXS_PAGE && bytes > HISTORY_TXS_MAX_BYTES {
+        if counted && bytes > HISTORY_TXS_MAX_BYTES {
             return Ok(None);
         }
     }
