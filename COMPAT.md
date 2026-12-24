@@ -50,7 +50,7 @@ On/off costs and start/IBD/tip behavior: [`docs/operator/storage.md`](./docs/ope
 wait on SH materialize.
 
 **Scripthash index availability.** Address and scripthash reads can be refused with two more 503 bodies.
-Both mean "ask again".
+Both mean "ask again". The spend index's own refusals follow them.
 
 ### scripthash index rebuilding
 
@@ -81,6 +81,27 @@ A request already running when the rewrite starts is refused after it finishes r
 Retry at once, or after a short pause.
 
 Neither body means the data is wrong, and neither is a reason to rescan the wallet.
+
+### scripthash spend index
+
+With `--sh-spend-index`, an Esplora read of a script above `--max-sh-creates` that the spend index cannot answer is **503** `text/plain` with one of three fixed bodies. Each starts with `scripthash spend index: `, so a client detects the class from that prefix and the cause from the rest.
+
+| Body | Cause | `Retry-After` |
+|---|---|---|
+| `scripthash spend index: building` | the script is not tracked yet, its spend history is not complete, or the index has no applied height yet | `60` |
+| `scripthash spend index: page read budget exceeded` | a page read more than `--max-sh-creates × 3` store pages, or `/utxo` or the stats would read more than `--max-sh-creates × 3 × 10 / 13` creates plus spending transactions | none: asking again gives the same answer |
+| `scripthash spend index: view too far ahead` | the page's view is more than 8 blocks above the index's applied height, or those blocks alone read more than a page may | `10` |
+
+They are answered on the paged routes in both orders, on `/utxo` and on the stats, for an address and for a scripthash. A cursor that is not in the script's history is **422** `after_txid not found` before any of them. Without `--sh-spend-index`, on Electrum and on the `/internal` routes the cap answers as it does otherwise (`scripthash join exceeds --max-sh-creates`).
+
+An answer the spend index serves decodes the transactions that pay the script, and two bodies of the cap bound that. Both are **503** without `Retry-After`: asking again gives the same answer.
+
+| Body | Cause |
+|---|---|
+| `scripthash join exceeds --max-sh-creates (a transaction paying the script has <outputs> outputs, cap <N>)` | a transaction the answer has to decode, on a page one of its rows, pays the script and has more than N outputs in total |
+| `scripthash join exceeds --max-sh-creates (at least <outputs> outputs, cap <N>)` | the transactions of a page pay the script more than N times beyond once each |
+
+A page above such a transaction ends before it with a small enough `limit`, and the rows below it are read with it as the cursor or in the other order. A transaction that only spends from the script is listed whatever its output count.
 
 ### Query surface intent: wallet clients, plus 0.8 electrs drop-in
 
@@ -127,11 +148,24 @@ A create is a transaction that pays the script, not an output. The unix-socket
 `/history` lists; see the `/internal/*` row.
 
 `--sh-spend-index` (default **off**, needs `--sh-index` and a cap above 0) keeps the spending transactions of every script above `--max-sh-creates`.
-The index keeps the cap it was first built with: after a start with a lower one, a script between the two is not tracked.
+The index keeps the cap it was first built with: after a start with a lower one, a script between the two is not tracked and gets the cap's **503**.
 A background scan after catch-up finds the scripts already above it, and a script that crosses it later is tracked from that block.
 A background backfill fills each tracked script's history, at the read budget `--sh-spend-backfill-read-kib-s`.
 Health `GET /progress` carries its state as `sh_spend_index` ([`docs/operator/operations.md`](./docs/operator/operations.md#scripthash-spend-index)).
-No route reads the index: every read above the cap is refused with or without it.
+
+Once a script's history in the index is complete, the Esplora `/address/:address` and `/scripthash/:hash` pages (`/txs`, `/txs/chain`, `/txs/summary`, every cursor, both orders) answer above the cap with the body the uncapped join gives.
+Until then they answer one of the bodies under [scripthash spend index](#scripthash-spend-index).
+The index must hold every block up to at most 8 blocks below the page's view; those are read from the blocks, with a read budget of their own of the size of a page's.
+A page may read `N * 3` store pages of 4 KiB (30000 at the default cap), what a join of N creates reads at 3 pages each.
+It reads the create list and the spend lists from the cursor's block on, never whole.
+Its rows take the output bounds of a page of a short list above, with the same two bodies.
+A page that reads more is refused.
+Above `--heavy-sh-creates` creates plus spending transactions a page takes the heavy turn.
+Electrum keeps the cap.
+
+`/utxo` and the stats of the same script are answered from the index as well, under the same 8-block gap and heavy turn.
+They read every create and every spending transaction, so their bound is on entries: at most `N * 3 * 10 / 13` creates plus spending transactions (23076 at the default cap).
+Above it they are `page read budget exceeded`, before the lists are read.
 
 **Coins only.** Scripthash balance, Electrum `listunspent`, Esplora `/utxo`,
 the funded and spent counts in Esplora `chain_stats` and `mempool_stats`,
@@ -868,7 +902,7 @@ The path cursor is `/:last_seen_txid`, and mempool.space `?after_txid=` works (u
 Mempool rows stay on `/txs` and `/txs/mempool`.
 A page, in either order, of a script with no more creates than the page limit and no more than 25 is served above the `--max-sh-creates` create count. It still takes that cap's output bounds: a transaction paying the script with more outputs than the cap is refused before it is decoded, and the page is refused once its transactions pay the script more than the cap of times beyond once each (**503**).
 A longer list, at any cursor and in either order, takes the cap from its create count before the list is read.
-Unpaged stats and `/utxo` still **503**.
+With `--sh-spend-index`, a script whose spend history is complete is served above the cap from that index, and so are its unpaged stats and `/utxo` (see the flag). Otherwise they **503**.
 
 ### `/block/:hash/txs/summary`
 

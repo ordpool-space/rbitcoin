@@ -104,7 +104,7 @@ Clean smoke:
 | `--electrum-idle-timeout SECS` | `electrum_idle_timeout=` | **600** — an Electrum connection that sends no request for SECS is closed (1 to 86400). Pushes to it do not count, so a wallet that subscribes and waits must ping within SECS. Writes to a client that stops reading still stall out at 120 s. NixOS `services.rbitcoin.electrum.idleTimeout` (null omits the flag) |
 | `--electrum-max-sp-subs N` | `electrum_max_sp_subs=` | **16** — `blockchain.silentpayments.subscribe` addresses per Electrum connection (>= 1). One address is one Silent Payments wallet. Each scans every new block, and each subscribe may scan the chain from its start. |
 | `--electrum-max-conn-per-source N` | `electrum_max_conn_per_source=` | **16** — concurrent Electrum connections one source address may hold: IPv4 `/32`, IPv6 `/64`. **0** turns the cap off. Loopback peers and `--wallet-trusted-proxy` addresses are exempt, so a local reverse proxy must enforce its own per-client limit. More than 16 wallets behind one NAT or CGNAT address share the cap; raise it for such a network. |
-| `--max-sh-creates N` | `max_sh_creates=` | **10000**: unpaged SH join above N is refused (503 / JSON-RPC error). **0** is unlimited. A page, in either order, of a script with no more creates than the page limit (at most 25) still returns above the create count; that page still takes the output bounds (a transaction with more than N outputs, or more than N outputs paying the script beyond one per transaction, is refused). Any other page, including the first page of a script above the cap, and a `from_height` window, take the cap and, above it, are refused. |
+| `--max-sh-creates N` | `max_sh_creates=` | **10000**: unpaged SH join above N is refused (503 / JSON-RPC error). **0** is unlimited. A page, in either order, of a script with no more creates than the page limit (at most 25) still returns above the create count; that page still takes the output bounds (a transaction with more than N outputs, or more than N outputs paying the script beyond one per transaction, is refused). Any other page, including the first page of a script above the cap, and a `from_height` window, take the cap and, above it, are refused, except that Esplora answers them from `--sh-spend-index`. |
 | `--heavy-sh-creates N` | `heavy_sh_creates=` | **10000**: an unpaged SH join above N waits until no other such join runs, across every Electrum and Esplora client. **0** turns the wait off. Matters once `--max-sh-creates` is raised above it. NixOS `services.rbitcoin.heavyShCreates` (null omits the flag) |
 | `--sh-spend-index` | `sh_spend_index=` | **off**: keep the spending transactions of each script above `--max-sh-creates` ([Scripthash spend index](#scripthash-spend-index)). Needs `--sh-index` and a cap above 0 |
 | `--sh-spend-backfill-read-kib-s N` | `sh_spend_backfill_read_kib_s=` | **1024**: KiB/s of their own disk reads that the spend index's background scan and backfill may take (>= 1) |
@@ -617,7 +617,8 @@ its history.
   reorg replaced and applies the missing ones, scripts that crossed the
   threshold in them included (`sh-spend-index: caught up`). Up to 8 blocks are
   applied at the start, more by the background thread at the same budget;
-  until it is through, that thread applies the blocks that connect as well.
+  until it is through, that thread applies the blocks that connect as well
+  and reads are refused.
 - **Start after an unclean stop:** a table write that a crash cut leaves
   `store/scripthash_spend.dirty`, and the next start builds the index from
   scratch.
@@ -629,10 +630,15 @@ its history.
   WARN line naming the error, `/progress` shows it as `disabled_reason`, and
   the next start builds the index from scratch.
 - **A lower `--max-sh-creates`:** the index keeps the threshold it was built
-  with. A script between the two is not tracked. To
+  with. A script between the two is not tracked and gets the cap's refusal. To
   track it, stop the node, delete `store/scripthash_spend.*` and start again.
 - **Turning it off:** start without the flag and delete
   `store/scripthash_spend.*`.
+- **Reads above the cap:** Esplora answers the pages, `/utxo` and the stats of
+  a tracked script with a complete history from these lists. What it answers
+  and refuses is in [`COMPAT.md`](../../COMPAT.md#scripthash-spend-index).
+  Each such page logs `sh-spend-index: reader page` at INFO with its rows,
+  reads and pages, and an unpaged read logs `sh-spend-index: reader join`.
 
 The thread logs `sh-spend-index: progress phase=…` when its phase changes
 (`scan`, `script`, `pass`, `merge`, `wait` between rounds) and every 10 minutes

@@ -90,8 +90,9 @@ info:
     Address and scripthash routes need `--sh-index`. Without it they return
     **503** `scripthash index disabled`. Unpaged stats and `/utxo` above
     `--max-sh-creates` are **503**; a short paged history request is still
-    served, while a full newest-first page reads every create and takes the
-    cap. On the unix
+    served, while a full page reads every create and takes the cap. With
+    `--sh-spend-index`, pages, stats and `/utxo` above the cap are answered from
+    that index; its 503 bodies start with `scripthash spend index: `. On the unix
     socket, `/internal/address/{address}` and `/internal/scripthash/{scripthash}`
     answer those stats without the `--max-sh-creates` 503.
 
@@ -742,7 +743,7 @@ paths:
         Not in Blockstream Esplora API.md; shaped like mempool.space
         `/address/:addr/txs/summary`. Confirmed only, 25 per page unless `limit` says otherwise, newest first unless `order=asc`.
         A short page is served above `--max-sh-creates`; a full page reads every
-        create and takes the cap.
+        create and takes the cap, or is answered from `--sh-spend-index`.
       parameters:
         - { $ref: "#/components/parameters/Address" }
         - { $ref: "#/components/parameters/AfterTxid" }

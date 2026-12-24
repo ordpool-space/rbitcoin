@@ -11,16 +11,16 @@ use super::*;
 /// Two scripts whose scripthashes differ in their 16-byte keys and agree
 /// in `mix_key16` (`0x596e44b097e72201`): `<8 bytes> OP_DROP OP_TRUE`, the
 /// 8 bytes found by a collision search.
-const P: &[u8] = &[
+pub(super) const P: &[u8] = &[
     0x08, 0xe8, 0xdb, 0xf7, 0xc1, 0xd5, 0x21, 0xa1, 0xbe, 0x75, 0x51,
 ];
-const Q: &[u8] = &[
+pub(super) const Q: &[u8] = &[
     0x08, 0x2b, 0xca, 0x0e, 0xec, 0xe1, 0xc8, 0xb5, 0xb1, 0x75, 0x51,
 ];
 
 /// P above the threshold in a sealed main shard, then Q paid three times
 /// and once spent, all before the index is on: Q's creates join P's list.
-fn shared_slot(label: &str) -> (TempDir, Query, Gen) {
+pub(super) fn shared_slot(label: &str) -> (TempDir, Query, Gen) {
     let (dir, q) = new_query(label);
     let mut g = Gen::default();
     g.first(&q);

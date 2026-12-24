@@ -1446,6 +1446,9 @@ pub fn sh_at_view<T>(
     missing: T,
     client: Option<&str>,
 ) -> Result<(T, Option<rbitcoin_query::ChainView>), Response> {
+    // Above `--max-sh-creates`, a script with a complete spend history
+    // answers from the spend index. Electrum keeps the cap.
+    let _reader = rbitcoin_query::sh_spend_reader::allow_sh_spend_reader();
     if asof.is_some() {
         let view = sh_pin(st, asof)?;
         let Some(v) = view.as_ref() else {
@@ -1634,6 +1637,9 @@ pub fn sh_stats_json(
     let mempool_stats = if asof.is_some() {
         zeros
     } else if let Some(mp) = st.mempool.as_ref() {
+        // The confirmed coins a pooled tx spends: from the spend index above
+        // the cap, as the chain stats.
+        let _reader = rbitcoin_query::sh_spend_reader::allow_sh_spend_reader();
         st.with_sh_join(client, sh, |slot| {
             rbitcoin_electrum::scripthash_mempool_stats_slot(&st.query, mp, sh, slot).map(|s| {
                 json!({
@@ -1925,9 +1931,6 @@ pub fn summary_page_sh(
         }
     }
     let filter = spec.filter(after);
-    if let Err(e) = st.query.refuse_oldest_first_over_cap(sh, &filter) {
-        return store_err(e);
-    }
     let (page, view) = match sh_at_view(
         st,
         sh,
@@ -2010,9 +2013,6 @@ pub fn chain_page_sh(
     client: Option<&str>,
 ) -> Response {
     let filter = spec.filter(after);
-    if let Err(e) = st.query.refuse_oldest_first_over_cap(sh, &filter) {
-        return store_err(e);
-    }
     let (page, view) = match sh_at_view(
         st,
         sh,

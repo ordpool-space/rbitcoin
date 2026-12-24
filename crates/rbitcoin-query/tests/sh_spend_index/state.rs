@@ -306,6 +306,33 @@ fn a_degrade_during_the_backfill_keeps_the_index() {
     assert_whole(&q, A);
 }
 
+/// A start with a lower `--max-sh-creates`: a script between it and the
+/// threshold the index was built with is not tracked and never will be, so
+/// it answers the cap, not that it is being built.
+#[test]
+fn a_script_below_the_threshold_answers_the_cap() {
+    use rbitcoin_query::sh_spend_reader::allow_sh_spend_reader;
+    let (_dir, q) = new_query("shss-lower-cap");
+    let mut g = Gen::default();
+    g.first(&q);
+    g.pay_each(&q, A, 30);
+    g.pay_each(&q, B, 8);
+    q.set_sh_spend_index(true).unwrap();
+    activate(&q);
+    round(&q);
+    q.set_max_sh_creates(5);
+    let _allow = allow_sh_spend_reader();
+    let view = q.pin_sh_chain_view().unwrap().unwrap();
+    assert!(matches!(
+        q.sh_spend_reader_or_refusal(&script_hash(B), 8, &view)
+            .err(),
+        Some(QueryError::ShCreatesCap { creates: 8, cap: 5 })
+    ));
+    assert!(q
+        .sh_spend_reader_or_refusal(&script_hash(A), 30, &view)
+        .is_ok());
+}
+
 /// A long gap is not closed by a start or a block connect. Reads wait and
 /// the status is not ready, until the background step has closed it.
 #[test]
@@ -366,6 +393,7 @@ fn a_start_that_cannot_write_its_files_leaves_the_index_off() {
     assert!(reason.is_some_and(|r| r.contains(&e)), "{e}");
     g.spend(&q, &a[..2], 1);
     let view = q.pin_sh_chain_view().unwrap().expect("sh view");
+    let _allow = rbitcoin_query::sh_spend_reader::allow_sh_spend_reader();
     let read = q.scripthash_listunspent_in(&script_hash(A), &view);
     assert!(
         matches!(read, Err(QueryError::ShCreatesCap { .. })),
