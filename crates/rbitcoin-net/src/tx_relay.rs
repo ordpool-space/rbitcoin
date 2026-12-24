@@ -4237,12 +4237,23 @@ impl MempoolHub {
         *self.between_relay_reads.lock().unwrap() = Some(Box::new(hook));
     }
 
-    /// Run `hook` once after the next single admit has committed and released
-    /// the pool.
+    /// Run `hook` once after the next single admit, or the next restored
+    /// conflict, has committed and released the pool.
     #[cfg(debug_assertions)]
     #[doc(hidden)]
     pub fn set_after_commit(&self, hook: impl FnOnce() + Send + 'static) {
         *self.after_commit.lock().unwrap() = Some(Box::new(hook));
+    }
+
+    /// Runs the hook [`Self::set_after_commit`] installed, once.
+    fn run_after_commit(&self) {
+        #[cfg(debug_assertions)]
+        {
+            let hook = self.after_commit.lock().unwrap().take();
+            if let Some(hook) = hook {
+                hook();
+            }
+        }
     }
 
     /// Run `hook` once on the thread that next verifies `txid`'s scripts,
@@ -5103,13 +5114,7 @@ impl MempoolHub {
             lock_us = lock_us.saturating_add(t_lock.elapsed().as_micros() as u64);
             (committed, unsaved)
         };
-        #[cfg(debug_assertions)]
-        {
-            let hook = self.after_commit.lock().unwrap().take();
-            if let Some(hook) = hook {
-                hook();
-            }
-        }
+        self.run_after_commit();
         if unsaved {
             self.persist_unbroadcast();
         }
@@ -5549,7 +5554,9 @@ impl MempoolHub {
     /// it before script verify.
     ///
     /// A local one no broadcast has queued yet is queued here: it is a new
-    /// entry, so the settle of the admit that held the old one skips it.
+    /// entry, so the settle of the admit that held the old one skips it. Its
+    /// orphans are promoted, also when its relay rows were still there. Both
+    /// are left to the other admit when that brought the txid back since.
     ///
     /// Boxed because a failed re-admit calls this again. An `async fn` would
     /// be an infinitely sized future.
@@ -5570,26 +5577,22 @@ impl MempoolHub {
                         let hub = Arc::clone(self);
                         let tx_pub = tx.clone();
                         let txid = result.txid;
-                        let publish = crate::reactor::off_pool(move || {
-                            if hub.relay_indexed(&result.txid) {
+                        let live = crate::reactor::off_pool(move || {
+                            if hub.relay_indexed(&txid) {
                                 hub.unindex_evicted(&result.evicted);
                                 hub.unindex_absent(&result.replaced);
-                                None
                             } else {
-                                Some((result, prevouts, tx_pub))
-                            }
-                        })
-                        .await;
-                        let published = publish.is_some();
-                        let hub = Arc::clone(self);
-                        crate::reactor::off_pool(move || {
-                            if let Some((result, prevouts, tx_pub)) = publish {
                                 hub.publish_indexed(&tx_pub, &result, &prevouts);
                             }
-                            hub.kick_isolated_if_live(&[txid]);
+                            let g = hub.lock_read();
+                            let live = pooled_by_own_admit(&g, &result);
+                            if live {
+                                hub.kick_isolated_in(&g, &[txid]);
+                            }
+                            live
                         })
                         .await;
-                        if published {
+                        if live {
                             self.promote_orphans_async(txid).await;
                         }
                     }
@@ -5642,8 +5645,12 @@ impl MempoolHub {
         let committed = crate::reactor::off_pool_budgeted(move || {
             let utxo = hub.utxo_provider();
             let sample = hub.sample_chain_coins(&tx_c, &utxo);
-            let mut g = hub.lock_write();
-            hub.commit_rechecked(&mut g, tx_c, prep, &utxo, None, &sample)
+            let committed = {
+                let mut g = hub.lock_write();
+                hub.commit_rechecked(&mut g, tx_c, prep, &utxo, None, &sample)
+            };
+            hub.run_after_commit();
+            committed
         })
         .await;
         match committed.result {

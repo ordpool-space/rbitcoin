@@ -29,3 +29,6 @@ Fixed
   of sending on. A peer's transaction does not count as local or unbroadcast,
   and the first admit does not announce the second one's transaction again. A
   peer that fetched the first one does not end the resending of the second.
+- **A restored transaction lets its orphans in.** When a failed package brings
+  back a transaction it had replaced, orphans waiting for that one are
+  admitted at once, also when its relay rows were still there.
