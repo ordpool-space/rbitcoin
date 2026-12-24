@@ -2407,6 +2407,7 @@ impl Query {
             return Ok(round);
         }
         todo.sort_unstable();
+        let mut waiting = 0u32;
         for (_, sh) in todo {
             self.sh_spend_progress_now(ShSpendPhase::Script, None);
             let mut p = pacer();
@@ -2421,11 +2422,19 @@ impl Query {
                     break;
                 }
                 None => {
-                    round.stopped |= self
+                    let waits = self
                         .sh_spend_live_from_pending(&sh)
                         .is_some_and(|l| self.spend_slots_written(l).is_err());
+                    waiting += u32::from(waits);
                 }
             }
+        }
+        if waiting > 0 {
+            round.stopped = true;
+            rbitcoin_log::info!(
+                "sh-spend-index: histories of {waiting} scripts wait for the spend slots of a \
+                 confirmed block"
+            );
         }
         Ok(round)
     }
@@ -2453,9 +2462,8 @@ impl Query {
             let Some(live_from) = self.sh_spend_live_from_pending(scripthash) else {
                 return Ok(None);
             };
-            // Not an error, which would turn the index off.
-            if let Err(e) = self.spend_slots_written(live_from) {
-                rbitcoin_log::info!("sh-spend-index: history of a script waits ({e})");
+            // Not an error, which would turn the index off. The round logs it.
+            if self.spend_slots_written(live_from).is_err() {
                 return Ok(None);
             }
             if !self.sh_spend_history_clear_locked(scripthash)? {

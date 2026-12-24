@@ -1534,13 +1534,19 @@ fn assert_histories_whole(q: &Query) {
 /// A confirm write publishes its height before it writes the block's spend
 /// slots. A history read from the slots in between would lack the block's
 /// spends for good, as the live list starts above it. The per-script round
-/// leaves such a script for the next round, with the index on.
+/// leaves such a script for the next round, with the index on, and logs
+/// one line for all of them.
 #[test]
 fn a_script_history_waits_for_the_spend_slots_of_its_last_block() {
     let (dir, q, block) = tracked_at_an_unannotated_block("shsi-slots-script");
+    rbitcoin_log::capture_logs(true);
     let r = round(&q);
+    let logs = rbitcoin_log::take_logs();
+    rbitcoin_log::capture_logs(false);
     assert_waiting(&dir, &q);
     assert!(r.stopped && r.runs.is_empty(), "{r:?}");
+    let waits = logs.iter().filter(|(_, l)| l.contains(" wait")).count();
+    assert_eq!(waits, 1, "two scripts wait: {logs:?}");
 
     block.annotate(&q);
     let r = round(&q);
