@@ -1097,7 +1097,8 @@ impl TxOrigin {
 ///
 /// `replaced` lists conflict txids removed by full-RBF/RBFR when admitting `txid`
 /// (empty when there was no replacement). `replaced_scripthashes` are output
-/// scripthashes of those bodies **before** removal (wallet address-track RBF).
+/// scripthashes of those bodies **before** removal (wallet address-track RBF),
+/// and their input scripthashes too when the pool no longer holds `txid`.
 /// Subscribers that only care about new inventory can ignore both.
 #[derive(Clone, Debug)]
 pub struct MempoolAnnounce {
@@ -1744,8 +1745,9 @@ pub struct Unbroadcast {
     /// Locally submitted txids not yet requested by a peer
     /// (`getmempoolinfo.unbroadcastcount`). Persisted to the sidecar file.
     pub live: HashSet<Txid>,
-    /// Getdata arrived before [`MempoolHub::note_unbroadcast`].
-    early: HashSet<Txid>,
+    /// Getdata arrived before [`MempoolHub::note_unbroadcast`], with the
+    /// [`MempoolHub::published_gen`] it fetched.
+    early: HashMap<Txid, Option<u64>>,
 }
 
 /// Shared mempool + relay gate used by peer sessions and tip confirm.
@@ -2695,7 +2697,7 @@ impl MempoolHub {
             sh_index: Mutex::new(MempoolShIndex::new()),
             unbroadcast: Mutex::new(Unbroadcast {
                 live: unbroadcast,
-                early: HashSet::new(),
+                early: HashMap::new(),
             }),
             unbroadcast_file: Mutex::new(()),
             unbroadcast_reattempt_at: AtomicU64::new(0),
@@ -3998,13 +4000,19 @@ impl MempoolHub {
         r: &AcceptResult,
         scripthashes: Vec<[u8; 32]>,
     ) {
-        self.notify_pool_change(tx, r, scripthashes);
+        self.notify_pool_change(tx, r, r.replaced_scripthashes.clone(), scripthashes);
         self.meter_announce.fetch_add(1, Ordering::Relaxed);
         self.enqueue_inv(tx.compute_wtxid(), tx.total_size() as u32);
     }
 
     /// Tell the subscribers which scripthashes and outpoints `r` changed.
-    fn notify_pool_change(&self, tx: &Transaction, r: &AcceptResult, scripthashes: Vec<[u8; 32]>) {
+    fn notify_pool_change(
+        &self,
+        tx: &Transaction,
+        r: &AcceptResult,
+        replaced_scripthashes: Vec<[u8; 32]>,
+        scripthashes: Vec<[u8; 32]>,
+    ) {
         let mut outpoints: Vec<OutPoint> = std::iter::once(tx)
             .chain(r.replaced_txs.iter())
             .flat_map(|t| {
@@ -4018,7 +4026,7 @@ impl MempoolHub {
         let _ = self.announce.send(MempoolAnnounce {
             txid: r.txid,
             replaced: r.replaced.clone(),
-            replaced_scripthashes: r.replaced_scripthashes.clone(),
+            replaced_scripthashes,
             scripthashes,
             outpoints: outpoints.into(),
         });
@@ -4523,7 +4531,10 @@ impl MempoolHub {
     /// already published, and must not reach the wire. A tx an unsettled
     /// admit holds is left to the [`Self::settle`] of that admit.
     fn kick_isolated_if_live(&self, txids: &[Txid]) {
-        let g = self.lock_read();
+        self.kick_isolated_in(&self.lock_read(), txids);
+    }
+
+    fn kick_isolated_in(&self, g: &ActiveMempool, txids: &[Txid]) {
         for txid in txids {
             if g.graph.contains(txid) && !g.is_tentative(txid) {
                 self.kick_isolated(txid);
@@ -5742,14 +5753,40 @@ impl MempoolHub {
     /// The conflicts `r` took out stay out, though the pool no longer holds
     /// `r` itself: drop their rows and tell their subscribers.
     fn publish_replaced(&self, tx: &Transaction, r: &AcceptResult) {
-        self.unindex_absent(&r.replaced);
-        self.notify_replaced(tx, r);
+        let replaced_shs = self.unindex_replaced(r);
+        self.notify_replaced(tx, r, replaced_shs);
     }
 
-    fn notify_replaced(&self, tx: &Transaction, r: &AcceptResult) {
-        if !r.replaced.is_empty() {
-            self.notify_pool_change(tx, r, Vec::new());
+    /// Drop the rows of the conflicts `r` took out, and return the
+    /// scripthashes those rows named, inputs and outputs.
+    fn unindex_replaced(&self, r: &AcceptResult) -> Vec<[u8; 32]> {
+        if r.replaced.is_empty() {
+            return Vec::new();
         }
+        let shs = {
+            let ix = self.sh_index.lock().unwrap();
+            r.replaced
+                .iter()
+                .filter_map(|txid| ix.by_tx.get(txid))
+                .flatten()
+                .copied()
+                .collect()
+        };
+        self.unindex_absent(&r.replaced);
+        shs
+    }
+
+    /// Tell the subscribers of the conflicts `r` took out, when `r` itself is
+    /// not announced. `shs` are the scripthashes of their rows: without the
+    /// new tx's own, nothing else names the scripts they spent.
+    fn notify_replaced(&self, tx: &Transaction, r: &AcceptResult, mut shs: Vec<[u8; 32]>) {
+        if r.replaced.is_empty() {
+            return;
+        }
+        shs.extend_from_slice(&r.replaced_scripthashes);
+        shs.sort_unstable();
+        shs.dedup();
+        self.notify_pool_change(tx, r, shs, Vec::new());
     }
 
     /// Index and announce. Orphan promotion is the caller's job: the sync
@@ -5763,13 +5800,13 @@ impl MempoolHub {
     /// Relay index for one committed tx. Fee-flow metering is separate so a
     /// pair can be one chunk sample.
     fn index_for_relay(&self, tx: &Transaction, r: &AcceptResult, prevouts: &[TxOut]) {
-        self.unindex_absent(&r.replaced);
+        let replaced_shs = self.unindex_replaced(r);
         debug_assert!(
             !r.evicted.contains(&r.txid),
             "a successful admit is not in its own eviction set"
         );
         self.unindex_evicted(&r.evicted);
-        if !self.publish_if_pooled(tx, r, prevouts) {
+        if !self.publish_if_pooled(tx, r, prevouts, replaced_shs) {
             return;
         }
         self.reorg_servable.lock().unwrap().remove(&r.wtxid);
@@ -5787,10 +5824,16 @@ impl MempoolHub {
     ///
     /// The conflicts such a tx replaced are out all the same, so their
     /// scripthashes and outpoints are still notified.
-    fn publish_if_pooled(&self, tx: &Transaction, r: &AcceptResult, prevouts: &[TxOut]) -> bool {
+    fn publish_if_pooled(
+        &self,
+        tx: &Transaction,
+        r: &AcceptResult,
+        prevouts: &[TxOut],
+        replaced_shs: Vec<[u8; 32]>,
+    ) -> bool {
         let g = self.lock_read();
         if !pooled_by_own_admit(&g, r) {
-            self.notify_replaced(tx, r);
+            self.notify_replaced(tx, r, replaced_shs);
             return false;
         }
         let seq = self.next_relay_seq.fetch_add(1, Ordering::Relaxed);
@@ -7384,11 +7427,11 @@ impl MempoolHub {
         let mut ids = Vec::with_capacity(accepted.len());
         for (i, (tx, r)) in txs.iter().zip(accepted.iter()).enumerate() {
             self.meter_accept_wall(per, true);
-            self.unindex_absent(&r.replaced);
+            let replaced_shs = self.unindex_replaced(r);
             self.unindex_evicted(&r.evicted);
             // Same relay-age clock as an individual admit (`mempool_limit.py` INV).
             let prevouts = prevouts.get(i).map(Vec::as_slice).unwrap_or(&[]);
-            if !self.publish_if_pooled(tx, r, prevouts) {
+            if !self.publish_if_pooled(tx, r, prevouts, replaced_shs) {
                 continue;
             }
             self.push_recent(tx, r);
@@ -8469,13 +8512,15 @@ impl MempoolHub {
 
     /// `admit` is done: what it left in the pool stays. Wakes the local
     /// broadcasts waiting on one of its members, and queues the local ones
-    /// for isolated broadcast, a spender from another submit included.
+    /// for isolated broadcast, a spender from another submit included. One
+    /// lock covers both, so a later admit of a freed txid is not queued here.
     pub fn settle(&self, admit: Tentative) {
-        let freed = self.lock_write().settle_tentative(admit.id);
-        self.tentative_settled.notify_waiters();
-        if self.isolated_broadcast() {
-            self.kick_isolated_if_live(&freed);
+        {
+            let mut g = self.lock_write();
+            let freed = g.settle_tentative(admit.id);
+            self.kick_isolated_in(&g, &freed);
         }
+        self.tentative_settled.notify_waiters();
     }
 
     /// [`Self::settle`] off the reactor.
@@ -9780,9 +9825,11 @@ impl MempoolHub {
 
     /// `sendrawtransaction` origin: rebroadcast until a peer getdata's it.
     /// A getdata that already won the publish-to-note race is not put back.
+    /// One that fetched an earlier publication of the txid does not count.
     pub fn note_unbroadcast(&self, txid: Txid) {
+        let published = self.published_gen(&txid);
         let mut u = self.unbroadcast.lock().unwrap();
-        if u.early.remove(&txid) {
+        if u.early.remove(&txid) == Some(published) {
             return;
         }
         u.live.insert(txid);
@@ -10030,13 +10077,23 @@ impl MempoolHub {
     /// If the note has not run yet, remember the getdata so the note does not
     /// put the tx back.
     pub fn mark_broadcast(&self, txid: &Txid) {
+        let published = self.published_gen(txid);
         let mut u = self.unbroadcast.lock().unwrap();
         if !u.live.remove(txid) {
-            u.early.insert(*txid);
+            u.early.insert(*txid, published);
             return;
         }
         drop(u);
         self.persist_unbroadcast();
+    }
+
+    /// Accept generation of the relay row of `txid`. A txid that left and was
+    /// published again has another one. Takes no pool lock: a getdata is
+    /// served on a reactor thread.
+    fn published_gen(&self, txid: &Txid) -> Option<u64> {
+        let ix = self.relay_index.lock().unwrap();
+        let wtxid = ix.wtxid_by_txid.get(txid)?;
+        ix.accept_gen.get(wtxid).copied()
     }
 
     /// Re-INV still-unbroadcast local txs (15m due-now).

@@ -10,7 +10,8 @@ Fixed
 - **A transaction that leaves the mempool right after its admit is not
   announced.** When a block or another witness takes it out before it is
   published, it gets no relay or scripthash rows. Subscribers of the
-  transactions it replaced still hear that those are gone.
+  transactions it replaced still hear that those are gone, also those of the
+  scripts they spent.
 - **A package is not rolled back because the pool is busy.** Its check for
   evicted members runs under the lock of the trim, so a writer that comes
   right after it no longer looks like an eviction. A member that is back in
@@ -26,4 +27,5 @@ Fixed
   a local transaction leaves the mempool and a peer or a second submit brings
   its txid back at once, the isolated broadcast of the first one stops instead
   of sending on. A peer's transaction does not count as local or unbroadcast,
-  and the first admit does not announce the second one's transaction again.
+  and the first admit does not announce the second one's transaction again. A
+  peer that fetched the first one does not end the resending of the second.
