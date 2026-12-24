@@ -11712,6 +11712,64 @@ fn a_settle_queues_under_the_lock_that_frees() {
     assert_eq!(*probe.got_pool.lock().unwrap(), [false]);
 }
 
+/// A local member was replaced before its package was done, and came back when
+/// the replacement was undone. It is queued then, with or without relay rows,
+/// and not a second time by the settle.
+#[test]
+fn a_restored_member_is_broadcast() {
+    let (_store, _dir, _q, cbs, hub) = pad_relay_hub(3);
+    hub.set_isolated_broadcast(true);
+    for (coin, indexed) in [(cbs[0], false), (cbs[1], true)] {
+        let tx = spend_true(coin, 10_000, op_true_script());
+        let txid = tx.compute_txid();
+        let before = hub.isolated_queued();
+        let admit = hub.begin_tentative();
+        block_on(hub.accept_tx_defer_trim_async(tx.clone(), admit)).expect("the member");
+        if !indexed {
+            hub.remove_relay_maps(&txid);
+        }
+        assert_eq!(hub.relay_indexed(&txid), indexed);
+        hub.lock_write()
+            .remove_txid_tree(&txid, rbitcoin_mempool::Removal::Undo);
+        block_on(hub.restore_replaced_async(vec![tx]));
+        assert!(hub.contains(&txid));
+        assert_eq!(hub.isolated_queued(), before + 1, "indexed: {indexed}");
+        hub.settle(admit);
+        assert_eq!(hub.isolated_queued(), before + 1, "queued twice");
+    }
+}
+
+/// A member left, and a submit of its own brought it back. A local tx that
+/// spends it is not held by the package, whose settle does not queue it.
+#[test]
+fn a_spender_of_a_returned_member_is_not_held_by_its_first_admit() {
+    let (_store, _dir, _q, cbs, hub) = pad_relay_hub(12);
+    hub.set_isolated_broadcast(true);
+    let parent = spend_true(cbs[0], 10_000, op_true_script());
+    let pid = parent.compute_txid();
+    let child = spend_vout(OutPoint::new(pid, 0), COINBASE_SAT - 30_000);
+    let admit = hub.begin_tentative();
+    block_on(hub.accept_tx_defer_trim_async(parent.clone(), admit)).expect("the member");
+    hub.lock_write()
+        .remove_txid_tree(&pid, rbitcoin_mempool::Removal::Undo);
+    hub.admit_from(&parent, TxOrigin::Local).expect("local");
+    let before = hub.isolated_queued();
+    let at_settle = Arc::new(Mutex::new(None));
+    let (hub_h, seen) = (Arc::clone(&hub), Arc::clone(&at_settle));
+    hub.set_after_commit(move || {
+        hub_h.settle(admit);
+        *seen.lock().unwrap() = Some(hub_h.isolated_queued());
+    });
+    hub.admit_from(&child, TxOrigin::Local)
+        .expect("its spender");
+    assert_eq!(
+        *at_settle.lock().unwrap(),
+        Some(before),
+        "the settle queued it"
+    );
+    assert_eq!(hub.isolated_queued(), before + 1);
+}
+
 /// Another witness of a txid takes over its relay rows. None of the first
 /// witness's stay behind.
 #[test]

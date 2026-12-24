@@ -1070,7 +1070,8 @@ impl ActiveMempool {
     }
 
     /// Taking a tentative parent back takes its spenders with it, so a
-    /// spender just committed is held by the parent's admits too.
+    /// spender just committed is held by the parent's admits too. A hold on an
+    /// earlier entry of the parent does not count: that admit leaves this one.
     fn inherit_tentative(&mut self, txid: Txid, seq: u64, tx: &Transaction) {
         if self.tentative.is_empty() {
             return;
@@ -1078,8 +1079,12 @@ impl ActiveMempool {
         let admits: Vec<u64> = tx
             .input
             .iter()
-            .filter_map(|i| self.tentative.get(&i.previous_output.txid))
-            .flatten()
+            .filter_map(|i| {
+                let parent = &i.previous_output.txid;
+                let holds = self.tentative.get(parent)?;
+                Some((holds, self.graph.get(parent)?.seq))
+            })
+            .flat_map(|(holds, live)| holds.iter().filter(move |h| h.seq == live))
             .map(|h| h.admit)
             .collect();
         for admit in admits {
