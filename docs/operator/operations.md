@@ -106,6 +106,9 @@ Clean smoke:
 | `--electrum-max-conn-per-source N` | `electrum_max_conn_per_source=` | **16** — concurrent Electrum connections one source address may hold: IPv4 `/32`, IPv6 `/64`. **0** turns the cap off. Loopback peers and `--wallet-trusted-proxy` addresses are exempt, so a local reverse proxy must enforce its own per-client limit. More than 16 wallets behind one NAT or CGNAT address share the cap; raise it for such a network. |
 | `--max-sh-creates N` | `max_sh_creates=` | **10000**: unpaged SH join above N is refused (503 / JSON-RPC error). **0** is unlimited. A page, in either order, of a script with no more creates than the page limit (at most 25) still returns above the create count; that page still takes the output bounds (a transaction with more than N outputs, or more than N outputs paying the script beyond one per transaction, is refused). Any other page, including the first page of a script above the cap, and a `from_height` window, take the cap and, above it, are refused. |
 | `--heavy-sh-creates N` | `heavy_sh_creates=` | **10000**: an unpaged SH join above N waits until no other such join runs, across every Electrum and Esplora client. **0** turns the wait off. Matters once `--max-sh-creates` is raised above it. NixOS `services.rbitcoin.heavyShCreates` (null omits the flag) |
+| `--sh-spend-index` | `sh_spend_index=` | **off**: keep the spending transactions of each script above `--max-sh-creates` ([Scripthash spend index](#scripthash-spend-index)). Needs `--sh-index` and a cap above 0 |
+| `--sh-spend-backfill-read-kib-s N` | `sh_spend_backfill_read_kib_s=` | **1024**: KiB/s of their own disk reads that the spend index's background scan and backfill may take (>= 1) |
+| `--sh-spend-backfill-pause-ms N` | `sh_spend_backfill_pause_ms=` | **0**: extra sleep after each wave of that backfill |
 | `--sp-tweaks` | `sp_tweaks=` | **off** — thin BIP-352 tweak index (`sp_tweaks.*`). IBD seals it from the taproot origin when the flag is on from the start. A later enable still materializes after catch-up on `rbtc-idx-wb` (with block filters, one read of Class A). New tips are sealed on the confirm write thread once the watermark has caught the chain. Heights not yet sealed are served by the naive walk. With `--prune-seqsigwit`, a later enable is allowed before taproot, and after taproot once every height from that origin through the dropped range is sealed or still inside the keep window (`--prune-seqsigwit-keep-heights`, default 288). It is refused when the watermark does not already cover every height that has been dropped or will be dropped. Prune can be turned on after the index is built when that watermark already covers every height the cut will drop. Confirm then seals tweaks from the wire block even when the filter watermark is behind. Omitting this flag while the index files exist and `--prune-seqsigwit` is on logs how many blocks remain before the index cannot be enabled again. A caught-up index has the keep depth (default 288). The error that refuses a first enable over a short index says to delete `store/sp_tweaks.idx` and `store/sp_tweaks.body`, to catch the index up without `--prune-seqsigwit` and then turn prune on, or to raise `--prune-seqsigwit-keep-heights` until the index covers the drop. An interrupted cut, while the witness stem still names rows, says to restart with a wider keep or to delete those index files. A proposed advance on a stem that is already cut, when the witness that the index still covers is on disk, says to raise `--prune-seqsigwit-keep-heights` until the index covers the drop, or to delete those index files. Raising the keep does not bring back witness the recorded prune height already dropped. Once the index is at or below that recorded height, the error says only to delete the index. An unpruned node logs a tweak enable failure and still starts. With prune on, a silent-payment scan and `blockchain.tweaks.subscribe` read the sealed index. An unsealed tip still in the keep window is built from that window. A height the index does not cover is an error. Neither falls through to the witness walk. Unpruned, a later enable still backfills on `rbtc-idx-wb` from `seqsigwit.body` |
 | `--sp-tweaks-dust SATS` | `sp_tweaks_dust=` | **1000** — omit served P2TR outs with `value <= SATS` (`0` = serve all; **545** matches Cake electrs at its 546 floor) |
 | `--electrum-listen [ADDR]` | `electrum_listen=` | disabled; omit ADDR → `127.0.0.1:50001`. Address/scripthash methods need `--sh-index` |
@@ -582,6 +585,59 @@ mv /mnt/nvme/rbtc/store/blockfilter.idx /mnt/nvme/rbtc/store/blockfilter.body \
 **Advanced** IO/perf tunables may still use `RBITCOIN_*` (see below); they are
 **not required** for normal signet/mainnet sync or tip follow.
 
+## Scripthash spend index
+
+`rbitcoin-node --sh-index --sh-spend-index`
+
+For each script with more creates than a threshold the node keeps the
+transactions that spend the script's outputs, in a second scripthash table
+`store/scripthash_spend.{body,head,ovf}`, and the tracked scripts in
+`store/scripthash_spend.keys`. The threshold is `--max-sh-creates` when the
+index is first built and stays with the index.
+
+A tracked script has a height `live_from`. Its live list holds the best-chain
+transactions spending its outputs above `live_from`; those at or below it are
+its history.
+
+- **Scan:** after `node: catch-up complete` a background thread reads the
+  scripthash heads for scripts above the threshold, at
+  `--sh-spend-backfill-read-kib-s`. Blocks keep connecting meanwhile. The
+  position is in `store/scripthash_spend.scan`, and a restart goes on from
+  there.
+- **Per block:** a script a block pays that now has more creates than the
+  threshold is tracked from that block, and the block's spends of tracked
+  scripts are appended. A disconnect removes them.
+- **History backfill:** after the scan the same thread fills the histories at
+  the same budget: script by script, fewest creates first, or in one
+  sequential pass over every output of the chain when that reads less. Other
+  reads of the node do not count against the budget. The pass keeps its state in `store/scripthash_spend.pass/` and goes on after a
+  restart. Scripts tracked later are filled in a later round, one every 60 s.
+- **Restart without the flag:** blocks connected in such a run are missing
+  from the live lists. The next start with the flag takes out the blocks a
+  reorg replaced and applies the missing ones, scripts that crossed the
+  threshold in them included (`sh-spend-index: caught up`). Up to 8 blocks are
+  applied at the start, more by the background thread at the same budget;
+  until it is through, that thread applies the blocks that connect as well.
+- **Start after an unclean stop:** a table write that a crash cut leaves
+  `store/scripthash_spend.dirty`, and the next start builds the index from
+  scratch.
+- **Rebuild of the scripthash index:** the background thread stops
+  while the node rebuilds the create lists and goes on afterwards. Nothing it
+  read across the rebuild is kept.
+- **Errors:** an error in this index never stops the chain, the create index
+  or the start of the node. The index turns off for the rest of the run with a
+  WARN line naming the error, `/progress` shows it as `disabled_reason`, and
+  the next start builds the index from scratch.
+- **A lower `--max-sh-creates`:** the index keeps the threshold it was built
+  with. A script between the two is not tracked. To
+  track it, stop the node, delete `store/scripthash_spend.*` and start again.
+- **Turning it off:** start without the flag and delete
+  `store/scripthash_spend.*`.
+
+The thread logs `sh-spend-index: progress phase=…` when its phase changes
+(`scan`, `script`, `pass`, `merge`, `wait` between rounds) and every 10 minutes
+within one. `/progress` carries the same state ([Progress](#progress)).
+
 ## Logging
 
 Operational logs go to **stderr** with UTC timestamps:
@@ -875,6 +931,18 @@ later, which keeps running into `following`.
 They count committed heights, so each ends once its index passes the tip.
 Following the tip one block at a time registers no stage. The counters are per
 process, which matters only when several nodes share one (tests).
+
+With `--sh-spend-index` the body also carries `sh_spend_index` (`null` without
+the flag):
+
+| Field | Meaning |
+|---|---|
+| `ready` | the scan ended, every tracked script's history is complete, and the live lists hold every block up to at most 8 below the scripthash index |
+| `phase` | `scan`, `script`, `pass`, `merge` or `wait`; `null` before the thread's first report |
+| `scan_done` | the scan for scripts already above the threshold ended |
+| `tracked`, `history_done`, `history_pending` | tracked scripts, and those whose history is and is not complete |
+| `done`, `total`, `percent` | position in the scan (8-byte head words), in the pass (bytes) or in the merge (scripts), `null` in the other phases |
+| `disabled_reason` | why the index is off for the rest of the run, or `null` |
 
 `/readyz` still answers with the phase alone (`not ready: indexing`); poll
 `/progress` for how far along it is. With `--metrics`, every running stage is
