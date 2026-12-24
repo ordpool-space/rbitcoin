@@ -23,6 +23,7 @@ use rbitcoin_store::{script_hash, InputParent, InputRecord, OutputRecord, TxReco
 use std::sync::atomic::AtomicBool;
 
 mod catch_up;
+mod files;
 mod naming;
 mod output_cap;
 mod outputs_probe;

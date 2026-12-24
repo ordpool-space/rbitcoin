@@ -1221,11 +1221,8 @@ impl Query {
         if !self.sh_spend_index_enabled() {
             return;
         }
-        match self.sh_spend_undo_inner(height, tx_fks) {
-            Ok(()) => self
-                .sh_spend
-                .set_applied(|a| a.map(|x| x.min(height.0.saturating_sub(1)))),
-            Err(e) => self.disable_sh_spend(&format!("disconnect at height {}", height.0), &e),
+        if let Err(e) = self.sh_spend_undo_inner(height, tx_fks) {
+            self.disable_sh_spend(&format!("disconnect at height {}", height.0), &e);
         }
     }
 
@@ -1326,44 +1323,43 @@ impl Query {
         self.store.path().join(SH_SPEND_APPLIED_NAME)
     }
 
+    /// The applied height and the keys go to disk before the lists change.
     fn sh_spend_undo_inner(&self, height: Height, tx_fks: &[Fk]) -> Result<(), QueryError> {
-        let table_guard = self.sh_spend.table_read();
-        let Some(table) = table_guard.as_ref() else {
-            return Ok(());
-        };
         let Some(keys) = self.sh_spend.snapshot() else {
             return Ok(());
         };
-        // The block's spends sit in the live list of a script tracked from
-        // below it and in the history of one tracked from it or above.
-        let rows = self.sh_block_rows(tx_fks, |k| keys.keys.contains_key(k))?;
-        let groups: Vec<([u8; 32], Vec<Fk>)> = rows
-            .into_iter()
-            .filter(|(_, b)| !b.spends.is_empty())
-            .map(|(sh, b)| {
-                let key = if keys.keys[&sh] < height.0 {
-                    sh_spend_live_key(&sh)
-                } else {
-                    sh_spend_history_key(&sh)
-                };
-                (key, b.spends.iter().map(|s| s.spender_fk).collect())
-            })
-            .collect();
-        if !groups.is_empty() {
-            table.unlink_creates_batch(&groups)?;
-            table.commit_deferred_empty_heads()?;
-        }
         let below = height.0.saturating_sub(1);
-        let mut g = self.sh_spend.keys_write();
-        if let Some(k) = g.as_mut() {
-            for l in k.keys.values_mut() {
-                if *l >= height.0 {
-                    *l = below;
-                }
+        // The block's spends sit in the live list of a script tracked from
+        // below it and in the history of one tracked from it or above. For a
+        // script live from the block below they can be in either.
+        let rows = self.sh_block_rows(tx_fks, |k| keys.keys.contains_key(k))?;
+        let mut groups: Vec<([u8; 32], Vec<Fk>)> = Vec::new();
+        for (sh, b) in rows.into_iter().filter(|(_, b)| !b.spends.is_empty()) {
+            let fks: Vec<Fk> = b.spends.iter().map(|s| s.spender_fk).collect();
+            let live_from = keys.keys[&sh];
+            if live_from < height.0 {
+                groups.push((sh_spend_live_key(&sh), fks.clone()));
+            }
+            if live_from >= below {
+                groups.push((sh_spend_history_key(&sh), fks));
             }
         }
-        drop(g);
-        self.sh_spend.dirty.store(true, AtomicOrdering::SeqCst);
+        self.sh_spend.set_applied(|a| a.map(|x| x.min(below)));
+        if keys.keys.values().any(|l| *l >= height.0) {
+            if let Some(k) = self.sh_spend.keys_write().as_mut() {
+                for l in k.keys.values_mut() {
+                    *l = (*l).min(below);
+                }
+            }
+            self.sh_spend.dirty.store(true, AtomicOrdering::SeqCst);
+        }
+        self.persist_sh_spend_inner()?;
+        let table_guard = self.sh_spend.table_read();
+        let Some(table) = table_guard.as_ref().filter(|_| !groups.is_empty()) else {
+            return Ok(());
+        };
+        table.unlink_creates_batch(&groups)?;
+        table.commit_deferred_empty_heads()?;
         Ok(())
     }
 
@@ -1378,30 +1374,37 @@ impl Query {
         }
     }
 
+    /// The applied height on disk is never ahead of the keys file and the
+    /// lists: one that goes down is written first, one that goes up last.
     pub(crate) fn persist_sh_spend_inner(&self) -> Result<(), QueryError> {
         let applied = self.sh_spend.applied_height();
+        let written = *self
+            .sh_spend
+            .written
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if written.is_some_and(|w| applied < w) {
+            self.write_sh_spend_applied(applied)?;
+        }
         if let Some(table) = self.sh_spend.table_read().as_ref() {
             table.flush()?;
         }
-        self.write_sh_spend_applied(applied)?;
-        if !self.sh_spend.dirty.swap(false, AtomicOrdering::SeqCst) {
-            return Ok(());
+        if self.sh_spend.dirty.swap(false, AtomicOrdering::SeqCst) {
+            if let Some(keys) = self.sh_spend.snapshot() {
+                // The scan position names keys the keys file holds, so it is
+                // written after it, from the same snapshot.
+                let written = rbitcoin_store::file::write_synced_tmp_rename(
+                    &self.sh_spend_keys_path(),
+                    &keys.encode(),
+                )
+                .and_then(|()| self.write_sh_spend_scan(&keys));
+                if let Err(e) = written {
+                    self.sh_spend.dirty.store(true, AtomicOrdering::SeqCst);
+                    return Err(e);
+                }
+            }
         }
-        let Some(keys) = self.sh_spend.snapshot() else {
-            return Ok(());
-        };
-        // The scan position names keys the keys file holds, so it is
-        // written after it, from the same snapshot.
-        let written = rbitcoin_store::file::write_synced_tmp_rename(
-            &self.sh_spend_keys_path(),
-            &keys.encode(),
-        )
-        .and_then(|()| self.write_sh_spend_scan(&keys));
-        if let Err(e) = written {
-            self.sh_spend.dirty.store(true, AtomicOrdering::SeqCst);
-            return Err(e);
-        }
-        Ok(())
+        self.write_sh_spend_applied(applied)
     }
 
     /// [`SH_SPEND_SCAN_NAME`] for `keys.scan`; removed when there is none.
