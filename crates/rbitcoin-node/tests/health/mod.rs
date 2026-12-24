@@ -253,6 +253,7 @@ fn progress_body_carries_the_spend_index_state() {
             done: Some(1),
             total: Some(3),
             disabled_reason: None,
+            unspent_sets: None,
             totals: None,
         }),
     );
@@ -269,6 +270,7 @@ fn progress_body_carries_the_spend_index_state() {
             "total": 3,
             "percent": 33.33,
             "disabled_reason": null,
+            "unspent_sets": null,
             "totals": null,
         })
     );
@@ -292,6 +294,7 @@ fn progress_body_carries_the_totals() {
             done: None,
             total: None,
             disabled_reason: None,
+            unspent_sets: None,
             totals: Some(ShTotalsProgress {
                 kept: 1,
                 skipped: 2,

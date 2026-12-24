@@ -27,6 +27,33 @@ pub fn scripthash_utxos(
     Ok(out)
 }
 
+/// [`scripthash_utxos`] for Esplora `/utxo`: [`Query::sh_utxos_limit`] checks
+/// the confirmed list and the list after the mempool overlay. A script with a
+/// kept unspent set ([`Query::sh_unspent_listunspent`]) takes its confirmed
+/// list from it. Empty on an empty chain.
+pub fn scripthash_utxos_limited(
+    read: &JoinedRead<'_>,
+    sh: &[u8; 32],
+    slot: &mut Option<Arc<ShJoinSlot>>,
+) -> Result<Vec<ScriptHashUtxo>, QueryError> {
+    let query = read.query();
+    let Some(view) = read.pin(ChainViewKind::ScriptHash)? else {
+        return Ok(Vec::new());
+    };
+    query.sh_utxos_limit_from_totals(sh, &view)?;
+    let mut out = match query.sh_unspent_listunspent(sh, &view)? {
+        Some(kept) => kept,
+        None if read.is_at_block() => query.scripthash_listunspent_in(sh, &view)?,
+        None => query.scripthash_listunspent_slot_in(sh, slot, &view)?,
+    };
+    query.sh_utxos_limit(sh, out.len())?;
+    if !read.is_at_block() {
+        overlay_mempool_utxos(&mut out, read, sh)?;
+        query.sh_utxos_limit(sh, out.len())?;
+    }
+    Ok(out)
+}
+
 fn overlay_mempool_utxos(
     out: &mut Vec<ScriptHashUtxo>,
     read: &JoinedRead<'_>,
