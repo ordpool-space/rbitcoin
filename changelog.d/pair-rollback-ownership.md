@@ -31,4 +31,9 @@ Fixed
   peer that fetched the first one does not end the resending of the second.
 - **A restored transaction lets its orphans in.** When a failed package brings
   back a transaction it had replaced, orphans waiting for that one are
-  admitted at once, also when its relay rows were still there.
+  judged once everything it had replaced is back, also when its relay rows
+  were still there.
+- **An unbroadcast note stays with its own submit.** A transaction that left
+  the mempool and came back through another submit, for example an Electrum
+  broadcast, no longer inherits the note of the first one, which let it out to
+  peers that did not ask for transactions.

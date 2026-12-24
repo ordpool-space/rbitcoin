@@ -958,10 +958,10 @@ fn sendraw_after_accept(
     // `-blocksonly` leaves P2P relay off but RPC still accepts
     // (`p2p_blocksonly.py` sendrawtransaction).
     match accepted {
-        Ok(rbitcoin_net::LocalBroadcast::Admitted) => {
-            mp.note_unbroadcast(tx.compute_txid());
+        Ok(rbitcoin_net::LocalBroadcast::Admitted(seq)) => {
+            mp.note_admit_unbroadcast(tx.compute_txid(), seq);
             // `-blocksonly`: accept-time announce is skipped (relay off + not
-            // yet unbroadcast). `note_unbroadcast` queues the tx again; wake
+            // yet unbroadcast). the note queues the tx again; wake
             // sessions so inbound peers INV (`p2p_blocksonly.py:48`). When
             // relay is on, leave the 30s inbound age gate alone
             // (`mempool_reorg` / `mempool_unbroadcast`).
@@ -1779,7 +1779,7 @@ fn submitpackage_apply(
     for (tx, row) in eval_txs.iter().zip(outcome.rows) {
         match row.result {
             Ok(ok) => {
-                mp.note_unbroadcast(ok.txid);
+                mp.note_admit_unbroadcast(ok.txid, ok.seq);
                 for old in &ok.replaced {
                     replaced.push(hash_hex_display(&old.to_byte_array()));
                 }

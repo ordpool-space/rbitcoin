@@ -9151,8 +9151,11 @@ pub async fn on_tx(
                         .await;
                     if let Ok(r) = &result {
                         if !mp_task.relay_enabled() {
-                            let (mp_note, txid) = (Arc::clone(&mp_task), r.txid);
-                            crate::reactor::off_pool(move || mp_note.note_unbroadcast(txid)).await;
+                            let (mp_note, txid, seq) = (Arc::clone(&mp_task), r.txid, r.seq);
+                            crate::reactor::off_pool(move || {
+                                mp_note.note_admit_unbroadcast(txid, seq)
+                            })
+                            .await;
                             mp_task.notify_inv_flush();
                             if let (Some(h), Some(ph)) = (hub_arc.as_ref(), peers.as_ref()) {
                                 flush_tx_invs(h, ph.as_ref());
