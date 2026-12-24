@@ -330,7 +330,7 @@ impl<'q> ShWaveScan<'q> {
                 let wave = q.expand_create_fks_wave(&scripthash, chunk, need)?;
                 self.account_wave(&wave)?;
                 creates.extend(wave);
-                Ok(())
+                Ok(true)
             },
         )?;
         Ok(creates)
@@ -888,6 +888,45 @@ impl Query {
         fks: &[Fk],
         need: ShJoinNeed,
     ) -> Result<Vec<ScriptHashOutpoint>, QueryError> {
+        self.expand_create_fks_wave_inner(scripthash, fks, need, &mut |_| Ok(()))
+    }
+
+    /// [`Self::expand_create_fks_wave`], adding to `siblings` every other
+    /// output script of the creates whose head word is `scripthash`'s
+    /// ([`Self::sh_same_head_word`]), once.
+    #[doc(hidden)]
+    pub fn expand_create_fks_wave_siblings(
+        &self,
+        scripthash: &[u8; 32],
+        fks: &[Fk],
+        need: ShJoinNeed,
+        siblings: &mut Vec<[u8; 32]>,
+    ) -> Result<Vec<ScriptHashOutpoint>, QueryError> {
+        let (epoch, tagger) = self.sh_slot_tagger()?;
+        let tags = tagger.tags(scripthash);
+        let mut near = |sh: &[u8; 32]| {
+            if tagger.matches(&tags, sh)
+                && !siblings.contains(sh)
+                && self.sh_same_head_word(scripthash, sh)?
+            {
+                siblings.push(*sh);
+            }
+            Ok(())
+        };
+        let out = self.expand_create_fks_wave_inner(scripthash, fks, need, &mut near)?;
+        self.sh_epoch_holds(epoch)?;
+        Ok(out)
+    }
+
+    /// `other` sees every output script of the creates that is not
+    /// `scripthash`'s.
+    fn expand_create_fks_wave_inner(
+        &self,
+        scripthash: &[u8; 32],
+        fks: &[Fk],
+        need: ShJoinNeed,
+        other: &mut dyn FnMut(&[u8; 32]) -> Result<(), QueryError>,
+    ) -> Result<Vec<ScriptHashOutpoint>, QueryError> {
         if fks.is_empty() {
             return Ok(Vec::new());
         }
@@ -937,7 +976,12 @@ impl Query {
             };
             let height = heights[i].unwrap_or(0);
             for (vout, o) in outs.iter().enumerate() {
-                if script_hash(&o.script) != *scripthash || electrs_skips_script(&o.script) {
+                let sh = script_hash(&o.script);
+                if sh != *scripthash {
+                    other(&sh)?;
+                    continue;
+                }
+                if electrs_skips_script(&o.script) {
                     continue;
                 }
                 out.push(ScriptHashOutpoint {
@@ -1229,12 +1273,12 @@ impl Query {
     /// create's `n_out` is read from `create.loc` metadata without decoding
     /// the body; a create whose `n_out` alone exceeds the budget is a wave of
     /// its own (its whole output body decodes at once). `inspect` runs per
-    /// create before its wave is decoded.
-    fn for_each_create_wave(
+    /// create before its wave is decoded. `false` from `wave` ends the walk.
+    pub(crate) fn for_each_create_wave(
         &self,
         fks: &[Fk],
         mut inspect: impl FnMut(u64) -> Result<(), QueryError>,
-        mut wave: impl FnMut(&[Fk]) -> Result<(), QueryError>,
+        mut wave: impl FnMut(&[Fk]) -> Result<bool, QueryError>,
     ) -> Result<(), QueryError> {
         let wave_budget = self.sh_join_wave_budget();
         for chunk in fks.chunks(SH_JOIN_WAVE) {
@@ -1248,13 +1292,17 @@ impl Query {
                 let n_out = loc.map_or(1, |l| u64::from(l.n_out));
                 inspect(n_out)?;
                 if i > start && decoded.saturating_add(n_out) > wave_budget {
-                    wave(&chunk[start..i])?;
+                    if !wave(&chunk[start..i])? {
+                        return Ok(());
+                    }
                     start = i;
                     decoded = 0;
                 }
                 decoded = decoded.saturating_add(n_out);
             }
-            wave(&chunk[start..])?;
+            if !wave(&chunk[start..])? {
+                break;
+            }
         }
         Ok(())
     }
@@ -2055,7 +2103,7 @@ impl Query {
 
     /// The stored genesis coinbase, once [`Query::set_genesis_coinbase_txid`]
     /// named it and the genesis block is stored.
-    fn genesis_coinbase_fk(&self) -> Result<Option<Fk>, QueryError> {
+    pub(crate) fn genesis_coinbase_fk(&self) -> Result<Option<Fk>, QueryError> {
         if let Some(fk) = self.genesis_coinbase_fk.get() {
             return Ok(Some(*fk));
         }

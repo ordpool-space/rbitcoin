@@ -1463,6 +1463,7 @@ impl Query {
 
         unindex_sh_ram_head(&mut self.sh.ram_head.lock().unwrap(), job);
         drop(publish);
+        self.sh_spend_apply(job.height, job.header_fk, &job.records);
         self.set_sh_indexed_through_height(Some(job.height.0));
         self.sh
             .applied_max_fk
@@ -1510,6 +1511,7 @@ impl Query {
         let st = self.confirm_stats();
         crate::note_confirm(&st.sh_sync_ns, t0.elapsed().as_nanos() as u64);
         crate::note_confirm(&st.sh_sync_n, 1);
+        self.persist_sh_spend();
         self.store.scripthash.note_include_hwm(want)?;
         self.sh_run.publish_seal_watermark(want)?;
         *last = std::time::Instant::now();
@@ -1910,6 +1912,7 @@ impl Query {
             .map(|rec| rec.hash)
             .unwrap_or([0u8; 32]);
         let tx_fks = self.block_tx_fks(height)?;
+        let spends_undone = self.sh_spend_undo(height, &tx_fks);
 
         // SH is optional: a fault here degrades the index, it never fails the
         // disconnect. While degraded the unlink is skipped; the rebuild reads
@@ -1933,6 +1936,10 @@ impl Query {
             self.forget_disconnected_seqsigwit_pin(height.0);
         }
         shrunk?;
+        // No view of this block is live any more, so no reader takes its
+        // spent coins for unspent. A stop or an error before this leaves the
+        // spends listed, which changes no answer (`sh_spend_undone`).
+        self.sh_spend_undone(spends_undone);
         // The tip is already lower. Clear the flush list and move the seal
         // before any later error. A seal that still names this height would
         // prune a file the new tip still keeps.

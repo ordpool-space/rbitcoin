@@ -201,6 +201,8 @@ pub struct ShDegraded {
     readers: Arc<ShReaders>,
     build: ShBuildOwner,
     rebuild_failures: AtomicU64,
+    /// Up by one on every degrade, after the flag and before any wipe.
+    epoch: AtomicU64,
 }
 
 impl Default for ShDegraded {
@@ -214,6 +216,7 @@ impl Default for ShDegraded {
             readers: Arc::new(ShReaders::default()),
             build: ShBuildOwner::default(),
             rebuild_failures: AtomicU64::new(0),
+            epoch: AtomicU64::new(0),
         }
     }
 }
@@ -229,6 +232,28 @@ impl Query {
     #[inline]
     pub fn sh_frozen(&self) -> bool {
         self.sh_degraded.readers.frozen.load(Ordering::SeqCst) > 0
+    }
+
+    /// The create lists as they are now, for background work that reads them
+    /// over a long time without a [`ShReadGuard`], which would hold a rebuild
+    /// back. [`StoreError::Stale`] while they are degraded.
+    pub(crate) fn sh_epoch(&self) -> Result<u64, QueryError> {
+        let epoch = self.sh_degraded.epoch.load(Ordering::SeqCst);
+        if self.sh_degraded() {
+            return Err(StoreError::Stale("scripthash index degraded"));
+        }
+        Ok(epoch)
+    }
+
+    /// Every read of the create lists since [`Self::sh_epoch`] returned
+    /// `epoch` saw them whole: a degrade comes before the wipe of a rebuild.
+    /// [`StoreError::Stale`] otherwise.
+    #[doc(hidden)]
+    pub fn sh_epoch_holds(&self, epoch: u64) -> Result<(), QueryError> {
+        if self.sh_epoch()? != epoch {
+            return Err(StoreError::Stale("scripthash index was rebuilt"));
+        }
+        Ok(())
     }
 
     fn sh_bump_generation(&self) {
@@ -372,6 +397,7 @@ impl Query {
     pub fn mark_sh_degraded(&self, reason: &str) {
         let first = !self.sh_degraded.flag.swap(true, Ordering::AcqRel);
         if first {
+            self.sh_degraded.epoch.fetch_add(1, Ordering::SeqCst);
             // After the flag: a reader that reads this generation also reads
             // the flag set, so it is refused rather than admitted unchecked.
             self.sh_bump_generation();
@@ -682,7 +708,7 @@ impl Query {
     /// appender lock, runs the Class A collect + pack (SH enqueue is off while
     /// degraded), syncs the new head's SEAL and `include_hwm`, re-arms
     /// write-behind from the new `include_hwm` as a restart does, and only
-    /// then clears the flag and removes the marker. Returns `Ok(false)` when
+    /// then removes the marker and clears the flag. Returns `Ok(false)` when
     /// there was nothing to do.
     /// On error the node stays degraded and the caller may retry. Cancel
     /// leaves it degraded.
@@ -720,7 +746,7 @@ impl ShRebuild<'_> {
     }
 
     /// Like [`Self::publish`], invoking `on_serving` right after readers are
-    /// re-admitted and before the degraded marker is cleared.
+    /// re-admitted.
     #[doc(hidden)]
     pub fn publish_observed(self, on_serving: impl FnOnce(&Query)) -> Result<(), QueryError> {
         let q = self.query;
@@ -746,9 +772,8 @@ impl ShRebuild<'_> {
                 return Err(e);
             }
             q.sh_bump_generation();
-            q.sh_degraded.flag.store(false, Ordering::Release);
-            drop(appender);
-            on_serving(q);
+            // Before the flag: a fault from here on degrades the index again
+            // and keeps its own marker and reason.
             if let Err(e) = q.clear_sh_degraded_marker() {
                 // Kept: the next open wipes a healthy index, which is safe.
                 rbitcoin_log::warn!("scripthash degraded marker not removed: {e}");
@@ -757,6 +782,16 @@ impl ShRebuild<'_> {
                 .reason
                 .lock()
                 .unwrap_or_else(|e| e.into_inner()) = None;
+            q.sh_degraded.flag.store(false, Ordering::Release);
+            // The blocks connected while degraded applied no spends.
+            q.sh_spend_catch_up_locked(None);
+            drop(appender);
+            if q.sh_degraded() {
+                return Err(StoreError::Corrupt(
+                    "scripthash index degraded again as its rebuild published",
+                ));
+            }
+            on_serving(q);
         }
         rbitcoin_log::warn!(
             "scripthash index: rebuild done in {:?}; address routes serve again",

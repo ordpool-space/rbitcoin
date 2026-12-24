@@ -26,8 +26,9 @@ const SEEDS_PER_SALT: u32 = 8;
 #[doc(hidden)]
 pub const MIX_FOOTER_LEN: usize = 24;
 
+/// How one MPHF file tags its keys.
 #[derive(Clone, Copy)]
-enum MixKey {
+pub(crate) enum MixKey {
     Legacy,
     Keyed { k0: u64, k1: u64 },
 }
@@ -66,7 +67,7 @@ impl MixKey {
     }
 
     #[inline]
-    fn mix(self, key: &ShHeadKey) -> u64 {
+    pub(crate) fn mix(self, key: &ShHeadKey) -> u64 {
         match self {
             Self::Legacy => mix_key16(key),
             Self::Keyed { k0, k1 } => siphash24::Hash::hash_to_u64_with_keys(k0, k1, key),
@@ -123,6 +124,10 @@ impl MphfHead {
 
     pub fn flush(&self) -> Result<(), StoreError> {
         crate::file::sync_file_data(&self.val_file, || val_path(&self.base))
+    }
+
+    pub(crate) fn mixer(&self) -> MixKey {
+        self.mix
     }
 
     #[doc(hidden)]

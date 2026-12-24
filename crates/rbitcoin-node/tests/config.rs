@@ -1463,3 +1463,42 @@ fn version_bits_params_set_a_deployment() {
         "{err}"
     );
 }
+
+#[test]
+fn sh_spend_backfill_flags_apply() {
+    use rbitcoin_query::sh_spend_backfill::DEFAULT_SH_SPEND_BACKFILL_READ_KIB_S;
+    let mut c = NodeConfig::default();
+    assert_eq!(
+        c.sh_spend_backfill_throttle.read_kib_s,
+        DEFAULT_SH_SPEND_BACKFILL_READ_KIB_S
+    );
+    assert_eq!(c.sh_spend_backfill_throttle.pause, Duration::ZERO);
+    c.apply_kv("sh_spend_backfill_read_kib_s", "4096").unwrap();
+    assert_eq!(c.sh_spend_backfill_throttle.read_kib_s, 4096);
+    assert!(c.apply_kv("sh_spend_backfill_read_kib_s", "0").is_err());
+    c.apply_kv("sh_spend_backfill_pause_ms", "25").unwrap();
+    assert_eq!(
+        c.sh_spend_backfill_throttle.pause,
+        Duration::from_millis(25)
+    );
+}
+
+#[test]
+fn sh_spend_index_needs_the_scripthash_index_and_a_cap() {
+    let mut c = NodeConfig::default().with_datadir(tmp());
+    assert!(!c.sh_spend_index);
+    c.apply_kv("sh_spend_index", "1").unwrap();
+    assert!(c.sh_spend_index);
+    let err = c.validate().unwrap_err().to_string();
+    assert!(err.contains("--sh-spend-index needs --sh-index"), "{err}");
+    c.apply_kv("sh_index", "1").unwrap();
+    c.validate().expect("spend index with --sh-index");
+    c.apply_kv("max_sh_creates", "0").unwrap();
+    let err = c.validate().unwrap_err().to_string();
+    assert!(
+        err.contains("--sh-spend-index needs --max-sh-creates above 0"),
+        "{err}"
+    );
+    c.apply_kv("sh_spend_index", "0").unwrap();
+    c.validate().expect("off");
+}
