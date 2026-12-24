@@ -123,6 +123,34 @@ fn height_asc_page_stops_when_the_first_row_fills_it() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// A block between the create count and the list read makes the list longer
+/// than the page. The read is refused at the cap like any longer list, not
+/// answered from part of it.
+#[test]
+fn a_list_that_grows_past_the_page_after_its_count_takes_the_cap() {
+    let (dir, q, _, _) = chain(2);
+    q.set_max_sh_creates(2);
+    let mut filter = HistoryFilter::open();
+    filter.limit = Some(2);
+    filter.order = HistoryOrder::HeightAsc;
+    let view = q.pin_sh_chain_view().unwrap().expect("view");
+    let page = q
+        .scripthash_history_filtered_in(&sh(), &filter, &view)
+        .unwrap();
+    assert_eq!(page.rows.len(), 2, "the counted list fits the page");
+    let tip = q.header_at_height(Height(1)).unwrap().expect("tip");
+    let (header, cb) = coinbase(2, tip.0, Some(tip.1.hash));
+    q.connect_block(Height(2), &header, &[cb]).unwrap();
+    q.apply_sh_pending().unwrap();
+    let view = q.pin_sh_chain_view().unwrap().expect("view");
+    let grown = q.sh_join_limited(&sh(), ShJoinNeed::HISTORY, None, &view, Some(&filter));
+    assert!(matches!(
+        grown,
+        Err(rbitcoin_store::StoreError::ShCreatesCap { creates: 3, cap: 2 })
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// Cap 0 never skips the join. A cap below the create count does. Deleting
 /// either `if` would skip an uncapped script or fill a capped one.
 #[test]
@@ -553,4 +581,268 @@ fn a_join_read_while_its_block_is_disconnected_is_not_kept() {
             .unwrap();
     };
     assert_eq!(key(&tip_only), [0; 32]);
+}
+
+/// `outs[h]` outputs paying [`sh`] in the coinbase of block `h`.
+fn wide_chain(
+    label: &str,
+    outs: &[usize],
+) -> (rbitcoin_query::testutil::TempDir, rbitcoin_query::Query) {
+    let (dir, q) = rbitcoin_query::testutil::tiny_query_labeled(label);
+    let mut prev = Fk::NULL;
+    let mut parent = None;
+    for (h, n) in outs.iter().enumerate() {
+        let (header, mut ta) = coinbase(h as u32, prev, parent);
+        ta.outputs = vec![ta.outputs[0].clone(); *n];
+        ta.tx.output_count = *n as u32;
+        parent = Some(header.hash);
+        prev = q.connect_block(Height(h as u32), &header, &[ta]).unwrap();
+    }
+    q.apply_sh_pending().unwrap();
+    (dir, q)
+}
+
+fn esplora_page(order: HistoryOrder, limit: usize, after_txid: Option<[u8; 32]>) -> HistoryFilter {
+    HistoryFilter {
+        limit: Some(limit),
+        order,
+        ..HistoryFilter::esplora_chain_page(after_txid)
+    }
+}
+
+/// The rows of a page read as a request with an open join slot reads it,
+/// and as an `asof` request does.
+fn both_reads(
+    q: &rbitcoin_query::Query,
+    filter: &HistoryFilter,
+) -> [Result<Vec<[u8; 32]>, rbitcoin_store::StoreError>; 2] {
+    let view = q.pin_sh_chain_view().unwrap().expect("view");
+    let txids = |page: rbitcoin_query::scripthash::FilteredHistory<
+        rbitcoin_query::ScriptHashHistoryItem,
+    >| page.rows.iter().map(|r| r.txid).collect();
+    [
+        q.scripthash_history_filtered_slot_in(&sh(), filter, &mut None, &view)
+            .map(txids),
+        q.scripthash_history_filtered_in(&sh(), filter, &view)
+            .map(txids),
+    ]
+}
+
+/// A list no longer than a page is bounded alike in either order, live and
+/// at an `asof` view: the outputs beyond the first of each transaction
+/// count against the cap, and no transaction past it is decoded.
+#[test]
+fn a_short_page_has_one_output_bound_in_both_orders() {
+    use HistoryOrder::{HeightAsc, NewestFirst};
+    // Nine outputs, seven beyond the first of each transaction.
+    let (_dir, q) = wide_chain("sh-page-short-bound", &[4, 5]);
+    q.set_max_sh_creates(8);
+    for limit in [2, 25, 1000] {
+        let [a, b] = both_reads(&q, &esplora_page(NewestFirst, limit, None));
+        let mut newest = a.unwrap();
+        assert_eq!(b.unwrap(), newest);
+        newest.reverse();
+        for asc in both_reads(&q, &esplora_page(HeightAsc, limit, None)) {
+            assert_eq!(asc.unwrap(), newest, "limit={limit}");
+        }
+        for rest in both_reads(&q, &esplora_page(HeightAsc, limit, Some(newest[0]))) {
+            assert_eq!(rest.unwrap(), newest[1..], "limit={limit}");
+        }
+    }
+    q.set_max_sh_creates(6);
+    let (_dir, wide) = wide_chain("sh-page-wide-tx", &[1, 9]);
+    wide.set_max_sh_creates(8);
+    for order in [NewestFirst, HeightAsc] {
+        for r in both_reads(&q, &esplora_page(order, 25, None)) {
+            let err = r.unwrap_err();
+            assert!(
+                matches!(err, rbitcoin_store::StoreError::ShOutputsCap { .. }),
+                "{order:?}: {err}"
+            );
+        }
+        for r in both_reads(&wide, &esplora_page(order, 25, None)) {
+            let err = r.unwrap_err();
+            assert!(
+                matches!(err, rbitcoin_store::StoreError::ShTxOutputsCap { .. }),
+                "{order:?}: {err}"
+            );
+        }
+    }
+}
+
+/// An oldest-first page orders the whole list by height, so with more
+/// creates than `--heavy-sh-creates` it holds the heavy turn, live and at
+/// an `asof` view.
+#[test]
+fn an_oldest_first_page_of_a_long_list_takes_the_heavy_turn() {
+    let (_dir, q) = wide_chain("sh-page-asc-turn", &[1; 6]);
+    q.set_max_sh_creates(0);
+    q.set_heavy_sh_creates(3);
+    let page = esplora_page(HistoryOrder::HeightAsc, 1, None);
+    let held = std::sync::Arc::clone(&q.heavy_sh_join)
+        .try_acquire_owned()
+        .expect("turn free");
+    for r in both_reads(&q, &page) {
+        assert_eq!(r.unwrap_err().to_string(), "heavy turn busy");
+    }
+    drop(held);
+    for r in both_reads(&q, &page) {
+        assert_eq!(r.unwrap().len(), 1);
+    }
+}
+
+/// A txid confirmed twice (BIP30) is a row per instance. Oldest first the
+/// cursor is the last of them: a walk with any limit ends and repeats no
+/// row. Newest first it is the instance a txid resolves to.
+#[test]
+fn a_txid_confirmed_twice_is_paged_from_its_cursor() {
+    let (dir, q) = rbitcoin_query::testutil::tiny_query_labeled("sh-page-dup");
+    let mut prev = Fk::NULL;
+    let mut parent = None;
+    let mut ids = Vec::new();
+    // Block 5 confirms the coinbase of block 1 again.
+    for h in 0..7u32 {
+        let (header, mut ta) = coinbase(h, prev, parent);
+        if h == 5 {
+            ta = coinbase(1, Fk::NULL, None).1;
+        }
+        ids.push(ta.tx.txid);
+        parent = Some(header.hash);
+        prev = q.connect_block(Height(h), &header, &[ta]).unwrap();
+    }
+    q.apply_sh_pending().unwrap();
+    let view = q.pin_sh_chain_view().unwrap().expect("view");
+    let desc = esplora_page(HistoryOrder::NewestFirst, 25, Some(ids[1]));
+    let scan = q
+        .newest_page_scan(&desc, &view)
+        .unwrap()
+        .expect("confirmed");
+    assert_eq!(scan.high, 5, "rows from the newest instance down");
+    let asc = HistoryOrder::HeightAsc;
+    for rows in both_reads(&q, &esplora_page(asc, 25, None)) {
+        assert_eq!(rows.unwrap(), ids);
+    }
+    for limit in 1..=7 {
+        for read in 0..2 {
+            let mut walked = Vec::new();
+            let mut after = None;
+            loop {
+                let page = both_reads(&q, &esplora_page(asc, limit, after))
+                    .into_iter()
+                    .nth(read)
+                    .unwrap()
+                    .unwrap();
+                let Some(last) = page.last() else { break };
+                after = Some(*last);
+                walked.extend(page);
+                assert!(walked.len() <= ids.len(), "limit={limit}: {walked:?}");
+            }
+            // What a page that ends at the first instance skips.
+            assert!(ids.len() - walked.len() <= 4, "limit={limit}");
+            let mut left = ids.iter();
+            assert!(
+                walked.iter().all(|w| left.any(|x| x == w)),
+                "limit={limit}: in order, none twice"
+            );
+        }
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Every page of an oldest-first walk has the same bound, live and at an
+/// `asof` view: the first is refused when a later one is.
+#[test]
+fn an_oldest_first_walk_has_one_bound() {
+    let (_dir, q) = wide_chain("sh-page-asc-bound", &[1, 1, 4, 4]);
+    q.set_max_sh_creates(8);
+    let first = both_reads(&q, &esplora_page(HistoryOrder::HeightAsc, 1, None));
+    let id = coinbase(0, Fk::NULL, None).1.tx.txid;
+    let second = both_reads(&q, &esplora_page(HistoryOrder::HeightAsc, 1, Some(id)));
+    for r in first.into_iter().chain(second) {
+        let err = r.unwrap_err();
+        assert!(
+            matches!(err, rbitcoin_store::StoreError::ShOutputsCap { .. }),
+            "{err}"
+        );
+    }
+}
+
+/// An oldest-first page of a list that is longer than the page and above
+/// `--max-sh-creates` is refused by the page read itself, live and at an
+/// `asof` view.
+#[test]
+fn an_oldest_first_page_past_the_cap_is_refused() {
+    let (_dir, q, _, _) = chain(4);
+    q.set_max_sh_creates(3);
+    for r in both_reads(&q, &esplora_page(HistoryOrder::HeightAsc, 1, None)) {
+        let err = r.unwrap_err();
+        assert!(
+            matches!(err, rbitcoin_store::StoreError::ShCreatesCap { .. }),
+            "{err}"
+        );
+    }
+}
+
+/// A height-ascending page after a duplicated txid (BIP30) starts at its
+/// last instance, also when the rows after the first fill a page before
+/// the last is joined: its spend slots are in a later peek group than
+/// those of the creates below it.
+#[test]
+fn an_oldest_first_walk_over_a_late_second_instance_ends() {
+    let (dir, q) = rbitcoin_query::testutil::tiny_query_labeled("sh-page-dup-late");
+    q.set_spend_index(true);
+    let mut prev = Fk::NULL;
+    let mut parent = None;
+    let mut want = Vec::new();
+    let mut ids = Vec::new();
+    // Creates at 1, 2 and 3, spends of 2 and 3 at 4 and 5, wide coinbases
+    // paying another script, and the coinbase of block 1 again at 9.
+    for h in 0..10u32 {
+        let (header, mut cb) = coinbase(h, prev, parent);
+        match h {
+            1..=3 => {}
+            9 => cb = coinbase(1, Fk::NULL, None).1,
+            _ => {
+                let n = if h >= 6 { 2000 } else { 1 };
+                cb.outputs = vec![OutputRecord::unspent(1, vec![0x52]); n];
+                cb.tx.output_count = n as u32;
+            }
+        }
+        let mut txs = vec![cb];
+        if h == 4 || h == 5 {
+            let mut spend = txs[0].clone();
+            spend.tx.txid[31] = 0x5e;
+            let create_fk = q.block_tx_fks(Height(h - 2)).unwrap()[0];
+            spend.inputs[0].prev_txid = ids[h as usize - 2];
+            spend.inputs[0].parent = rbitcoin_store::InputParent::Prevout { create_fk, vout: 0 };
+            txs.push(spend);
+        }
+        if (1..=5).contains(&h) || h == 9 {
+            want.push(txs.last().unwrap().tx.txid);
+        }
+        ids.push(txs[0].tx.txid);
+        parent = Some(header.hash);
+        prev = q.connect_block(Height(h), &header, &txs).unwrap();
+    }
+    q.apply_sh_pending().unwrap();
+    assert_eq!(want[0], want[5], "one txid, two instances");
+    for read in 0..2 {
+        let page = |limit, after| {
+            both_reads(&q, &esplora_page(HistoryOrder::HeightAsc, limit, after))
+                .into_iter()
+                .nth(read)
+                .unwrap()
+                .unwrap()
+        };
+        assert_eq!(page(25, None), want);
+        let mut walked = Vec::new();
+        let mut after = None;
+        while let Some(last) = page(4, after).last().copied() {
+            walked.extend(page(4, after));
+            after = Some(last);
+            assert!(walked.len() <= want.len(), "{walked:?}");
+        }
+        assert_eq!(walked, want);
+    }
+    let _ = std::fs::remove_dir_all(&dir);
 }

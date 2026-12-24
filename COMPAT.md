@@ -829,6 +829,14 @@ This row covers stats + `/utxo` + `/txs` + `/txs/mempool` + `/txs/chain[/:last_s
 `?after_txid=` on `/txs` and `/txs/summary` skips through that tx (mempool then chain).
 Unknown or unparseable → **422** `after_txid not found`.
 A mempool-only cursor past the first 50 mempool rows returns the confirmed page.
+`?limit=N` and `?order=asc|desc` (an extension; not in Esplora) on `/txs`, `/txs/chain[/:last_seen_txid]` and `/txs/summary[/:last_seen_txid]` of `/address/:address` and `/scripthash/:hash` set the confirmed page's length and direction.
+`limit` is 1 to **1000** on `/txs` and `/txs/chain` and 1 to **5000** on `/txs/summary`; without it a page is 25 rows.
+A page of more than 25 confirmed full transactions holds at most 4000000 bytes of reply, prevouts and the mempool rows of `/txs` included; above that it is **400** `the page's transactions are over 4000000 bytes, use a smaller limit`.
+`order=desc` is newest first, the default; `order=asc` is oldest first, the exact reverse, and a cursor gives the rows after that tx in that order.
+With `order=asc` a txid confirmed twice (BIP30, two on mainnet) has a row for each; as a cursor it stands for the later one, so a walk ends, and a page that ends at the first passes over the rows between the two.
+Anything else is **400** `limit must be an integer from 1 to <max>` or `order must be asc or desc`.
+On `/txs`, `order=asc` pages the confirmed history only (the mempool rows are on `/txs/mempool`), and with `order=desc` `limit` sets the confirmed part; the mempool part stays up to 50.
+A longer `limit` does not lift `--max-sh-creates`.
 `POST /addresses/txs` and `POST /scripthashes/txs` (and `/txs/summary`) take a JSON array (max **300**; over → **422** `body too long`).
 Unique scripts join once per request and merge newest-first into one page of 25 confirmed rows (mempool rows stay in front on `/txs`, up to 50 per page merged from each script's first 50; continuing through mempool rows beyond 50 requires passing the 50th mempool txid as `?after_txid=`, since a confirmed cursor advances only the confirmed page).
 A later page walks past each script's first 25.
@@ -850,14 +858,14 @@ The error is for a longer hold or one that starts during the read.
 
 **Not** in Blockstream Esplora [`API.md`](https://github.com/Blockstream/esplora/blob/master/API.md).
 The row is compact `{txid, value, height, time, tx_position}` like mempool.space `/address/:addr/txs/summary`.
-It is confirmed only (25/page, newest first, including a multi-script post of that same merged page).
+It is confirmed only (25/page, newest first, including a multi-script post of that same merged page; `?limit=` and `?order=` on the single-script routes, see above).
 The path cursor is `/:last_seen_txid`, and mempool.space `?after_txid=` works (unknown → **422**).
 `value` is net sats for that script in that tx (funded − spent). A multi-script post has one row per tx, its `value` summed over every posted script, as mempool/electrs `e55bd2a` `summary_group` collates the rows of all posted scripts by txid (`collate_summaries`, `src/new_index/schema.rs:657-754`).
 `time` is the confirming header timestamp (`0` if the header is missing).
 `tx_position` is that tx's index in the block.
 Mempool rows stay on `/txs` and `/txs/mempool`.
-A newest page of a script with no more creates than the page limit is served above the `--max-sh-creates` create count. It still takes that cap's output bounds: a transaction paying the script with more outputs than the cap is refused before it is decoded, and the page is refused once its transactions pay the script more than the cap of times beyond once each (**503**).
-A longer list, at any cursor, takes the cap from its create count before the list is read.
+A page, in either order, of a script with no more creates than the page limit and no more than 25 is served above the `--max-sh-creates` create count. It still takes that cap's output bounds: a transaction paying the script with more outputs than the cap is refused before it is decoded, and the page is refused once its transactions pay the script more than the cap of times beyond once each (**503**).
+A longer list, at any cursor and in either order, takes the cap from its create count before the list is read.
 Unpaged stats and `/utxo` still **503**.
 
 ### `/block/:hash/txs/summary`

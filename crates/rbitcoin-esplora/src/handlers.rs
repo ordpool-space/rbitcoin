@@ -1679,17 +1679,27 @@ pub async fn scripthash_txs_chain(
     State(st): State<AppState>,
     Path(sh_hex): Path<String>,
     AsOf(asof): AsOf,
+    AxumQuery(pq): AxumQuery<PageParams>,
     JoinClient(client): JoinClient,
 ) -> Response {
-    spawn_join(move || chain_page(&st, &sh_hex, None, asof, client.as_deref())).await
+    let spec = match parse_page_params(&pq, HISTORY_TXS_MAX_LIMIT) {
+        Ok(v) => v,
+        Err(r) => return r,
+    };
+    spawn_join(move || chain_page(&st, &sh_hex, None, spec, asof, client.as_deref())).await
 }
 
 pub async fn scripthash_txs_chain_cursor(
     State(st): State<AppState>,
     Path((sh_hex, last)): Path<(String, String)>,
     AsOf(asof): AsOf,
+    AxumQuery(pq): AxumQuery<PageParams>,
     JoinClient(client): JoinClient,
 ) -> Response {
+    let spec = match parse_page_params(&pq, HISTORY_TXS_MAX_LIMIT) {
+        Ok(v) => v,
+        Err(r) => return r,
+    };
     let sh = match scripthash_or_400(&sh_hex) {
         Ok(sh) => sh,
         Err(r) => return r,
@@ -1697,17 +1707,24 @@ pub async fn scripthash_txs_chain_cursor(
     let Ok(after) = parse_path_hash32(&last) else {
         return not_found();
     };
-    spawn_join(move || chain_page_sh(&st, &sh, Some(after), asof, client.as_deref())).await
+    spawn_join(move || chain_page_sh(&st, &sh, Some(after), spec, asof, client.as_deref())).await
 }
 
 pub async fn address_txs_chain(
     State(st): State<AppState>,
     Path(addr_s): Path<String>,
     AsOf(asof): AsOf,
+    AxumQuery(pq): AxumQuery<PageParams>,
     JoinClient(client): JoinClient,
 ) -> Response {
+    let spec = match parse_page_params(&pq, HISTORY_TXS_MAX_LIMIT) {
+        Ok(v) => v,
+        Err(r) => return r,
+    };
     match address_sh_or_400(&addr_s, st.network) {
-        Ok(sh) => spawn_join(move || chain_page_sh(&st, &sh, None, asof, client.as_deref())).await,
+        Ok(sh) => {
+            spawn_join(move || chain_page_sh(&st, &sh, None, spec, asof, client.as_deref())).await
+        }
         Err(r) => r,
     }
 }
@@ -1716,8 +1733,13 @@ pub async fn address_txs_chain_cursor(
     State(st): State<AppState>,
     Path((addr_s, last)): Path<(String, String)>,
     AsOf(asof): AsOf,
+    AxumQuery(pq): AxumQuery<PageParams>,
     JoinClient(client): JoinClient,
 ) -> Response {
+    let spec = match parse_page_params(&pq, HISTORY_TXS_MAX_LIMIT) {
+        Ok(v) => v,
+        Err(r) => return r,
+    };
     let sh = match address_sh_or_400(&addr_s, st.network) {
         Ok(sh) => sh,
         Err(r) => return r,
@@ -1725,7 +1747,7 @@ pub async fn address_txs_chain_cursor(
     let Ok(after) = parse_path_hash32(&last) else {
         return not_found();
     };
-    spawn_join(move || chain_page_sh(&st, &sh, Some(after), asof, client.as_deref())).await
+    spawn_join(move || chain_page_sh(&st, &sh, Some(after), spec, asof, client.as_deref())).await
 }
 
 /// Combined `/scripthash/:h/txs` = mempool (cap 50) + first chain page.
@@ -1734,8 +1756,13 @@ pub async fn scripthash_txs(
     Path(sh_hex): Path<String>,
     AsOf(asof): AsOf,
     AxumQuery(q): AxumQuery<AfterTxidQuery>,
+    AxumQuery(pq): AxumQuery<PageParams>,
     JoinClient(client): JoinClient,
 ) -> Response {
+    let spec = match parse_page_params(&pq, HISTORY_TXS_MAX_LIMIT) {
+        Ok(v) => v,
+        Err(r) => return r,
+    };
     let sh = match scripthash_or_400(&sh_hex) {
         Ok(sh) => sh,
         Err(r) => return r,
@@ -1744,7 +1771,7 @@ pub async fn scripthash_txs(
         Ok(v) => v,
         Err(r) => return r,
     };
-    spawn_join(move || combined_txs(&st, &sh, asof, after, client.as_deref())).await
+    spawn_join(move || combined_txs(&st, &sh, asof, after, spec, client.as_deref())).await
 }
 
 pub async fn address_txs(
@@ -1752,14 +1779,21 @@ pub async fn address_txs(
     Path(addr_s): Path<String>,
     AsOf(asof): AsOf,
     AxumQuery(q): AxumQuery<AfterTxidQuery>,
+    AxumQuery(pq): AxumQuery<PageParams>,
     JoinClient(client): JoinClient,
 ) -> Response {
+    let spec = match parse_page_params(&pq, HISTORY_TXS_MAX_LIMIT) {
+        Ok(v) => v,
+        Err(r) => return r,
+    };
     let after = match parse_after_txid_query(q) {
         Ok(v) => v,
         Err(r) => return r,
     };
     match address_sh_or_400(&addr_s, st.network) {
-        Ok(sh) => spawn_join(move || combined_txs(&st, &sh, asof, after, client.as_deref())).await,
+        Ok(sh) => {
+            spawn_join(move || combined_txs(&st, &sh, asof, after, spec, client.as_deref())).await
+        }
         Err(r) => r,
     }
 }
@@ -1769,6 +1803,7 @@ pub fn chain_page(
     st: &AppState,
     sh_hex: &str,
     after: Option<[u8; 32]>,
+    spec: PageSpec,
     asof: Option<[u8; 32]>,
     client: Option<&str>,
 ) -> Response {
@@ -1776,7 +1811,7 @@ pub fn chain_page(
         Ok(sh) => sh,
         Err(r) => return r,
     };
-    chain_page_sh(st, &sh, after, asof, client)
+    chain_page_sh(st, &sh, after, spec, asof, client)
 }
 
 pub async fn scripthash_txs_summary(
@@ -1784,21 +1819,31 @@ pub async fn scripthash_txs_summary(
     Path(sh_hex): Path<String>,
     AsOf(asof): AsOf,
     AxumQuery(q): AxumQuery<AfterTxidQuery>,
+    AxumQuery(pq): AxumQuery<PageParams>,
     JoinClient(client): JoinClient,
 ) -> Response {
+    let spec = match parse_page_params(&pq, HISTORY_SUMMARY_MAX_LIMIT) {
+        Ok(v) => v,
+        Err(r) => return r,
+    };
     let after = match parse_after_txid_query(q) {
         Ok(v) => v,
         Err(r) => return r,
     };
-    spawn_join(move || summary_page(&st, &sh_hex, after, asof, client.as_deref())).await
+    spawn_join(move || summary_page(&st, &sh_hex, after, spec, asof, client.as_deref())).await
 }
 
 pub async fn scripthash_txs_summary_cursor(
     State(st): State<AppState>,
     Path((sh_hex, last)): Path<(String, String)>,
     AsOf(asof): AsOf,
+    AxumQuery(pq): AxumQuery<PageParams>,
     JoinClient(client): JoinClient,
 ) -> Response {
+    let spec = match parse_page_params(&pq, HISTORY_SUMMARY_MAX_LIMIT) {
+        Ok(v) => v,
+        Err(r) => return r,
+    };
     let sh = match scripthash_or_400(&sh_hex) {
         Ok(sh) => sh,
         Err(r) => return r,
@@ -1806,7 +1851,7 @@ pub async fn scripthash_txs_summary_cursor(
     let Ok(after) = parse_path_hash32(&last) else {
         return not_found();
     };
-    spawn_join(move || summary_page_sh(&st, &sh, Some(after), asof, client.as_deref())).await
+    spawn_join(move || summary_page_sh(&st, &sh, Some(after), spec, asof, client.as_deref())).await
 }
 
 pub async fn address_txs_summary(
@@ -1814,15 +1859,21 @@ pub async fn address_txs_summary(
     Path(addr_s): Path<String>,
     AsOf(asof): AsOf,
     AxumQuery(q): AxumQuery<AfterTxidQuery>,
+    AxumQuery(pq): AxumQuery<PageParams>,
     JoinClient(client): JoinClient,
 ) -> Response {
+    let spec = match parse_page_params(&pq, HISTORY_SUMMARY_MAX_LIMIT) {
+        Ok(v) => v,
+        Err(r) => return r,
+    };
     let after = match parse_after_txid_query(q) {
         Ok(v) => v,
         Err(r) => return r,
     };
     match address_sh_or_400(&addr_s, st.network) {
         Ok(sh) => {
-            spawn_join(move || summary_page_sh(&st, &sh, after, asof, client.as_deref())).await
+            spawn_join(move || summary_page_sh(&st, &sh, after, spec, asof, client.as_deref()))
+                .await
         }
         Err(r) => r,
     }
@@ -1832,8 +1883,13 @@ pub async fn address_txs_summary_cursor(
     State(st): State<AppState>,
     Path((addr_s, last)): Path<(String, String)>,
     AsOf(asof): AsOf,
+    AxumQuery(pq): AxumQuery<PageParams>,
     JoinClient(client): JoinClient,
 ) -> Response {
+    let spec = match parse_page_params(&pq, HISTORY_SUMMARY_MAX_LIMIT) {
+        Ok(v) => v,
+        Err(r) => return r,
+    };
     let sh = match address_sh_or_400(&addr_s, st.network) {
         Ok(sh) => sh,
         Err(r) => return r,
@@ -1841,7 +1897,7 @@ pub async fn address_txs_summary_cursor(
     let Ok(after) = parse_path_hash32(&last) else {
         return not_found();
     };
-    spawn_join(move || summary_page_sh(&st, &sh, Some(after), asof, client.as_deref())).await
+    spawn_join(move || summary_page_sh(&st, &sh, Some(after), spec, asof, client.as_deref())).await
 }
 
 #[doc(hidden)]
@@ -1849,6 +1905,7 @@ pub fn summary_page(
     st: &AppState,
     sh_hex: &str,
     after: Option<[u8; 32]>,
+    spec: PageSpec,
     asof: Option<[u8; 32]>,
     client: Option<&str>,
 ) -> Response {
@@ -1856,7 +1913,7 @@ pub fn summary_page(
         Ok(sh) => sh,
         Err(r) => return r,
     };
-    summary_page_sh(st, &sh, after, asof, client)
+    summary_page_sh(st, &sh, after, spec, asof, client)
 }
 
 #[doc(hidden)]
@@ -1864,6 +1921,7 @@ pub fn summary_page_sh(
     st: &AppState,
     sh: &[u8; 32],
     after: Option<[u8; 32]>,
+    spec: PageSpec,
     asof: Option<[u8; 32]>,
     client: Option<&str>,
 ) -> Response {
@@ -1874,7 +1932,7 @@ pub fn summary_page_sh(
             Err(e) => return store_err(e),
         }
     }
-    let filter = HistoryFilter::esplora_chain_page(after);
+    let filter = spec.filter(after);
     let (page, view) = match sh_at_view(
         st,
         sh,
@@ -1952,10 +2010,11 @@ pub fn chain_page_sh(
     st: &AppState,
     sh: &[u8; 32],
     after: Option<[u8; 32]>,
+    spec: PageSpec,
     asof: Option<[u8; 32]>,
     client: Option<&str>,
 ) -> Response {
-    let filter = HistoryFilter::esplora_chain_page(after);
+    let filter = spec.filter(after);
     let (page, view) = match sh_at_view(
         st,
         sh,
@@ -1974,8 +2033,9 @@ pub fn chain_page_sh(
     let Some(view) = view else {
         return json_reply_here(Vec::<Value>::new());
     };
-    match history_items_to_tx_json(&st.query, &items, st.network, &view) {
-        Ok(v) => attach_chain_view(json_reply_here(v), view),
+    match history_items_to_tx_json(&st.query, &[], &items, st.network, &view) {
+        Ok(Some(v)) => attach_chain_view(json_reply_here(v), view),
+        Ok(None) => page_too_large(),
         Err(e) => store_err(e),
     }
 }
@@ -1986,8 +2046,14 @@ pub fn combined_txs(
     sh: &[u8; 32],
     asof: Option<[u8; 32]>,
     after: Option<[u8; 32]>,
+    spec: PageSpec,
     client: Option<&str>,
 ) -> Response {
+    // Oldest first pages the confirmed history only: the mempool is the
+    // newest end, on `/txs/mempool`.
+    if spec.asc {
+        return chain_page_sh(st, sh, after, spec, asof, client);
+    }
     if let Some(id) = after {
         match txid_is_known(st, &id) {
             Ok(true) => {}
@@ -2021,7 +2087,7 @@ pub fn combined_txs(
         },
         MempoolPage::Absent => after,
     };
-    let filter = HistoryFilter::esplora_chain_page(chain_after);
+    let filter = spec.filter(chain_after);
     let (page, view) = match sh_at_view(
         st,
         sh,
@@ -2046,11 +2112,12 @@ pub fn combined_txs(
     let Some(view) = view else {
         return json_reply_here(out);
     };
-    match history_items_to_tx_json(&st.query, &items, st.network, &view) {
-        Ok(chain) => {
+    match history_items_to_tx_json(&st.query, &out, &items, st.network, &view) {
+        Ok(Some(chain)) => {
             out.extend(chain);
             attach_chain_view(json_reply_here(out), view)
         }
+        Ok(None) => page_too_large(),
         Err(e) => store_err(e),
     }
 }
@@ -2435,7 +2502,9 @@ pub fn multi_txs(
             } else {
                 Vec::new()
             };
-            let chain = history_items_to_tx_json(&st.query, &chain_items, st.network, view)?;
+            // At most 25 rows, which are never too large a page.
+            let chain = history_items_to_tx_json(&st.query, &rows, &chain_items, st.network, view)?
+                .unwrap_or_default();
             rows.extend(chain);
             Ok(BulkPage::Rows(rows))
         },
@@ -3123,6 +3192,87 @@ pub fn mempool_txs_for_sh(st: &AppState, sh: &[u8; 32]) -> Response {
         Ok(rows) => json_reply_here(rows),
         Err(e) => store_err(e),
     }
+}
+
+/// `limit` and `order` of the paged address and scripthash history
+/// routes. Without either the page is Esplora's: 25 rows, newest first.
+#[derive(Deserialize, Default, Clone)]
+pub struct PageParams {
+    pub limit: Option<String>,
+    pub order: Option<String>,
+}
+
+/// Largest `limit` of the full-transaction pages (`/txs`, `/txs/chain`):
+/// mempool/electrs' largest full-transaction page,
+/// `--rest-max-mempool-page-size` (default 1000).
+pub const HISTORY_TXS_MAX_LIMIT: usize = 1000;
+
+/// The refusal of a `limit` whose transactions are over
+/// [`crate::tx_json::HISTORY_TXS_MAX_BYTES`].
+fn page_too_large() -> Response {
+    (
+        StatusCode::BAD_REQUEST,
+        format!(
+            "the page's transactions are over {} bytes, use a smaller limit",
+            crate::tx_json::HISTORY_TXS_MAX_BYTES
+        ),
+    )
+        .into_response()
+}
+
+/// Largest `limit` of `/txs/summary`: mempool/electrs' summary length,
+/// `--rest-default-max-address-summary-txs` (default 5000).
+pub const HISTORY_SUMMARY_MAX_LIMIT: usize = 5000;
+
+/// Rows (`limit`) and direction of one history page. A cursor is keyset:
+/// the page holds the rows after that txid in the page's order.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub struct PageSpec {
+    /// `None` is Esplora's 25.
+    pub limit: Option<usize>,
+    /// Oldest first (height, then txid ascending): the exact reverse of
+    /// the default newest first.
+    pub asc: bool,
+}
+
+impl PageSpec {
+    #[doc(hidden)]
+    pub fn filter(self, after: Option<[u8; 32]>) -> HistoryFilter {
+        let mut filter = HistoryFilter::esplora_chain_page(after);
+        if let Some(limit) = self.limit {
+            filter.limit = Some(limit);
+        }
+        if self.asc {
+            filter.order = rbitcoin_query::scripthash::HistoryOrder::HeightAsc;
+        }
+        filter
+    }
+}
+
+/// 400 for a `limit` outside 1 to `max` or not a decimal integer, and for
+/// an `order` other than `asc` or `desc`.
+#[allow(clippy::result_large_err)] // axum Response
+#[doc(hidden)]
+pub fn parse_page_params(q: &PageParams, max: usize) -> Result<PageSpec, Response> {
+    let limit = match q.limit.as_deref() {
+        None => None,
+        Some(s) => match s.parse::<usize>() {
+            Ok(n) if (1..=max).contains(&n) && s.bytes().all(|b| b.is_ascii_digit()) => Some(n),
+            _ => {
+                return Err((
+                    StatusCode::BAD_REQUEST,
+                    format!("limit must be an integer from 1 to {max}"),
+                )
+                    .into_response())
+            }
+        },
+    };
+    let asc = match q.order.as_deref() {
+        None | Some("desc") => false,
+        Some("asc") => true,
+        Some(_) => return Err(bad_request("order must be asc or desc")),
+    };
+    Ok(PageSpec { limit, asc })
 }
 
 #[derive(Deserialize, Default, Clone)]

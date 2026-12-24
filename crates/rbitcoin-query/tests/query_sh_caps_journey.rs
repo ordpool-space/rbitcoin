@@ -118,6 +118,30 @@ fn height_window_obeys_create_cap(
     q.set_max_sh_creates(2);
 }
 
+/// An ascending page above the cap: served when the whole list fits on it,
+/// refused when the page is shorter. One transaction pays the script three
+/// outputs, which the cap of 3 allows.
+fn ascending_page_obeys_create_cap(q: &Query, sh: &[u8; 32], oldest: &[[u8; 32]]) {
+    let page = |limit| {
+        let filter = rbitcoin_query::scripthash::HistoryFilter {
+            limit: Some(limit),
+            order: rbitcoin_query::scripthash::HistoryOrder::HeightAsc,
+            ..rbitcoin_query::scripthash::HistoryFilter::open()
+        };
+        q.scripthash_history_filtered(sh, &filter)
+            .map(|page| page.rows.iter().map(|r| r.txid).collect::<Vec<_>>())
+    };
+    q.set_max_sh_creates(3);
+    let whole = page(7).expect("7 creates on a page of 7");
+    assert_eq!(whole.len(), 7);
+    assert_eq!(whole[..2], oldest[..2]);
+    let err = page(6).unwrap_err();
+    assert!(
+        err.to_string() == "scripthash join exceeds --max-sh-creates (7 creates, cap 3)",
+        "a page shorter than the list takes the cap: {err}"
+    );
+}
+
 /// A cursor with fewer than a page of creates below it, on a script longer
 /// than the page: refused above the cap from the create count, served at
 /// cap 0. Leaves the cap at 0.
@@ -306,10 +330,12 @@ fn sh_history_caps() {
         q.scripthash_chain_stats(&sh).is_err(),
         "the cap is back once the guard drops"
     );
+    ascending_page_obeys_create_cap(&q, &sh, &cb_txids);
+    q.set_max_sh_creates(0);
     assert_eq!(
         sh_page(&q, &sh, HeightAsc, None).unwrap(),
         [cb_txids[0]],
-        "an ascending page that closes before the cap is served"
+        "the oldest row"
     );
     assert_eq!(
         sh_page(&q, &sh, HeightAsc, Some(cb_txids[0])).unwrap(),
@@ -320,8 +346,9 @@ fn sh_history_caps() {
     assert_eq!(
         sh_page(&q, &probe_sh, HeightAsc, Some(cb_txids[3])).unwrap(),
         [cb_txids[4]],
-        "a cursor deeper than the cap still returns its next row"
+        "a deep cursor returns its next row"
     );
+    q.set_max_sh_creates(2);
 
     height_window_obeys_create_cap(&q, &sh, tip_cb_txid, spend_txid);
 

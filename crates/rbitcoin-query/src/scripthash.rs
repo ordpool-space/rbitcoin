@@ -160,9 +160,9 @@ enum WaveBudget {
     /// Refuse past `--max-sh-creates` outputs (and single-tx `n_out`), and
     /// escalate to the heavy turn past `--heavy-sh-creates` outputs.
     Counted,
-    /// A newest-first page no longer than its limit: refuse single-tx `n_out`
-    /// and extra outputs paying the script beyond the first of each tx past
-    /// `--max-sh-creates`.
+    /// A page that decodes no more creates than its rows need: refuse
+    /// single-tx `n_out` and extra outputs paying the script beyond the
+    /// first of each tx past `--max-sh-creates`.
     ShortPage,
     /// Esplora history walk: decode in output-bounded waves with no output
     /// cap refusal and no mid-scan escalation (heavy turn admitted up front).
@@ -464,6 +464,9 @@ pub enum HistoryOrder {
     NewestFirst,
 }
 
+/// Rows of an Esplora history page without a `limit`.
+pub const ESPLORA_PAGE_ROWS: usize = 25;
+
 /// Immutable filter for history lists (Electrum windows + Esplora paging).
 ///
 /// Height window: confirmed rows with `height ∈ [from_height, to_height)` when
@@ -529,7 +532,7 @@ impl HistoryFilter {
         Self {
             from_height: 0,
             to_height: None,
-            limit: Some(25),
+            limit: Some(ESPLORA_PAGE_ROWS),
             after_txid,
             order: HistoryOrder::NewestFirst,
             after_absent_keeps_older: false,
@@ -587,7 +590,13 @@ pub fn apply_history_filter(
 
     let mut cursor_missing = false;
     if let Some(after) = filter.after_txid {
-        if let Some(pos) = out.iter().position(|i| i.txid == after) {
+        // Oldest first, the last row of the cursor's txid: a page after the
+        // first of two instances (BIP30) would return the second again.
+        let pos = match filter.order {
+            HistoryOrder::HeightAsc => out.iter().rposition(|i| i.txid == after),
+            HistoryOrder::NewestFirst => out.iter().position(|i| i.txid == after),
+        };
+        if let Some(pos) = pos {
             out = out.split_off(pos.saturating_add(1));
         } else if filter.after_absent_keeps_older {
             // Not this scripthash. Keep rows strictly older than the cursor
@@ -616,12 +625,17 @@ pub fn apply_history_filter(
     }
 }
 
+/// The history rows of a join under `filter`. An oldest-first page has a row
+/// per confirmed instance of a txid (BIP30); any other history keeps the
+/// first.
 #[doc(hidden)]
 pub fn history_items_from_joined(
     joined: &[ShJoinedOut],
     filter: &HistoryFilter,
 ) -> FilteredHistory<ScriptHashHistoryItem> {
-    let mut by_txid: BTreeMap<[u8; 32], (i64, Fk)> = BTreeMap::new();
+    let per_instance = filter.limit.is_some() && filter.order == HistoryOrder::HeightAsc;
+    let key = |txid: [u8; 32], fk: Fk| (txid, per_instance.then_some(fk.0));
+    let mut by_txid: BTreeMap<([u8; 32], Option<u64>), (i64, Fk)> = BTreeMap::new();
     let to_excl = filter.to_height;
     for rec in joined {
         if let Some(to) = to_excl {
@@ -631,7 +645,7 @@ pub fn history_items_from_joined(
         }
         let ch = i64::from(rec.out.create_height);
         by_txid
-            .entry(rec.out.txid)
+            .entry(key(rec.out.txid, rec.out.create_tx_fk))
             .and_modify(|(h, fk)| {
                 if ch < *h {
                     *h = ch;
@@ -647,7 +661,7 @@ pub fn history_items_from_joined(
             }
             let sh = i64::from(sp.height);
             by_txid
-                .entry(sp.txid)
+                .entry(key(sp.txid, sp.fk))
                 .and_modify(|(h, fk)| {
                     if sh < *h {
                         *h = sh;
@@ -659,7 +673,7 @@ pub fn history_items_from_joined(
     }
     let items: Vec<ScriptHashHistoryItem> = by_txid
         .into_iter()
-        .map(|(txid, (height, tx_fk))| ScriptHashHistoryItem {
+        .map(|((txid, _), (height, tx_fk))| ScriptHashHistoryItem {
             height,
             txid,
             tx_fk,
@@ -1179,11 +1193,20 @@ impl Query {
         self.creates_admit(self.scripthash_create_count(scripthash)?)
     }
 
+    /// `creates` is above `--max-sh-creates` and this thread does not hold
+    /// [`MaxShCreatesLifted`]: the count the unpaged-join admit refuses.
+    pub fn sh_creates_over_cap(&self, creates: u32) -> bool {
+        let cap = self.sh_decode_cap();
+        cap > 0 && creates > cap
+    }
+
     /// [`Self::unpaged_join_admit`] for a create count the caller read.
     fn creates_admit(&self, creates: u32) -> Result<JoinAdmit, QueryError> {
-        let cap = self.sh_decode_cap();
-        if cap > 0 && creates > cap {
-            return Err(StoreError::ShCreatesCap { creates, cap });
+        if self.sh_creates_over_cap(creates) {
+            return Err(StoreError::ShCreatesCap {
+                creates,
+                cap: self.max_sh_creates(),
+            });
         }
         self.heavy_turn(creates)
     }
@@ -1292,8 +1315,9 @@ impl Query {
 
     /// A `from_height` above 0 scans that window and never fills the join.
     /// Any `to_height` also skips the stored join. A limited newest-first
-    /// page never fills it. A height-ascending page skips it only when the
-    /// unpaged join would hit `--max-sh-creates`. The limited paths still
+    /// page never fills it. A height-ascending page skips it when the
+    /// unpaged join would hit `--max-sh-creates`, and when the list is no
+    /// longer than the page, which has a page's output bound then. The limited paths still
     /// take that cap and the heavy turn when they read every create.
     #[doc(hidden)]
     pub fn page_without_full_slot(
@@ -1322,7 +1346,8 @@ impl Query {
             return Ok(true);
         }
         let cap = self.max_sh_creates();
-        Ok(cap > 0 && self.scripthash_create_count(scripthash)? > cap)
+        let creates = self.scripthash_create_count(scripthash)?;
+        Ok(cap > 0 && (creates > cap || Self::within_page(creates, filter)))
     }
 
     #[doc(hidden)]
@@ -1539,6 +1564,8 @@ impl Query {
     /// Height-ascending page. Expand one create at a time. Spend slots flush
     /// when the next create has no spend slots, or those slots leave the open
     /// peek group, then the page-full stop runs. The remainder flushes once.
+    /// The creates decode under [`WaveBudget::ShortPage`]; a list longer than
+    /// the page takes the cap and the heavy turn of its count first.
     #[doc(hidden)]
     pub fn join_page_waves(
         &self,
@@ -1548,6 +1575,19 @@ impl Query {
         view: &ChainView,
         filter: &HistoryFilter,
     ) -> Result<(Vec<ShJoinedOut>, u128, u128), QueryError> {
+        let mut scan = ShWaveScan::admit_if_over(self, scripthash, view, 0, false)?;
+        // A reorg between the caller's count and the list can grow it past
+        // the page.
+        scan.recheck_over(fks.len(), |n| {
+            !Self::within_page(u32::try_from(n).unwrap_or(u32::MAX), filter)
+        })?;
+        // A page after a duplicated txid (BIP30) starts at its last
+        // instance, and the rows after an earlier one can fill it before the
+        // last is joined.
+        let may_stop = match filter.after_txid {
+            Some(txid) => self.store.txs.fks_by_txid(&txid)?.len() <= 1,
+            None => true,
+        };
         let mut out = Vec::new();
         let mut pending = Vec::new();
         let mut pending_offs = Vec::new();
@@ -1561,7 +1601,7 @@ impl Query {
                 break;
             }
             let t_a = std::time::Instant::now();
-            let created = self.expand_create_fks_wave(scripthash, &fks[i..i + 1], need)?;
+            let created = scan.decode_outputs(&fks[i..i + 1], need)?;
             class_a_us = class_a_us.saturating_add(t_a.elapsed().as_micros());
             let offs = self.spend_abs_offs(&created)?;
             let slots: Vec<u64> = offs.iter().copied().flatten().collect();
@@ -1580,7 +1620,7 @@ impl Query {
                 pending.clear();
                 pending_offs.clear();
                 run.clear();
-                if stop_at.is_none() && Self::history_page_full(&out, filter) {
+                if may_stop && stop_at.is_none() && Self::history_page_full(&out, filter) {
                     let keep = self.history_tail_keep(&out, filter, &fks[i..])?;
                     stop_at = Some(i.saturating_add(keep));
                 }
@@ -1811,6 +1851,21 @@ impl Query {
     #[doc(hidden)]
     pub fn newest_limited_page(&self, filter: &HistoryFilter) -> bool {
         filter.limit.is_some() && filter.order == HistoryOrder::NewestFirst
+    }
+
+    /// Whether a list of `creates` is longer than a page of `k` rows, so
+    /// that the page needs the create cap's admit. A page counts for no
+    /// more than [`ESPLORA_PAGE_ROWS`] here: a request's `limit` does not
+    /// lift the cap or skip the heavy turn.
+    fn longer_than_page(creates: usize, k: usize) -> bool {
+        creates > k.min(ESPLORA_PAGE_ROWS)
+    }
+
+    /// The list of `creates` is no longer than `filter`'s page.
+    fn within_page(creates: u32, filter: &HistoryFilter) -> bool {
+        filter
+            .limit
+            .is_some_and(|k| !Self::longer_than_page(creates as usize, k))
     }
 
     #[doc(hidden)]
@@ -2130,7 +2185,7 @@ impl Query {
         // longer one can walk every create above a deep cursor, so it takes
         // the unpaged cap and heavy turn from the create count, before the
         // posting list is loaded.
-        let over = |n: usize| n > k;
+        let over = |n: usize| Self::longer_than_page(n, k);
         let creates = self.scripthash_create_count(scripthash)?;
         let mut scan = ShWaveScan::admit_if_over(
             self,
@@ -2324,6 +2379,19 @@ impl Query {
         Some(high)
     }
 
+    /// `filter` when [`Self::join_page_waves`] reads its page: the list is no
+    /// longer than the page. Every other page reads the unpaged join, so all
+    /// pages of a walk have its bound. The caller's view is pinned before
+    /// the count, so the list read at it is no longer than counted.
+    fn paged_join<'f>(
+        &self,
+        scripthash: &[u8; 32],
+        filter: &'f HistoryFilter,
+    ) -> Result<Option<&'f HistoryFilter>, QueryError> {
+        let creates = self.scripthash_create_count(scripthash)?;
+        Ok(Self::within_page(creates, filter).then_some(filter))
+    }
+
     pub fn scripthash_history_filtered_in(
         &self,
         scripthash: &[u8; 32],
@@ -2349,12 +2417,13 @@ impl Query {
         if filter.from_height > 0 {
             return self.height_window_history(scripthash, filter, view);
         }
+        let page = self.paged_join(scripthash, filter)?;
         let joined = self.sh_join_limited(
             scripthash,
             ShJoinNeed::HISTORY,
             filter.to_height,
             view,
-            Some(filter),
+            page,
         )?;
         Ok(history_items_from_joined(&joined, filter))
     }
@@ -2443,12 +2512,13 @@ impl Query {
         if self.newest_limited_page(filter) {
             return self.newest_limited_summaries(scripthash, filter, view);
         }
+        let page = self.paged_join(scripthash, filter)?;
         let joined = self.sh_join_limited(
             scripthash,
             ShJoinNeed::HISTORY,
             filter.to_height,
             view,
-            Some(filter),
+            page,
         )?;
         Ok(summaries_from_joined(&joined, filter))
     }
