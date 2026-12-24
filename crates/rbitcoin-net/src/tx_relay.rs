@@ -1743,11 +1743,12 @@ pub struct AcceptMeter {
 #[derive(Debug, Default)]
 pub struct Unbroadcast {
     /// Locally submitted txids not yet requested by a peer
-    /// (`getmempoolinfo.unbroadcastcount`). Persisted to the sidecar file.
-    pub live: HashSet<Txid>,
+    /// (`getmempoolinfo.unbroadcastcount`), with the `seq` of the pool entry
+    /// noted, if known. The txids are persisted to the sidecar file.
+    pub live: HashMap<Txid, Option<u64>>,
     /// Getdata arrived before [`MempoolHub::note_unbroadcast`], with the
-    /// [`MempoolHub::published_gen`] it fetched.
-    early: HashMap<Txid, Option<u64>>,
+    /// `seq` of the pool entry it fetched.
+    early: HashMap<Txid, u64>,
 }
 
 /// Shared mempool + relay gate used by peer sessions and tip confirm.
@@ -2696,7 +2697,7 @@ impl MempoolHub {
             meter_get_coin_create_mtp: AtomicU64::new(0),
             sh_index: Mutex::new(MempoolShIndex::new()),
             unbroadcast: Mutex::new(Unbroadcast {
-                live: unbroadcast,
+                live: unbroadcast.into_iter().map(|txid| (txid, None)).collect(),
                 early: HashMap::new(),
             }),
             unbroadcast_file: Mutex::new(()),
@@ -2777,8 +2778,12 @@ impl MempoolHub {
             }
         }
         {
+            let g = hub.lock_read();
             let mut u = hub.unbroadcast.lock().unwrap();
-            u.live.retain(|t| hub.contains(t));
+            u.live.retain(|txid, entry| {
+                *entry = g.graph.get(txid).map(|e| e.seq);
+                entry.is_some()
+            });
         }
         hub.reindex_live_scripthashes()
             .map_err(|e| format!("mempool open: scripthash index: {e}"))?;
@@ -3003,7 +3008,7 @@ impl MempoolHub {
     fn drop_unbroadcast(&self, txid: &Txid) -> bool {
         let mut u = self.unbroadcast.lock().unwrap();
         u.early.remove(txid);
-        let dropped = u.live.remove(txid);
+        let dropped = u.live.remove(txid).is_some();
         if dropped {
             rbitcoin_log::info!("{}", Self::unbroadcast_removed_log(txid));
         }
@@ -3014,7 +3019,14 @@ impl MempoolHub {
     /// no caller holds the pool or the set.
     fn persist_unbroadcast(&self) {
         let _file = self.unbroadcast_file.lock().unwrap();
-        let live = self.unbroadcast.lock().unwrap().live.clone();
+        let live = self
+            .unbroadcast
+            .lock()
+            .unwrap()
+            .live
+            .keys()
+            .copied()
+            .collect();
         persist_unbroadcast_file(&self.dir, &live);
     }
 
@@ -4309,12 +4321,16 @@ impl MempoolHub {
         Some(txid.and_then(|txid| Some((txid, g.graph.get(&txid)?.wtxid))))
     }
 
-    /// A copy of the live tx with this wtxid. `None` and `Some(None)` are as
-    /// for [`Self::pool_ids_or_busy`].
-    pub(crate) fn pool_tx_or_busy(&self, wtxid: &Wtxid) -> Option<Option<Transaction>> {
+    /// A copy of the live tx with this wtxid, and the `seq` of its entry for
+    /// [`Self::mark_broadcast`]. `None` and `Some(None)` are as for
+    /// [`Self::pool_ids_or_busy`].
+    pub(crate) fn pool_tx_or_busy(&self, wtxid: &Wtxid) -> Option<Option<(Transaction, u64)>> {
         let g = self.read_or_contended()?;
         let txid = g.graph.txid_for_wtxid(wtxid);
-        Some(txid.and_then(|txid| g.get_tx(&txid).cloned()))
+        Some(txid.and_then(|txid| {
+            let seq = g.graph.get(&txid)?.seq;
+            Some((g.get_tx(&txid)?.clone(), seq))
+        }))
     }
 
     /// True if a live mempool entry has this wtxid (BIP339 inv filter).
@@ -4536,7 +4552,7 @@ impl MempoolHub {
 
     fn kick_isolated_in(&self, g: &ActiveMempool, txids: &[Txid]) {
         for txid in txids {
-            if g.graph.contains(txid) && !g.is_tentative(txid) {
+            if g.graph.contains(txid) && !g.holds_tentative_entry(txid) {
                 self.kick_isolated(txid);
             }
         }
@@ -8514,6 +8530,7 @@ impl MempoolHub {
     /// broadcasts waiting on one of its members, and queues the local ones
     /// for isolated broadcast, a spender from another submit included. One
     /// lock covers both, so a later admit of a freed txid is not queued here.
+    /// Neither is one that brought a member back before: it queues its own.
     pub fn settle(&self, admit: Tentative) {
         {
             let mut g = self.lock_write();
@@ -8536,7 +8553,7 @@ impl MempoolHub {
         committed: &Result<AcceptResult, AcceptError>,
     ) {
         if let Ok(r) = committed {
-            g.hold_tentative(r.txid, admit.id);
+            g.hold_tentative(r.txid, r.seq, admit.id);
         }
     }
 
@@ -9813,7 +9830,7 @@ impl MempoolHub {
             .lock()
             .unwrap()
             .live
-            .iter()
+            .keys()
             .copied()
             .collect();
         rbitcoin_mempool::CoreMempoolDat {
@@ -9825,14 +9842,20 @@ impl MempoolHub {
 
     /// `sendrawtransaction` origin: rebroadcast until a peer getdata's it.
     /// A getdata that already won the publish-to-note race is not put back.
-    /// One that fetched an earlier publication of the txid does not count.
+    /// One that fetched an earlier pool entry of the txid does not count.
+    ///
+    /// Not on a reactor thread: there a busy pool hides the entry, and the tx
+    /// is noted although a peer has fetched it.
     pub fn note_unbroadcast(&self, txid: Txid) {
-        let published = self.published_gen(&txid);
+        let entry = self
+            .read_or_contended()
+            .and_then(|g| g.graph.get(&txid).map(|e| e.seq));
         let mut u = self.unbroadcast.lock().unwrap();
-        if u.early.remove(&txid) == Some(published) {
+        let fetched = u.early.remove(&txid);
+        if fetched.is_some() && fetched == entry {
             return;
         }
-        u.live.insert(txid);
+        u.live.insert(txid, entry);
         drop(u);
         self.persist_unbroadcast();
         // A peer whose own relay flag is off may have read the accept-time
@@ -10073,27 +10096,25 @@ impl MempoolHub {
         self.isolated_broadcast() && self.is_local_origin(txid)
     }
 
-    /// Peer getdata served this txid — it is no longer unbroadcast.
-    /// If the note has not run yet, remember the getdata so the note does not
-    /// put the tx back.
-    pub fn mark_broadcast(&self, txid: &Txid) {
-        let published = self.published_gen(txid);
+    /// A peer's getdata was served the pool entry `seq` of `txid`: that entry
+    /// is no longer unbroadcast. An earlier entry says nothing about the one
+    /// noted. If the note has not run yet, remember the getdata so the note
+    /// does not put the tx back.
+    pub fn mark_broadcast(&self, txid: &Txid, seq: u64) {
         let mut u = self.unbroadcast.lock().unwrap();
-        if !u.live.remove(txid) {
-            u.early.insert(*txid, published);
+        let noted = u.live.get(txid).copied();
+        if matches!(noted, Some(Some(entry)) if seq < entry) {
+            return;
+        }
+        if !matches!(noted, Some(entry) if entry.is_none_or(|e| e == seq)) {
+            let fetched = u.early.entry(*txid).or_insert(seq);
+            *fetched = seq.max(*fetched);
+        }
+        if u.live.remove(txid).is_none() {
             return;
         }
         drop(u);
         self.persist_unbroadcast();
-    }
-
-    /// Accept generation of the relay row of `txid`. A txid that left and was
-    /// published again has another one. Takes no pool lock: a getdata is
-    /// served on a reactor thread.
-    fn published_gen(&self, txid: &Txid) -> Option<u64> {
-        let ix = self.relay_index.lock().unwrap();
-        let wtxid = ix.wtxid_by_txid.get(txid)?;
-        ix.accept_gen.get(wtxid).copied()
     }
 
     /// Re-INV still-unbroadcast local txs (15m due-now).
@@ -10103,7 +10124,7 @@ impl MempoolHub {
             .lock()
             .unwrap()
             .live
-            .iter()
+            .keys()
             .copied()
             .collect();
         for txid in ids {
@@ -10148,7 +10169,7 @@ impl MempoolHub {
 
     /// Whether this live tx was submitted locally and is still unbroadcast.
     pub fn is_unbroadcast(&self, txid: &Txid) -> bool {
-        self.unbroadcast.lock().unwrap().live.contains(txid)
+        self.unbroadcast.lock().unwrap().live.contains_key(txid)
     }
 
     /// True if a live mempool tx spends `op` (RBF conflict map; no body load).

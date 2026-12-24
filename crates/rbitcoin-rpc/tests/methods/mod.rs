@@ -1598,7 +1598,8 @@ fn opt_out_local_beat(ctx: &RpcContext, mp: &MempoolHub, coinbase: Txid, p2p_par
     assert_eq!(local_entry["ancestorcount"], 1);
     assert_eq!(local_entry["bip125-replaceable"], false);
 
-    mp.mark_broadcast(&local.compute_txid());
+    let local_seq = mp.lock_read().graph.get(&local.compute_txid()).unwrap().seq;
+    mp.mark_broadcast(&local.compute_txid(), local_seq);
     let info = rpc_ok0(ctx, "getmempoolinfo");
     assert_eq!(
         info["unbroadcastcount"], 0,
@@ -7714,7 +7715,8 @@ fn unbroadcast_note_survives_request_drop_and_respects_getdata() {
                 tokio::task::yield_now().await;
             }
             assert_eq!(mp.unbroadcast_count(), 0, "the note ran before getdata");
-            mp.mark_broadcast(&txid);
+            let seq = mp.lock_read().graph.get(&txid).unwrap().seq;
+            mp.mark_broadcast(&txid, seq);
             mp.pause_before_unbroadcast_note
                 .store(false, Ordering::Release);
             job.await.expect("join").expect("sendraw");
