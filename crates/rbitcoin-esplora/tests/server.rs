@@ -3851,3 +3851,24 @@ fn a_read_the_index_changed_under_is_not_kept_for_the_client() {
     });
     assert_eq!(cache.lock().unwrap().last_sh_key("c1"), Some(sh));
 }
+
+/// A colon and a space within a YAML value need quotes: without them no
+/// OpenAPI tool loads the document.
+#[test]
+fn the_openapi_texts_with_a_colon_are_quoted() {
+    let doc = include_str!("../../../docs/esplora-openapi.yaml");
+    for (n, line) in doc.lines().enumerate() {
+        let text = line.trim_start().trim_start_matches("- ");
+        let Some(text) = text
+            .strip_prefix("description: ")
+            .or_else(|| text.strip_prefix("summary: "))
+        else {
+            continue;
+        };
+        assert!(
+            text.starts_with(['"', '\'']) || !text.contains(": "),
+            "line {}: {line}",
+            n + 1
+        );
+    }
+}

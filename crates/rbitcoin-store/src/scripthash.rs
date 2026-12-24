@@ -1428,17 +1428,20 @@ pub fn collect_page_chain_linked(body: &TableFile, first_page: u64) -> Result<Ve
 
 /// Collect a list by its `next` links from `first`, reading each page once.
 /// The links must end at `last_page`; otherwise the list is Corrupt, whatever
-/// its pages decode to, and no entries are returned.
-fn collect_links_ending_at(
+/// its pages decode to, and no entries are returned. `check` runs for each
+/// page; its error ends the walk.
+pub(crate) fn collect_links_ending_at(
     body: &TableFile,
     first: u64,
     last_page: u64,
+    check: crate::scripthash_range::WalkCheck<'_>,
 ) -> Result<Vec<Fk>, StoreError> {
     let mut out = Vec::new();
     let mut prev_last = None;
     let mut entries_err = None;
     let mut end = 0u64;
     walk_page_chain(body, first, SH_PAGE_CHAIN_MAX, |off, page| {
+        check()?;
         end = off;
         if entries_err.is_none() {
             let at = out.len();
@@ -1483,7 +1486,7 @@ pub fn collect_extent_then_tail(body: &TableFile, last_page: u64) -> Result<Vec<
         // The extent's pages do not link in a row: a list whose extent_n was
         // grown by a page linked after a tail. Its `next` links from the
         // first page are whole and in order, and they end at `last_page`.
-        return collect_links_ending_at(body, base, last_page);
+        return collect_links_ending_at(body, base, last_page, &|| Ok(()));
     };
     if last_page == last_in_ext {
         return Ok(out);

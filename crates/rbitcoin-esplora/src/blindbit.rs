@@ -257,7 +257,8 @@ fn store_error(e: QueryError) -> Response {
         StoreError::Rejected(m) => error(StatusCode::SERVICE_UNAVAILABLE, m),
         e @ (StoreError::ShCreatesCap { .. }
         | StoreError::ShOutputsCap { .. }
-        | StoreError::ShTxOutputsCap { .. }) => {
+        | StoreError::ShTxOutputsCap { .. }
+        | StoreError::ShSpendUnavailable(_)) => {
             error(StatusCode::SERVICE_UNAVAILABLE, &e.to_string())
         }
         e => error(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string()),
