@@ -47,6 +47,7 @@ mod scripthash_mphf;
 #[cfg(debug_assertions)]
 mod scripthash_page_guard;
 mod scripthash_pages;
+mod scripthash_range;
 mod scripthash_slabs;
 mod scripthash_sorted_head;
 mod seg_pair;

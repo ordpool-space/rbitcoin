@@ -162,6 +162,11 @@ enum WaveBudget {
     /// Esplora history walk: decode in output-bounded waves with no output
     /// cap refusal and no mid-scan escalation (heavy turn admitted up front).
     UncappedHeavy,
+    /// An unpaged read of a script above the cap whose spenders the spend
+    /// index lists: refuse past `max_entries` outputs and list entries
+    /// ([`crate::sh_spend_reader::sh_spend_reader_max_entries`]), and
+    /// escalate to the heavy turn past `--heavy-sh-creates` of them.
+    Reader { max_entries: u64 },
 }
 
 /// Scoped wave-scan owner holding the create admit (and any mid-scan heavy
@@ -221,6 +226,47 @@ impl<'q> ShWaveScan<'q> {
         })
     }
 
+    /// An unpaged read `reader` serves. The reader holds the heavy turn it
+    /// took for its entries, so the scan has no admit of its own. The count
+    /// starts at the list entries the reader found.
+    fn for_reader(
+        q: &'q Query,
+        scripthash: &[u8; 32],
+        view: &'q ChainView,
+        reader: &crate::sh_spend_reader::ShSpendReader,
+    ) -> Self {
+        let heavy = u64::from(q.heavy_sh_creates());
+        Self {
+            q,
+            scripthash: *scripthash,
+            view,
+            budget: WaveBudget::Reader {
+                max_entries: crate::sh_spend_reader::sh_spend_reader_entry_limit(
+                    q.max_sh_creates(),
+                ),
+            },
+            heavy_held: heavy > 0 && reader.entries > heavy,
+            outputs: reader.listed,
+            extra: 0,
+            _admit: None,
+        }
+    }
+
+    /// The body decode of a page whose rows are already chosen
+    /// ([`WaveBudget::ShortPage`]).
+    fn page_rows(q: &'q Query, scripthash: &[u8; 32], view: &'q ChainView) -> Self {
+        Self {
+            q,
+            scripthash: *scripthash,
+            view,
+            budget: WaveBudget::ShortPage,
+            heavy_held: false,
+            outputs: 0,
+            extra: 0,
+            _admit: None,
+        }
+    }
+
     /// Admit only when `over` holds (from the pre-read create count);
     /// otherwise run with [`WaveBudget::ShortPage`] until [`Self::recheck_over`].
     fn admit_if_over(
@@ -277,16 +323,29 @@ impl<'q> ShWaveScan<'q> {
     /// buffer, keeping peak RAM bounded by one wave past the cap.
     fn account_wave(&mut self, wave: &[ScriptHashOutpoint]) -> Result<(), QueryError> {
         match self.budget {
-            WaveBudget::Counted => {
+            WaveBudget::Counted | WaveBudget::Reader { .. } => {
                 self.outputs = self
                     .outputs
                     .saturating_add(u64::try_from(wave.len()).unwrap_or(u64::MAX));
-                let cap = self.q.sh_decode_cap();
-                if cap > 0 && self.outputs > u64::from(cap) {
-                    return Err(StoreError::ShOutputsCap {
-                        outputs: u32::try_from(self.outputs).unwrap_or(u32::MAX),
-                        cap,
-                    });
+                if let WaveBudget::Reader { max_entries } = self.budget {
+                    if self.outputs > max_entries {
+                        rbitcoin_log::debug!(
+                            Query,
+                            "sh-spend-index: reader stopped outputs={} bound={max_entries}",
+                            self.outputs
+                        );
+                        return Err(StoreError::ShSpendUnavailable(
+                            rbitcoin_store::error::ShSpendRefusal::PageBudget,
+                        ));
+                    }
+                } else {
+                    let cap = self.q.sh_decode_cap();
+                    if cap > 0 && self.outputs > u64::from(cap) {
+                        return Err(StoreError::ShOutputsCap {
+                            outputs: u32::try_from(self.outputs).unwrap_or(u32::MAX),
+                            cap,
+                        });
+                    }
                 }
                 let heavy = self.q.heavy_sh_creates();
                 if heavy > 0 && self.outputs > u64::from(heavy) && !self.heavy_held {
@@ -312,8 +371,8 @@ impl<'q> ShWaveScan<'q> {
         need: ShJoinNeed,
     ) -> Result<Vec<ScriptHashOutpoint>, QueryError> {
         let decode_cap = match self.budget {
-            WaveBudget::Counted | WaveBudget::ShortPage => self.q.sh_decode_cap(),
             WaveBudget::UncappedHeavy => 0,
+            _ => self.q.sh_decode_cap(),
         };
         let mut creates = Vec::new();
         let scripthash = self.scripthash;
@@ -325,10 +384,30 @@ impl<'q> ShWaveScan<'q> {
                 let wave = q.expand_create_fks_wave(&scripthash, chunk, need)?;
                 self.account_wave(&wave)?;
                 creates.extend(wave);
-                Ok(())
+                Ok(true)
             },
         )?;
         Ok(creates)
+    }
+
+    /// Decode `fks` and add the vout and coin value of each output paying
+    /// the script to `matched`, per transaction.
+    fn page_outputs(
+        &mut self,
+        fks: &[Fk],
+        matched: &mut HashMap<Fk, Vec<(u32, i64)>>,
+    ) -> Result<(), QueryError> {
+        let need = ShJoinNeed {
+            create_identity: false,
+            spender_identity: false,
+        };
+        for out in self.decode_outputs(fks, need)? {
+            matched
+                .entry(out.create_tx_fk)
+                .or_default()
+                .push((out.vout, out.coin_value()));
+        }
+        Ok(())
     }
 
     /// Decode `fks` and join their spend slots in one wave batch.
@@ -399,6 +478,63 @@ pub struct NewestWindow {
     pub bound: Option<u32>,
     pub creates: Vec<(u32, Fk)>,
 }
+
+/// `fks`, ascending, up to below `end`.
+fn below_fk(mut fks: Vec<Fk>, end: u64) -> Vec<Fk> {
+    fks.truncate(fks.partition_point(|f| f.0 < end));
+    fks
+}
+
+/// One answer of a range read: at least `n` fks next to the bound, or every
+/// one on that side (`complete`, or fewer than `n`).
+#[doc(hidden)]
+pub type RangePart = (Vec<Fk>, bool);
+
+/// Joins the answers of several lists read below one bound with `n`
+/// ([`rbitcoin_store::scripthash::ScriptHashTable::create_fks_before`]): fk
+/// order, each once, and nothing below the highest first fk of a list
+/// that returned only its newest `n`, because entries of the other lists
+/// below that fk may still be unread. The join keeps that list's `n`, so
+/// fewer than `n` means every list is complete.
+#[doc(hidden)]
+pub fn merge_before(n: usize, parts: Vec<RangePart>) -> Vec<Fk> {
+    let cut = parts
+        .iter()
+        .filter(|(fks, complete)| !complete && fks.len() >= n)
+        .filter_map(|(fks, _)| fks.first().map(|f| f.0))
+        .max();
+    let mut out: Vec<Fk> = parts
+        .into_iter()
+        .flat_map(|(fks, _)| fks)
+        .filter(|f| cut.is_none_or(|c| f.0 >= c))
+        .collect();
+    out.sort_unstable_by_key(|f| f.0);
+    out.dedup();
+    out
+}
+
+/// [`merge_before`] from a lower bound: nothing above the lowest last fk of
+/// a list that returned only its oldest `n`.
+#[doc(hidden)]
+pub fn merge_from(n: usize, parts: Vec<RangePart>) -> Vec<Fk> {
+    let cut = parts
+        .iter()
+        .filter(|(fks, complete)| !complete && fks.len() >= n)
+        .filter_map(|(fks, _)| fks.last().map(|f| f.0))
+        .min();
+    let mut out: Vec<Fk> = parts
+        .into_iter()
+        .flat_map(|(fks, _)| fks)
+        .filter(|f| cut.is_none_or(|c| f.0 <= c))
+        .collect();
+    out.sort_unstable_by_key(|f| f.0);
+    out.dedup();
+    out
+}
+
+/// Reads at least `n` fks below the first argument (or from it), as
+/// [`merge_before`] and [`merge_from`] join them.
+type RangeRead<'r> = dyn FnMut(u64, usize) -> Result<Vec<Fk>, QueryError> + 'r;
 
 /// Expanded Electrum create outpoint (Class A + height joins).
 ///
@@ -1150,10 +1286,15 @@ impl Query {
         page: Option<&HistoryFilter>,
     ) -> Result<Vec<ShJoinedOut>, QueryError> {
         let paging = page.is_some_and(|f| f.limit.is_some());
-        let mut scan = if paging {
+        let reader = if paging {
             None
         } else {
-            Some(ShWaveScan::admit(self, scripthash, view)?)
+            self.unpaged_join_reader(scripthash, view)?
+        };
+        let mut scan = match &reader {
+            _ if paging => None,
+            Some(reader) => Some(ShWaveScan::for_reader(self, scripthash, view, reader)),
+            None => Some(ShWaveScan::admit(self, scripthash, view)?),
         };
         let t_pages = std::time::Instant::now();
         let mut fks = self.strong_sh_creates(scripthash, view)?;
@@ -1186,7 +1327,10 @@ impl Query {
             // The whole unpaged join is this one spend-slot batch. A
             // height-ascending page flushes one peek group at a time in
             // `join_page_waves`.
-            let joined = self.join_spends_wave(&creates, need, view)?;
+            let joined = match &reader {
+                Some(reader) => self.join_from_reader(&creates, need, view, reader)?,
+                None => self.join_spends_wave(&creates, need, view)?,
+            };
             let spends_us = t_s.elapsed().as_micros();
             (joined, class_a_us, spends_us)
         };
@@ -1206,6 +1350,84 @@ impl Query {
             );
         }
         Ok(out)
+    }
+
+    /// The spend-index reader for an unpaged join the cap would refuse:
+    /// this thread holds [`crate::sh_spend_reader::ShSpendReaderAllowed`],
+    /// the spend slots are kept, and the reader takes the script
+    /// ([`Self::sh_spend_reader_or_miss`], which holds the heavy turn). `None`
+    /// leaves the join to [`Self::unpaged_join_admit`].
+    fn unpaged_join_reader(
+        &self,
+        scripthash: &[u8; 32],
+        view: &ChainView,
+    ) -> Result<Option<crate::sh_spend_reader::ShSpendReader>, QueryError> {
+        if !self.spend_index_enabled() {
+            return Ok(None);
+        }
+        let creates = self.scripthash_create_count(scripthash)?;
+        if !self.sh_creates_over_cap(creates) {
+            return Ok(None);
+        }
+        // An unpaged answer reads every create and spender: its bound is on
+        // entries, a page's on the pages it reads.
+        match self.sh_spend_reader_or_miss(
+            scripthash,
+            creates,
+            view,
+            crate::sh_spend_reader::ShSpendBound::Entries,
+        )? {
+            Ok(reader) => Ok(Some(reader)),
+            Err(crate::sh_spend_reader::ShSpendMiss::Unused) => Ok(None),
+            Err(crate::sh_spend_reader::ShSpendMiss::Refused(r)) => {
+                Err(StoreError::ShSpendUnavailable(r))
+            }
+        }
+    }
+
+    /// The outputs of `creates` with their best-chain spenders at `view`,
+    /// taken from the reader's spending transactions instead of each
+    /// output's spend slot: a spender confirmed-strong at the view spends
+    /// every output its inputs name. The same result as
+    /// [`Self::join_spends_wave`]. Logs the reads at DEBUG.
+    fn join_from_reader(
+        &self,
+        creates: &[ScriptHashOutpoint],
+        need: ShJoinNeed,
+        view: &ChainView,
+        reader: &crate::sh_spend_reader::ShSpendReader,
+    ) -> Result<Vec<ShJoinedOut>, QueryError> {
+        let t0 = std::time::Instant::now();
+        let r0 = rbitcoin_store::read_count::now();
+        let mut at: HashMap<(Fk, u32), usize> = HashMap::with_capacity(creates.len());
+        for (i, c) in creates.iter().enumerate() {
+            at.insert((c.create_tx_fk, c.vout), i);
+        }
+        let mut per_out: Vec<Vec<Fk>> = vec![Vec::new(); creates.len()];
+        for &spender in &reader.spenders {
+            if !self.confirmed_strong_in(spender, view)? {
+                continue;
+            }
+            for (parent, vout) in self.tx_prevouts_for_fk(spender)? {
+                if let Some(&i) = at.get(&(parent, vout)) {
+                    per_out[i].push(spender);
+                }
+            }
+        }
+        let joined = self.joined_from_spenders(creates, per_out, need)?;
+        let reads = rbitcoin_store::read_count::now().since(r0);
+        rbitcoin_log::debug!(
+            Query,
+            "sh-spend-index: reader join outs={} spenders={} reads={} read_bytes={} pages={} \
+             elapsed_ms={}",
+            creates.len(),
+            reader.spenders.len(),
+            reads.reads,
+            reads.bytes,
+            reads.pages,
+            t0.elapsed().as_millis()
+        );
+        Ok(joined)
     }
 
     /// Refuse an unpaged join above `--max-sh-creates` unless this thread
@@ -1260,12 +1482,12 @@ impl Query {
     /// create's `n_out` is read from `create.loc` metadata without decoding
     /// the body; a create whose `n_out` alone exceeds the budget is a wave of
     /// its own (its whole output body decodes at once). `inspect` runs per
-    /// create before its wave is decoded.
+    /// create before its wave is decoded. `false` from `wave` ends the walk.
     fn for_each_create_wave(
         &self,
         fks: &[Fk],
         mut inspect: impl FnMut(u64) -> Result<(), QueryError>,
-        mut wave: impl FnMut(&[Fk]) -> Result<(), QueryError>,
+        mut wave: impl FnMut(&[Fk]) -> Result<bool, QueryError>,
     ) -> Result<(), QueryError> {
         let wave_budget = self.sh_join_wave_budget();
         for chunk in fks.chunks(SH_JOIN_WAVE) {
@@ -1279,15 +1501,37 @@ impl Query {
                 let n_out = loc.map_or(1, |l| u64::from(l.n_out));
                 inspect(n_out)?;
                 if i > start && decoded.saturating_add(n_out) > wave_budget {
-                    wave(&chunk[start..i])?;
+                    if !wave(&chunk[start..i])? {
+                        return Ok(());
+                    }
                     start = i;
                     decoded = 0;
                 }
                 decoded = decoded.saturating_add(n_out);
             }
-            wave(&chunk[start..])?;
+            if !wave(&chunk[start..])? {
+                break;
+            }
         }
         Ok(())
+    }
+
+    /// Expand `fks` in the waves of [`Self::for_each_create_wave`] and hand
+    /// each wave's outputs to `on_wave`, keeping none: a fold that consumes
+    /// the outputs as they come holds one wave of them, not every output of
+    /// `fks`. `false` from `on_wave` decodes no further wave.
+    pub(crate) fn for_each_expanded_wave(
+        &self,
+        scripthash: &[u8; 32],
+        fks: &[Fk],
+        need: ShJoinNeed,
+        mut on_wave: impl FnMut(Vec<ScriptHashOutpoint>) -> Result<bool, QueryError>,
+    ) -> Result<(), QueryError> {
+        self.for_each_create_wave(
+            fks,
+            |_| Ok(()),
+            |chunk| on_wave(self.expand_create_fks_wave(scripthash, chunk, need)?),
+        )
     }
 
     /// `--max-sh-creates`, or 0 (no cap) while this thread holds
@@ -1306,7 +1550,7 @@ impl Query {
     /// turn is never waited for on this thread: the [`heavy_turn_job`] that
     /// holds it admits, a free turn is taken, and a taken one refuses so the
     /// job's caller can wait on its task.
-    fn heavy_turn(&self, creates: u32) -> Result<JoinAdmit, QueryError> {
+    pub(crate) fn heavy_turn(&self, creates: u32) -> Result<JoinAdmit, QueryError> {
         let heavy = self.heavy_sh_creates();
         if heavy == 0 || creates <= heavy {
             return Ok(JoinAdmit {
@@ -1583,7 +1827,7 @@ impl Query {
         view: &ChainView,
         filter: &HistoryFilter,
     ) -> Result<(Vec<ShJoinedOut>, u128, u128), QueryError> {
-        let mut scan = ShWaveScan::admit_if_over(self, scripthash, view, 0, false)?;
+        let mut scan = ShWaveScan::page_rows(self, scripthash, view);
         let creates = u32::try_from(fks.len()).unwrap_or(u32::MAX);
         if self.sh_creates_over_cap(creates) && !Self::within_page(creates, filter) {
             scan.budget = WaveBudget::UncappedHeavy;
@@ -1737,7 +1981,18 @@ impl Query {
             }
         }
         let metas = self.store.get_spender_meta_at_abs_batch(&abs_offs)?;
-        let mut per_out = self.join_spends_wave_fks(creates, &abs_at, &metas, view)?;
+        let per_out = self.join_spends_wave_fks(creates, &abs_at, &metas, view)?;
+        self.joined_from_spenders(creates, per_out, need)
+    }
+
+    /// `creates` with `per_out[i]` as the best-chain spenders of output
+    /// `i`, and their identity when `need` asks for it.
+    fn joined_from_spenders(
+        &self,
+        creates: &[ScriptHashOutpoint],
+        mut per_out: Vec<Vec<Fk>>,
+        need: ShJoinNeed,
+    ) -> Result<Vec<ShJoinedOut>, QueryError> {
         let mut id_by_fk = HashMap::new();
         if need.spender_identity {
             let mut spender_fks = Vec::new();
@@ -1873,6 +2128,159 @@ impl Query {
         filter
             .limit
             .is_some_and(|k| !Self::longer_than_page(creates as usize, k))
+    }
+
+    /// An oldest-first page of a script above `--max-sh-creates` from the
+    /// spend index when the script's history is complete, else the refusal a
+    /// newest-first page answers ([`Self::reader_limited_page`]).
+    /// A page with a height window above the cap is refused with
+    /// [`StoreError::ShCreatesCap`]; no Esplora route builds one. `None`
+    /// leaves a page whose script is at or below the cap, or no longer than
+    /// the page, to the paged join.
+    fn oldest_limited_summaries(
+        &self,
+        scripthash: &[u8; 32],
+        filter: &HistoryFilter,
+        view: &ChainView,
+        values: bool,
+    ) -> Result<Option<FilteredHistory<ScriptHashTxSummary>>, QueryError> {
+        let Some(k) = filter.limit else {
+            return Ok(None);
+        };
+        if filter.order != HistoryOrder::HeightAsc
+            || !crate::sh_spend_reader::sh_spend_reader_allowed()
+        {
+            return Ok(None);
+        }
+        let creates = self.scripthash_create_count(scripthash)?;
+        if !self.sh_creates_over_cap(creates) || !Self::longer_than_page(creates as usize, k) {
+            return Ok(None);
+        }
+        if filter.from_height > 0 || filter.to_height.is_some() {
+            return Err(StoreError::ShCreatesCap {
+                creates,
+                cap: self.max_sh_creates(),
+            });
+        }
+        let Some(scan) = self.newest_page_scan(filter, view)? else {
+            return Ok(Some(FilteredHistory {
+                rows: Vec::new(),
+                cursor_missing: true,
+            }));
+        };
+        self.reader_limited_page(scripthash, filter, view, scan, creates, values)
+            .map(Some)
+    }
+
+    /// The page of `filter` for a script with `creates` above the cap, from
+    /// the spend index ([`Self::sh_spend_reader_or_refusal`]), after a cursor
+    /// that is not this script's history is reported missing. The
+    /// multi-script pages, which keep rows older than an absent cursor, do
+    /// not read the index. One page budget holds for the check and the page.
+    /// Without `values` the rows' values are 0 and nothing is read for them.
+    fn reader_limited_page(
+        &self,
+        scripthash: &[u8; 32],
+        filter: &HistoryFilter,
+        view: &ChainView,
+        scan: NewestPageScan,
+        creates: u32,
+        values: bool,
+    ) -> Result<FilteredHistory<ScriptHashTxSummary>, QueryError> {
+        let start = rbitcoin_store::read_count::now();
+        if self.cursor_foreign(scripthash, filter, creates, start)? {
+            return Ok(FilteredHistory {
+                rows: Vec::new(),
+                cursor_missing: true,
+            });
+        }
+        let mut reader = self.sh_spend_reader_or_refusal(scripthash, creates, view)?;
+        reader.budget.start = start;
+        reader.values = values;
+        let k = filter.limit.unwrap_or(usize::MAX);
+        self.reader_page(scripthash, filter, view, &scan, k, &reader)
+    }
+
+    /// The page's cursor neither pays the script nor spends one of its
+    /// outputs; false without a cursor. Checked from
+    /// the cursor's own outputs and inputs, so it answers before the script's
+    /// lists are read, also while the index builds. The page is of a script
+    /// with `creates` above the cap, which only the reader serves: where no
+    /// reader does, the create cap answers and nothing is read. The reads
+    /// hold the heavy turn and count against the page's budget from `start`,
+    /// and end at the first spent output that pays the script.
+    fn cursor_foreign(
+        &self,
+        scripthash: &[u8; 32],
+        filter: &HistoryFilter,
+        creates: u32,
+        start: rbitcoin_store::read_count::ReadCount,
+    ) -> Result<bool, QueryError> {
+        let Some(txid) = filter.after_txid else {
+            return Ok(false);
+        };
+        if self.sh_spend_reader_unused() {
+            return Err(StoreError::ShCreatesCap {
+                creates,
+                cap: self.max_sh_creates(),
+            });
+        }
+        let Some((fk, _)) = self.store.get_fk_by_txid_tip_height(&txid)? else {
+            return Ok(true);
+        };
+        let _turn = self.heavy_turn(creates)?;
+        let budget = crate::sh_spend_reader::ShSpendReadBudget {
+            start,
+            limit: crate::sh_spend_reader::sh_spend_reader_page_limit(self.max_sh_creates()),
+        };
+        // One read of its output row, which a block's size bounds, hashed in
+        // place: its output count needs no cap here.
+        let mut pays = false;
+        self.store
+            .txs
+            .for_each_script_hashes_in_fk_span(fk.0, fk.0, |_, sh| {
+                pays |= sh == *scripthash;
+                Ok(())
+            })?;
+        if pays {
+            return Ok(false);
+        }
+        for spent in self.tx_prevouts_for_fk(fk)?.chunks(ESPLORA_PAGE_ROWS) {
+            let spent = spent.iter().copied();
+            if !self.spent_of_script(scripthash, spent, &budget)?.is_empty() {
+                return Ok(false);
+            }
+        }
+        Ok(true)
+    }
+
+    /// The outputs of `spent` (parent, vout) that pay `scripthash`, with
+    /// their values. Each parent is read at its spent outputs only, however
+    /// many others it has; `budget` is checked before each.
+    fn spent_of_script(
+        &self,
+        scripthash: &[u8; 32],
+        spent: impl IntoIterator<Item = (Fk, u32)>,
+        budget: &crate::sh_spend_reader::ShSpendReadBudget,
+    ) -> Result<HashMap<(Fk, u32), i64>, QueryError> {
+        let mut parents: BTreeMap<u64, Vec<u32>> = BTreeMap::new();
+        for (parent, vout) in spent {
+            if !parent.is_null() {
+                parents.entry(parent.0).or_default().push(vout);
+            }
+        }
+        let mut paying = HashMap::new();
+        for (parent, mut vouts) in parents {
+            budget.check()?;
+            vouts.sort_unstable();
+            vouts.dedup();
+            for (vout, out) in self.tx_outputs_at_fk(Fk(parent), &vouts)? {
+                if script_hash(&out.script) == *scripthash {
+                    paying.insert((Fk(parent), vout), out.value as i64);
+                }
+            }
+        }
+        Ok(paying)
     }
 
     #[doc(hidden)]
@@ -2029,6 +2437,173 @@ impl Query {
         Ok(fks)
     }
 
+    /// At least `n` of the newest durable and pending creates below fk `hi`,
+    /// oldest first, or every one below `hi` when there are fewer, from one
+    /// even `publish_seq`, before the chain check. The durable list is read
+    /// from the page that holds `hi`.
+    fn stable_sh_create_fks_before(
+        &self,
+        scripthash: &[u8; 32],
+        hi: u64,
+        n: usize,
+    ) -> Result<Vec<Fk>, QueryError> {
+        self.read_stable_sh_publish(|query| {
+            let durable = query.sh_create_fks_before(scripthash, hi, n)?;
+            let pending: Vec<Fk> = query
+                .pending_sh_create_fks(scripthash)
+                .into_iter()
+                .filter(|f| f.0 < hi)
+                .collect();
+            Ok(merge_before(n, vec![(durable, false), (pending, true)]))
+        })
+    }
+
+    /// [`Self::stable_sh_create_fks_before`] from fk `lo` up.
+    ///
+    /// Both list the creates of any script. Their callers leave out a
+    /// script electrs does not index before the first window, through its
+    /// create count of 0. A check here would read a create per window.
+    pub(crate) fn stable_sh_create_fks_from(
+        &self,
+        scripthash: &[u8; 32],
+        lo: u64,
+        n: usize,
+    ) -> Result<Vec<Fk>, QueryError> {
+        self.read_stable_sh_publish(|query| {
+            let durable = query.sh_create_fks_from(scripthash, lo, n)?;
+            let pending: Vec<Fk> = query
+                .pending_sh_create_fks(scripthash)
+                .into_iter()
+                .filter(|f| f.0 >= lo)
+                .collect();
+            Ok(merge_from(n, vec![(durable, false), (pending, true)]))
+        })
+    }
+
+    /// [`Self::stable_sh_create_fks_from`] (`asc`) or
+    /// [`Self::stable_sh_create_fks_before`] `bound`, without the creates of
+    /// another script on the same list: with `shared`
+    /// ([`Self::sh_shares_create_list`]) each window is expanded, and the
+    /// read goes on until `n` creates pay `scripthash` or the list ends.
+    /// `step` runs after each list read and each decode wave; `None` as soon
+    /// as it is `false`.
+    pub(crate) fn own_sh_create_fks(
+        &self,
+        scripthash: &[u8; 32],
+        shared: bool,
+        asc: bool,
+        bound: u64,
+        n: usize,
+        step: &mut dyn FnMut() -> Result<bool, QueryError>,
+    ) -> Result<Option<Vec<Fk>>, QueryError> {
+        let mut own: Vec<Fk> = Vec::new();
+        let mut at = bound;
+        loop {
+            let window = if asc {
+                self.stable_sh_create_fks_from(scripthash, at, n)?
+            } else {
+                self.stable_sh_create_fks_before(scripthash, at, n)?
+            };
+            let mut go = step()?;
+            if !go || !shared {
+                return Ok(go.then_some(window));
+            }
+            let mut paying: Vec<Fk> = Vec::new();
+            self.for_each_expanded_wave(scripthash, &window, ShJoinNeed::BALANCE, |outs| {
+                paying.extend(outs.iter().map(|o| o.create_tx_fk));
+                go = step()?;
+                Ok(go)
+            })?;
+            if !go {
+                return Ok(None);
+            }
+            paying.dedup();
+            let next = if asc {
+                own.extend(paying);
+                window.last().map(|f| f.0.saturating_add(1))
+            } else {
+                paying.append(&mut own);
+                own = paying;
+                window.first().map(|f| f.0)
+            };
+            match next {
+                Some(next) if window.len() >= n && own.len() < n => at = next,
+                _ => return Ok(Some(own)),
+            }
+        }
+    }
+
+    /// [`Self::own_sh_create_fks`] under the budget of `reader`.
+    fn reader_create_fks(
+        &self,
+        scripthash: &[u8; 32],
+        reader: &crate::sh_spend_reader::ShSpendReader,
+        asc: bool,
+        bound: u64,
+        n: usize,
+    ) -> Result<Vec<Fk>, QueryError> {
+        let mut step = || reader.budget.check().map(|()| true);
+        Ok(self
+            .own_sh_create_fks(scripthash, reader.shared, asc, bound, n, &mut step)?
+            .unwrap_or_default())
+    }
+
+    /// The first create fk of the best-chain block at `height`, `None` above
+    /// the tip.
+    ///
+    /// A bound on the fks of best-chain creates by height: every create at a
+    /// height below `height` has a smaller fk, every one at or above it a
+    /// fk at least this. Class A gives a block's creates their fks when it
+    /// first archives the block, and only then: a block is archived when no
+    /// body is stored for its header (`archive_filter_need_header_fks` in
+    /// `archive.rs`), so a block a reorg takes out and later reconnects
+    /// keeps its fks (`Appended::contains` in `confirm_run/write.rs`), and
+    /// the same tx in another block takes new ones. A block is first
+    /// archived when it connects, its parent already archived, and the
+    /// ranges of a wave ascend (`debug_assert_header_ranges_ascend` in
+    /// `archive.rs`), so on the best chain fks ascend with height, after any
+    /// reorg too. Creates of blocks off the best chain sit between and are
+    /// left to the strong-chain check. A view a reorg took out meanwhile
+    /// fails the page's `still_live` check.
+    pub(crate) fn height_first_fk(&self, height: u32) -> Result<Option<u64>, QueryError> {
+        let Some(Some(header_fk)) = self
+            .store
+            .confirmed
+            .get_many(&[Height(height)])?
+            .first()
+            .copied()
+        else {
+            return Ok(None);
+        };
+        let Some((first, _)) = self.store.header_txs.get_range(header_fk)? else {
+            return Err(StoreError::Corrupt("confirmed header missing body list"));
+        };
+        Ok(Some(first.0))
+    }
+
+    /// The fk range of the best-chain transactions at heights `low` to
+    /// `high` ([`Self::height_first_fk`]): `u64::MAX` ends it at the tip.
+    /// Every walk over a script's lists for a view takes both ends from
+    /// here, so it neither starts at entries above the view nor goes on to
+    /// them.
+    pub(crate) fn height_fk_range(
+        &self,
+        low: u32,
+        high: u32,
+    ) -> Result<std::ops::Range<u64>, QueryError> {
+        let start = match low {
+            0 => 0,
+            h => self
+                .height_first_fk(h)?
+                .ok_or(StoreError::Stale("chain view moved"))?,
+        };
+        let end = match high.checked_add(1) {
+            Some(h) => self.height_first_fk(h)?.unwrap_or(u64::MAX),
+            None => u64::MAX,
+        };
+        Ok(start..end)
+    }
+
     /// Durable and pending creates, oldest fk first, before the chain check.
     fn stable_sh_create_fks(&self, scripthash: &[u8; 32]) -> Result<Vec<Fk>, QueryError> {
         let (durable, pending) = self.stable_sh_postings(scripthash)?;
@@ -2067,15 +2642,38 @@ impl Query {
         strict: bool,
         view: &ChainView,
     ) -> Result<NewestWindow, QueryError> {
+        let mut before = |hi: u64, n: usize| {
+            let end = fks.partition_point(|f| f.0 < hi);
+            Ok(fks[end.saturating_sub(n)..end].to_vec())
+        };
+        self.newest_create_window_by(&mut before, u64::MAX, k, high, strict, view)
+    }
+
+    /// [`Self::newest_create_window`] over a list read by range: `before`
+    /// gives at least [`NEWEST_TAIL_CHUNK`] fks below its bound, or every
+    /// one when there are fewer, starting below `hi`.
+    #[doc(hidden)]
+    pub fn newest_create_window_by(
+        &self,
+        before: &mut RangeRead<'_>,
+        hi: u64,
+        k: usize,
+        high: u32,
+        strict: bool,
+        view: &ChainView,
+    ) -> Result<NewestWindow, QueryError> {
         let genesis = self.genesis_coinbase_fk()?;
         let mut rev = Vec::new();
-        let mut idx = fks.len();
+        let mut hi = hi;
         let mut counted = 0usize;
         let mut bound: Option<u32> = None;
-        while idx > 0 {
-            let start = idx.saturating_sub(NEWEST_TAIL_CHUNK);
-            let chunk = &fks[start..idx];
-            let heights = self.store.tx_height_get_batch(chunk)?;
+        loop {
+            let chunk = before(hi, NEWEST_TAIL_CHUNK)?;
+            let Some(first) = chunk.first() else {
+                break;
+            };
+            hi = first.0;
+            let heights = self.store.tx_height_get_batch(&chunk)?;
             if heights.len() != chunk.len() {
                 return Err(StoreError::Corrupt(
                     "invariant: SH create height batch length",
@@ -2100,7 +2698,9 @@ impl Query {
                     bound = Some(h);
                 }
             }
-            idx = start;
+            if chunk.len() < NEWEST_TAIL_CHUNK {
+                break;
+            }
             if let Some(t) = bound {
                 if rev.last().is_some_and(|(h, _)| *h < t) {
                     break;
@@ -2117,6 +2717,77 @@ impl Query {
         Ok(NewestWindow {
             bound: Some(low),
             creates: rev,
+        })
+    }
+
+    /// [`NewestWindow`] from the oldest end, over a list read by range:
+    /// strong creates at or above `low` in fk order, `bound` the height of
+    /// the `k`-th counted one. A strict cursor does not count its own
+    /// height. `from` gives at least [`NEWEST_TAIL_CHUNK`] fks at or above
+    /// its bound, or every one when there are fewer, starting at `lo`.
+    #[doc(hidden)]
+    pub fn oldest_create_window_by(
+        &self,
+        from: &mut RangeRead<'_>,
+        lo: u64,
+        k: usize,
+        low: u32,
+        strict: bool,
+        view: &ChainView,
+    ) -> Result<NewestWindow, QueryError> {
+        let genesis = self.genesis_coinbase_fk()?;
+        let mut out = Vec::new();
+        let mut lo = lo;
+        let mut counted = 0usize;
+        let mut bound: Option<u32> = None;
+        loop {
+            let chunk = from(lo, NEWEST_TAIL_CHUNK)?;
+            let Some(last) = chunk.last() else {
+                break;
+            };
+            lo = last.0.saturating_add(1);
+            let heights = self.store.tx_height_get_batch(&chunk)?;
+            if heights.len() != chunk.len() {
+                return Err(StoreError::Corrupt(
+                    "invariant: SH create height batch length",
+                ));
+            }
+            for (fk, h) in chunk.iter().zip(heights) {
+                if Some(*fk) == genesis {
+                    continue;
+                }
+                let h = h.unwrap_or(0);
+                if h < low || !self.confirmed_strong_in(*fk, view)? {
+                    continue;
+                }
+                out.push((h, *fk));
+                if strict && h <= low {
+                    continue;
+                }
+                counted = counted.saturating_add(1);
+                if counted == k {
+                    bound = Some(h);
+                }
+            }
+            if chunk.len() < NEWEST_TAIL_CHUNK {
+                break;
+            }
+            if let Some(t) = bound {
+                if out.last().is_some_and(|(h, _)| *h > t) {
+                    break;
+                }
+            }
+        }
+        let Some(high) = bound else {
+            return Ok(NewestWindow {
+                bound: None,
+                creates: out,
+            });
+        };
+        out.retain(|(h, _)| *h <= high);
+        Ok(NewestWindow {
+            bound: Some(high),
+            creates: out,
         })
     }
 
@@ -2151,6 +2822,7 @@ impl Query {
         scripthash: &[u8; 32],
         filter: &HistoryFilter,
         view: &ChainView,
+        values: bool,
     ) -> Result<FilteredHistory<ScriptHashTxSummary>, QueryError> {
         let Some(k) = filter.limit else {
             return Err(StoreError::Corrupt("invariant: newest page limit"));
@@ -2172,16 +2844,15 @@ impl Query {
         // A list no longer than the page reads at most a page of creates. A
         // longer one can walk every create above a deep cursor, so it takes
         // the unpaged cap and heavy turn from the create count, before the
-        // posting list is loaded.
-        let over = |n: usize| Self::longer_than_page(n, k);
+        // posting list is loaded. Above the cap the page comes from the
+        // spend index.
         let creates = self.scripthash_create_count(scripthash)?;
-        let mut scan = ShWaveScan::admit_if_over(
-            self,
-            scripthash,
-            view,
-            creates,
-            usize::try_from(creates).map_or(true, over),
-        )?;
+        let over = |n: usize| Self::longer_than_page(n, k);
+        if self.sh_creates_over_cap(creates) && over(creates as usize) {
+            return self.reader_limited_page(scripthash, filter, view, scan_plan, creates, values);
+        }
+        let mut scan =
+            ShWaveScan::admit_if_over(self, scripthash, view, creates, over(creates as usize))?;
         let postings = self.stable_sh_create_fks(scripthash)?;
         // A publish between the count and the list can grow it past the page.
         scan.recheck_over(postings.len(), over)?;
@@ -2258,6 +2929,241 @@ impl Query {
                 tx_fk: item.tx_fk,
             })
             .collect();
+        Ok(FilteredHistory {
+            rows,
+            cursor_missing: filtered.cursor_missing,
+        })
+    }
+
+    /// A page of a script with a complete spend history, from the spend
+    /// index ([`crate::sh_spend_reader`]). Newest first: the newest `k`
+    /// creates and the newest `k` spenders by the same window walk, both
+    /// kept from the higher of their two bounds down, so every row newer
+    /// than the page's last is there. Oldest first ([`HistoryOrder::HeightAsc`]):
+    /// the oldest `k` of each from the cursor's height up, kept up to the
+    /// lower of the two bounds. Only the rows on the page are valued
+    /// ([`Self::reader_page_rows`]). Logs the reads of a page it answers at
+    /// DEBUG.
+    fn reader_page(
+        &self,
+        scripthash: &[u8; 32],
+        filter: &HistoryFilter,
+        view: &ChainView,
+        scan: &NewestPageScan,
+        k: usize,
+        reader: &crate::sh_spend_reader::ShSpendReader,
+    ) -> Result<FilteredHistory<ScriptHashTxSummary>, QueryError> {
+        let t0 = std::time::Instant::now();
+        let r0 = rbitcoin_store::read_count::now();
+        let asc = filter.order == HistoryOrder::HeightAsc;
+        // The lists are read by range between the fk bounds of the cursor
+        // and the view ([`Self::height_fk_range`]).
+        let (creates, spenders, keep): (NewestWindow, NewestWindow, Box<dyn Fn(u32) -> bool>) =
+            if asc {
+                let low = if scan.strict { scan.high } else { 0 };
+                let fks = self.height_fk_range(low, view.height.0)?;
+                let (lo, end) = (fks.start, fks.end);
+                let mut c_from = |lo: u64, n: usize| {
+                    self.reader_create_fks(scripthash, reader, true, lo, n)
+                        .map(|fks| below_fk(fks, end))
+                };
+                let c = self.oldest_create_window_by(&mut c_from, lo, k, low, scan.strict, view)?;
+                let mut s_from = |lo: u64, n: usize| {
+                    self.sh_spend_spenders_from(reader, lo, n)
+                        .map(|fks| below_fk(fks, end))
+                };
+                let s = self.oldest_create_window_by(&mut s_from, lo, k, low, scan.strict, view)?;
+                let high = match (c.bound, s.bound) {
+                    (Some(a), Some(b)) => Some(a.min(b)),
+                    (a, b) => a.or(b),
+                };
+                (c, s, Box::new(move |h: u32| high.is_none_or(|x| h <= x)))
+            } else {
+                let hi = self.height_fk_range(0, scan.high)?.end;
+                let mut c_before =
+                    |hi: u64, n: usize| self.reader_create_fks(scripthash, reader, false, hi, n);
+                let c = self.newest_create_window_by(
+                    &mut c_before,
+                    hi,
+                    k,
+                    scan.high,
+                    scan.strict,
+                    view,
+                )?;
+                let mut s_before = |hi: u64, n: usize| self.sh_spend_spenders_before(reader, hi, n);
+                let s = self.newest_create_window_by(
+                    &mut s_before,
+                    hi,
+                    k,
+                    scan.high,
+                    scan.strict,
+                    view,
+                )?;
+                let low = match (c.bound, s.bound) {
+                    (Some(a), Some(b)) => Some(a.max(b)),
+                    (a, b) => a.or(b),
+                };
+                (c, s, Box::new(move |h: u32| low.is_none_or(|l| h >= l)))
+            };
+        let page_creates: Vec<(u32, Fk)> = creates
+            .creates
+            .into_iter()
+            .filter(|(h, _)| keep(*h))
+            .collect();
+        let page_spenders: Vec<(u32, Fk)> = spenders
+            .creates
+            .into_iter()
+            .filter(|(h, _)| keep(*h))
+            .collect();
+        let page = self.reader_page_rows(
+            scripthash,
+            filter,
+            view,
+            page_creates,
+            page_spenders,
+            reader,
+        )?;
+        // The last check covers the reads after the loop's: a page that read
+        // more than its budget is refused even when complete.
+        reader.budget.check()?;
+        // The lists were read after the reader checked the view; a reorg
+        // since then can have taken entries out of them.
+        if !view.still_live(self)? {
+            return Err(StoreError::Stale("chain view moved"));
+        }
+        let reads = rbitcoin_store::read_count::now().since(r0);
+        rbitcoin_log::debug!(
+            Query,
+            "sh-spend-index: reader page creates={} spenders={} rows={} reads={} read_bytes={} \
+             pages={} elapsed_ms={} order={} budget_pages={} budget={}",
+            reader.entries - reader.listed,
+            reader.listed + reader.gap.len() as u64,
+            page.rows.len(),
+            reads.reads,
+            reads.bytes,
+            reads.pages,
+            t0.elapsed().as_millis(),
+            if asc { "asc" } else { "desc" },
+            reader.budget.pages(),
+            reader.budget.limit
+        );
+        Ok(page)
+    }
+
+    /// Per row of a page, funded minus spent for the script: a create counts the outputs paying the script, a spender
+    /// the spent outputs of `hits` that pay it. A create paying nothing
+    /// and a hit on an output that does not pay the script are left out.
+    /// The creates decode under the bounds of a page no longer than its
+    /// limit ([`WaveBudget::ShortPage`]), a wave at a time, and the spent
+    /// outputs are read alone ([`Self::spent_of_script`]); `budget` is
+    /// checked after each.
+    fn page_net(
+        &self,
+        scripthash: &[u8; 32],
+        creates: Vec<(u32, Fk)>,
+        hits: Vec<SpendHit>,
+        view: &ChainView,
+        budget: &crate::sh_spend_reader::ShSpendReadBudget,
+    ) -> Result<HashMap<Fk, i64>, QueryError> {
+        let mut decode = creates.iter().map(|(_, fk)| *fk).collect::<Vec<_>>();
+        decode.sort_unstable_by_key(|fk| fk.0);
+        let mut scan = ShWaveScan::page_rows(self, scripthash, view);
+        let mut matched = HashMap::new();
+        for wave in decode.chunks(ESPLORA_PAGE_ROWS) {
+            scan.page_outputs(wave, &mut matched)?;
+            budget.check()?;
+        }
+        let spent = hits.iter().map(|hit| (hit.parent, hit.vout));
+        let spent = self.spent_of_script(scripthash, spent, budget)?;
+        let mut net: HashMap<Fk, i64> = HashMap::new();
+        for (_, fk) in creates {
+            let Some(outs) = matched.get(&fk) else {
+                continue;
+            };
+            if outs.is_empty() {
+                continue;
+            }
+            let sum = outs
+                .iter()
+                .fold(0i64, |acc, (_, value)| acc.saturating_add(*value));
+            net.insert(fk, sum);
+        }
+        for hit in hits {
+            let Some(&value) = spent.get(&(hit.parent, hit.vout)) else {
+                continue;
+            };
+            net.entry(hit.spender)
+                .and_modify(|n| *n = n.saturating_sub(value))
+                .or_insert(0i64.saturating_sub(value));
+        }
+        Ok(net)
+    }
+
+    /// The rows of a reader page from the creates and spenders (height,
+    /// fk) at its heights: the rows are ordered and filtered first, by
+    /// height and txid, and only the rows the page keeps are valued, so a
+    /// spender's inputs are read only when it is on the page, and only for a
+    /// reader with `values`. Every create pays the script and every spender
+    /// spends from it, so each kept row then has a value.
+    fn reader_page_rows(
+        &self,
+        scripthash: &[u8; 32],
+        filter: &HistoryFilter,
+        view: &ChainView,
+        creates: Vec<(u32, Fk)>,
+        spenders: Vec<(u32, Fk)>,
+        reader: &crate::sh_spend_reader::ShSpendReader,
+    ) -> Result<FilteredHistory<ScriptHashTxSummary>, QueryError> {
+        let mut height_of: HashMap<Fk, u32> = HashMap::new();
+        for (h, fk) in creates.iter().chain(spenders.iter()) {
+            height_of.entry(*fk).or_insert(*h);
+        }
+        let mut row_fks: Vec<Fk> = height_of.keys().copied().collect();
+        row_fks.sort_unstable_by_key(|fk| fk.0);
+        let mut items = Vec::with_capacity(row_fks.len());
+        for wave in row_fks.chunks(NEWEST_TAIL_CHUNK) {
+            reader.budget.check()?;
+            items.extend(self.resolve_history_rows(&height_of, wave)?);
+        }
+        let filtered = apply_history_filter(&items, filter);
+        let kept: HashSet<Fk> = filtered.rows.iter().map(|r| r.tx_fk).collect();
+        let creates: Vec<(u32, Fk)> = creates
+            .into_iter()
+            .filter(|(_, fk)| kept.contains(fk))
+            .collect();
+        let mut hits = Vec::new();
+        for (h, spender) in spenders {
+            if !reader.values || !kept.contains(&spender) {
+                continue;
+            }
+            reader.budget.check()?;
+            for (parent, vout) in self.tx_prevouts_for_fk(spender)? {
+                if parent.is_null() {
+                    continue;
+                }
+                hits.push(SpendHit {
+                    spender,
+                    height: h,
+                    parent,
+                    vout,
+                });
+            }
+        }
+        let net = self.page_net(scripthash, creates, hits, view, &reader.budget)?;
+        let mut rows = Vec::with_capacity(filtered.rows.len());
+        for item in filtered.rows {
+            let value = match net.get(&item.tx_fk) {
+                Some(&value) => value,
+                None if !reader.values => 0,
+                None => return Err(StoreError::Corrupt("invariant: SH reader row pays nothing")),
+            };
+            rows.push(ScriptHashTxSummary {
+                txid: item.txid,
+                value,
+                height: item.height,
+                tx_fk: item.tx_fk,
+            });
+        }
         Ok(FilteredHistory {
             rows,
             cursor_missing: filtered.cursor_missing,
@@ -2398,8 +3304,12 @@ impl Query {
         filter: &HistoryFilter,
         view: &ChainView,
     ) -> Result<FilteredHistory<ScriptHashHistoryItem>, QueryError> {
-        if self.newest_limited_page(filter) {
-            let page = self.newest_limited_summaries(scripthash, filter, view)?;
+        let page = if self.newest_limited_page(filter) {
+            Some(self.newest_limited_summaries(scripthash, filter, view, false)?)
+        } else {
+            self.oldest_limited_summaries(scripthash, filter, view, false)?
+        };
+        if let Some(page) = page {
             return Ok(FilteredHistory {
                 cursor_missing: page.cursor_missing,
                 rows: page
@@ -2510,7 +3420,10 @@ impl Query {
         view: &ChainView,
     ) -> Result<FilteredHistory<ScriptHashTxSummary>, QueryError> {
         if self.newest_limited_page(filter) {
-            return self.newest_limited_summaries(scripthash, filter, view);
+            return self.newest_limited_summaries(scripthash, filter, view, true);
+        }
+        if let Some(page) = self.oldest_limited_summaries(scripthash, filter, view, true)? {
+            return Ok(page);
         }
         let page = self.paged_join(scripthash, filter)?;
         let joined = self.sh_join_limited(
