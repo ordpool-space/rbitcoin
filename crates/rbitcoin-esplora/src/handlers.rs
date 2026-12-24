@@ -1703,6 +1703,9 @@ fn sh_confirmed<T>(
     ) -> Result<T, rbitcoin_query::QueryError>,
     missing: T,
 ) -> Result<T, rbitcoin_query::QueryError> {
+    // Above `--max-sh-creates`, a script with a complete spend history
+    // answers from the spend index. Electrum keeps the cap.
+    let _reader = rbitcoin_query::sh_spend_reader::allow_sh_spend_reader();
     match read.pin(ChainViewKind::ScriptHash)? {
         Some(view) if read.is_at_block() => asof_fn(&st.query, &view),
         Some(view) => st.with_sh_join(client, sh, |slot| live_fn(&st.query, slot, &view)),
@@ -1788,6 +1791,8 @@ pub fn utxo_response(
         if read.pin(ChainViewKind::ScriptHash)?.is_none() {
             return Ok((Vec::new(), None));
         }
+        // From the spend index above the cap, as `sh_confirmed`.
+        let _reader = rbitcoin_query::sh_spend_reader::allow_sh_spend_reader();
         st.with_sh_join(client, sh, |slot| {
             rbitcoin_electrum::scripthash_utxos(read, sh, slot)
         })
@@ -1841,19 +1846,32 @@ pub fn sh_stats_json(
     client: Option<&str>,
 ) -> Result<(Value, Option<rbitcoin_query::ChainView>), Response> {
     let (chain, pooled, view) = joined(st, ChainViewKind::ScriptHash, asof, |read| {
+        // The join of the chain stats, for the mempool stats to start from:
+        // the request may have no join id to keep it under.
+        let mut kept = None;
         let chain = sh_confirmed(
             st,
             read,
             sh,
             client,
             |q, view| q.scripthash_chain_stats_in(sh, view),
-            |q, slot, view| q.scripthash_chain_stats_slot_in(sh, slot, view),
+            |q, slot, view| {
+                let stats = q.scripthash_chain_stats_slot_in(sh, slot, view);
+                kept.clone_from(slot);
+                stats
+            },
             ScriptHashChainStats::default(),
         )?;
         let pooled = if read.is_at_block() || st.mempool.is_none() {
             rbitcoin_electrum::MempoolShStats::default()
         } else {
+            // The confirmed coins a pooled tx spends: from the spend index
+            // above the cap, as the chain stats.
+            let _reader = rbitcoin_query::sh_spend_reader::allow_sh_spend_reader();
             st.with_sh_join(client, sh, |slot| {
+                if slot.is_none() {
+                    *slot = kept.take();
+                }
                 rbitcoin_electrum::scripthash_mempool_stats_slot(read, sh, slot)
             })?
         };

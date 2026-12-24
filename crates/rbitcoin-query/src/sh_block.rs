@@ -7,6 +7,7 @@
 
 use super::*;
 use rbitcoin_store::script_hash;
+use rbitcoin_store::scripthash_range::WalkCheck;
 
 /// One output of the block paying a script.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -58,16 +59,19 @@ impl Query {
     /// The genesis coinbase is left out, as every scripthash view leaves it
     /// out ([`Query::set_genesis_coinbase_txid`]). A spend is matched by the
     /// script of the output it spends, read from Class A by the input's
-    /// parent fk; a coinbase input has none.
+    /// parent fk; a coinbase input has none. `check` runs before each
+    /// transaction and each parent, and its error ends the read.
     pub fn sh_block_rows(
         &self,
         tx_fks: &[Fk],
         keep: impl Fn(&[u8; 32]) -> bool,
+        check: WalkCheck<'_>,
     ) -> Result<HashMap<[u8; 32], ShBlockRows>, QueryError> {
         let genesis = self.genesis_coinbase_fk()?;
         let mut rows: HashMap<[u8; 32], ShBlockRows> = HashMap::new();
         let mut spent: HashMap<Fk, Vec<(u32, Fk)>> = HashMap::new();
         for &fk in tx_fks {
+            check()?;
             if Some(fk) == genesis {
                 continue;
             }
@@ -91,6 +95,7 @@ impl Query {
             }
         }
         for (parent, mut inputs) in spent {
+            check()?;
             inputs.sort_by_key(|(vout, _)| *vout);
             let mut vouts: Vec<u32> = inputs.iter().map(|(vout, _)| *vout).collect();
             vouts.dedup();

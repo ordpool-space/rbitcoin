@@ -1079,6 +1079,11 @@ impl Store {
         self.fence().min_height_above_fk(floor)
     }
 
+    /// [`HeightFence::mixed_at`] of the RAM fence.
+    pub fn mixed_heights_at(&self, height: u32) -> Option<crate::height_fence::MixedHeights> {
+        self.fence().mixed_at(height)
+    }
+
     /// Clone of the RAM fence (leftover TipOnly / in-flight prune with drain).
     pub fn height_fence_snapshot(&self) -> crate::height_fence::HeightFence {
         self.fence().clone()

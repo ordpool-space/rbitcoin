@@ -216,7 +216,8 @@ impl IocpEngine {
         write: bool,
     ) -> Result<(), StoreError> {
         if !self.associate(handle) {
-            let res = transfer_at(handle, offset, ptr, len, write);
+            // The session counts a read it queues, this one too.
+            let res = crate::read_count::uncounted(|| transfer_at(handle, offset, ptr, len, write));
             self.ready.push_back((user_data, res));
             return Ok(());
         }
