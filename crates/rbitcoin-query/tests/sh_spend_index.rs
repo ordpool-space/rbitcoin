@@ -25,6 +25,10 @@ use std::sync::atomic::AtomicBool;
 mod catch_up;
 mod merge;
 mod naming;
+mod output_cap;
+mod read_budget;
+mod reader;
+mod refusal;
 mod scan_budget;
 mod scan_resume;
 mod siblings;
@@ -45,6 +49,26 @@ const E: &[u8] = &[0x56];
 
 /// Scripts with more creates than this are tracked.
 const T: u32 = 10;
+
+/// Runs `f` and returns the pages its last reader answer counted against
+/// the page budget, from the reader's INFO line (`budget_pages=`).
+fn reader_budget_pages<R>(f: impl FnOnce() -> R) -> (R, u64) {
+    rbitcoin_log::capture_logs(true);
+    let r = f();
+    let logs = rbitcoin_log::take_logs();
+    rbitcoin_log::capture_logs(false);
+    let pages = logs
+        .iter()
+        .rev()
+        .find_map(|l| {
+            l.1.split("budget_pages=")
+                .nth(1)
+                .and_then(|t| t.split_whitespace().next())
+                .and_then(|n| n.parse().ok())
+        })
+        .unwrap_or_else(|| panic!("no reader line: {logs:?}"));
+    (r, pages)
+}
 
 /// Builds blocks on a query it does not own, so a block can be connected
 /// while the query is borrowed by a scan.
@@ -149,6 +173,16 @@ impl Gen {
         let h = q.tip_height().unwrap();
         let (hfk, rec) = q.header_at_height(h).unwrap().unwrap();
         self.tip = Some((h.0, hfk, rec.hash));
+    }
+
+    /// Connects the stored block `hash` again at height `h` on the tip: a
+    /// block a disconnect took out, reconnected with the fks it has.
+    fn reconnect(&mut self, q: &Query, h: u32, hash: [u8; 32]) {
+        let hfk = q.confirm_block(Height(h), &hash).unwrap();
+        self.tip = Some((h, hfk, hash));
+        if !self.no_apply {
+            q.apply_sh_pending().unwrap();
+        }
     }
 
     /// A coinbase funding `n` transactions, each paying `to` at vout 0 and
