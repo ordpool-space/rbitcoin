@@ -217,3 +217,45 @@ fn height_fence_retain_extend_order_and_span_bounds() {
     assert!(span.covers_fk_span(1, 2));
     assert!(!HeightFence::empty().covers_fk_span(1, 2));
 }
+
+#[test]
+fn heights_stored_again_are_mixed_until_they_leave() {
+    let mixed = |low, high, first_fk| {
+        Some(MixedHeights {
+            low,
+            high,
+            first_fk,
+        })
+    };
+    // Heights 2 and 6 were stored again, above the block on top of each.
+    let mut f = HeightFence::from_runs(vec![
+        run(1, 1, 0),
+        run(2, 1, 1),
+        run(4, 1, 3),
+        run(5, 1, 2),
+        run(6, 1, 4),
+        run(7, 1, 5),
+    ]);
+    f.extend(6, Fk(9), 1);
+    let at = |f: &HeightFence, hs: &[u32]| hs.iter().map(|h| f.mixed_at(*h)).collect::<Vec<_>>();
+    assert_eq!(at(&f, &[0, 1, 4, 5, 6]), vec![None; 5]);
+    assert_eq!(at(&f, &[2, 3]), vec![mixed(2, 3, 4); 2]);
+    f.extend(7, Fk(8), 1);
+    assert_eq!(at(&f, &[6, 7]), vec![mixed(6, 7, 8); 2]);
+    f.extend(8, Fk(10), 1);
+    assert_eq!(f.mixed_at(8), None);
+    assert_eq!(f.mixed_at(2), mixed(2, 3, 4));
+
+    for h in [8, 7] {
+        f.pop_height(h);
+    }
+    assert_eq!(f.mixed_at(6), None);
+    assert_eq!(f.mixed_at(3), mixed(2, 3, 4));
+
+    // Three blocks, the lower two stored again one after the other.
+    let f = HeightFence::from_runs(vec![run(1, 1, 0), run(4, 1, 3), run(7, 2, 1), run(9, 1, 2)]);
+    assert_eq!(
+        at(&f, &[0, 1, 2, 3]),
+        [None, mixed(1, 3, 4), mixed(1, 3, 4), mixed(1, 3, 4)]
+    );
+}

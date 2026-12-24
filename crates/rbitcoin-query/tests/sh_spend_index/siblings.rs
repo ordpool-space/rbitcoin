@@ -11,7 +11,10 @@
 //! format ([`unkeyed_heads`]).
 
 use super::*;
+use rbitcoin_query::scripthash::HistoryFilter;
+use rbitcoin_query::sh_spend_reader::{allow_sh_spend_reader, set_sh_spend_reader_page_budget};
 use rbitcoin_store::bdz::BdzMphf;
+use rbitcoin_store::error::StoreError as QueryError;
 use rbitcoin_store::scripthash::LocatedHome;
 use rbitcoin_store::scripthash_layout::{head_key_from_full, pack8};
 use rbitcoin_store::scripthash_mphf::{mix_key16, mphf_path, val_path, MphfHead};
@@ -20,10 +23,10 @@ use std::collections::BTreeMap;
 /// Two scripts whose scripthashes differ in their 16-byte keys and agree
 /// in `mix_key16` (`0x596e44b097e72201`): `<8 bytes> OP_DROP OP_TRUE`, the
 /// 8 bytes found by a collision search.
-const P: &[u8] = &[
+pub(super) const P: &[u8] = &[
     0x08, 0xe8, 0xdb, 0xf7, 0xc1, 0xd5, 0x21, 0xa1, 0xbe, 0x75, 0x51,
 ];
-const Q: &[u8] = &[
+pub(super) const Q: &[u8] = &[
     0x08, 0x2b, 0xca, 0x0e, 0xec, 0xe1, 0xc8, 0xb5, 0xb1, 0x75, 0x51,
 ];
 
@@ -73,7 +76,7 @@ pub(super) fn unkeyed_heads(q: &Query) {
 
 /// P above the threshold in a sealed main shard, then Q paid three times
 /// and once spent, all before the index is on: Q's creates join P's list.
-fn shared_slot(label: &str) -> (TempDir, Query, Gen) {
+pub(super) fn shared_slot(label: &str) -> (TempDir, Query, Gen) {
     let (dir, q) = new_query(label);
     let mut g = Gen::default();
     g.first(&q);
@@ -200,4 +203,147 @@ fn the_sequential_pass_tracks_a_script_with_the_same_head_word() {
     let keys = q.sh_spend.snapshot().unwrap();
     assert!(keys.history_done.contains(&script_hash(Q)));
     assert_eq!(history(&q, Q).unwrap().1.len(), 1, "Q's one spend");
+}
+
+/// Q's first creates sit in a block the lists of the spend index do not
+/// hold yet, so Q is on P's create list and not tracked: a page of P reads
+/// that block for its spends, sees Q there, and keeps P's rows only.
+#[test]
+fn a_script_new_on_the_list_above_the_applied_block_adds_no_row() {
+    use rbitcoin_query::scripthash::HistoryFilter;
+    use rbitcoin_query::sh_spend_reader::{allow_sh_spend_reader, set_sh_spend_reader_page_budget};
+    let (dir, q) = new_query("shsb-gap");
+    let mut g = Gen::default();
+    g.first(&q);
+    g.pay_each(&q, P, 30);
+    q.set_sh_force_rebuild(true);
+    q.finalize_sh_runs().unwrap();
+    unkeyed_heads(&q);
+    q.set_sh_spend_index(true).unwrap();
+    let stop = AtomicBool::new(false);
+    q.sh_spend_activate(ShSpendBackfillThrottle::default(), &stop)
+        .unwrap()
+        .expect("scan ran");
+    round(&q);
+    let applied = q.sh_spend.applied_height().unwrap();
+    drop(q);
+    // More blocks than a start closes the gap over.
+    let q = without_the_flag(dir.path());
+    let seen = g.pay_each(&q, Q, 3).len() as u32;
+    for _ in 0..12 {
+        g.spend(&q, &[], 1);
+    }
+    drop(q);
+    let q = reopen(dir.path());
+    assert_eq!(q.sh_spend.applied_height(), Some(applied));
+    assert!(q
+        .sh_same_head_word(&script_hash(P), &script_hash(Q))
+        .unwrap());
+    assert!(live(&q, Q).is_none(), "{seen} creates, not tracked");
+    let (_, rec) = q.header_at_height(Height(applied + 1)).unwrap().unwrap();
+    let view = q.pin_sh_chain_view_at(&rec.hash).unwrap().unwrap();
+    let f = HistoryFilter {
+        limit: Some(5),
+        ..HistoryFilter::esplora_chain_page(None)
+    };
+    let _allow = allow_sh_spend_reader();
+    let _max = set_sh_spend_reader_page_budget(u64::MAX);
+    let page = |lift: bool| {
+        let _lift = lift.then(lift_max_sh_creates);
+        q.scripthash_history_summary_filtered_in(&script_hash(P), &f, &view)
+            .map(|p| p.rows)
+    };
+    assert_eq!(page(false).unwrap(), page(true).unwrap());
+}
+
+/// The first page of P from the reader, `k` rows.
+fn reader_page_of_p(q: &Query, k: usize) -> Result<Vec<[u8; 32]>, QueryError> {
+    let view = q.pin_sh_chain_view().unwrap().expect("sh view");
+    let _allow = allow_sh_spend_reader();
+    let _budget = set_sh_spend_reader_page_budget(u64::MAX);
+    let f = HistoryFilter {
+        limit: Some(k),
+        ..HistoryFilter::esplora_chain_page(None)
+    };
+    q.scripthash_history_summary_filtered_in(&script_hash(P), &f, &view)
+        .map(|p| p.rows.iter().map(|r| r.txid).collect())
+}
+
+/// P and Q on one list, `wide` transactions on it that pay Q once and C
+/// `to_c` times, P's history complete and its newest creates on the page.
+fn shared_with_wide(label: &str, wide: u32, to_c: u32) -> (TempDir, Query) {
+    let (dir, q, mut g) = shared_slot(label);
+    for _ in 0..wide {
+        let cb = g.tx(&[], &[(10_000, C)]);
+        let mut outs: Vec<(u64, &[u8])> = vec![(100, Q)];
+        outs.extend((0..to_c).map(|_| (100, C)));
+        let pay = g.tx(&[(cb.tx.txid, 0)], &outs);
+        g.block(&q, &[cb, pay]);
+    }
+    for _ in 0..2 {
+        assert!(!round(&q).stopped);
+    }
+    (dir, q)
+}
+
+/// A page of a script on a shared create list decodes the other script's
+/// creates to leave them out. Their outputs count toward
+/// `--heavy-sh-creates`: past it the page takes the heavy turn, once for
+/// the page, and is refused while the turn is held elsewhere.
+#[test]
+fn a_page_on_a_shared_list_takes_the_heavy_turn_on_decoded_outputs() {
+    let (_dir, q) = shared_with_wide("shsb-heavy", 6, T - 1);
+    q.set_heavy_sh_creates(0);
+    let want = reader_page_of_p(&q, 2).unwrap();
+    assert_eq!(want.len(), 2);
+    // Above P's creates and spenders, below the outputs of the six.
+    let heavy = q.scripthash_create_count(&script_hash(P)).unwrap() + 20;
+    assert!(6 * T > heavy, "six wide creates pass {heavy}");
+    q.set_heavy_sh_creates(heavy);
+    assert_eq!(reader_page_of_p(&q, 2).expect("turn free"), want);
+    let held = q.take_heavy_turn().expect("given back");
+    let busy = reader_page_of_p(&q, 2);
+    assert!(
+        matches!(busy, Err(QueryError::Rejected("heavy turn busy"))),
+        "{busy:?}"
+    );
+    drop(held);
+}
+
+/// The outputs of the page's rows add to those its list reads decoded: 30
+/// creates of P and 3 of Q with 2 outputs each, 6 wide ones with `T`, and
+/// then 2 for each row. The page is served without the turn from a setting
+/// of exactly that sum on.
+#[test]
+fn a_page_on_a_shared_list_adds_its_rows_to_the_decoded_outputs() {
+    let (_dir, q) = shared_with_wide("shsb-sum", 6, T - 1);
+    let _held = q.take_heavy_turn().unwrap();
+    for k in [1u32, 3] {
+        let sum = 33 * 2 + 6 * T + 2 * k;
+        q.set_heavy_sh_creates(sum - 1);
+        let busy = reader_page_of_p(&q, k as usize);
+        assert!(
+            matches!(busy, Err(QueryError::Rejected("heavy turn busy"))),
+            "{k} rows below {sum}: {busy:?}"
+        );
+        q.set_heavy_sh_creates(sum);
+        assert_eq!(reader_page_of_p(&q, k as usize).unwrap().len(), k as usize);
+    }
+}
+
+/// A create on a shared list with more outputs than the cap is refused from
+/// its `create.loc` row, before its body is decoded.
+#[test]
+fn a_page_on_a_shared_list_refuses_a_transaction_past_the_cap() {
+    let (_dir, q) = shared_with_wide("shsb-wide", 1, T);
+    let _ = q.sample_reset_sh_decode_wave_peak();
+    let r = reader_page_of_p(&q, 2);
+    assert!(
+        matches!(
+            r,
+            Err(QueryError::ShTxOutputsCap { outputs, cap }) if outputs == T + 1 && cap == T
+        ),
+        "{r:?}"
+    );
+    assert!(q.sample_reset_sh_decode_wave_peak() <= u64::from(T));
 }

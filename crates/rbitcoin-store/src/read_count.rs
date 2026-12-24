@@ -70,7 +70,7 @@ pub fn now() -> ReadCount {
 }
 
 /// Run `f` and leave its reads out of this thread's count.
-#[cfg(feature = "write-probe")]
+#[cfg(any(windows, feature = "write-probe"))]
 pub(crate) fn uncounted<R>(f: impl FnOnce() -> R) -> R {
     let before = now();
     let out = f();
