@@ -54,10 +54,11 @@ const SH_TOTALS_HEAD_LEN: usize = 8 + 4 + 32 + 4;
 /// Record: scripthash, three `u32` counts, two `i64` sums.
 const SH_TOTALS_RECORD_LEN: usize = 32 + 4 * 3 + 8 * 2;
 /// Scripts the node keeps totals for: every script the spend index tracks
-/// fits. A record is
+/// fits, as for the kept unspent sets
+/// ([`crate::sh_unspent::SH_UNSPENT_MAX_KEYS`]). A record is
 /// `SH_TOTALS_RECORD_LEN` bytes and the whole set is rewritten at each
-/// durable scripthash sync and after each seed. A script asked for while the set is full is
-/// refused as one over the cap.
+/// durable scripthash sync and after each seed. A script asked for while
+/// the set is full is refused as one over the cap.
 pub const SH_TOTALS_MAX_KEYS: usize = 65536;
 /// Blocks a read may add to or take from the kept totals to reach its view
 /// (the write-behind lag at the tip and a short `?asof=`), and blocks the
@@ -91,12 +92,33 @@ pub(crate) struct FoldSide {
 }
 
 impl FoldSide {
+    /// A side whose first list read starts at fk `lo`.
+    pub(crate) fn from(lo: u64) -> Self {
+        Self {
+            lo,
+            ..Self::default()
+        }
+    }
+
     /// Move past a list read of `n` that returned `fks`: fewer than `n`
     /// means none is left above the last.
     pub(crate) fn advance(&mut self, fks: &[Fk], n: usize) {
         match fks.last() {
             Some(last) if fks.len() >= n => self.lo = last.0.saturating_add(1),
             _ => self.done = true,
+        }
+    }
+
+    /// Queue the fks of a list read of `n` below `hi`; the first at or
+    /// above `hi` ends the side.
+    pub(crate) fn take_below(&mut self, fks: Vec<Fk>, n: usize, hi: u64) {
+        self.advance(&fks, n);
+        for fk in fks {
+            if fk.0 >= hi {
+                self.done = true;
+                break;
+            }
+            self.pending.push_back(fk.0);
         }
     }
 }
@@ -342,6 +364,27 @@ impl<const CAP: usize> SeedQueue<CAP> {
         self.lock().members.contains(sh)
     }
 
+    /// Queue `sh` ahead of every queued script, or move it there when it
+    /// is queued. `false` when the queue is full; a script being worked on
+    /// stays as it is.
+    pub fn queue_first(&self, sh: &[u8; 32]) -> bool {
+        let mut q = self.lock();
+        if q.members.contains(sh) {
+            if let Some(at) = q.order.iter().position(|o| o == sh) {
+                q.order.remove(at);
+                q.order.push_front(*sh);
+            }
+            return true;
+        }
+        if q.members.len() >= CAP {
+            return false;
+        }
+        q.members.insert(*sh);
+        q.order.push_front(*sh);
+        self.ready.notify_all();
+        true
+    }
+
     /// Scripts queued or being worked on.
     pub fn pending(&self) -> usize {
         self.lock().members.len()
@@ -407,6 +450,17 @@ impl ShTotals {
     /// The kept totals hold `sh`.
     pub(crate) fn holds(&self, sh: &[u8; 32]) -> bool {
         self.read().records.contains_key(sh)
+    }
+
+    /// The kept totals of `sh` when they are at block `at`.
+    pub(crate) fn kept_at(
+        &self,
+        at: ShTotalsThrough,
+        sh: &[u8; 32],
+    ) -> Option<ScriptHashChainStats> {
+        let s = self.read();
+        let kept = s.records.get(sh).filter(|_| s.through == Some(at));
+        kept.cloned()
     }
 
     /// Scripts the kept totals hold.
@@ -1301,7 +1355,7 @@ impl Query {
         pacer: &mut dyn ShSpendPacer,
     ) -> Result<bool, QueryError> {
         let n = SH_TOTALS_FOLD_WINDOW;
-        let fks = self.sh_spend_window(&(*history_key, *live_key), gap, side.lo, n)?;
+        let fks = self.sh_spend_window(&(*history_key, *live_key), gap, side.lo, n, &|| Ok(()))?;
         side.advance(&fks, n);
         for (i, spender) in fks.into_iter().enumerate() {
             if i % n == 0 && i > 0 {
@@ -1351,11 +1405,12 @@ impl Query {
         gap: &[Fk],
         lo: u64,
         n: usize,
+        check: rbitcoin_store::scripthash_range::WalkCheck<'_>,
     ) -> Result<Vec<Fk>, QueryError> {
         let lists = self.sh_spend_read(|table| {
             Ok((
-                table.create_fks_from(history_key, lo, n, &|| Ok(()))?,
-                table.create_fks_from(live_key, lo, n, &|| Ok(()))?,
+                table.create_fks_from(history_key, lo, n, check)?,
+                table.create_fks_from(live_key, lo, n, check)?,
             ))
         })?;
         let (history, live) =
