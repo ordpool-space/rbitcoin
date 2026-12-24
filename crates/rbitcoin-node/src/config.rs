@@ -517,6 +517,11 @@ pub struct NodeConfig {
     /// 0 = off. Unpaged SH joins above this create count run one at a time
     /// across the node.
     pub heavy_sh_creates: u32,
+    /// Keep the spending transactions of scripts above `max_sh_creates`
+    /// (`--sh-spend-index`). Default **off**.
+    pub sh_spend_index: bool,
+    /// Read budget and pause of the spend backfill.
+    pub sh_spend_backfill_throttle: rbitcoin_query::sh_spend_backfill::ShSpendBackfillThrottle,
     /// Max `blockchain.scripthash.subscribe` entries per Electrum connection
     /// (>= 1). Default [`rbitcoin_electrum::DEFAULT_MAX_SCRIPTHASH_SUBS`].
     pub electrum_max_subs: usize,
@@ -723,6 +728,8 @@ impl Default for NodeConfig {
             sptweaks_dust: rbitcoin_electrum::DEFAULT_TWEAKS_MIN_DUST,
             max_sh_creates: rbitcoin_query::DEFAULT_MAX_SH_CREATES,
             heavy_sh_creates: rbitcoin_query::DEFAULT_HEAVY_SH_CREATES,
+            sh_spend_index: false,
+            sh_spend_backfill_throttle: Default::default(),
             electrum_max_subs: rbitcoin_electrum::DEFAULT_MAX_SCRIPTHASH_SUBS,
             electrum_max_sp_subs: rbitcoin_electrum::DEFAULT_MAX_SP_SUBS,
             electrum_idle_timeout: Duration::from_secs(
@@ -1064,6 +1071,7 @@ impl NodeConfig {
                     .into(),
             ));
         }
+        self.validate_sh_spend_index()?;
         self.validate_only_net()?;
         self.validate_trust_peer()?;
         self.validate_hidden_inbound()?;
@@ -1071,6 +1079,24 @@ impl NodeConfig {
         self.validate_fixed_tor_bind()?;
         self.validate_wallet_overlays()?;
         self.validate_rpc_cookie()
+    }
+
+    /// The spend index needs the scripthash index and a cap to be above.
+    fn validate_sh_spend_index(&self) -> Result<(), NodeError> {
+        let needs = [
+            (
+                self.sh_spend_index && !self.shindex,
+                "--sh-spend-index needs --sh-index",
+            ),
+            (
+                self.sh_spend_index && self.max_sh_creates == 0,
+                "--sh-spend-index needs --max-sh-creates above 0",
+            ),
+        ];
+        match needs.iter().find(|(missing, _)| *missing) {
+            Some((_, text)) => Err(NodeError::Config((*text).into())),
+            None => Ok(()),
+        }
     }
 
     /// Require every `--net-permission-bind` grant to keep its listener, and
@@ -1825,6 +1851,24 @@ impl NodeConfig {
                 })?;
             }
             "sp_tweaks" => self.sptweaks = conf_bool("sp_tweaks", val)?,
+            "sh_spend_index" => self.sh_spend_index = conf_bool("sh_spend_index", val)?,
+            "sh_spend_backfill_read_kib_s" => {
+                let n: u64 = val.parse().map_err(|e| {
+                    NodeError::Config(format!("conf sh_spend_backfill_read_kib_s: {e}"))
+                })?;
+                if n == 0 {
+                    return Err(NodeError::Config(
+                        "conf sh_spend_backfill_read_kib_s must be >= 1".into(),
+                    ));
+                }
+                self.sh_spend_backfill_throttle.read_kib_s = n;
+            }
+            "sh_spend_backfill_pause_ms" => {
+                let ms: u64 = val.parse().map_err(|e| {
+                    NodeError::Config(format!("conf sh_spend_backfill_pause_ms: {e}"))
+                })?;
+                self.sh_spend_backfill_throttle.pause = Duration::from_millis(ms);
+            }
             "sp_tweaks_dust" => {
                 self.sptweaks_dust = val
                     .parse()

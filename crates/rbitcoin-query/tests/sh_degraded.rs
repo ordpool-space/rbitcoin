@@ -1280,3 +1280,29 @@ fn stop_wakes_parked_workers() {
     let stop = AtomicBool::new(true);
     assert!(!q.wait_sh_degraded(std::time::Duration::ZERO, &stop));
 }
+
+/// The spend index catches up as the rebuild publishes. A fault it finds in
+/// the new head degrades the index again: marker and reason of that fault
+/// stay, and the rebuild reports an error, so the next one waits.
+#[test]
+fn a_fault_in_the_spend_catch_up_of_a_rebuild_stays_marked() {
+    let (_dir, q, mut c, key) = heavy_chain("sh-degraded-again");
+    // The script is below the threshold until the block below pays it.
+    q.set_max_sh_creates(HEAVY + 100);
+    q.set_sh_spend_index(true).unwrap();
+    let stop = std::sync::atomic::AtomicBool::new(false);
+    q.sh_spend_activate(Default::default(), &stop).unwrap();
+    q.mark_sh_degraded("first fault");
+    // Enough creates that the cold build packs the key as an extent.
+    c.block(&q, 1_900, 3);
+    let rebuild = q.begin_sh_rebuild(None).unwrap().expect("degraded rebuild");
+    rebuild.drain_and_wipe(None).unwrap();
+    rebuild.collect(None).unwrap();
+    tear_extent_head(&q, &key);
+    let published = rebuild.publish();
+    assert!(q.sh_degraded(), "the catch-up read the torn head");
+    assert!(q.sh_degraded_marker_present());
+    let reason = q.sh_degraded_reason().expect("a reason");
+    assert!(reason.contains("not ver=2"), "{reason}");
+    assert!(published.is_err());
+}

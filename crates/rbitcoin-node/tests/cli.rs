@@ -1079,6 +1079,10 @@ fn check_sh_caps_overlay_and_read_budget() {
     assert_eq!(ready(&["--max-sh-creates", "42"]).max_sh_creates, 42);
     assert_eq!(ready(&["--max-sh-creates=9"]).max_sh_creates, 9);
     assert_eq!(ready(&["--heavy-sh-creates", "500"]).heavy_sh_creates, 500);
+    assert!(!c.sh_spend_index);
+    let spend = ["--sh-index", "--sh-spend-index"];
+    assert!(ready(&spend).sh_spend_index);
+    assert!(!ready(&["--sh-index", "--sh-spend-index=0"]).sh_spend_index);
     assert!(ready(&["--esplora-block-template"]).esplora_block_template);
     assert!(ready(&["--esplora-block-template=1"]).esplora_block_template);
     assert!(!ready(&["--esplora-block-template=0"]).esplora_block_template);

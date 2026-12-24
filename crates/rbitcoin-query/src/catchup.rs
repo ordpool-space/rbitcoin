@@ -596,6 +596,8 @@ impl Query {
         let _appender = self.sh.appender.lock().unwrap();
         let recovered = self.recover_sh_indexed_through()?;
         self.set_sh_indexed_through_height(recovered);
+        // The blocks this moves over did not go through the write-behind.
+        self.sh_spend_catch_up_locked(None);
         Ok(())
     }
 

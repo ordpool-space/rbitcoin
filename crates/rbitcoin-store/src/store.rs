@@ -4,7 +4,7 @@ use crate::hashhead::{HeadOpenOpts, HeadScale};
 use crate::header_table::{HeaderRecord, HeaderTable};
 use crate::height_fence::{FenceRun, HeightFence, MtpRing};
 use crate::point_table::{self, PointRecord};
-use crate::scripthash::ScriptHashTable;
+use crate::scripthash::{ScriptHashTable, ShFiles};
 use crate::spender_table::SpenderTable;
 use crate::tx_table::{InputRecord, OutputRecord, TxRecord, TxTable};
 use rbitcoin_primitives::{
@@ -734,7 +734,11 @@ impl Store {
             headers: HeaderTable::create_with_scale(&path, layout.head_scale)?,
             txs,
             spenders: SpenderTable::create(&path)?,
-            scripthash: ScriptHashTable::create_with_scale(&path, layout.head_scale)?,
+            scripthash: ScriptHashTable::create_with_scale(
+                &path,
+                ShFiles::CREATES,
+                layout.head_scale,
+            )?,
             confirmed: ConfirmedTable::create(&path)?,
             strong_tx: StrongTxTable::create_with_scale(&path, layout.head_scale)?,
             header_txs: HeaderTxsTable::create(&path)?,
@@ -3379,20 +3383,20 @@ fn restore_hot_marks(path: &Path) -> Result<(), StoreError> {
 /// empty instead of failing the store open. Any other I/O error stops open.
 fn open_scripthash(path: &Path, scale: HeadScale) -> Result<ScriptHashTable, StoreError> {
     crate::scripthash::discard_index_for_rebuild(path)?;
-    if !path.join("scripthash.body").exists() {
-        return ScriptHashTable::create_with_scale(path, scale);
+    if !ShFiles::CREATES.body_dir(path).exists() {
+        return ScriptHashTable::create_with_scale(path, ShFiles::CREATES, scale);
     }
     let cut = |e: &StoreError| match e {
         StoreError::Corrupt(_) | StoreError::BadMagic => true,
         StoreError::Io { source, .. } => source.kind() == std::io::ErrorKind::NotFound,
         _ => false,
     };
-    match ScriptHashTable::open_with_scale(path, scale) {
+    match ScriptHashTable::open_with_scale(path, ShFiles::CREATES, scale) {
         Err(e) if cut(&e) && crate::scripthash::sh_dirty_marked(path) => {
             rbitcoin_log::warn!("store: dirty scripthash index does not open ({e}); rebuilding it");
             crate::scripthash::mark_sh_rebuild(path)?;
             crate::scripthash::discard_index_for_rebuild(path)?;
-            ScriptHashTable::create_with_scale(path, scale)
+            ScriptHashTable::create_with_scale(path, ShFiles::CREATES, scale)
         }
         other => other,
     }
