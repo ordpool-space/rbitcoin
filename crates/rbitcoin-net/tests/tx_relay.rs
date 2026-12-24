@@ -11571,6 +11571,78 @@ fn late_publication_of_a_gone_replacement_notifies_its_conflict() {
     assert!(!hub.relay_indexed(&bump.compute_txid()));
 }
 
+/// The same between the commit and the publication. The script the conflict
+/// spent is named too, since no announcement of the replacement names it.
+#[test]
+fn a_replacement_that_leaves_unpublished_names_the_script_its_conflict_spent() {
+    let (_store, _dir, _q, cbs, hub) = pad_relay_hub(3);
+    let other = ScriptBuf::new_p2wsh(&bitcoin::WScriptHash::from_byte_array([7; 32]));
+    let victim = spend_true(cbs[0], 1_000, other);
+    let bump = spend_true(cbs[0], 50_000, op_true_script());
+    let (vid, bid) = (victim.compute_txid(), bump.compute_txid());
+    hub.admit(&victim).expect("victim");
+    let mut rows = hub.sh_index.lock().unwrap().by_tx[&vid].clone();
+    rows.sort_unstable();
+    assert_eq!(rows.len(), 2, "the script it spends and the one it pays");
+    let mut announces = hub.subscribe_announces();
+    let hub_h = Arc::clone(&hub);
+    hub.set_after_commit(move || {
+        assert!(hub_h.contains(&bid), "the replacement committed");
+        hub_h.remove_for_block(&[bid]);
+    });
+    let _ = peer_tx(&hub, &bump, 7);
+    let note = announces.try_recv().expect("the conflict is out");
+    assert_eq!(note.replaced, vec![vid]);
+    assert_eq!(note.replaced_scripthashes, rows);
+}
+
+/// A peer fetched a local tx before its note ran, and the tx left the pool.
+/// Submitted again, it is resent until a peer fetches it.
+#[test]
+fn a_getdata_before_a_local_submit_does_not_end_its_resending() {
+    let (_store, _dir, _q, cbs, hub) = pad_relay_hub(3);
+    let tx = spend_true(cbs[0], 10_000, op_true_script());
+    let txid = tx.compute_txid();
+    hub.admit_from(&tx, TxOrigin::Local).expect("the first");
+    hub.mark_broadcast(&txid);
+    hub.lock_write()
+        .remove_txid_tree(&txid, rbitcoin_mempool::Removal::Undo);
+    hub.admit_from(&tx, TxOrigin::Local).expect("the second");
+    hub.note_unbroadcast(txid);
+    assert!(hub.is_unbroadcast(&txid), "the old getdata counts for it");
+}
+
+/// The settle queues what it frees under the lock that freed it. Between two
+/// locks a freed tx could leave and a new submit of its txid be queued.
+#[test]
+fn a_settle_queues_under_the_lock_that_frees() {
+    struct TryRead {
+        hub: Arc<MempoolHub>,
+        got_pool: Mutex<Vec<bool>>,
+    }
+    impl std::task::Wake for TryRead {
+        fn wake(self: Arc<Self>) {
+            let got = self.hub.inner.try_read().is_ok();
+            self.got_pool.lock().unwrap().push(got);
+        }
+    }
+    let (_store, _dir, _q, cbs, hub) = pad_relay_hub(3);
+    hub.set_isolated_broadcast(true);
+    let admit = hub.begin_tentative();
+    let tx = spend_true(cbs[0], 10_000, op_true_script());
+    block_on(hub.accept_tx_defer_trim_async(tx, admit)).expect("the member");
+    let probe = Arc::new(TryRead {
+        hub: Arc::clone(&hub),
+        got_pool: Mutex::new(Vec::new()),
+    });
+    let waker = std::task::Waker::from(Arc::clone(&probe));
+    let mut cx = std::task::Context::from_waker(&waker);
+    let mut next = Box::pin(hub.next_isolated());
+    assert!(std::future::Future::poll(next.as_mut(), &mut cx).is_pending());
+    hub.settle(admit);
+    assert_eq!(*probe.got_pool.lock().unwrap(), [false]);
+}
+
 /// Another witness of a txid takes over its relay rows. None of the first
 /// witness's stay behind.
 #[test]
