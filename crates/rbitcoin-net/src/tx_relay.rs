@@ -5543,6 +5543,9 @@ impl MempoolHub {
     /// the store permit. Each conflict's coin read takes a permit and drops
     /// it before script verify.
     ///
+    /// A local one no broadcast has queued yet is queued here: it is a new
+    /// entry, so the settle of the admit that held the old one skips it.
+    ///
     /// Boxed because a failed re-admit calls this again. An `async fn` would
     /// be an infinitely sized future.
     #[doc(hidden)]
@@ -5561,6 +5564,7 @@ impl MempoolHub {
                     Ok((result, prevouts)) => {
                         let hub = Arc::clone(self);
                         let tx_pub = tx.clone();
+                        let txid = result.txid;
                         let publish = crate::reactor::off_pool(move || {
                             if hub.relay_indexed(&result.txid) {
                                 hub.unindex_evicted(&result.evicted);
@@ -5571,13 +5575,16 @@ impl MempoolHub {
                             }
                         })
                         .await;
-                        if let Some((result, prevouts, tx_pub)) = publish {
-                            let hub = Arc::clone(self);
-                            let txid = result.txid;
-                            crate::reactor::off_pool(move || {
+                        let published = publish.is_some();
+                        let hub = Arc::clone(self);
+                        crate::reactor::off_pool(move || {
+                            if let Some((result, prevouts, tx_pub)) = publish {
                                 hub.publish_indexed(&tx_pub, &result, &prevouts);
-                            })
-                            .await;
+                            }
+                            hub.kick_isolated_if_live(&[txid]);
+                        })
+                        .await;
+                        if published {
                             self.promote_orphans_async(txid).await;
                         }
                     }
