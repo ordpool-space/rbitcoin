@@ -510,12 +510,22 @@ pub struct NodeConfig {
     /// 0 = off. Unpaged SH joins above this create count run one at a time
     /// across the node.
     pub heavy_sh_creates: u32,
+    /// The most unspent outputs an Esplora `/utxo` answered from the spend
+    /// index returns; more is 400 with electrs' `TooManyUtxos` text.
+    pub utxos_limit: u32,
     /// Keep the chain stats of scripts above `max_sh_creates` so Esplora
     /// answers their stats. Default **off**.
     pub sh_totals: bool,
     /// Keep the spending transactions of scripts above `max_sh_creates`
     /// (`--sh-spend-index`). Default **off**.
     pub sh_spend_index: bool,
+    /// Keep the unspent outputs of scripts above `max_sh_creates` so
+    /// Esplora `/utxo` answers them (`--sh-unspent`, needs
+    /// `--sh-spend-index`). Default **off**.
+    pub sh_unspent: bool,
+    /// The most bytes the kept unspent sets take on disk
+    /// (`--sh-unspent-max-bytes`).
+    pub sh_unspent_max_bytes: u64,
     /// Read budget and pause of the spend backfill.
     pub sh_spend_backfill_throttle: rbitcoin_query::sh_spend_backfill::ShSpendBackfillThrottle,
     /// Max `blockchain.scripthash.subscribe` entries per Electrum connection
@@ -724,8 +734,11 @@ impl Default for NodeConfig {
             sptweaks_dust: rbitcoin_electrum::DEFAULT_TWEAKS_MIN_DUST,
             max_sh_creates: rbitcoin_query::DEFAULT_MAX_SH_CREATES,
             heavy_sh_creates: rbitcoin_query::DEFAULT_HEAVY_SH_CREATES,
+            utxos_limit: rbitcoin_query::DEFAULT_UTXOS_LIMIT,
             sh_totals: false,
             sh_spend_index: false,
+            sh_unspent: false,
+            sh_unspent_max_bytes: rbitcoin_query::sh_unspent::DEFAULT_SH_UNSPENT_MAX_BYTES,
             sh_spend_backfill_throttle: Default::default(),
             electrum_max_subs: rbitcoin_electrum::DEFAULT_MAX_SCRIPTHASH_SUBS,
             electrum_max_sp_subs: rbitcoin_electrum::DEFAULT_MAX_SP_SUBS,
@@ -1061,7 +1074,7 @@ impl NodeConfig {
     }
 
     /// The spend index needs the scripthash index and a cap to be above;
-    /// kept totals need the spend index.
+    /// kept totals and unspent sets need the spend index.
     fn validate_sh_spend_index(&self) -> Result<(), NodeError> {
         let needs = [
             (
@@ -1076,11 +1089,28 @@ impl NodeConfig {
                 self.sh_totals && !self.sh_spend_index,
                 "--sh-totals needs --sh-spend-index",
             ),
+            (
+                self.sh_unspent && !self.sh_spend_index,
+                "--sh-unspent needs --sh-spend-index",
+            ),
         ];
         match needs.iter().find(|(missing, _)| *missing) {
             Some((_, text)) => Err(NodeError::Config((*text).into())),
-            None => Ok(()),
+            None => self.validate_sh_unspent_max_bytes(),
         }
+    }
+
+    /// Every set `--utxos-limit` lets the node keep fits
+    /// `--sh-unspent-max-bytes`.
+    fn validate_sh_unspent_max_bytes(&self) -> Result<(), NodeError> {
+        let least = rbitcoin_query::sh_unspent::sh_unspent_largest_set(self.utxos_limit);
+        if self.sh_unspent && self.sh_unspent_max_bytes < least {
+            return Err(NodeError::Config(format!(
+                "--sh-unspent-max-bytes {} is below {least}, the largest set at --utxos-limit {}",
+                self.sh_unspent_max_bytes, self.utxos_limit
+            )));
+        }
+        Ok(())
     }
 
     /// Keep the wallet's v1 listener separate from node and API listeners
@@ -1827,6 +1857,12 @@ impl NodeConfig {
             "sp_tweaks" => self.sptweaks = conf_bool("sp_tweaks", val)?,
             "sh_totals" => self.sh_totals = conf_bool("sh_totals", val)?,
             "sh_spend_index" => self.sh_spend_index = conf_bool("sh_spend_index", val)?,
+            "sh_unspent" => self.sh_unspent = conf_bool("sh_unspent", val)?,
+            "sh_unspent_max_bytes" => {
+                self.sh_unspent_max_bytes = val
+                    .parse()
+                    .map_err(|e| NodeError::Config(format!("conf sh_unspent_max_bytes: {e}")))?;
+            }
             "sh_spend_backfill_read_kib_s" => {
                 let n: u64 = val.parse().map_err(|e| {
                     NodeError::Config(format!("conf sh_spend_backfill_read_kib_s: {e}"))
@@ -1858,6 +1894,11 @@ impl NodeConfig {
                 self.heavy_sh_creates = val
                     .parse()
                     .map_err(|e| NodeError::Config(format!("conf heavy_sh_creates: {e}")))?;
+            }
+            "utxos_limit" => {
+                self.utxos_limit = val
+                    .parse()
+                    .map_err(|e| NodeError::Config(format!("conf utxos_limit: {e}")))?;
             }
             "electrum_max_subs" => {
                 let n: usize = val
