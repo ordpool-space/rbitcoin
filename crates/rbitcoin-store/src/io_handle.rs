@@ -84,12 +84,17 @@ impl IoHandle {
             if n < 0 {
                 -std::io::Error::last_os_error().raw_os_error().unwrap_or(5)
             } else {
+                crate::read_count::note(offset, n as u64);
                 n as i32
             }
         }
         #[cfg(windows)]
         {
-            win_pread(self.handle, offset, buf)
+            let n = win_pread(self.handle, offset, buf);
+            if n > 0 {
+                crate::read_count::note(offset, n as u64);
+            }
+            n
         }
     }
 
