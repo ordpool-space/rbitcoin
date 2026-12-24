@@ -10,7 +10,7 @@ use rbitcoin_query::testutil::{
     tiny_query_labeled, FixtureChain, TempDir, SH_HEAVY_CREATES, SH_HEAVY_SCRIPT as KEY_SCRIPT,
 };
 use rbitcoin_query::{Query, TxApply};
-use rbitcoin_store::HeaderRecord;
+use rbitcoin_store::{HeaderRecord, ScriptHashRecord};
 
 /// Creates on one key that move it from a slab to an extent chain
 /// (`SH_MEGAKEY_MIN_FKS`). `tear_sh_extent_head` fails if the key is not one.
@@ -1294,4 +1294,40 @@ fn stop_wakes_parked_workers() {
     q.mark_sh_degraded("test fault");
     let stop = AtomicBool::new(true);
     assert!(!q.wait_sh_degraded(std::time::Duration::ZERO, &stop));
+}
+
+/// The spend index catches up as the rebuild publishes. A fault it finds in
+/// the new head degrades the index again: marker and reason of that fault
+/// stay, and the rebuild reports an error, so the next one waits.
+#[test]
+fn a_fault_in_the_spend_catch_up_of_a_rebuild_stays_marked() {
+    let (_dir, q) = tiny_query_labeled("sh-degraded-again");
+    let key = rbitcoin_store::script_hash(KEY_SCRIPT);
+    let mut c = Chain::new();
+    c.block(&q, 1, 0);
+    q.finalize_sh_runs().unwrap();
+    q.enter_tip_index_mode();
+    // The script is below the threshold until the block below pays it.
+    q.set_max_sh_creates(10);
+    q.set_sh_spend_index(true).unwrap();
+    let stop = std::sync::atomic::AtomicBool::new(false);
+    q.sh_spend_activate(Default::default(), &stop).unwrap();
+    q.mark_sh_degraded("first fault");
+    c.block(&q, 20, 3);
+    let rebuild = q.begin_sh_rebuild(None).unwrap().expect("degraded rebuild");
+    rebuild.drain_and_wipe(None).unwrap();
+    rebuild.collect(None).unwrap();
+    // Creates in the table alone, their fks so far apart that the key's list
+    // becomes an extent.
+    let far: Vec<_> = (1..=1_000u64)
+        .map(|i| ScriptHashRecord::from_fk(key, Fk(i << 36)))
+        .collect();
+    q.store().scripthash.put_create_batch_append(&far).unwrap();
+    tear_extent_head(&q, &key);
+    let published = rebuild.publish();
+    assert!(q.sh_degraded(), "the catch-up read the torn head");
+    assert!(q.sh_degraded_marker_present());
+    let reason = q.sh_degraded_reason().expect("a reason");
+    assert!(reason.contains("not ver=2"), "{reason}");
+    assert!(published.is_err());
 }

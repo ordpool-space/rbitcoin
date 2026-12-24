@@ -27,6 +27,7 @@ const SEEDS_PER_SALT: u32 = 8;
 #[doc(hidden)]
 pub const MIX_FOOTER_LEN: usize = 24;
 
+/// How one MPHF file tags its keys.
 #[doc(hidden)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum MixKey {
@@ -140,6 +141,10 @@ impl MphfHead {
         crate::file::sync_file_data(&self.val_file, || val_path(&self.base))
     }
 
+    pub(crate) fn mixer(&self) -> MixKey {
+        self.mix
+    }
+
     #[doc(hidden)]
     pub fn mix_key(&self, key: &ShHeadKey) -> u64 {
         self.mix.mix(key)
@@ -194,13 +199,14 @@ impl MphfHead {
                 staged.sync()
             })
             .map_err(|e| StoreError::io(&staging, e))?;
-        // Replacing the values below syncs this directory too.
-        staged
-            .rename(&mp)
-            .map_err(|e| StoreError::io(&mp, e))?
-            .dir_unsynced();
-        let vp = val_path(base);
-        crate::file::write_synced_tmp_rename(&vp, &val)?;
+        // Both files are whole before either has its name, so a reader without
+        // a lock meets the `.mphf` alone only between the two renames.
+        // Replacing the values syncs this directory for both.
+        crate::file::write_synced_tmp_rename_then(&val_path(base), &val, || {
+            let renamed = staged.rename(&mp).map_err(|e| StoreError::io(&mp, e))?;
+            renamed.dir_unsynced();
+            Ok(())
+        })?;
         Self::open(base)
     }
 
