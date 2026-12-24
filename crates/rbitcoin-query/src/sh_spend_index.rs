@@ -41,7 +41,8 @@
 //! lists go. It moves a block at a time, up when a block's crossings and
 //! spends are in and down before they are taken out, always under the
 //! scripthash appender lock, and no `L` is above it. So a list is short only
-//! above the applied block. Blocks the write-behind did not hand over (a run without the
+//! above the applied block, where a reader looks at the blocks themselves
+//! or refuses. Blocks the write-behind did not hand over (a run without the
 //! flag, a rebuild of the scripthash index) are caught up from there. A
 //! step that reads the create lists for long keeps nothing when they were
 //! rebuilt meanwhile (`Query::sh_epoch`).
@@ -782,6 +783,18 @@ pub struct ShSpendStatus {
     pub disabled_reason: Option<String>,
 }
 
+/// What the index holds for one script ([`ShSpendIndex::coverage`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ShSpendCoverage {
+    /// Tracked from `live_from` with a complete history.
+    Complete { live_from: u32 },
+    /// Above the threshold, and not found or not filled yet.
+    Building,
+    /// At or below the threshold the index was built with, so it is not
+    /// tracked: `--max-sh-creates` is lower now. It stays under the cap.
+    BelowThreshold,
+}
+
 /// The last progress line: its phase, time and read counter.
 #[derive(Clone, Copy, Debug)]
 struct ShSpendProgressMark {
@@ -791,7 +804,7 @@ struct ShSpendProgressMark {
 }
 
 impl ShSpendIndex {
-    fn keys_read(&self) -> std::sync::RwLockReadGuard<'_, Option<ShSpendKeys>> {
+    pub(crate) fn keys_read(&self) -> std::sync::RwLockReadGuard<'_, Option<ShSpendKeys>> {
         self.keys.read().unwrap_or_else(|e| e.into_inner())
     }
 
@@ -820,6 +833,21 @@ impl ShSpendIndex {
     /// A copy of the tracked set, `None` while the index is off.
     pub fn snapshot(&self) -> Option<ShSpendKeys> {
         self.keys_read().clone()
+    }
+
+    /// What the index holds for `scripthash`, a script with `creates`
+    /// creates, looked up under the lock without a copy of the keys. `None`
+    /// while the index is off.
+    pub fn coverage(&self, scripthash: &[u8; 32], creates: u32) -> Option<ShSpendCoverage> {
+        let g = self.keys_read();
+        let k = g.as_ref()?;
+        Some(match k.keys.get(scripthash) {
+            Some(&live_from) if k.history_done.contains(scripthash) => {
+                ShSpendCoverage::Complete { live_from }
+            }
+            None if creates <= k.threshold => ShSpendCoverage::BelowThreshold,
+            _ => ShSpendCoverage::Building,
+        })
     }
 
     /// See the `applied` field: the height through which the lists are
@@ -1136,6 +1164,32 @@ impl Query {
     fn disable_sh_spend(&self, what: &str, e: &dyn std::fmt::Display) {
         let _appender = self.sh.appender.lock().unwrap();
         self.disable_sh_spend_locked(what, e);
+    }
+
+    /// Read the lists of the spend table for an answer or a fold; `None`
+    /// with the index off. A fault that a second read repeats turns the
+    /// index off, as a failed write does, and is `None` as well: no block
+    /// writes the history of a script again, so nothing else would find it.
+    /// The caller does not hold the appender lock.
+    pub(crate) fn sh_spend_read<T>(
+        &self,
+        read: impl Fn(&ScriptHashTable) -> Result<T, StoreError>,
+    ) -> Result<Option<T>, QueryError> {
+        let fault =
+            |r: &Result<T, StoreError>| r.as_ref().is_err_and(crate::sh_degraded::is_sh_fault);
+        let got = match self.sh_spend.table_read().as_ref() {
+            None => return Ok(None),
+            Some(table) => Some(read(table))
+                .filter(|r| !fault(r))
+                .unwrap_or_else(|| read(table)),
+        };
+        match got {
+            Err(e) if crate::sh_degraded::is_sh_fault(&e) => {
+                self.disable_sh_spend("read", &e);
+                Ok(None)
+            }
+            got => got.map(Some),
+        }
     }
 
     /// A background step failed because the scripthash index changed under
@@ -1587,8 +1641,9 @@ impl Query {
 
     /// Close a gap of any length: one block per appender-lock hold, paced to
     /// the read budget, until the lists hold the scripthash watermark's
-    /// block, `pacer` is cancelled or the create lists are degraded. The
-    /// blocks applied.
+    /// block, `pacer` is cancelled or the create lists are degraded. Reads
+    /// meanwhile are refused once the gap is longer than the reader closes
+    /// itself. The blocks applied.
     pub fn sh_spend_catch_up_paced(
         &self,
         throttle: ShSpendBackfillThrottle,
