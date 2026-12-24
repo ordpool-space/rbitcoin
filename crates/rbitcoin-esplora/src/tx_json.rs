@@ -236,21 +236,49 @@ pub fn utxo_list_body(
     Ok(UtxoListBody { list, by_h })
 }
 
+/// Most bytes the reply of a page of more than [`HISTORY_TXS_PAGE`] full
+/// transactions holds.
+pub const HISTORY_TXS_MAX_BYTES: u64 = 4_000_000;
+
+/// Esplora's page of full transactions, answered whatever its size.
+pub const HISTORY_TXS_PAGE: usize = 25;
+
 /// Confirmed history rows → Esplora tx JSON using join fks (no `tx.head`).
+/// `None` for more than [`HISTORY_TXS_PAGE`] rows over
+/// [`HISTORY_TXS_MAX_BYTES`] of reply, prevouts and the rows `ahead` of them
+/// on the page included: it is built in memory, so the build stops at the row
+/// that goes over.
 pub fn history_items_to_tx_json(
     query: &Query,
+    ahead: &[Value],
     items: &[ScriptHashHistoryItem],
     network: Network,
     view: &ChainView,
-) -> Result<Vec<Value>, QueryError> {
+) -> Result<Option<Vec<Value>>, QueryError> {
     let mut out = Vec::with_capacity(items.len());
+    // One byte per row for its comma, plus one: n - 1 commas and two
+    // brackets. A page that is answered whatever its size is not counted.
+    let counted = items.len() > HISTORY_TXS_PAGE;
+    let size = |tx: &Value| {
+        if counted {
+            tx.to_string().len() as u64 + 1
+        } else {
+            0
+        }
+    };
+    let mut bytes = 1 + ahead.iter().map(size).sum::<u64>();
     for item in items {
         if item.tx_fk.is_null() {
             continue;
         }
-        out.push(build_tx_json(query, item.tx_fk, network, Some(view))?);
+        let tx = build_tx_json(query, item.tx_fk, network, Some(view))?;
+        bytes = bytes.saturating_add(size(&tx));
+        out.push(tx);
+        if out.len() > HISTORY_TXS_PAGE && bytes > HISTORY_TXS_MAX_BYTES {
+            return Ok(None);
+        }
     }
-    Ok(out)
+    Ok(Some(out))
 }
 
 fn status_for(query: &Query, tx_fk: Fk, view: Option<&ChainView>) -> Result<Value, QueryError> {
