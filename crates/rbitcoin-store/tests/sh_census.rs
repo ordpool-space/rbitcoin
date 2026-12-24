@@ -864,7 +864,8 @@ const UNDECODABLE: u64 = 2 << 62 | 1;
 /// The census reads a main-shard word again while two reads of it
 /// differ, and counts it once they agree. A writer flips the word between
 /// two inline creates; both count one create, so every census counts
-/// exactly one whenever it reads a word that agreed with itself.
+/// exactly one whenever it reads a word that agreed with itself. The writer
+/// holds still from the census's first wait on, so the next read agrees.
 #[test]
 fn census_reads_a_changing_main_word_again() {
     use std::io::{Seek, SeekFrom, Write};
@@ -872,8 +873,10 @@ fn census_reads_a_changing_main_word_again() {
     let dir = tmp("sh-census-strict-unstable");
     let (t, val, off) = one_main_key(&dir);
     let stop = std::sync::Arc::new(AtomicBool::new(false));
+    // Held for each write, so none follows once the census has set it.
+    let still = std::sync::Arc::new(std::sync::Mutex::new(false));
     let writer = {
-        let (stop, val) = (stop.clone(), val.clone());
+        let (stop, still, val) = (stop.clone(), still.clone(), val.clone());
         std::thread::spawn(move || {
             let mut f = std::fs::OpenOptions::new().write(true).open(&val).unwrap();
             let mut put = |w: u64| {
@@ -882,8 +885,11 @@ fn census_reads_a_changing_main_word_again() {
             };
             let mut w = 7u64;
             while !stop.load(Ordering::Acquire) {
-                w = if w == 7 { 8 } else { 7 };
-                put(w);
+                let still = still.lock().unwrap();
+                if !*still {
+                    w = if w == 7 { 8 } else { 7 };
+                    put(w);
+                }
             }
             put(7);
         })
@@ -892,9 +898,15 @@ fn census_reads_a_changing_main_word_again() {
     let t0 = std::time::Instant::now();
     let (mut miscounted, mut met) = (None, false);
     while !met && miscounted.is_none() && t0.elapsed().as_secs() < 60 {
-        let c = census(&dir, 256);
+        *still.lock().unwrap() = false;
+        let c = census_paced(&dir, 256, &mut |_| {}, &mut |_| {
+            *still.lock().unwrap() = true;
+            true
+        })
+        .unwrap();
         miscounted = (c.creates != 1).then_some(c.creates);
         met = c.reread > 0;
+        assert!(c.reread <= 1, "read again {} times", c.reread);
     }
     stop.store(true, Ordering::Release);
     writer.join().unwrap();

@@ -1453,6 +1453,9 @@ pub fn sh_at_view<T>(
     missing: T,
     client: Option<&str>,
 ) -> Result<(T, Option<rbitcoin_query::ChainView>), Response> {
+    // Above `--max-sh-creates`, a script with a complete spend history
+    // answers from the spend index. Electrum keeps the cap.
+    let _reader = rbitcoin_query::sh_spend_reader::allow_sh_spend_reader();
     if asof.is_some() {
         let view = sh_pin(st, asof)?;
         let Some(v) = view.as_ref() else {
@@ -1615,12 +1618,19 @@ pub fn sh_stats_json(
     client: Option<&str>,
 ) -> Result<(Value, Option<rbitcoin_query::ChainView>), Response> {
     let settle0 = settle_unless_asof(st.mempool.as_deref(), asof);
+    // The join of the chain stats, for the mempool stats to start from: the
+    // request may have no join id to keep it under.
+    let joined = std::cell::RefCell::new(None);
     let (chain, view) = sh_at_view(
         st,
         sh,
         asof,
         |q, view| q.scripthash_chain_stats_in(sh, view),
-        |q, slot, view| q.scripthash_chain_stats_slot_in(sh, slot, view),
+        |q, slot, view| {
+            let stats = q.scripthash_chain_stats_slot_in(sh, slot, view);
+            joined.replace(slot.clone());
+            stats
+        },
         ScriptHashChainStats::default(),
         client,
     )?;
@@ -1641,7 +1651,13 @@ pub fn sh_stats_json(
     let mempool_stats = if asof.is_some() {
         zeros
     } else if let Some(mp) = st.mempool.as_ref() {
+        // The confirmed coins a pooled tx spends: from the spend index above
+        // the cap, as the chain stats.
+        let _reader = rbitcoin_query::sh_spend_reader::allow_sh_spend_reader();
         st.with_sh_join(client, sh, |slot| {
+            if slot.is_none() {
+                *slot = joined.take();
+            }
             rbitcoin_electrum::scripthash_mempool_stats_slot(&st.query, mp, sh, slot).map(|s| {
                 json!({
                     "tx_count": s.tx_count,

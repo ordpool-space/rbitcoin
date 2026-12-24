@@ -41,7 +41,7 @@ pub mod sh_spend_backfill;
 #[doc(hidden)]
 pub mod sh_spend_history;
 pub mod sh_spend_index;
-#[doc(hidden)]
+pub mod sh_spend_reader;
 #[doc(hidden)]
 pub mod soft_densify;
 #[doc(hidden)]
@@ -755,8 +755,14 @@ pub struct Query {
     #[cfg(debug_assertions)]
     #[doc(hidden)]
     pub sh_script_probes: AtomicU64,
-    /// Most outputs one scripthash create decode held at once
-    /// ([`Self::expand_create_fks_wave`]). Debug builds only.
+    /// Spend-index reader loads of a script's whole history and live
+    /// lists. Debug builds only.
+    #[cfg(debug_assertions)]
+    #[doc(hidden)]
+    pub sh_spend_list_loads: AtomicU64,
+    /// Most outputs one scripthash create decode held at once: the join
+    /// expansion ([`Self::expand_create_fks_wave`]) and the body decode of a
+    /// newest-first page. Debug builds only.
     #[cfg(debug_assertions)]
     #[doc(hidden)]
     pub sh_decode_wave_peak: AtomicU64,
@@ -1274,6 +1280,8 @@ impl Query {
             sh_posting_loads: AtomicU64::new(0),
             #[cfg(debug_assertions)]
             sh_script_probes: AtomicU64::new(0),
+            #[cfg(debug_assertions)]
+            sh_spend_list_loads: AtomicU64::new(0),
             #[cfg(debug_assertions)]
             sh_decode_wave_peak: AtomicU64::new(0),
             #[cfg(debug_assertions)]

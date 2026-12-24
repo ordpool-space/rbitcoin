@@ -90,8 +90,10 @@ info:
     Address and scripthash routes need `--sh-index`. Without it they return
     **503** `scripthash index disabled`. Unpaged stats and `/utxo` above
     `--max-sh-creates` are **503**; a short paged history request is still
-    served, while a full newest-first page reads every create and takes the
-    cap. On the unix
+    served, while a full page reads every create and takes the cap. With
+    `--sh-spend-index`, pages, stats and `/utxo` above the cap are answered from
+    that index; its 503 bodies start with `scripthash spend index: `. The
+    multi-script `POST` routes keep the cap. On the unix
     socket, `/internal/address/{address}` and `/internal/scripthash/{scripthash}`
     answer those stats without the `--max-sh-creates` 503.
 
@@ -743,7 +745,8 @@ paths:
         `/address/:addr/txs/summary`. Confirmed only, 25 per page unless `limit` says otherwise, newest first unless `order=asc`.
         A page, in either order, of a script with no more creates than the page limit
         and no more than 25 is served above the `--max-sh-creates` create count.
-        A longer list, at any cursor and in either order, takes the cap.
+        A longer list, at any cursor and in either order, takes the cap,
+        or is answered from `--sh-spend-index`.
       parameters:
         - { $ref: "#/components/parameters/Address" }
         - { $ref: "#/components/parameters/AfterTxid" }
@@ -1281,7 +1284,7 @@ components:
       description: Height of the pinned chain view.
       schema: { type: integer }
     RetryAfter:
-      description: Seconds to wait before asking again. Sent with `chain view moved` only.
+      description: "Seconds to wait before asking again. Sent with `chain view moved` (1), `scripthash spend index: view too far ahead` (10) and `scripthash spend index: building` (60)."
       schema: { type: integer, example: 1 }
     PoweredBy:
       description: |
