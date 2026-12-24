@@ -265,7 +265,7 @@ A page, in either order, of a script with no more creates than the page limit (a
 
 One with more creates, at any cursor, and an Electrum `from_height` window take the same cap and heavy-join turn as an unpaged join, checked from the create count before the list is read.
 
-An explorer that must page a busy address above the cap needs a higher `--max-sh-creates` or **0**; without that, every newest-first page of that address is refused even when its newest rows are recent.
+An explorer that must page a busy address above the cap needs `--sh-spend-index`, which answers its pages from the script's spending transactions ([operations](operations.md#scripthash-spend-index)), or a higher `--max-sh-creates` or **0**; without either, a page of that address is refused even when its newest rows are recent.
 
 On the Esplora unix socket, `GET /internal/address/:address` and `GET /internal/scripthash/:hash` answer the totals of `/address/:address` and `/scripthash/:hash` (same JSON, `?asof=`, and chain-tip headers) with no `--max-sh-creates`.
 

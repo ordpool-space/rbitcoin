@@ -4668,3 +4668,34 @@ async fn outspends_slow_large_reply_does_not_starve_small_or_mempool_txids() {
     st.mempool_txids_cache.lock().unwrap().take();
     assert_eq!(st.reply_bytes.available(), 64 * 1024);
 }
+
+/// A colon and a space within a YAML value need quotes: without them no
+/// OpenAPI tool loads the document.
+#[test]
+fn the_openapi_texts_with_a_colon_are_quoted() {
+    let doc = include_str!("../../../docs/esplora-openapi.yaml");
+    // Column of the key whose `|` or `>` block is open: its lines are text.
+    let mut block: Option<usize> = None;
+    for (n, line) in doc.lines().enumerate() {
+        let text = line.trim_start().trim_start_matches("- ");
+        let column = line.len() - text.len();
+        if text.is_empty() || block.is_some_and(|key| column > key) {
+            continue;
+        }
+        block = text
+            .split_once(": ")
+            .filter(|(_, v)| v.starts_with(['|', '>']))
+            .map(|_| column);
+        let Some(text) = text
+            .strip_prefix("description: ")
+            .or_else(|| text.strip_prefix("summary: "))
+        else {
+            continue;
+        };
+        assert!(
+            text.starts_with(['"', '\'']) || !text.contains(": "),
+            "line {}: {line}",
+            n + 1
+        );
+    }
+}

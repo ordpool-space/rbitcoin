@@ -2067,6 +2067,11 @@ fn extent_append_after_tail_into_freed_neighbour_keeps_the_list() {
     assert_eq!(put_create_batch(&t, &extra), extra.len());
     let want: Vec<Fk> = (1..=(n + 1 + extra.len()) as u64).map(Fk).collect();
     assert_eq!(t.create_fks(&sh).unwrap(), want);
+    let lo = n as u64 - 5;
+    assert_eq!(
+        t.create_fks_from(&sh, lo, want.len(), &|| Ok(())).unwrap(),
+        want[(lo - 1) as usize..].to_vec()
+    );
     let (base2, last2, n2) = extent_meta(&t, &sh);
     assert_eq!(base2, base);
     assert_eq!(last2, glue_spot, "the overflow page reuses the freed page");
@@ -2124,6 +2129,13 @@ fn extent_inflated_n_reads_by_links_and_broken_prefix_corrupt() {
     let want: Vec<Fk> = (1..=(n + 2) as u64).map(Fk).collect();
     assert_eq!(t.create_fks(&sh).unwrap(), want);
     assert_eq!(t.entries(&sh).unwrap().len(), want.len());
+    let lo = n as u64 - 5;
+    assert_eq!(
+        t.create_fks_from(&sh, lo, want.len(), &|| Ok(())).unwrap(),
+        want[(lo - 1) as usize..].to_vec()
+    );
+    let cut = t.create_fks_from(&sh, lo, want.len(), &|| Err(StoreError::Cancelled("test")));
+    assert!(matches!(cut, Err(StoreError::Cancelled(_))), "{cut:?}");
     put_create(&t, rec(sh, n as u64 + 3, 0));
     let want2: Vec<Fk> = (1..=(n + 3) as u64).map(Fk).collect();
     assert_eq!(t.create_fks(&sh).unwrap(), want2);
