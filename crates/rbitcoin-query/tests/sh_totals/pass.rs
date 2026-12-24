@@ -432,3 +432,42 @@ fn a_script_crossing_the_cap_after_the_shared_pass_is_seeded() {
         Some(&c.lifted(&d))
     );
 }
+
+/// The pass reads the spend slots, which a confirm write fills only after
+/// it published the block: a pass anchored at that block waits, before its
+/// first read and also when it is resumed, keeps its position, and then
+/// counts the block's spends. The seeder goes on meanwhile.
+#[test]
+fn the_shared_pass_waits_for_the_spend_slots_of_its_anchor() {
+    let (mut c, _g, mut keys, spare) = rich_chain("sh-totals-pass-slots");
+    keys.sort_unstable();
+    c.q.force_sh_totals_path(Some(ShSpendHistoryPath::Sequential));
+    c.q.set_sh_totals_pass_sizes(4, 1);
+    let cb = c.coinbase(&[(1, C)]);
+    let t = c.spend(&[(spare, 0), (spare, 1)], &[(80, C)]);
+    let annotate = c.block_unannotated(&[cb, t]);
+    c.q.sh_totals_pass_start(&keys).unwrap();
+    let started = c.q.sh_totals_pass_state().unwrap().expect("under way");
+    assert_eq!(started.anchor.0, c.q.tip_height().unwrap().0);
+    let next =
+        c.q.sh_totals_seed_next(Default::default(), &mut Free(false))
+            .unwrap();
+    assert_eq!(next, None);
+    assert_eq!(c.q.sh_totals_pass_state().unwrap(), Some(started));
+    assert!(c.q.sh_totals_wait(std::time::Duration::ZERO), "goes on");
+
+    annotate(&c.q);
+    assert!(!run(&c, &mut CancelAfter(Cell::new(2))).done);
+    let at = c.q.sh_totals_pass_state().unwrap().expect("under way");
+    assert!(at.next_fk > 1 && at.runs > 0, "{at:?}");
+    let token = c.q.store().note_spend_annotate_pending(at.anchor.0);
+    assert!(!run(&c, &mut Free(false)).done);
+    assert_eq!(c.q.sh_totals_pass_state().unwrap(), Some(at));
+
+    c.q.store().clear_spend_annotate_pending(token);
+    assert!(run(&c, &mut Free(false)).done);
+    let kept = c.q.sh_totals.snapshot().records;
+    for sh in &keys {
+        assert_eq!(kept.get(sh), Some(&c.lifted(sh)));
+    }
+}

@@ -2316,7 +2316,9 @@ impl Query {
     /// path [`sh_spend_history_path_for`] picks for their creates and
     /// [`Self::sh_spend_pass_bytes`]: per script fewest creates first, each
     /// with a pacer of its own from `pacer`, or one new pass. Stops when a
-    /// pacer is cancelled. An error turns the index off.
+    /// pacer is cancelled. A script or pass whose spend slots are not all
+    /// written yet is left for the next round, which `stopped` says. An
+    /// error turns the index off.
     pub fn sh_spend_backfill_round<'p>(
         &self,
         throttle: ShSpendBackfillThrottle,
@@ -2418,7 +2420,11 @@ impl Query {
                     round.stopped = true;
                     break;
                 }
-                None => {}
+                None => {
+                    round.stopped |= self
+                        .sh_spend_live_from_pending(&sh)
+                        .is_some_and(|l| self.spend_slots_written(l).is_err());
+                }
             }
         }
         Ok(round)
@@ -2431,7 +2437,8 @@ impl Query {
     /// at or below `live_from`, paced by `pacer`; `between` runs after it.
     /// The spenders then go in through [`Self::sh_spend_history_append`].
     /// `None` when the script is not tracked, its history is done, the
-    /// index is off, or the pass was cancelled.
+    /// index is off, the pass was cancelled, or spend slots at or below
+    /// `live_from` are not written yet; the list is untouched then.
     #[doc(hidden)]
     pub fn sh_spend_backfill_key_with(
         &self,
@@ -2446,6 +2453,11 @@ impl Query {
             let Some(live_from) = self.sh_spend_live_from_pending(scripthash) else {
                 return Ok(None);
             };
+            // Not an error, which would turn the index off.
+            if let Err(e) = self.spend_slots_written(live_from) {
+                rbitcoin_log::info!("sh-spend-index: history of a script waits ({e})");
+                return Ok(None);
+            }
             if !self.sh_spend_history_clear_locked(scripthash)? {
                 return Ok(None);
             }

@@ -2024,10 +2024,16 @@ impl Query {
         {
             return Ok(());
         }
+        // A join read while spend slots are unwritten answers this call
+        // only: under no block's hash, the next read joins again.
+        let tip_hash = match self.spend_slots_written(view.height.0) {
+            Ok(()) => view.hash,
+            Err(_) => [0u8; 32],
+        };
         let joined = self.sh_join(scripthash, ShJoinNeed::BALANCE, None, view)?;
         *slot = Some(Arc::new(ShJoinSlot {
             scripthash: *scripthash,
-            tip_hash: view.hash,
+            tip_hash,
             joined,
         }));
         Ok(())

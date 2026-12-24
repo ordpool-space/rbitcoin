@@ -135,6 +135,31 @@ impl Gen {
         h
     }
 
+    /// A block on the tip between the publish of its height and the write
+    /// of its spend slots, as a confirm write leaves it meanwhile. The
+    /// returned [`Unannotated`] finishes it.
+    fn publish(&mut self, q: &Query, txs: &[TxApply]) -> Unannotated {
+        let (h, prev_fk, prev_hash) = self.tip.map(|(h, fk, hash)| (h + 1, fk, hash)).unwrap();
+        self.nonce += 1;
+        let header = fixture_header(h, self.nonce, prev_fk, Some(prev_hash), txs);
+        q.commit_class_a_only(&header, txs).unwrap();
+        let (header_fk, _) = q.get_header_by_hash(&header.hash).unwrap().unwrap();
+        let prepared = rbitcoin_query::ConfirmPrepared {
+            height: Height(h),
+            header_fk,
+            tx_fks: q.header_tx_fks(header_fk, None).unwrap().unwrap(),
+            hash: header.hash,
+        };
+        let token = q.store().note_spend_annotate_pending(h);
+        q.confirm_blocks_run(std::slice::from_ref(&prepared))
+            .unwrap();
+        self.tip = Some((h, header_fk, header.hash));
+        if !self.no_apply {
+            q.apply_sh_pending().unwrap();
+        }
+        Unannotated { prepared, token }
+    }
+
     /// The first block: one coinbase paying C.
     fn first(&mut self, q: &Query) {
         let cb = self.tx(&[], &[(50, C)]);
@@ -182,6 +207,19 @@ impl Gen {
             txs.push(self.tx(&ins, &[(900, C)]));
         }
         self.block(q, &txs)
+    }
+}
+
+/// A published block whose spend slots are not written yet.
+struct Unannotated {
+    prepared: rbitcoin_query::ConfirmPrepared,
+    token: u64,
+}
+
+impl Unannotated {
+    fn annotate(self, q: &Query) {
+        q.annotate_spends_for_confirmed(&[self.prepared]).unwrap();
+        q.store().clear_spend_annotate_pending(self.token);
     }
 }
 
@@ -1452,4 +1490,89 @@ fn history_key_is_its_own_key() {
         h,
         rbitcoin_query::sh_spend_index::sh_spend_history_key(&script_hash(B))
     );
+}
+
+/// A and C above the threshold, some coins of A spent, and a last block
+/// that spends one more, published without its spend slots. The scan
+/// tracks both scripts from that block.
+fn tracked_at_an_unannotated_block(label: &str) -> (TempDir, Query, Unannotated) {
+    let (dir, q) = new_query(label);
+    let mut g = Gen::default();
+    g.first(&q);
+    let a = g.pay_each(&q, A, 30);
+    g.spend(&q, &a[..3], 1);
+    q.set_sh_spend_index(true).unwrap();
+    let txs = [g.tx(&[], &[(50, C)]), g.tx(&[(a[3], 0)], &[(900, C)])];
+    let block = g.publish(&q, &txs);
+    let stop = AtomicBool::new(false);
+    q.sh_spend_activate(ShSpendBackfillThrottle::default(), &stop)
+        .unwrap()
+        .expect("scan ran");
+    let (live_from, _, _) = history(&q, A).expect("tracked");
+    assert_eq!(live_from, q.tip_height().unwrap().0);
+    (dir, q, block)
+}
+
+/// The index is on, its keys file is there, and A and C still wait for
+/// their histories.
+fn assert_waiting(dir: &TempDir, q: &Query) {
+    assert!(q.sh_spend_index_enabled(), "the index stays on");
+    assert!(dir.path().join(SH_SPEND_KEYS_NAME).exists(), "keys file");
+    for script in [A, C] {
+        assert!(!history(q, script).expect("tracked").2, "not done");
+    }
+}
+
+fn assert_histories_whole(q: &Query) {
+    for script in [A, C] {
+        let (live_from, list, done) = history(q, script).expect("tracked");
+        assert!(done);
+        assert_eq!(list, joined_spenders_at_or_below(q, script, live_from));
+    }
+}
+
+/// A confirm write publishes its height before it writes the block's spend
+/// slots. A history read from the slots in between would lack the block's
+/// spends for good, as the live list starts above it. The per-script round
+/// leaves such a script for the next round, with the index on.
+#[test]
+fn a_script_history_waits_for_the_spend_slots_of_its_last_block() {
+    let (dir, q, block) = tracked_at_an_unannotated_block("shsi-slots-script");
+    let r = round(&q);
+    assert_waiting(&dir, &q);
+    assert!(r.stopped && r.runs.is_empty(), "{r:?}");
+
+    block.annotate(&q);
+    let r = round(&q);
+    assert!(!r.stopped, "{r:?}");
+    assert_eq!(r.runs.len(), 2);
+    assert_histories_whole(&q);
+}
+
+/// The shared history pass waits likewise, before its first read and also
+/// when it is resumed: it keeps its position and its runs.
+#[test]
+fn the_history_pass_waits_for_the_spend_slots_and_keeps_its_position() {
+    let (dir, q, block) = tracked_at_an_unannotated_block("shsi-slots-pass");
+    q.set_sh_spend_pass_sizes(4, 1);
+    let r = pass_round(&q, &mut || Box::new(free()));
+    assert_waiting(&dir, &q);
+    assert!(r.stopped, "{r:?}");
+    let at = q.sh_spend_pass_info().expect("under way");
+    assert_eq!((at.next_fk, at.runs), (1, 0), "nothing read");
+
+    block.annotate(&q);
+    assert!(pass_round(&q, &mut || Box::new(stop_after(4))).stopped);
+    let at = q.sh_spend_pass_info().expect("under way");
+    assert!(at.next_fk > 1 && at.runs > 0 && !at.merging, "{at:?}");
+    let token = q
+        .store()
+        .note_spend_annotate_pending(q.tip_height().unwrap().0);
+    assert!(pass_round(&q, &mut || Box::new(free())).stopped);
+    assert_waiting(&dir, &q);
+    assert_eq!(q.sh_spend_pass_info(), Some(at));
+
+    q.store().clear_spend_annotate_pending(token);
+    assert!(!pass_round(&q, &mut || Box::new(free())).stopped);
+    assert_histories_whole(&q);
 }

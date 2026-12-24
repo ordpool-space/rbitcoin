@@ -46,7 +46,9 @@
 
 use super::*;
 use crate::scripthash::ScriptHashChainStats;
-use crate::sh_spend_backfill::{throttle_wait, ShSpendBackfillThrottle, ShSpendPacer};
+use crate::sh_spend_backfill::{
+    throttle_wait, ShSpendBackfillThrottle, ShSpendPacer, SH_SPEND_SLOTS_WAIT,
+};
 use crate::sh_spend_history::{
     run_path, write_run, RunReader, SH_SPEND_PASS_CHUNK, SH_SPEND_PASS_SPILL_EDGES,
 };
@@ -519,7 +521,9 @@ impl Query {
     /// cancelled: read the creates from the state's next fk to its last,
     /// merge the runs, store the totals. Paced after each chunk as the
     /// spend index's history pass is. Does nothing without a pass or with
-    /// the totals off.
+    /// the totals off. While spend slots at or below the anchor are
+    /// unwritten it sleeps `SH_SPEND_SLOTS_WAIT` and reads nothing; the
+    /// seeder runs it again.
     pub fn sh_totals_pass_run(
         &self,
         throttle: ShSpendBackfillThrottle,
@@ -533,6 +537,10 @@ impl Query {
         let Some(mut state) = self.sh_totals_pass_state()? else {
             return Ok(run);
         };
+        if self.spend_slots_written(state.anchor.0).is_err() {
+            pacer.sleep(SH_SPEND_SLOTS_WAIT);
+            return Ok(run);
+        }
         let start = pacer.io();
         let pace = |pacer: &mut dyn ShSpendPacer, run: &mut ShTotalsPassRun| {
             let read = match (start, pacer.io()) {

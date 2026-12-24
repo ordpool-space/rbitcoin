@@ -207,6 +207,21 @@ impl Query {
         }))
     }
 
+    /// The spend slots of every block at or below `height` are written. A
+    /// confirm write publishes its blocks before it writes the slots of the
+    /// outputs they spend, and one that fails there leaves the slots to a
+    /// later write: until then a slot can read as unspent. A reader that
+    /// keeps what the slots say calls this after it took its height and
+    /// before it reads a slot, and is [`StoreError::Stale`] meanwhile.
+    pub(crate) fn spend_slots_written(&self, height: u32) -> Result<(), QueryError> {
+        match self.store.spend_annotate_pending() {
+            Some(from) if from <= height => Err(StoreError::Stale(
+                "spend slots of a confirmed block pending",
+            )),
+            _ => Ok(()),
+        }
+    }
+
     /// Capture the published tip as a [`ChainView`], or `None` if the chain is empty.
     pub fn pin_chain_view(&self) -> Result<Option<ChainView>, QueryError> {
         let Some(height) = self.tip_height() else {

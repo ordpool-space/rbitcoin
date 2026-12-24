@@ -110,6 +110,32 @@ impl Chain {
         self.tip = Some((h, hfk, header.hash));
     }
 
+    /// A block on the tip between the publish of its height and the write
+    /// of its spend slots, as a confirm write leaves it meanwhile. The
+    /// returned call writes them.
+    pub(crate) fn block_unannotated(&mut self, txs: &[TxApply]) -> Box<dyn FnOnce(&Query)> {
+        let (h, prev_fk, prev_hash) = self.tip.map(|(h, fk, hash)| (h + 1, fk, hash)).unwrap();
+        let header = fixture_header(h, 0, prev_fk, Some(prev_hash), txs);
+        self.q.commit_class_a_only(&header, txs).unwrap();
+        let (header_fk, _) = self.q.get_header_by_hash(&header.hash).unwrap().unwrap();
+        let prepared = rbitcoin_query::ConfirmPrepared {
+            height: Height(h),
+            header_fk,
+            tx_fks: self.q.header_tx_fks(header_fk, None).unwrap().unwrap(),
+            hash: header.hash,
+        };
+        let token = self.q.store().note_spend_annotate_pending(h);
+        self.q
+            .confirm_blocks_run(std::slice::from_ref(&prepared))
+            .unwrap();
+        self.tip = Some((h, header_fk, header.hash));
+        self.q.apply_sh_pending().unwrap();
+        Box::new(move |q| {
+            q.annotate_spends_for_confirmed(&[prepared]).unwrap();
+            q.store().clear_spend_annotate_pending(token);
+        })
+    }
+
     pub(crate) fn disconnect(&mut self) {
         self.q.disconnect_tip().unwrap();
         let h = self.q.tip_height().unwrap();
@@ -1305,4 +1331,32 @@ fn the_progress_counts_the_scripts_electrs_skips() {
     assert_eq!((p.kept, p.skipped), (1, 1));
     assert!(c.q.sh_totals.snapshot().records.contains_key(&a));
     assert_eq!(c.q.sh_spend.tracked_len() as u64, p.kept + p.skipped);
+}
+
+/// A connection keeps the join of its last script until the tip moves. A
+/// join read between the publish of a block and the write of its spend
+/// slots lacks the block's spends, so the next read at the same tip joins
+/// again. After the write the join is kept.
+#[test]
+fn a_join_read_before_the_spend_slots_is_not_kept() {
+    let mut c = Chain::new("sh-join-slot-slots");
+    let cb = c.coinbase(&[(50, A), (60, A)]);
+    let coin = cb.tx.txid;
+    c.block(&[cb], 0);
+    let cb = c.coinbase(&[(1, C)]);
+    let spend = c.spend(&[(coin, 0)], &[(49, C)]);
+    let annotate = c.block_unannotated(&[cb, spend]);
+    let a = script_hash(A);
+    let mut slot = None;
+    c.q.scripthash_balance_slot(&a, &mut slot).unwrap();
+    annotate(&c.q);
+    let kept = c.q.scripthash_balance_slot(&a, &mut slot).unwrap();
+    assert_eq!(kept, c.q.scripthash_balance(&a).unwrap());
+    assert_eq!(kept.confirmed, 60, "the block's spend counts");
+    let joined = slot.clone().expect("kept");
+    c.q.scripthash_balance_slot(&a, &mut slot).unwrap();
+    assert!(
+        std::sync::Arc::ptr_eq(&joined, slot.as_ref().unwrap()),
+        "one join per tip"
+    );
 }

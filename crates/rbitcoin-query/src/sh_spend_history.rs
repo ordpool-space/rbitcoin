@@ -427,7 +427,9 @@ impl Query {
     /// Run the pass under way until it is done or `pacer` is cancelled: read
     /// the creates from the state's next fk to its last, then merge. Paced
     /// after each chunk and each merged script as the per-script backfill
-    /// is. Does nothing without a pass.
+    /// is. Does nothing without a pass, and stops before it reads anything
+    /// while spend slots at or below a script's `live_from` are unwritten
+    /// ([`Self::sh_spend_backfill_round`] runs it again).
     pub fn sh_spend_history_pass(
         &self,
         throttle: ShSpendBackfillThrottle,
@@ -438,6 +440,14 @@ impl Query {
         let Some(mut state) = self.sh_spend_pass_state()? else {
             return Ok(run);
         };
+        // Once is enough: a block published later is above every `live_from`.
+        let live_from = self.sh_spend_pass_live_from(&state.scripts);
+        if let Some(top) = live_from.into_iter().flatten().max() {
+            if let Err(e) = self.spend_slots_written(top) {
+                rbitcoin_log::info!("sh-spend-index: history pass waits ({e})");
+                return Ok(run);
+            }
+        }
         let dir = self.sh_spend_pass_dir();
         let start = pacer.io();
         let mut pace = |pacer: &mut dyn ShSpendPacer, run: &mut ShSpendPassRun| {

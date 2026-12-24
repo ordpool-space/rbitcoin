@@ -1365,3 +1365,47 @@ fn the_seed_leaves_out_a_script_electrs_skips() {
     let p = c.q.sh_unspent_progress().unwrap();
     assert_eq!((p.seeded, p.tracked), (1, tracked - 1), "A of A and C");
 }
+
+/// The fold reads the spend slots of the creates, which a confirm write
+/// fills only after it published the block: a read at that block answers
+/// nothing until the slots are written.
+#[test]
+fn a_fold_waits_for_the_spend_slots_of_its_block() {
+    let (mut c, _coins) = busy_chain("sh-unspent-slots");
+    let sh = script_hash(A);
+    c.q.set_sh_unspent(true, u64::MAX);
+    c.q.sh_unspent.queue_seed(&sh);
+    seed_queue(&c);
+    let cb = c.coinbase(&[(6, A)]);
+    let same = c.spend(&[(cb.tx.txid, 0)], &[(1, C)]);
+    let annotate = c.block_unannotated(&[cb, same]);
+    let view = tip_view(&c);
+    let err = kept_read(&c, &sh, &view, None).unwrap_err();
+    assert!(err.contains("spend slots"), "{err}");
+    annotate(&c.q);
+    assert_eq!(
+        kept_read(&c, &sh, &view, None).unwrap(),
+        Some(lifted_list(&c, &sh, &view))
+    );
+}
+
+/// A seed whose anchor is at or above a block with unwritten spend slots
+/// keeps nothing, and the script stays queued until they are written.
+#[test]
+fn a_seed_waits_for_the_spend_slots_of_its_anchor() {
+    let (c, _coins) = busy_chain("sh-unspent-seed-slots");
+    let sh = script_hash(A);
+    c.q.set_sh_unspent(true, u64::MAX);
+    c.q.sh_unspent.queue_seed(&sh);
+    let anchor = tip_view(&c).height.0 - S.blocks();
+    let token = c.q.store().note_spend_annotate_pending(anchor);
+    assert_eq!(seed_queue(&c), Vec::<String>::new());
+    assert_eq!(c.q.sh_unspent.seeds_pending(), 1, "still queued");
+    c.q.store().clear_spend_annotate_pending(token);
+    assert!(!seed_queue(&c).is_empty());
+    let view = tip_view(&c);
+    assert_eq!(
+        kept_read(&c, &sh, &view, None).unwrap(),
+        Some(lifted_list(&c, &sh, &view))
+    );
+}

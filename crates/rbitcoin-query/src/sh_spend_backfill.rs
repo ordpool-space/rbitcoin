@@ -132,6 +132,10 @@ pub trait ShSpendPacer {
     fn cancelled(&self) -> bool;
 }
 
+/// How long a seeder sleeps when the spend slots it would read are not all
+/// written yet, before it looks again.
+pub(crate) const SH_SPEND_SLOTS_WAIT: Duration = Duration::from_millis(500);
+
 /// [`ShSpendPacer`] on the wall clock and `/proc/self/io`.
 pub struct ProcPacer<'a> {
     start: Instant,

@@ -16,7 +16,7 @@
 use super::*;
 use crate::scripthash::ScriptHashUtxo;
 use crate::scripthash::ShJoinNeed;
-use crate::sh_spend_backfill::{ShSpendBackfillThrottle, ShSpendPacer};
+use crate::sh_spend_backfill::{ShSpendBackfillThrottle, ShSpendPacer, SH_SPEND_SLOTS_WAIT};
 use crate::sh_spend_index::{sh_spend_history_key, sh_spend_live_key};
 use crate::sh_totals::{pace_reads, FoldSide, SeedQueue};
 use bitcoin::hashes::{sha256, Hash};
@@ -892,7 +892,8 @@ impl Query {
     ///
     /// Needs a complete spend history and a view near the spend index
     /// ([`Self::sh_spend_fold_gap`]). A view a disconnect took out
-    /// meanwhile is [`StoreError::Stale`].
+    /// meanwhile is [`StoreError::Stale`], as is `at` at or above a block
+    /// whose spend slots are not written yet.
     #[allow(clippy::too_many_arguments)]
     fn sh_unspent_fold(
         &self,
@@ -905,6 +906,7 @@ impl Query {
         ceiling: usize,
         step: &mut dyn FnMut() -> Result<bool, QueryError>,
     ) -> Result<Option<ShUnspentFolded>, QueryError> {
+        self.spend_slots_written(at)?;
         note_fold();
         let gap = self.sh_spend_fold_gap(sh, view)?;
         let genesis = self.genesis_coinbase_fk()?;
@@ -1065,12 +1067,21 @@ impl Query {
 
     /// Seed or move forward the kept sets of the oldest queued script
     /// ([`ShUnspent::queue_seed`]). `None` with an empty queue. The script
-    /// leaves the queue whatever the outcome.
+    /// leaves the queue whatever the outcome, but the queue waits, with a
+    /// sleep of `SH_SPEND_SLOTS_WAIT`, while spend slots at or below the
+    /// shallow anchor are unwritten.
     pub fn sh_unspent_seed_next(
         &self,
         throttle: ShSpendBackfillThrottle,
         pacer: &mut dyn ShSpendPacer,
     ) -> Result<Option<[u8; 32]>, QueryError> {
+        let anchor = self
+            .sh_visible_through_height()
+            .map(|h| h.saturating_sub(ShUnspentDepth::Shallow.blocks()));
+        if anchor.is_some_and(|h| self.spend_slots_written(h).is_err()) {
+            pacer.sleep(SH_SPEND_SLOTS_WAIT);
+            return Ok(None);
+        }
         let Some(sh) = self.sh_unspent.seeds.take() else {
             return Ok(None);
         };
