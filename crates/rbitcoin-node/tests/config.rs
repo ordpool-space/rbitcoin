@@ -1482,6 +1482,41 @@ fn sh_spend_backfill_flags_apply() {
     );
 }
 
+/// `sh_unspent` and `sh_unspent_max_bytes` apply from the conf file; the
+/// kept sets need the spend index.
+#[test]
+fn sh_unspent_applies_and_needs_the_spend_index() {
+    let mut c = NodeConfig::default().with_datadir(tmp());
+    assert!(!c.sh_unspent, "sh_unspent defaults off");
+    assert_eq!(
+        c.sh_unspent_max_bytes,
+        rbitcoin_query::sh_unspent::DEFAULT_SH_UNSPENT_MAX_BYTES
+    );
+    assert_eq!(c.apply_kv("sh_unspent", "1").unwrap(), ConfApply::Applied);
+    assert!(c.sh_unspent);
+    assert_eq!(
+        c.apply_kv("sh_unspent_max_bytes", "4096").unwrap(),
+        ConfApply::Applied
+    );
+    assert_eq!(c.sh_unspent_max_bytes, 4096);
+    assert!(c.apply_kv("sh_unspent_max_bytes", "-1").is_err());
+    let err = c.validate().unwrap_err().to_string();
+    assert!(err.contains("--sh-unspent needs --sh-spend-index"), "{err}");
+    c.apply_kv("sh_index", "1").unwrap();
+    c.apply_kv("sh_spend_index", "1").unwrap();
+    let least = rbitcoin_query::sh_unspent::sh_unspent_largest_set(c.utxos_limit);
+    assert!(least > 4096);
+    let err = c.validate().unwrap_err().to_string();
+    assert!(
+        err.contains("--sh-unspent-max-bytes 4096 is below"),
+        "{err}"
+    );
+    c.sh_unspent_max_bytes = least - 1;
+    assert!(c.validate().is_err());
+    c.sh_unspent_max_bytes = least;
+    c.validate().expect("kept sets with the spend index");
+}
+
 #[test]
 fn sh_spend_index_needs_the_scripthash_index_and_a_cap() {
     let mut c = NodeConfig::default().with_datadir(tmp());
@@ -1500,4 +1535,14 @@ fn sh_spend_index_needs_the_scripthash_index_and_a_cap() {
     );
     c.apply_kv("sh_spend_index", "0").unwrap();
     c.validate().expect("off");
+}
+
+/// `utxos_limit=` in the conf file sets `--utxos-limit`.
+#[test]
+fn utxos_limit_apply_kv() {
+    let mut c = NodeConfig::default();
+    assert_eq!(c.apply_kv("utxos_limit", "9").unwrap(), ConfApply::Applied);
+    assert_eq!(c.utxos_limit, 9);
+    let bad = c.apply_kv("utxos_limit", "-1").unwrap_err();
+    assert!(format!("{bad}").contains("utxos_limit"), "{bad}");
 }

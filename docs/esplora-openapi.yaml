@@ -589,6 +589,7 @@ paths:
         Live: matches Electrum `listunspent` (adds mempool funding and drops
         confirmed outputs spent in the mempool).
         With `?asof=`: the UTXO set for this script as of that block, with no mempool.
+        A script above `--max-sh-creates` with more than `--utxos-limit` unspent outputs is 400 `Too many unspent transaction outputs (>N). Contact support to raise limits.`
         A valid address with no unspent outputs is 200 `[]`. A bad address is 400; 404 is a bad `asof`.
       parameters:
         - { $ref: "#/components/parameters/Address" }
@@ -654,6 +655,7 @@ paths:
         - { $ref: "#/components/parameters/AsOf" }
         - { $ref: "#/components/parameters/LimitTxs" }
         - { $ref: "#/components/parameters/Order" }
+        - { $ref: "#/components/parameters/Offset" }
       responses:
         "200": { $ref: "#/components/responses/TxList" }
         "400": { $ref: "#/components/responses/BadRequest" }
@@ -685,6 +687,7 @@ paths:
         - { $ref: "#/components/parameters/AsOf" }
         - { $ref: "#/components/parameters/LimitTxs" }
         - { $ref: "#/components/parameters/Order" }
+        - { $ref: "#/components/parameters/Offset" }
       responses:
         "200": { $ref: "#/components/responses/TxList" }
         "400": { $ref: "#/components/responses/BadRequest" }
@@ -1341,6 +1344,12 @@ components:
       required: false
       description: "`desc` is newest first; `asc` is oldest first, its exact reverse (rbitcoin extension). A cursor gives the rows after that tx in this order. Anything else is 400."
       schema: { type: string, enum: [asc, desc], default: desc }
+    Offset:
+      name: offset
+      in: query
+      required: false
+      description: Confirmed rows to skip before the page, in its order (rbitcoin extension). Past the last row the page is `[]`. The largest offset is `--max-sh-creates` × 3 × 814 (no bound at 0); anything else is 400. Above the cap, a skip that reads more than the page read budget is 503.
+      schema: { type: integer, minimum: 0, default: 0 }
     MaxTxs:
       name: max_txs
       in: query
@@ -1425,7 +1434,7 @@ components:
       description: |
         No tip, mempool unavailable, scripthash index disabled, `--max-sh-creates` exceeded, or `chain view moved`.
         Address and scripthash routes also answer `scripthash index rebuilding` while the index is rebuilt after a fault (every script, until the replacement is published) and `scripthash index updating` while a reorg's disconnect rewrites it (once per disconnected block, briefly, and for a request that was already running when it began). Both mean retry; neither is a reason to rescan.
-        With `--sh-totals`, `scripthash totals not yet kept, seeding` means the script's stats are being read in the background.
+        With `--sh-totals` or `--sh-unspent`, `scripthash totals not yet kept, seeding` means the script's stats or unspent outputs are being read in the background.
       headers: { Retry-After: { $ref: "#/components/headers/RetryAfter" }, X-Powered-By: { $ref: "#/components/headers/PoweredBy" } }
       content: { text/plain: { schema: { type: string } } }
     StoreError:

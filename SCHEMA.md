@@ -273,6 +273,7 @@ itself changed.
     scripthash_spend.dirty           # optional: as scripthash.dirty, for the spend table; a start that finds it builds the index again
     scripthash_spend.pass/           # optional: state (SHSPPAS1) and sorted 12 B runs of the sequential history pass; removed when it ends
     scripthash.totals                # optional (--sh-totals): SHTOTAL1, height u32 + block hash, then per script scripthash + tx/funded/spent counts (u32) + funded/spent sums (i64). Loaded only when that block is still at that height; otherwise seeded again. No SCHEMA_VERSION bump
+    scripthash.unspent/              # optional (--sh-unspent): SHUNSP01, one file per script, <scripthash>, its unspent outputs as of one block, with a trailing SHA256. No SCHEMA_VERSION bump
     scripthash.unsorted/keys/NN/  # pass 1 dir of SHKSP01 spills (000000…); merge identity-map fold + one walk to head+multi fuse, unlinks; DONE.keys=SHKEYS02 last_fk marker
     scripthash.unsorted/multi/NN.fuse8  # throwaway fuse8 of 0xFFFF keys for pass 2
     scripthash.unsorted/post/NN/  # pass 2 dir of SHPST01 spills (000000…); pack folds to one map then slot_for_key16 + 2+ body; DONE.post=SHPOST02 last_fk; unlinked after pack
