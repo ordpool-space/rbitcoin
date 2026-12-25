@@ -7530,8 +7530,8 @@ fn classify_staged(
             let hash = hdr.block_hash();
             apply.from_peer.push(hash);
             apply.best_known.push(hash);
-            // The real map caps in `apply_headers`. The staged map has to
-            // hold the whole message so the store walk can see the last header.
+            // The real map caps in the `on_headers` header job. The staged map
+            // has to hold the whole message so the store walk can see the last header.
             undo.insert(pending, hash, *hdr);
         }
         if !connecting {
@@ -8106,7 +8106,8 @@ pub async fn on_headers(
         // The job borrows the map by moving it and hands it back: a copy per
         // message cost the whole map (up to `MAX_PENDING_HEADERS`) each time.
         // A job that fails drops the map; that error ends the session anyway.
-        // The no-base marks are shared, not copied: the job only reads them.
+        // The no-base marks are moved into the job and updated there along
+        // with `pending_headers` so `remember_admitted_parts` runs off-worker.
         let mut no_base = std::mem::take(&mut follow.pending_no_base);
         let mut no_base_kids = std::mem::take(&mut follow.pending_no_base_kids);
         let mut pending = std::mem::take(&mut follow.pending_headers);
@@ -8650,8 +8651,9 @@ pub async fn on_cmpctblock(
     // Run invalid-ancestry, claimed PoW, already-have ask release, prev-known,
     // minwork, connecting paths, post-release anti-DoS, ancestors, persist,
     // and post-persist announcement stamp check in one off-worker header job
-    // so non-published side-branch compact blocks never look up or walk stored
-    // headers on the async worker.
+    // so non-published side-branch validation and persistence stay off the
+    // async worker (post-job `queue_block_getdata` may still read one stored
+    // header per requested ancestor when compact getdata is enabled).
     let requested = follow.requested_blocks.contains(&hash);
     let is_operator = follow.requested_blocks.is_operator(&hash);
     let requested_hashes = follow.requested_blocks.hashes().clone();
@@ -9085,7 +9087,7 @@ pub async fn on_cmpct_got_block(
     drop_pending_cmpct(follow, session, hash);
     relay_new_pow_valid_block(hub, &block, session).await;
     let outcome = accept_received_from_peer(hub, block.clone(), session).await;
-    apply_cmpct_accept(hub, out_tx, follow, session, hsi, hash, block, outcome).await;
+    apply_cmpct_accept(hub, out_tx, follow, session, hsi, hash, block, outcome).await?;
     let compact = getdata_use_compact(hub, follow.cmpct_version);
     drain_pending(hub, out_tx, follow, compact, session).await
 }
@@ -9105,7 +9107,7 @@ async fn apply_cmpct_accept(
     hash: BlockHash,
     block: Block,
     outcome: Result<AcceptOutcome, NetError>,
-) {
+) -> Result<(), NetError> {
     match outcome {
         Err(e) if net_error_needs_parent(&e) => {
             follow.requested_blocks.remove(&hash);
@@ -9145,15 +9147,12 @@ async fn apply_cmpct_accept(
                     .query
                     .published_height_of_hash(&prev.to_byte_array())
                     .is_some();
-            if !prev_published
-                && !run_header_job(hub, move |h| h.knows_header(&prev))
-                    .await
-                    .unwrap_or(true)
-            {
+            if !prev_published && !run_header_job(hub, move |h| h.knows_header(&prev)).await? {
                 let _ = queue_getheaders(out_tx, hub, session, true, None);
             }
         }
     }
+    Ok(())
 }
 
 #[doc(hidden)]

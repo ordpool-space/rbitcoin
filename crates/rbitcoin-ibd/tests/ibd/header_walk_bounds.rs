@@ -313,6 +313,27 @@ fn suppress_competing_chain_drops_low_work_stored_side_branch() {
         !suppress_competing_chain(&mut st, &hub, 0, &crossing_batch),
         "batch whose tip meets floor must not be suppressed on its first header"
     );
+
+    // Full 2,000-header batch extending an unwalked stored side header must
+    // still be suppressed when its summed work stays below the floor.
+    let full_n = rbitcoin_net::codec::MAX_HEADERS_RESULTS;
+    let mut high_floor = bitcoin::Work::from_be_bytes([0u8; 32]);
+    for _ in 0..(full_n + 10) {
+        high_floor = rbitcoin_net::most_work::saturating_add_work(high_floor, one);
+    }
+    hub.set_minimum_chain_work(Some(high_floor.to_be_bytes()));
+    let mut full_batch = Vec::with_capacity(full_n);
+    let mut cur = side_p.block_hash();
+    for i in 0..full_n as u32 {
+        let h = mine(cur, 100 + i);
+        cur = h.block_hash();
+        full_batch.push(h);
+    }
+    assert_eq!(full_batch.len(), full_n);
+    assert!(
+        suppress_competing_chain(&mut st, &hub, 0, &full_batch),
+        "full 2,000-header low-work batch extending an unwalked stored side header must be suppressed"
+    );
 }
 
 #[test]

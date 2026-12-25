@@ -8193,8 +8193,8 @@ fn side_work_cache_does_not_poison_on_concurrent_disconnect() {
     }
 
     // 2. Same-height replacement (prefix still has an entry at height 99, now
-    // belonging to a different block B99) must trigger the height_of_hash
-    // re-check and stay exact + fail-closed.
+    // belonging to a different block alt99 with equal regtest nBits) must
+    // still fall through cleanly without poisoning `side_work_cache`.
     {
         let (_dir, hub) = tmp_genesis_hub();
         let hub = hub.into_arc();
@@ -8264,6 +8264,9 @@ fn equal_work_sibling_does_not_deadlock_with_park_body() {
     let a_hash = a.block_hash();
     let b_hash = b.block_hash();
     hub.hold_unconnected_body(b.clone());
+    // Seed an unrelated invalid mark so `header_ancestry_invalid` actually
+    // walks `prev_of` -> `held_body` (exercising the P-04 lock-reentry path).
+    hub.note_invalid_block(BlockHash::from_byte_array([0xee; 32]));
 
     let stop = Arc::new(AtomicBool::new(false));
     let stop_w = Arc::clone(&stop);
