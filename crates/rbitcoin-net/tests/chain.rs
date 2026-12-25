@@ -7967,3 +7967,340 @@ fn park_latch_parks_one_thread_per_arm_and_lets_a_released_one_leave() {
     );
     worker.join().unwrap();
 }
+
+#[test]
+fn held_parents_skip_reconstruct_and_dedup() {
+    let (_dir, hub) = tmp_genesis_hub();
+    let gen = hub.tip_hash().unwrap();
+    let t = 1_700_000_000u32;
+    let a1 = mine(gen, t, 1);
+    hub.accept_block(a1.clone()).unwrap();
+    let a2 = mine(a1.block_hash(), t + 1, 2);
+    hub.accept_block(a2.clone()).unwrap();
+    // Reorg onto heavier b-branch so `a2` stays archived on disk, disconnected.
+    let b1 = mine(gen, t + 10, 1);
+    let b2 = mine(b1.block_hash(), t + 11, 2);
+    let b3 = mine(b2.block_hash(), t + 12, 3);
+    hub.hold_unconnected_body(b1);
+    hub.hold_unconnected_body(b2);
+    assert!(matches!(
+        hub.accept_received_block(b3.clone()).unwrap(),
+        AcceptOutcome::Accepted { height: 3 }
+    ));
+    assert!(!hub.is_connected(&a2.block_hash()));
+    assert!(hub
+        .query
+        .has_class_a_body(&a2.block_hash().to_byte_array())
+        .unwrap());
+
+    let c1 = mine(a2.block_hash(), t + 20, 3);
+    let c2 = mine(a2.block_hash(), t + 21, 3);
+    hub.hold_unconnected_body(c1.clone());
+    hub.hold_unconnected_body(c2);
+
+    hub.query.sample_reset_reconstruct_archived();
+    assert!(
+        hub.held_missing_parents().is_empty(),
+        "archived side parent is not missing"
+    );
+    assert_eq!(
+        hub.query.sample_reset_reconstruct_archived(),
+        0,
+        "held_missing_parents must not reconstruct archived blocks"
+    );
+    assert!(!hub.held_path_has_body_gap(c1.block_hash()));
+    assert_eq!(
+        hub.query.sample_reset_reconstruct_archived(),
+        0,
+        "held_path_has_body_gap must not reconstruct archived blocks"
+    );
+
+    // Dedup two held children sharing the same missing parent.
+    let missing_p = mine(b3.block_hash(), t + 30, 4);
+    let m1 = mine(missing_p.block_hash(), t + 31, 5);
+    let m2 = mine(missing_p.block_hash(), t + 32, 5);
+    hub.hold_unconnected_body(m1);
+    hub.hold_unconnected_body(m2);
+    assert_eq!(hub.held_missing_parents(), vec![missing_p.block_hash()]);
+
+    // Offloaded `drain_pending` arm on an Arc-backed hub also skips reconstruction.
+    let hub = hub.into_arc();
+    let (out_tx, _out_rx) = peer_out_channel();
+    let mut follow = rbitcoin_net::peer::PeerFollowState::new();
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    hub.query.sample_reset_reconstruct_archived();
+    rt.block_on(rbitcoin_net::peer::drain_pending(
+        &hub,
+        &out_tx,
+        &mut follow,
+        false,
+        None,
+    ))
+    .unwrap();
+    assert_eq!(hub.query.sample_reset_reconstruct_archived(), 0);
+    assert!(follow.requested_blocks.contains(&missing_p.block_hash()));
+}
+
+#[test]
+fn side_branch_anti_dos_deep_fork_and_trim_held_bodies() {
+    let (_dir, hub) = tmp_genesis_hub();
+    let hub = hub.into_arc();
+    let gen = hub.tip_hash().unwrap();
+    let t = 1_700_000_000u32;
+    let mut prev = gen;
+    let mut h1 = gen;
+    for h in 1..=150u32 {
+        let b = mine(prev, t + h, h);
+        hub.accept_block(b.clone()).unwrap();
+        if h == 1 {
+            h1 = b.block_hash();
+        }
+        prev = b.block_hash();
+    }
+    let side_p = mine(h1, t + 200, 200);
+    hub.process_submitted_header(&side_p.header).unwrap();
+    // Write a grandchild header so `side_p` is no longer a header_tips leaf.
+    let side_child = mine(side_p.block_hash(), t + 201, 201);
+    hub.process_submitted_header(&side_child.header).unwrap();
+    assert!(
+        !hub.is_connected(&side_p.block_hash()),
+        "side_p must stay off active chain"
+    );
+    assert!(
+        hub.header_below_anti_dos(&side_child.header),
+        "low-work header on stored side branch must be below anti-DoS threshold"
+    );
+
+    // Deep side branch (> 512 headers above height 1) must compute exact work
+    // without rejecting on a partial sum or missing exact low-work detection.
+    let mut deep_prev = side_child.block_hash();
+    for i in 0..513u32 {
+        let hdr = mine(deep_prev, t + 202 + i, 202 + i);
+        hub.process_submitted_header(&hdr.header).unwrap();
+        deep_prev = hdr.block_hash();
+    }
+    let deep_child = mine(deep_prev, t + 800, 800);
+    let deep_work = hub.work_with_header(&deep_child.header);
+    hub.set_minimum_chain_work(Some(deep_work.to_be_bytes()));
+    assert!(
+        !hub.header_below_anti_dos(&deep_child.header),
+        "deep fork meeting minimum chain work must not be rejected on a partial sum"
+    );
+    let one = bitcoin::Work::from_be_bytes({
+        let mut b = [0u8; 32];
+        b[31] = 1;
+        b
+    });
+    let above_deep = rbitcoin_net::most_work::saturating_add_work(deep_work, one);
+    hub.set_minimum_chain_work(Some(above_deep.to_be_bytes()));
+    assert!(
+        hub.header_below_anti_dos(&deep_child.header),
+        "deep fork strictly below threshold must be detected using exact work"
+    );
+    hub.set_minimum_chain_work(None);
+
+    // `park_body` keeps O(1) height lookup while `trim_held_bodies` resolves
+    // stored side-branch parents (memoized and bounded) outside
+    // `held_bodies.read()`.
+    let side_grandchild = mine(side_child.block_hash(), t + 202, 202);
+    hub.hold_unconnected_body(side_child.clone());
+    hub.hold_unconnected_body(side_grandchild.clone());
+    let noise = mine(gen, t + 500, 500);
+    let stop = Arc::new(AtomicBool::new(false));
+    let stop_w = Arc::clone(&stop);
+    let hub_w = Arc::clone(&hub);
+    let writer = std::thread::spawn(move || {
+        while !stop_w.load(Ordering::Relaxed) {
+            hub_w.park_body(Arc::new(noise.clone()), false);
+        }
+    });
+    let (tx, rx) = std::sync::mpsc::channel();
+    let hub_t = Arc::clone(&hub);
+    std::thread::spawn(move || {
+        for _ in 0..32 {
+            hub_t.trim_held_bodies(300);
+        }
+        let _ = tx.send(());
+    });
+    rx.recv_timeout(std::time::Duration::from_secs(5))
+        .expect("trim_held_bodies must complete promptly with concurrent park_body");
+    stop.store(true, Ordering::Relaxed);
+    writer.join().unwrap();
+    assert!(
+        hub.held_body(&side_child.block_hash()).is_none(),
+        "stale held side-branch body must be trimmed via memoized parent walk"
+    );
+    assert!(
+        hub.held_body(&side_grandchild.block_hash()).is_none(),
+        "stale held side-branch grandchild must be trimmed via memoized parent walk"
+    );
+}
+
+#[test]
+fn side_work_cache_does_not_poison_on_concurrent_disconnect() {
+    let one = bitcoin::Work::from_be_bytes({
+        let mut b = [0u8; 32];
+        b[31] = 1;
+        b
+    });
+    // 1. Concurrent disconnect below hit height must fall through (staying
+    // fail-closed) and must not cache a stale work base.
+    {
+        let (_dir, hub) = tmp_genesis_hub();
+        let hub = hub.into_arc();
+        let gen = hub.tip_hash().unwrap();
+        let t = 1_700_000_000u32;
+        let mut prev = gen;
+        let mut h99 = gen;
+        for h in 1..=100u32 {
+            let b = mine(prev, t + h, h);
+            hub.accept_block(b.clone()).unwrap();
+            if h == 99 {
+                h99 = b.block_hash();
+            }
+            prev = b.block_hash();
+        }
+        let w99 = hub.work_through_height(99).unwrap();
+        let side = mine(h99, t + 200, 100);
+        hub.process_submitted_header(&side.header).unwrap();
+        let s_child = mine(side.block_hash(), t + 201, 101);
+        let expected = rbitcoin_net::most_work::checked_add_work(
+            rbitcoin_net::most_work::checked_add_work(w99, side.header.work()).unwrap(),
+            s_child.header.work(),
+        )
+        .unwrap();
+        let above = rbitcoin_net::most_work::saturating_add_work(expected, one);
+        hub.set_minimum_chain_work(Some(above.to_be_bytes()));
+
+        // Inject a disconnect to height 97 right after `height_of_hash(A99)` hits.
+        let hub_hook = Arc::clone(&hub);
+        rbitcoin_query::chain_view::after_next_height_of_hash_hit(move |_| {
+            hub_hook.disconnect_to(97).unwrap();
+        });
+        assert!(
+            hub.header_below_anti_dos(&s_child.header),
+            "raced anti-DoS check must fall through and stay fail-closed"
+        );
+        assert_eq!(hub.tip_height().unwrap(), 97);
+        assert_eq!(
+            hub.work_with_header(&s_child.header),
+            expected,
+            "side_work_cache must not persist a stale work base across a concurrent disconnect"
+        );
+    }
+
+    // 2. Same-height replacement (prefix still has an entry at height 99, now
+    // belonging to a different block B99) must trigger the height_of_hash
+    // re-check and stay exact + fail-closed.
+    {
+        let (_dir, hub) = tmp_genesis_hub();
+        let hub = hub.into_arc();
+        let gen = hub.tip_hash().unwrap();
+        let t = 1_700_000_000u32;
+        let mut prev = gen;
+        let mut h98 = gen;
+        let mut h99 = gen;
+        for h in 1..=99u32 {
+            let b = mine(prev, t + h, h);
+            hub.accept_block(b.clone()).unwrap();
+            if h == 98 {
+                h98 = b.block_hash();
+            }
+            if h == 99 {
+                h99 = b.block_hash();
+            }
+            prev = b.block_hash();
+        }
+        let w99 = hub.work_through_height(99).unwrap();
+        let side = mine(h99, t + 200, 100);
+        hub.process_submitted_header(&side.header).unwrap();
+        let s_child = mine(side.block_hash(), t + 201, 101);
+        let alt99 = mine(h98, t + 250, 99);
+        let expected = rbitcoin_net::most_work::checked_add_work(
+            rbitcoin_net::most_work::checked_add_work(w99, side.header.work()).unwrap(),
+            s_child.header.work(),
+        )
+        .unwrap();
+        let above = rbitcoin_net::most_work::saturating_add_work(expected, one);
+        hub.set_minimum_chain_work(Some(above.to_be_bytes()));
+
+        let hub_hook = Arc::clone(&hub);
+        rbitcoin_query::chain_view::after_next_height_of_hash_hit(move |_| {
+            hub_hook.disconnect_to(98).unwrap();
+            hub_hook.accept_block(alt99).unwrap();
+        });
+        assert!(
+            hub.header_below_anti_dos(&s_child.header),
+            "raced same-height replacement must fall through and stay fail-closed"
+        );
+        assert_eq!(hub.tip_height().unwrap(), 99);
+        assert_eq!(
+            hub.work_with_header(&s_child.header),
+            expected,
+            "side_work_cache must not persist a replaced height's work base"
+        );
+    }
+}
+
+#[test]
+fn equal_work_sibling_does_not_deadlock_with_park_body() {
+    let (_dir, hub) = tmp_genesis_hub();
+    let hub = hub.into_arc();
+    let gen = hub.tip_hash().unwrap();
+    let t = 1_700_000_000u32;
+    let mut prev = gen;
+    for h in 1..=102u32 {
+        let b = mine(prev, t + h, h);
+        hub.accept_block(b.clone()).unwrap();
+        prev = b.block_hash();
+    }
+    let out2 = hub.block_at_height(2).unwrap().expect("height 2");
+    let out3 = hub.block_at_height(3).unwrap().expect("height 3");
+    let a = spend_block(prev, t + 103, 103, coinbase_out(&out2));
+    let b = spend_block(prev, t + 104, 103, coinbase_out(&out3));
+    let a_hash = a.block_hash();
+    let b_hash = b.block_hash();
+    hub.hold_unconnected_body(b.clone());
+
+    let stop = Arc::new(AtomicBool::new(false));
+    let stop_w = Arc::clone(&stop);
+    let hub_w = Arc::clone(&hub);
+    let writer = std::thread::spawn(move || {
+        while !stop_w.load(Ordering::Relaxed) {
+            drop(hub_w.held_bodies.write().unwrap());
+        }
+    });
+
+    let (tx, rx) = std::sync::mpsc::channel();
+    let hub_r = Arc::clone(&hub);
+    let a_r = a.clone();
+    let b_r = b.clone();
+    std::thread::spawn(move || {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_millis(1500);
+        let mut iters = 0u32;
+        while std::time::Instant::now() < deadline {
+            if hub_r.held_body(&b_hash).is_none() {
+                hub_r.hold_unconnected_body(b_r.clone());
+            }
+            hub_r.drop_held(a_hash);
+            hub_r
+                .accept_received_block(a_r.clone())
+                .expect("accept equal-work sibling");
+            hub_r.disconnect_to(102).expect("disconnect back to 102");
+            iters += 1;
+        }
+        let _ = tx.send(iters);
+    });
+    let iters = rx
+        .recv_timeout(std::time::Duration::from_secs(20))
+        .expect("equal_work_sibling must not deadlock with concurrent held_bodies writer");
+    stop.store(true, Ordering::Relaxed);
+    writer.join().unwrap();
+    assert!(
+        iters >= 1,
+        "expected at least one deadlock-window iteration, ran {iters}"
+    );
+}

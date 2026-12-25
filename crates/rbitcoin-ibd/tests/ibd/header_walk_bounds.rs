@@ -261,6 +261,61 @@ fn a_short_continuation_above_the_floor_is_not_adopted_as_a_fork() {
 }
 
 #[test]
+fn suppress_competing_chain_drops_low_work_stored_side_branch() {
+    let (_dir, hub, mut st, _gen) = opened("suppress-side-low");
+    hub.confirm_empty_regtest(160).expect("deep tip");
+    let h1 = hub
+        .query
+        .header_at_height(rbitcoin_primitives::Height(1))
+        .unwrap()
+        .unwrap()
+        .1;
+    let side_p = rbitcoin_consensus::mine_regtest_paying(
+        BlockHash::from_byte_array(h1.hash),
+        h1.timestamp.saturating_add(101),
+        2,
+        bitcoin::ScriptBuf::from_bytes(vec![0x51, 0x03]),
+        vec![],
+    );
+    hub.process_submitted_header(&side_p.header)
+        .expect("store side parent");
+    let batch = fork_from(side_p.block_hash(), 50);
+    assert!(
+        suppress_competing_chain(&mut st, &hub, 0, &batch),
+        "low-work batch extending an unwalked stored side header must be suppressed"
+    );
+
+    // Full-batch check: a batch whose first header is below minimumchainwork
+    // but whose tip meets it must NOT be suppressed.
+    let (_dir, hub, mut st, gen) = opened("suppress-side-batch-cross");
+    let side_p = mine(gen.block_hash(), 1);
+    hub.process_submitted_header(&side_p)
+        .expect("store side parent");
+    let one = side_p.work();
+    let mut floor = bitcoin::Work::from_be_bytes([0u8; 32]);
+    for _ in 0..5 {
+        floor = rbitcoin_net::most_work::saturating_add_work(floor, one);
+    }
+    hub.set_minimum_chain_work(Some(floor.to_be_bytes()));
+    let short_batch = vec![mine(side_p.block_hash(), 10)];
+    assert!(
+        suppress_competing_chain(&mut st, &hub, 0, &short_batch),
+        "short batch staying below floor must be suppressed"
+    );
+    let mut crossing_batch = Vec::with_capacity(5);
+    let mut cur = side_p.block_hash();
+    for i in 0..5u32 {
+        let h = mine(cur, 20 + i);
+        cur = h.block_hash();
+        crossing_batch.push(h);
+    }
+    assert!(
+        !suppress_competing_chain(&mut st, &hub, 0, &crossing_batch),
+        "batch whose tip meets floor must not be suppressed on its first header"
+    );
+}
+
+#[test]
 fn the_oldest_refused_tip_stays_until_the_cap_is_passed() {
     let (_dir, _hub, mut st, gen) = opened("invalid-cap");
     let bad = mine(gen.block_hash(), 1);

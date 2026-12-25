@@ -4605,12 +4605,13 @@ async fn path_work_memo_keeps_a_bounded_number_of_stored_headers() {
     }
     assert_eq!(
         all.entries(),
-        leaves.len() + 18,
-        "every stored header walked is kept under the default cap"
+        leaves.len(),
+        "stored headers resolve via ChainHub side_work_cache, not PathWorkMemo"
     );
-    assert!(
-        capped.entries() <= leaves.len() + 4,
-        "a capped memo keeps the parked leaves and four stored headers: {}",
+    assert_eq!(
+        capped.entries(),
+        leaves.len(),
+        "a capped memo keeps only the parked leaves: {}",
         capped.entries()
     );
 }

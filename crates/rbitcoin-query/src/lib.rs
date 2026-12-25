@@ -2674,6 +2674,49 @@ impl Query {
         Ok(self.store.header_txs.get_range(header_fk)?.is_some())
     }
 
+    /// True when `hash` has an archived Class A body whose `seqsigwit` rows
+    /// have not been pruned (matches `reconstruct_archived_block` availability
+    /// without decoding transactions).
+    #[doc(hidden)]
+    pub fn has_reconstructable_archived_body(&self, hash: &[u8; 32]) -> Result<bool, QueryError> {
+        let Some((header_fk, rec)) = self.get_header_by_hash(hash)? else {
+            return Ok(false);
+        };
+        if rec.hash != *hash {
+            return Ok(false);
+        }
+        if let Some(h) = self.height_of_hash(hash)? {
+            if self.store.confirmed.get(h)? == Some(header_fk)
+                && self.require_seqsigwit_at(h).is_err()
+            {
+                return Ok(false);
+            }
+        }
+        let Some((first_fk, count)) = self.store.header_txs.get_range(header_fk)? else {
+            return Ok(false);
+        };
+        if count == 0 {
+            return Ok(false);
+        }
+        if !self.seqsigwit_available(first_fk)? {
+            return Ok(false);
+        }
+        if self.prune_seqsigwit() && self.store.prune_seqsigwit_mode() {
+            if self.seqsigwit_ram_inputs(first_fk).is_some() {
+                return Ok(true);
+            }
+            let Some(height) = self.store.tx_height_get(first_fk)? else {
+                return Ok(false);
+            };
+            if !self.retained_for_height(height)? {
+                return Ok(false);
+            }
+            let (_first, _n_tx, keep_hash) = self.block_span_at(height)?;
+            return Ok(keep_hash == *hash);
+        }
+        Ok(true)
+    }
+
     /// IBD sends a restore on the confirm-write channel. With no channel the
     /// caller is not on that thread, so this does not restore. Tip mode runs
     /// [`Self::restore_seqsigwit_height`] on the tip-accept thread.

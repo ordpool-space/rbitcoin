@@ -2333,7 +2333,7 @@ pub async fn on_heartbeat(
             }
         }
         maybe_expire_pending_cmpct(hub, follow, session, out_tx, std::time::Instant::now())?;
-        ask_released_bodies(hub, out_tx, follow, s)?;
+        ask_released_bodies(hub, out_tx, follow, s).await?;
     }
     queue_due_tx_invs(hub, s, &follow.from_this_peer, out_tx);
     crate::mempool_reply::queue_reply(hub, out_tx, follow, s).await?;
@@ -3932,7 +3932,7 @@ async fn restore_seqsigwit_from_peer(
 /// `FindNextBlocksToDownload` looks at every `SendMessages`. Here the walk
 /// runs when an ask has ended since the last one, at most once a second: a
 /// catch-up at the tip ends one per block.
-fn ask_released_bodies(
+async fn ask_released_bodies(
     hub: &ChainHub,
     out: &PeerOutTx,
     follow: &mut PeerFollowState,
@@ -3963,11 +3963,27 @@ fn ask_released_bodies(
     if pending_headers.is_empty() {
         return Ok(());
     }
-    let better = pending_leaf_paths(hub, &follow.pending_headers, |memo, hub, pending, tip| {
-        memo.better_path_connects_in(hub, pending, tip, &follow.pending_no_base)
-    });
+    let pending_block_hashes: HashSet<BlockHash> = follow.pending_blocks.keys().copied().collect();
+    let requested_hashes = follow.requested_blocks.hashes().clone();
+    let no_base = Arc::clone(&follow.pending_no_base);
+    let pending = std::mem::take(&mut follow.pending_headers);
+    let (mut want, pending) = run_header_job(hub, move |hub| {
+        let better = pending_leaf_paths(hub, &pending, |memo, hub, pending, tip| {
+            memo.better_path_connects_in(hub, pending, tip, &no_base)
+        });
+        let want: Vec<BlockHash> = better
+            .into_iter()
+            .filter(|h| {
+                !pending_block_hashes.contains(h)
+                    && !requested_hashes.contains(h)
+                    && !hub.already_have_or_asked_block(h)
+            })
+            .collect();
+        (want, pending)
+    })
+    .await?;
+    follow.pending_headers = pending;
     let requested = &follow.requested_blocks;
-    let mut want = fetchable_bodies(hub, better, &follow.pending_blocks, requested.hashes());
     want.retain(|h| !requested.sent.contains(h) && !follow.pending_cmpct.contains_key(h));
     want.truncate(MAX_SERVE_BLOCKS.saturating_sub(requested.len()));
     queue_claimed_block_getdata(
@@ -8207,30 +8223,71 @@ pub async fn on_block(
         follow.requested_blocks.release_ask(&hash);
         return Ok(());
     }
-    if on_block_unrequested_skip(hub, follow, session, block, hash)? {
-        return Ok(());
+    let prev_published = prev.to_byte_array() == [0u8; 32]
+        || hub
+            .query
+            .published_height_of_hash(&prev.to_byte_array())
+            .is_some();
+    let mut header_ensured = false;
+    if !follow.requested_blocks.contains(&hash) {
+        if prev_published {
+            if on_block_unrequested_skip(hub, follow, session, block, hash)? {
+                return Ok(());
+            }
+        } else {
+            if !hub.knows_header(&prev) && !follow.pending_headers.contains_key(&prev) {
+                rbitcoin_log::info!("{}", accept_prev_not_found_log(hash));
+                misbehaving(&mut follow.ban_score, session);
+                return Ok(());
+            }
+            let header = block.header;
+            let verdict: Result<UnrequestedCheck, NetError> = run_header_job(hub, move |h| {
+                check_and_ensure_unrequested_block_header(h, &header)
+            })
+            .await?;
+            if apply_unrequested_check(hub, follow, session, hash, verdict) {
+                return Ok(());
+            }
+            header_ensured = true;
+        }
     }
-    if let Err(e) = ensure_peer_header(hub, &block.header) {
-        if e.is_local_fault() || crate::chain::accept_err_is_temporary_time(&e) {
-            follow.requested_blocks.remove(&hash);
+    if !header_ensured {
+        let ensure_res = if prev_published {
+            ensure_peer_header(hub, &block.header)
+        } else {
+            let header = block.header;
+            run_header_job(hub, move |h| ensure_peer_header(h, &header)).await?
+        };
+        if let Err(e) = ensure_res {
+            if e.is_local_fault() || crate::chain::accept_err_is_temporary_time(&e) {
+                follow.requested_blocks.remove(&hash);
+                return Ok(());
+            }
+            misbehaving(&mut follow.ban_score, session);
+            if e.consensus_rules().is_some() {
+                hub.remember_failed_accept(hash, &e);
+            }
             return Ok(());
         }
-        misbehaving(&mut follow.ban_score, session);
-        if e.consensus_rules().is_some() {
-            hub.remember_failed_accept(hash, &e);
-        }
-        return Ok(());
     }
     drop_pending_cmpct(follow, session, hash);
     let operator_ask = follow.requested_blocks.is_operator(&hash);
     let ask = follow.requested_blocks.remove(&hash);
     remember_admitted(hub, follow, hash, block.header);
-    if !any_header_path_meets_minwork_in(
-        hub,
-        &follow.pending_headers,
-        hash,
-        &follow.pending_no_base,
-    ) {
+    let meets = if hub.min_chain_work_floor().is_none() || hub.meets_minimum_chain_work() {
+        true
+    } else {
+        let no_base = Arc::clone(&follow.pending_no_base);
+        let pending = std::mem::take(&mut follow.pending_headers);
+        let (meets, pending) = run_header_job(hub, move |h| {
+            let meets = any_header_path_meets_minwork_in(h, &pending, hash, &no_base);
+            (meets, pending)
+        })
+        .await?;
+        follow.pending_headers = pending;
+        meets
+    };
+    if !meets {
         follow.pending_blocks.insert(hash, block.clone(), ask);
         return Ok(());
     }
@@ -8245,7 +8302,70 @@ pub async fn on_block(
     on_block_accept(hub, out_tx, follow, session, block, hash, ask, operator_ask).await
 }
 
-#[allow(clippy::unnecessary_get_then_check)]
+enum UnrequestedCheck {
+    Accept,
+    BelowMinWork,
+    Drop,
+    TooFarAhead,
+}
+
+fn check_and_ensure_unrequested_block_header(
+    hub: &ChainHub,
+    header: &bitcoin::block::Header,
+) -> Result<UnrequestedCheck, NetError> {
+    let res = check_unrequested_block_header(hub, header)?;
+    if matches!(
+        res,
+        UnrequestedCheck::Accept | UnrequestedCheck::TooFarAhead
+    ) {
+        ensure_peer_header(hub, header)?;
+    }
+    Ok(res)
+}
+
+fn check_unrequested_block_header(
+    hub: &ChainHub,
+    header: &bitcoin::block::Header,
+) -> Result<UnrequestedCheck, NetError> {
+    check_peer_header_without_storing(hub, header)?;
+    if hub.header_below_minwork(header) {
+        return Ok(UnrequestedCheck::BelowMinWork);
+    }
+    if hub.header_below_anti_dos(header) {
+        return Ok(UnrequestedCheck::Drop);
+    }
+    if hub.unrequested_too_far_ahead(header) {
+        return Ok(UnrequestedCheck::TooFarAhead);
+    }
+    Ok(UnrequestedCheck::Accept)
+}
+
+fn apply_unrequested_check(
+    hub: &ChainHub,
+    follow: &mut PeerFollowState,
+    session: Option<&crate::peers::LivePeer>,
+    hash: BlockHash,
+    verdict: Result<UnrequestedCheck, NetError>,
+) -> bool {
+    match verdict {
+        Ok(UnrequestedCheck::Accept) => false,
+        Ok(UnrequestedCheck::BelowMinWork) => {
+            rbitcoin_log::info!("{}", accept_block_header_nodos_log(hash));
+            true
+        }
+        Ok(UnrequestedCheck::Drop | UnrequestedCheck::TooFarAhead) => true,
+        Err(e) => {
+            if !e.is_local_fault() && !crate::chain::accept_err_is_temporary_time(&e) {
+                misbehaving(&mut follow.ban_score, session);
+                if e.consensus_rules().is_some() {
+                    hub.remember_failed_accept(hash, &e);
+                }
+            }
+            true
+        }
+    }
+}
+
 #[doc(hidden)]
 pub fn on_block_unrequested_skip(
     hub: &ChainHub,
@@ -8260,33 +8380,19 @@ pub fn on_block_unrequested_skip(
     let prev = block.header.prev_blockhash;
     if prev.to_byte_array() != [0u8; 32]
         && !hub.knows_header(&prev)
-        && follow.pending_headers.get(&prev).is_none()
+        && !follow.pending_headers.contains_key(&prev)
     {
         rbitcoin_log::info!("{}", accept_prev_not_found_log(hash));
         misbehaving(&mut follow.ban_score, session);
         return Ok(true);
     }
-    if let Err(e) = ensure_peer_header(hub, &block.header) {
-        if e.is_local_fault() || crate::chain::accept_err_is_temporary_time(&e) {
-            return Ok(true);
+    let verdict = match check_unrequested_block_header(hub, &block.header) {
+        Ok(UnrequestedCheck::TooFarAhead) => {
+            ensure_peer_header(hub, &block.header).map(|()| UnrequestedCheck::TooFarAhead)
         }
-        misbehaving(&mut follow.ban_score, session);
-        if e.consensus_rules().is_some() {
-            hub.remember_failed_accept(hash, &e);
-        }
-        return Ok(true);
-    }
-    if hub.header_below_minwork(&block.header) {
-        rbitcoin_log::info!("{}", accept_block_header_nodos_log(hash));
-        return Ok(true);
-    }
-    if hub.header_below_anti_dos(&block.header) && !follow.pending_headers.contains_key(&hash) {
-        return Ok(true);
-    }
-    if hub.unrequested_too_far_ahead(&block.header) {
-        return Ok(true);
-    }
-    Ok(false)
+        other => other,
+    };
+    Ok(apply_unrequested_check(hub, follow, session, hash, verdict))
 }
 
 /// Local IO fault: keep the session. The block is not a verdict, so its ask
@@ -8472,51 +8578,88 @@ pub async fn on_cmpctblock(
         let _ = queue_getheaders(out_tx, hub, session, true, None);
     }
     remember_admitted(hub, follow, hash, hsi.header);
-    if !any_header_path_meets_minwork_in(
-        hub,
-        &follow.pending_headers,
-        hash,
-        &follow.pending_no_base,
-    ) {
-        return Ok(());
-    }
-    let keep =
-        keep_pending_connecting_paths_in(hub, &follow.pending_headers, &follow.pending_no_base);
-    release_asks_off_path(&mut follow.requested_blocks, &keep);
-    on_cmpctblock_queue_ancestors(hub, out_tx, follow, session, hash)?;
-    if hub.header_below_anti_dos(&hsi.header) && !follow.requested_blocks.contains(&hash) {
-        let id = session.map(|s| s.id).unwrap_or(0);
-        rbitcoin_log::info!("p2p: ignore low-work compact block from peer {id}");
-        return Ok(());
-    }
-    // Process the compact block's header before trying reconstruction, as Core
-    // does. This also makes the announcement timestamp contingent on the
-    // header actually entering the block index.
-    let announcement_unknown = !header_is_stored(hub, &hash);
-    let should_stamp = announcement_unknown
-        && header_connects(
-            hub,
-            &follow.pending_headers,
-            hsi.header.prev_blockhash,
-            &follow.pending_no_base,
-        )
-        && work_of_header_path(hub, &follow.pending_headers, hash)
-            .zip(hub.chain_work().ok())
-            .is_some_and(|(announced, tip)| announced > tip);
-    let connects = header_connects(
-        hub,
-        &follow.pending_headers,
-        hsi.header.prev_blockhash,
-        &follow.pending_no_base,
-    );
+    // Score minwork, connecting paths, post-release anti-DoS, ancestors,
+    // announcement timestamp, and persist the header path in one off-worker
+    // header job so non-published side-branch compact blocks never walk stored
+    // headers on the async worker.
+    let requested = follow.requested_blocks.contains(&hash);
+    let is_operator = follow.requested_blocks.is_operator(&hash);
+    let requested_hashes = follow.requested_blocks.hashes().clone();
+    let pending_block_hashes: HashSet<BlockHash> = follow.pending_blocks.keys().copied().collect();
+    let prev_hash = hsi.header.prev_blockhash;
     let no_base = Arc::clone(&follow.pending_no_base);
     let pending = std::mem::take(&mut follow.pending_headers);
-    let (persisted, pending) = run_header_job(hub, move |hub| {
+    let (outcome, pending) = run_header_job(hub, move |hub| {
+        if !any_header_path_meets_minwork_in(hub, &pending, hash, &no_base) {
+            return (CmpctHeaderJob::BelowMinWork, pending);
+        }
+        let keep = keep_pending_connecting_paths_in(hub, &pending, &no_base);
+        let requested_kept = requested && (is_operator || keep.is_empty() || keep.contains(&hash));
+        let mut memo = PathWorkMemo::default();
+        let announced = memo.work_of_header_path_in(hub, &pending, hash, &no_base);
+        if !requested_kept && announced.is_some_and(|w| w < hub.anti_dos_work_threshold()) {
+            return (CmpctHeaderJob::BelowAntiDos { keep }, pending);
+        }
+        let ancestors: Vec<BlockHash> = fetchable_header_path_bodies_with_keys(
+            &mut memo,
+            hub,
+            &pending,
+            hash,
+            &pending_block_hashes,
+            &requested_hashes,
+            &no_base,
+        )
+        .into_iter()
+        .filter(|h| *h != hash)
+        .collect();
+        let announcement_unknown = !header_is_stored(hub, &hash);
+        let connects = header_connects(hub, &pending, prev_hash, &no_base);
+        let should_stamp = announcement_unknown
+            && connects
+            && announced
+                .zip(hub.chain_work().ok())
+                .is_some_and(|(w, tip)| w > tip);
         let persisted = persist_pending_header_path_in(hub, &pending, hash, &no_base);
-        (persisted, pending)
+        (
+            CmpctHeaderJob::Ready {
+                keep,
+                ancestors,
+                connects,
+                should_stamp,
+                persisted,
+            },
+            pending,
+        )
     })
     .await?;
     follow.pending_headers = pending;
+    let (keep, mut ancestors, connects, should_stamp, persisted) = match outcome {
+        CmpctHeaderJob::BelowMinWork => return Ok(()),
+        CmpctHeaderJob::BelowAntiDos { keep } => {
+            release_asks_off_path(&mut follow.requested_blocks, &keep);
+            remove_pending_header(follow, &hash);
+            let id = session.map(|s| s.id).unwrap_or(0);
+            rbitcoin_log::info!("p2p: ignore low-work compact block from peer {id}");
+            return Ok(());
+        }
+        CmpctHeaderJob::Ready {
+            keep,
+            ancestors,
+            connects,
+            should_stamp,
+            persisted,
+        } => (keep, ancestors, connects, should_stamp, persisted),
+    };
+    release_asks_off_path(&mut follow.requested_blocks, &keep);
+    ancestors.truncate(MAX_SERVE_BLOCKS.saturating_sub(follow.requested_blocks.len()));
+    queue_block_getdata(
+        hub,
+        out_tx,
+        session,
+        &mut follow.requested_blocks,
+        &ancestors,
+        getdata_use_compact(hub, follow.cmpct_version),
+    )?;
     // Core `invalid header via cmpctblock`: scored like a `headers` message.
     // A path that does not connect yet only waits for its parent.
     if connects && persisted.as_ref().is_err_and(header_reject_scores) {
@@ -8544,11 +8687,25 @@ pub async fn on_cmpctblock(
         return Ok(());
     }
     if !follow.requested_blocks.contains(&hash)
-        && !compact_unsolicited_reconstruct(hub, session, &hsi.header)
+        && !compact_unsolicited_reconstruct_async(hub, session, hsi.header).await?
     {
         return on_cmpctblock_header_announce(hub, out_tx, follow, session, hash).await;
     }
     on_cmpctblock_reconstruct(hub, out_tx, follow, session, &hsi, hash).await
+}
+
+enum CmpctHeaderJob {
+    BelowMinWork,
+    BelowAntiDos {
+        keep: Vec<BlockHash>,
+    },
+    Ready {
+        keep: Vec<BlockHash>,
+        ancestors: Vec<BlockHash>,
+        connects: bool,
+        should_stamp: bool,
+        persisted: Result<(), NetError>,
+    },
 }
 
 /// An unsolicited compact block we do not reconstruct is a header
@@ -8567,14 +8724,25 @@ async fn on_cmpctblock_header_announce(
     if session.is_some_and(|s| s.send_over_budget()) {
         return Ok(());
     }
-    let mut want = fetchable_header_path_bodies_in(
-        hub,
-        &follow.pending_headers,
-        hash,
-        &follow.pending_blocks,
-        follow.requested_blocks.hashes(),
-        &follow.pending_no_base,
-    );
+    let pending_block_hashes: HashSet<BlockHash> = follow.pending_blocks.keys().copied().collect();
+    let requested_hashes = follow.requested_blocks.hashes().clone();
+    let no_base = Arc::clone(&follow.pending_no_base);
+    let pending = std::mem::take(&mut follow.pending_headers);
+    let (mut want, pending) = run_header_job(hub, move |hub| {
+        let mut memo = PathWorkMemo::default();
+        let want = fetchable_header_path_bodies_with_keys(
+            &mut memo,
+            hub,
+            &pending,
+            hash,
+            &pending_block_hashes,
+            &requested_hashes,
+            &no_base,
+        );
+        (want, pending)
+    })
+    .await?;
+    follow.pending_headers = pending;
     want.truncate(MAX_SERVE_BLOCKS.saturating_sub(follow.requested_blocks.len()));
     queue_claimed_block_getdata(
         hub,
@@ -8645,36 +8813,6 @@ pub fn on_cmpctblock_reject_early(
         &follow.pending_no_base,
     );
     Ok(false)
-}
-
-#[doc(hidden)]
-pub fn on_cmpctblock_queue_ancestors(
-    hub: &ChainHub,
-    out_tx: &PeerOutTx,
-    follow: &mut PeerFollowState,
-    session: Option<&crate::peers::LivePeer>,
-    hash: BlockHash,
-) -> Result<(), NetError> {
-    let mut ancestors: Vec<BlockHash> = fetchable_header_path_bodies_in(
-        hub,
-        &follow.pending_headers,
-        hash,
-        &follow.pending_blocks,
-        follow.requested_blocks.hashes(),
-        &follow.pending_no_base,
-    )
-    .into_iter()
-    .filter(|h| *h != hash)
-    .collect();
-    ancestors.truncate(MAX_SERVE_BLOCKS.saturating_sub(follow.requested_blocks.len()));
-    queue_block_getdata(
-        hub,
-        out_tx,
-        session,
-        &mut follow.requested_blocks,
-        &ancestors,
-        getdata_use_compact(hub, follow.cmpct_version),
-    )
 }
 
 pub async fn on_cmpctblock_reconstruct(
@@ -9600,6 +9738,15 @@ pub fn cmpct_announce_msg(
     cmpct_announce_from_block(hub, &block, cmpct_version)
 }
 
+fn check_peer_header_without_storing(
+    hub: &ChainHub,
+    header: &bitcoin::block::Header,
+) -> Result<(), NetError> {
+    rbitcoin_query::confirm_run::waive_batch(hub.query.trust_peer(), || {
+        hub.check_header_without_storing(header)
+    })
+}
+
 /// A header from the current peer. While the mode is on that peer is the trusted one.
 /// Flag-off does not write the waive cell. Runs on the same thread as the header store.
 fn ensure_peer_header(hub: &ChainHub, header: &bitcoin::block::Header) -> Result<(), NetError> {
@@ -10041,16 +10188,15 @@ enum WorkStep {
 /// map changes.
 ///
 /// Each map holds at most one entry per parked header, which the pending
-/// cap bounds. A stored header is outside that cap. `header_path` and
-/// `fails_pow` each keep at most `stored_cap` of them and walk the rest
-/// again. They do not share that count: the failure walk must not spend
-/// the slots the work walk caches.
+/// cap bounds. `header_path` caches pending headers only; stored headers
+/// resolve via [`ChainHub::exact_stored_header_work`] (cached in `ChainHub`'s
+/// bounded `side_work_cache`). `fails_pow` keeps at most `stored_cap` stored
+/// headers and walks the rest again.
 #[doc(hidden)]
 pub struct PathWorkMemo {
     pending_path: HashMap<BlockHash, Option<(bitcoin::Work, usize)>>,
     header_path: HashMap<BlockHash, Option<(bitcoin::Work, usize)>>,
     fails_pow: HashMap<BlockHash, bool>,
-    header_stored: usize,
     fails_stored: usize,
     stored_cap: usize,
 }
@@ -10085,7 +10231,6 @@ impl PathWorkMemo {
             pending_path: HashMap::new(),
             header_path: HashMap::new(),
             fails_pow: HashMap::new(),
-            header_stored: 0,
             fails_stored: 0,
             stored_cap,
         }
@@ -10167,12 +10312,7 @@ impl PathWorkMemo {
         tip: BlockHash,
         no_base: &NoBaseMap,
     ) -> Option<bitcoin::Work> {
-        let Self {
-            header_path,
-            header_stored,
-            stored_cap,
-            ..
-        } = self;
+        let Self { header_path, .. } = self;
         let step = |h: BlockHash| {
             if no_base_depth(hub, no_base, &h).is_some() {
                 return WorkStep::Dead;
@@ -10184,21 +10324,20 @@ impl PathWorkMemo {
                     .and_then(|height| hub.work_through_height(height.0).ok())
                     .map_or(WorkStep::Dead, WorkStep::Base);
             }
-            let Some(hdr) = pending.get(&h).copied().or_else(|| hub.header_of(&h)) else {
-                return WorkStep::Dead;
-            };
-            if hdr.prev_blockhash != BlockHash::all_zeros() {
-                return WorkStep::Header(hdr);
+            if let Some(hdr) = pending.get(&h).copied() {
+                if hdr.prev_blockhash != BlockHash::all_zeros() {
+                    return WorkStep::Header(hdr);
+                }
+                return if hub.header_claimed_pow_ok(&hdr) {
+                    WorkStep::Base(hdr.work())
+                } else {
+                    WorkStep::Dead
+                };
             }
-            if hub.header_claimed_pow_ok(&hdr) {
-                WorkStep::Base(hdr.work())
-            } else {
-                WorkStep::Dead
-            }
+            hub.exact_stored_header_work(&h)
+                .map_or(WorkStep::Dead, WorkStep::Base)
         };
-        memo_path_work(header_path, hub, tip, step, |h| {
-            memo_keeps(pending, header_stored, *stored_cap, h)
-        })
+        memo_path_work(header_path, hub, tip, step, |h| pending.contains_key(h))
     }
 
     /// Core: do not download/connect a peer's chain until its best-known work
@@ -10715,11 +10854,38 @@ fn fetchable_header_path_bodies_in(
     requested: &HashSet<BlockHash>,
     no_base: &NoBaseMap,
 ) -> Vec<BlockHash> {
-    if !PathWorkMemo::default().better_path_connects_in(hub, pending, tip, no_base) {
+    let pending_block_hashes: HashSet<BlockHash> = pending_blocks.keys().copied().collect();
+    fetchable_header_path_bodies_with_keys(
+        &mut PathWorkMemo::default(),
+        hub,
+        pending,
+        tip,
+        &pending_block_hashes,
+        requested,
+        no_base,
+    )
+}
+
+fn fetchable_header_path_bodies_with_keys(
+    memo: &mut PathWorkMemo,
+    hub: &ChainHub,
+    pending: &HashMap<BlockHash, bitcoin::block::Header>,
+    tip: BlockHash,
+    pending_block_hashes: &HashSet<BlockHash>,
+    requested: &HashSet<BlockHash>,
+    no_base: &NoBaseMap,
+) -> Vec<BlockHash> {
+    if !memo.better_path_connects_in(hub, pending, tip, no_base) {
         return Vec::new();
     }
-    let path = header_path_above(hub, pending, tip, &HashSet::new());
-    fetchable_bodies(hub, path, pending_blocks, requested)
+    header_path_above(hub, pending, tip, &HashSet::new())
+        .into_iter()
+        .filter(|h| {
+            !pending_block_hashes.contains(h)
+                && !requested.contains(h)
+                && !hub.already_have_or_asked_block(h)
+        })
+        .collect()
 }
 
 /// Connecting paths of the pending leaves that `wanted` accepts, oldest
@@ -10748,21 +10914,6 @@ fn pending_leaf_paths(
     out
 }
 
-fn fetchable_bodies(
-    hub: &ChainHub,
-    path: Vec<BlockHash>,
-    pending_blocks: &PendingBlocks,
-    requested: &HashSet<BlockHash>,
-) -> Vec<BlockHash> {
-    path.into_iter()
-        .filter(|h| {
-            !pending_blocks.contains_key(h)
-                && !requested.contains(h)
-                && !hub.already_have_or_asked_block(h)
-        })
-        .collect()
-}
-
 /// Compact getdata is the next block (prev is our tip). Catch-up and competing
 /// forks use `MSG_WITNESS_BLOCK`.
 #[doc(hidden)]
@@ -10772,6 +10923,31 @@ pub fn compact_getdata_near_tip(hub: &ChainHub, hash: &BlockHash) -> bool {
     }
     hub.header_of(hash)
         .is_some_and(|hdr| hub.tip_hash() == Some(hdr.prev_blockhash))
+}
+
+async fn compact_unsolicited_reconstruct_async(
+    hub: &ChainHub,
+    session: Option<&crate::peers::LivePeer>,
+    header: bitcoin::block::Header,
+) -> Result<bool, NetError> {
+    if !session.is_none_or(|s| s.hb_to.load(Ordering::Relaxed)) {
+        return Ok(false);
+    }
+    if hub.tip_hash() == Some(header.prev_blockhash) || hub.tip_hash() == Some(header.block_hash())
+    {
+        return Ok(true);
+    }
+    if hub
+        .query
+        .published_height_of_hash(&header.prev_blockhash.to_byte_array())
+        .is_some()
+    {
+        return Ok(compact_unsolicited_reconstruct(hub, session, &header));
+    }
+    run_header_job(hub, move |h| {
+        compact_unsolicited_reconstruct(h, None, &header)
+    })
+    .await
 }
 
 /// Core CMPCTBLOCK: reconstruct unsolicited compact only from a peer we sent
@@ -10989,20 +11165,42 @@ pub async fn drain_pending(
         }
     }
 
-    let keep =
-        keep_pending_connecting_paths_in(hub, &follow.pending_headers, &follow.pending_no_base);
-    let better = pending_leaf_paths(hub, &follow.pending_headers, |memo, hub, pending, tip| {
-        memo.better_path_connects_in(hub, pending, tip, &follow.pending_no_base)
-    });
-    let mut missing = fetchable_bodies(
-        hub,
-        better,
-        &follow.pending_blocks,
-        follow.requested_blocks.hashes(),
-    );
+    let check_held = hub.held_body_count() > 0;
+    let (keep, mut missing, held_missing) = if follow.pending_headers.is_empty() && !check_held {
+        (Vec::new(), Vec::new(), Vec::new())
+    } else {
+        let pending_block_hashes: HashSet<BlockHash> =
+            follow.pending_blocks.keys().copied().collect();
+        let requested_hashes = follow.requested_blocks.hashes().clone();
+        let no_base = Arc::clone(&follow.pending_no_base);
+        let pending = std::mem::take(&mut follow.pending_headers);
+        let (keep, missing, held_missing, pending) = run_header_job(hub, move |hub| {
+            let keep = keep_pending_connecting_paths_in(hub, &pending, &no_base);
+            let better = pending_leaf_paths(hub, &pending, |memo, hub, pending, tip| {
+                memo.better_path_connects_in(hub, pending, tip, &no_base)
+            });
+            let missing: Vec<BlockHash> = better
+                .into_iter()
+                .filter(|h| {
+                    !pending_block_hashes.contains(h)
+                        && !requested_hashes.contains(h)
+                        && !hub.already_have_or_asked_block(h)
+                })
+                .collect();
+            let held_missing = if check_held {
+                hub.held_missing_parents()
+            } else {
+                Vec::new()
+            };
+            (keep, missing, held_missing, pending)
+        })
+        .await?;
+        follow.pending_headers = pending;
+        (keep, missing, held_missing)
+    };
     release_asks_off_path(&mut follow.requested_blocks, &keep);
     missing.retain(|h| !follow.requested_blocks.contains(h));
-    for h in hub.held_missing_parents() {
+    for h in held_missing {
         if !missing.contains(&h) {
             missing.push(h);
         }
