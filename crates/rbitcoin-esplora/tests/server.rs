@@ -3950,9 +3950,15 @@ async fn outspends_enforce_shared_reply_bytes_budget() {
     // 3. Direct responses shrink from the 269 B upper bound to exact body.len()
     //    and hold permits until the zero-copy Bytes handle is dropped.
     let mut expected_single_len = 0usize;
-    let mut names = vec!["tx_outspends", "get_txs_outspends"];
     #[cfg(unix)]
-    names.extend(["post_outspends_by_txid", "post_outspends_by_outpoint"]);
+    let names = [
+        "tx_outspends",
+        "get_txs_outspends",
+        "post_outspends_by_txid",
+        "post_outspends_by_outpoint",
+    ];
+    #[cfg(not(unix))]
+    let names = ["tx_outspends", "get_txs_outspends"];
     for name in names {
         let resp = match name {
             "tx_outspends" => {
@@ -4326,4 +4332,69 @@ async fn outspends_by_outpoint_enforces_cap_and_heavy_turn() {
         let rows: Vec<serde_json::Value> = serde_json::from_slice(&body).unwrap();
         assert_eq!(rows.len(), 10_001);
     }
+}
+
+#[cfg(all(unix, debug_assertions))]
+#[tokio::test]
+async fn outspends_heavy_turn_retry_releases_turn_on_odd_settle_gen() {
+    let (_dir, q, hub, _cbs) = regtest_mempool_pad("by-outpoint-settle", 1);
+    let st = AppState {
+        mempool: Some(Arc::clone(&hub)),
+        ..test_app_state(Arc::clone(&q))
+    };
+    let mut big = Vec::with_capacity(10_001 * 3 + 2);
+    big.push(b'[');
+    for i in 0..10_001 {
+        if i > 0 {
+            big.push(b',');
+        }
+        big.extend_from_slice(br#""""#);
+    }
+    big.push(b']');
+    let turn = Arc::clone(&q.heavy_sh_join)
+        .try_acquire_owned()
+        .expect("turn free");
+    let refused_before = q
+        .heavy_turn_refusals
+        .load(std::sync::atomic::Ordering::SeqCst);
+    let task = tokio::spawn(rbitcoin_net::with_heavy_turn(
+        Arc::clone(&q.heavy_sh_join),
+        rbitcoin_esplora::internal::post_outspends_by_outpoint(
+            State(st.clone()),
+            axum::body::Bytes::from(big),
+        ),
+    ));
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while q
+        .heavy_turn_refusals
+        .load(std::sync::atomic::Ordering::SeqCst)
+        == refused_before
+        || st.reply_bytes.available() != st.reply_bytes.total()
+    {
+        assert!(
+            Instant::now() < deadline,
+            "by-outpoint retry did not queue on heavy turn and release reply_bytes"
+        );
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    // Hold settle generation odd as the heavy turn is granted to the retry.
+    let hold = hub.template_hold();
+    drop(turn);
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while q.heavy_sh_join.available_permits() != 1
+        || st.reply_bytes.available() != st.reply_bytes.total()
+    {
+        assert!(
+            Instant::now() < deadline,
+            "heavy-turn retry held heavy_sh_join across odd settle generation"
+        );
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    assert!(
+        !task.is_finished(),
+        "by-outpoint retry finished while settle hold was active"
+    );
+    drop(hold);
+    let resp = task.await.unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
 }

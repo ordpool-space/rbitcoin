@@ -596,9 +596,9 @@ pub const MAX_OUTSPENDS_ENTRIES: u64 = 250_000;
 fn plan_outspends_for_txid_opts(
     st: &AppState,
     ids: &[Option<[u8; 32]>],
-) -> Result<(u64, Vec<u32>, u64), Response> {
+    settle0: u64,
+) -> Result<(Vec<u32>, u64), Response> {
     let mp = st.mempool.as_deref();
-    let settle0 = pool_settle(mp);
     let mut nouts = Vec::with_capacity(ids.len());
     let mut total = 0u64;
     for id in ids {
@@ -626,7 +626,7 @@ fn plan_outspends_for_txid_opts(
         }
         nouts.push(nout);
     }
-    Ok((settle0, nouts, total))
+    Ok((nouts, total))
 }
 
 fn build_outspends_for_txid_opts_attempt(
@@ -636,7 +636,13 @@ fn build_outspends_for_txid_opts_attempt(
     at_cap: bool,
     grant: Option<tokio::sync::OwnedSemaphorePermit>,
 ) -> crate::handlers::OutspendsAttempt {
-    let (settle0, nouts, total) = match plan_outspends_for_txid_opts(st, ids) {
+    let Some(settle0) =
+        crate::handlers::settle_for_outspends_attempt(st.mempool.as_deref(), None, grant.is_some())
+    else {
+        drop(grant);
+        return crate::handlers::OutspendsAttempt::NeedSettle;
+    };
+    let (nouts, total) = match plan_outspends_for_txid_opts(st, ids, settle0) {
         Ok(p) => p,
         Err(r) => return crate::handlers::OutspendsAttempt::Reply(r),
     };
@@ -668,6 +674,7 @@ fn build_outspends_for_txid_opts_attempt(
             }
         }
         body.push(b']');
+        body.shrink_to_fit();
         crate::handlers::OutspendsAttempt::Done(body, view)
     })
 }
@@ -682,13 +689,15 @@ fn build_outspends_for_txid_opts_attempt(
 pub async fn outspends_for_txid_opts(st: &AppState, ids: Vec<Option<[u8; 32]>>) -> Response {
     let st_plan = st.clone();
     let ids_plan = ids.clone();
-    let Ok(plan) =
-        crate::handlers::store_blocking(move |_| plan_outspends_for_txid_opts(&st_plan, &ids_plan))
-            .await
+    let Ok(plan) = crate::handlers::store_blocking(move |_| {
+        let settle0 = pool_settle(st_plan.mempool.as_deref());
+        plan_outspends_for_txid_opts(&st_plan, &ids_plan, settle0)
+    })
+    .await
     else {
         return (StatusCode::INTERNAL_SERVER_ERROR, "outspends join failed").into_response();
     };
-    let (_settle0, _nouts, total) = match plan {
+    let (_nouts, total) = match plan {
         Ok(p) => p,
         Err(r) => return r,
     };
@@ -761,9 +770,14 @@ fn build_outspends_by_outpoint_attempt(
     grant: Option<tokio::sync::OwnedSemaphorePermit>,
 ) -> crate::handlers::OutspendsAttempt {
     let mp = st.mempool.as_deref();
-    // Settle before taking the global heavy turn so SettleGate::wait_even
-    // never stalls other heavy joins on either attempt.
-    let settle0 = pool_settle(mp);
+    // On a retry with a granted turn, never block in `SettleGate::wait_even`
+    // while holding `heavy_sh_join`; odd generation drops the grant and waits
+    // via `NeedSettle` with neither permit held.
+    let Some(settle0) = crate::handlers::settle_for_outspends_attempt(mp, None, grant.is_some())
+    else {
+        drop(grant);
+        return crate::handlers::OutspendsAttempt::NeedSettle;
+    };
     crate::handlers::with_outspends_turn(grant, || {
         let _turn = match crate::handlers::outspends_heavy_turn(&st.query, entries.len() as u64) {
             Ok(t) => t,
@@ -795,6 +809,7 @@ fn build_outspends_by_outpoint_attempt(
             }
         }
         body.push(b']');
+        body.shrink_to_fit();
         crate::handlers::OutspendsAttempt::Done(body, view)
     })
 }
@@ -812,7 +827,10 @@ pub async fn post_outspends_by_outpoint(State(st): State<AppState>, body: Bytes)
         Ok(v) => v,
         Err(r) => return r,
     };
-    let initial = crate::handlers::outspends_initial_bytes(entries.len() as u64, 1);
+    let valid = entries.iter().filter(|e| e.is_some()).count() as u64;
+    let invalid = entries.len() as u64 - valid;
+    let initial = crate::handlers::outspends_initial_bytes(valid, 1)
+        .saturating_add(usize::try_from(invalid.saturating_mul(16)).unwrap_or(usize::MAX));
     let st_build = st.clone();
     crate::handlers::run_budgeted_outspends(&st, initial, move |_reserved, _at_cap, grant| {
         build_outspends_by_outpoint_attempt(&st_build, &entries, grant)

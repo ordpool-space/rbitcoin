@@ -873,12 +873,33 @@ pub(crate) enum OutspendsAttempt {
     Done(Vec<u8>, Option<rbitcoin_query::ChainView>),
     NeedBytes(usize),
     NeedHeavyTurn,
+    NeedSettle,
     Reply(Response),
 }
 
-/// Run `f` under `heavy_turn_job` with `grant` ONLY after `pool_settle` and
-/// planning finish, so `SettleGate::wait_even` never holds `heavy_sh_join` on
-/// either the first attempt or a heavy-turn retry.
+/// Read the settle generation for an outspends attempt.
+///
+/// When `has_grant` is true, `SettleGate::wait_even` is never called so a
+/// contended heavy-turn retry never holds `heavy_sh_join` across a settle
+/// wait: if the generation is odd, returns `None` and the builder drops the
+/// grant and returns [`OutspendsAttempt::NeedSettle`].
+pub(crate) fn settle_for_outspends_attempt(
+    mp: Option<&rbitcoin_net::MempoolHub>,
+    asof: Option<[u8; 32]>,
+    has_grant: bool,
+) -> Option<u64> {
+    if asof.is_some() {
+        return Some(0);
+    }
+    if has_grant {
+        let gen = mp.map_or(0, |m| m.pool_settle_gen());
+        return gen.is_multiple_of(2).then_some(gen);
+    }
+    Some(crate::tx_json::pool_settle(mp))
+}
+
+/// Run `f` under `heavy_turn_job` with `grant` so `outspends_heavy_turn`
+/// reuses a granted permit without double-acquiring.
 pub(crate) fn with_outspends_turn<F>(
     grant: Option<tokio::sync::OwnedSemaphorePermit>,
     f: F,
@@ -903,8 +924,12 @@ where
 ///   deadline once the turn is granted.
 /// - Never waits on `reply_bytes` while holding `heavy_sh_join`: tries a
 ///   non-blocking take when holding the turn and drops the turn before waiting.
-/// - Passes `grant` into `build` so each builder takes the heavy turn only
-///   after `pool_settle` / planning completes.
+/// - Takes the heavy turn before the store permit (matching
+///   `blocking_heavy_turn`) so queued heavy-turn waiters never hold store
+///   permits.
+/// - Never runs `SettleGate::wait_even` while holding `heavy_sh_join`: on a
+///   retry with a granted turn, an odd settle generation drops the grant and
+///   returns `NeedSettle`, waiting with neither permit held.
 pub(crate) async fn run_budgeted_outspends<F>(
     st: &AppState,
     initial_bytes: usize,
@@ -969,8 +994,7 @@ where
         };
         build = back;
         match attempt {
-            OutspendsAttempt::Done(mut body, view) => {
-                body.shrink_to_fit();
+            OutspendsAttempt::Done(body, view) => {
                 debug_assert!(
                     body.len() <= returned_permit.num_permits()
                         || returned_permit.num_permits() >= st.reply_bytes.total()
@@ -1003,6 +1027,16 @@ where
                 deadline = st.reply_bytes.deadline();
                 grant = Some(turn);
             }
+            OutspendsAttempt::NeedSettle => {
+                drop(returned_permit);
+                if let Some(mp) = st.mempool.clone() {
+                    let _ = tokio::task::spawn_blocking(move || {
+                        let _g = rbitcoin_net::BlockingRegion::enter();
+                        let _ = crate::tx_json::pool_settle(Some(&mp));
+                    })
+                    .await;
+                }
+            }
         }
     }
 }
@@ -1031,9 +1065,9 @@ fn resolve_tx_outspends_plan(
     txid_hex: &str,
     asof: Option<[u8; 32]>,
     start: Option<u32>,
-) -> Result<([u8; 32], u64, u32, u32), Response> {
+    settle0: u64,
+) -> Result<([u8; 32], u32, u32), Response> {
     let txid = hash_or_400(txid_hex)?;
-    let settle0 = settle_unless_asof(st.mempool.as_deref(), asof);
     let fk = match st.query.tx_fk_by_txid(&txid) {
         Ok(Some(fk)) if asof.is_none() => match stored_tx_listing(st, fk, &txid, settle0) {
             Ok(Listing::Gone) => return Err(tx_not_found()),
@@ -1056,7 +1090,7 @@ fn resolve_tx_outspends_plan(
         tx.output.len() as u32
     };
     let (first, end) = outspends_page(start, nout)?;
-    Ok((txid, settle0, first, end))
+    Ok((txid, first, end))
 }
 
 fn build_tx_outspends_attempt(
@@ -1068,7 +1102,12 @@ fn build_tx_outspends_attempt(
     at_cap: bool,
     grant: Option<tokio::sync::OwnedSemaphorePermit>,
 ) -> OutspendsAttempt {
-    let (txid, settle0, first, end) = match resolve_tx_outspends_plan(st, txid_hex, asof, start) {
+    let Some(settle0) = settle_for_outspends_attempt(st.mempool.as_deref(), asof, grant.is_some())
+    else {
+        drop(grant);
+        return OutspendsAttempt::NeedSettle;
+    };
+    let (txid, first, end) = match resolve_tx_outspends_plan(st, txid_hex, asof, start, settle0) {
         Ok(p) => p,
         Err(r) => return OutspendsAttempt::Reply(r),
     };
@@ -1102,6 +1141,7 @@ fn build_tx_outspends_attempt(
         ) {
             return OutspendsAttempt::Reply(tx_store_err(e));
         }
+        body.shrink_to_fit();
         OutspendsAttempt::Done(body, view)
     })
 }
@@ -1119,12 +1159,15 @@ pub async fn tx_outspends(
     };
     let st_plan = st.clone();
     let hex_plan = txid_hex.clone();
-    let Ok(plan) =
-        store_blocking(move |_| resolve_tx_outspends_plan(&st_plan, &hex_plan, asof, start)).await
+    let Ok(plan) = store_blocking(move |_| {
+        let settle0 = settle_unless_asof(st_plan.mempool.as_deref(), asof);
+        resolve_tx_outspends_plan(&st_plan, &hex_plan, asof, start, settle0)
+    })
+    .await
     else {
         return (StatusCode::INTERNAL_SERVER_ERROR, "outspends join failed").into_response();
     };
-    let (_txid, _settle0, first, end) = match plan {
+    let (_txid, first, end) = match plan {
         Ok(p) => p,
         Err(r) => return r,
     };
