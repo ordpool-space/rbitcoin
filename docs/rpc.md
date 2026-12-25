@@ -496,7 +496,7 @@ All networks. Core's cumulative diagram: `{weight: 0, fee: 0}`, then one point p
 
 All networks. `MempoolHub::submit_package_rpc` admits each tx with trim deferred, then package-evaluates a remainder of two or more that failed static min relay, the dynamic mempool min fee, or missing inputs. The package path is a child-with-parents tree.
 
-An in-mempool parent outside the remainder still supplies prevouts. When that remainder's combined fee meets static min relay, those members skip the dynamic floor. `fees.effective-feerate` / `effective-includes` for an individually admitted tx are that tx's modified fee and its own wtxid.
+An in-mempool parent outside the remainder still supplies prevouts. When that remainder's combined fee meets the dynamic mempool min fee, those members skip individual floor checks. `fees.effective-feerate` / `effective-includes` for an individually admitted tx are that tx's modified fee and its own wtxid.
 
 For a package-eval tx they are the remainder's summed modified fees and vsizes, in package order. One trim runs after the package. A tx that was admitted and then dropped is `mempool full`.
 
