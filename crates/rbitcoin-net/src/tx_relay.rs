@@ -8890,6 +8890,58 @@ impl MempoolHub {
         self.lock_read().graph.graph_stats(txid)
     }
 
+    /// Conservative pre-build byte estimate for `/rest/mempool/contents.json`
+    /// under a single read lock: `67` B/tx non-verbose, or `768` B/tx plus
+    /// `67` B per parent/child edge when verbose (avoiding locking 64 MiB at
+    /// ~16k txs while scaling smoothly with pool size and graph degree).
+    pub fn mempool_contents_size_bound(&self, verbose: bool) -> usize {
+        let g = self.lock_read();
+        Self::mempool_contents_size_bound_in(&g, verbose)
+    }
+
+    fn mempool_contents_size_bound_in(g: &ActiveMempool, verbose: bool) -> usize {
+        if !verbose {
+            return g.graph.len().saturating_mul(67).saturating_add(256);
+        }
+        g.graph.iter().fold(256usize, |acc, (_, e)| {
+            acc.saturating_add(768).saturating_add(
+                e.parents
+                    .len()
+                    .saturating_add(e.children.len())
+                    .saturating_mul(67),
+            )
+        })
+    }
+
+    /// Live txids and Core's `mempool_sequence` checked against `check_bytes`
+    /// under the same read lock before allocating the txid vector.
+    pub fn live_txids_and_sequence_budgeted<E>(
+        &self,
+        mut check_bytes: impl FnMut(usize) -> Result<(), E>,
+    ) -> Result<(Vec<Txid>, u64), E> {
+        let g = self.lock_read();
+        let need = Self::mempool_contents_size_bound_in(&g, false);
+        check_bytes(need)?;
+        #[cfg(debug_assertions)]
+        self.meter_live_txids_collect
+            .fetch_add(1, Ordering::Relaxed);
+        let txids = g.graph.iter().map(|(txid, _)| *txid).collect();
+        Ok((txids, g.mempool_sequence()))
+    }
+
+    /// Atomic snapshot of verbose mempool rows checked against `check_bytes`
+    /// under the same read lock before collecting targets or linearizing.
+    pub fn verbose_mempool_snapshot_budgeted<E>(
+        &self,
+        mut check_bytes: impl FnMut(usize) -> Result<(), E>,
+    ) -> Result<Vec<MempoolVerboseRow>, E> {
+        let g = self.lock_read();
+        let need = Self::mempool_contents_size_bound_in(&g, true);
+        check_bytes(need)?;
+        let targets: Vec<Txid> = g.graph.iter().map(|(id, _)| *id).collect();
+        Ok(self.verbose_rows_in(&g, &targets))
+    }
+
     /// Atomic snapshot of verbose mempool rows for `getrawmempool(true)`,
     /// `/rest/mempool/contents.json`, and `getmempoolentry`.
     ///

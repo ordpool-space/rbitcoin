@@ -204,6 +204,10 @@ pub struct AppState {
     pub rest_reply_bytes: ReplyBytes,
     pub rest: bool,
     pub require_auth: bool,
+    /// Instance-scoped debug hook invoked right before `dispatch_rest_budgeted`.
+    #[cfg(debug_assertions)]
+    #[doc(hidden)]
+    pub rest_dispatch_hook: Option<RestDispatchHook>,
 }
 
 /// Omitted and `0` are [`DEFAULT_RPC_WORK_QUEUE`]. A positive `N` is `N`.
@@ -302,6 +306,8 @@ pub async fn run_rpc(
             rest_reply_bytes: rest_reply_bytes.clone(),
             rest: config.rest,
             require_auth: true,
+            #[cfg(debug_assertions)]
+            rest_dispatch_hook: None,
         };
         let app = rpc_app(state);
         let shutdown_w = Arc::clone(&shutdown);
@@ -358,6 +364,8 @@ pub async fn run_rpc(
             rest_reply_bytes,
             rest: config.rest,
             require_auth: false,
+            #[cfg(debug_assertions)]
+            rest_dispatch_hook: None,
         };
         let app = rpc_app(state);
         let shutdown_w = Arc::clone(&shutdown);
@@ -480,7 +488,11 @@ fn rest_reply_estimate_static(path: &str) -> Option<usize> {
     Some((64 * KIB).max(err_floor))
 }
 
-fn rest_reply_estimate_meta(ctx: &crate::methods::RpcContext, path: &str, query: &str) -> usize {
+pub(crate) fn rest_reply_estimate_meta(
+    ctx: &crate::methods::RpcContext,
+    path: &str,
+    query: &str,
+) -> usize {
     use crate::methods::parse_hash32_display;
     use crate::methods::rest::{query_flag, split_format, RestFmt};
     use bitcoin::hashes::Hash as _;
@@ -497,9 +509,10 @@ fn rest_reply_estimate_meta(ctx: &crate::methods::RpcContext, path: &str, query:
     };
     if param == "mempool/contents" && fmt == RestFmt::Json {
         let verbose = query_flag(query, "verbose", true).unwrap_or(true);
-        let n = ctx.mempool.live_count();
-        let per = if verbose { 4096 } else { 67 };
-        return n.saturating_mul(per).saturating_add(256).max(err_floor);
+        return ctx
+            .mempool
+            .mempool_contents_size_bound(verbose)
+            .max(err_floor);
     }
     if let Some(hex) = param.strip_prefix("tx/") {
         let Ok(hash) = parse_hash32_display(hex) else {
@@ -520,7 +533,8 @@ fn rest_reply_estimate_meta(ctx: &crate::methods::RpcContext, path: &str, query:
         let est = match fmt {
             RestFmt::Bin => raw.saturating_add(64),
             RestFmt::Hex => raw.saturating_mul(2).saturating_add(64),
-            RestFmt::Json => raw.saturating_mul(12).saturating_add(4096),
+            // 32x covers opcode-expanded scriptPubKey asm + desc + hex.
+            RestFmt::Json => raw.saturating_mul(32).saturating_add(4096),
         };
         return est.max(err_floor);
     }
@@ -556,21 +570,38 @@ fn rest_reply_estimate_meta(ctx: &crate::methods::RpcContext, path: &str, query:
     };
     let (blk_bytes, n_tx) = match ctx.query.get_header_by_hash(&hash) {
         Ok(Some((header_fk, _))) => {
-            let n_tx = ctx
+            let range = ctx
                 .query
                 .store()
                 .header_txs
                 .get_range(header_fk)
                 .ok()
-                .flatten()
-                .map_or(0usize, |(_, n)| n as usize);
+                .flatten();
+            let Some((_, n_tx)) = range else {
+                let typed = bitcoin::BlockHash::from_byte_array(hash);
+                let Some(blk) = ctx.chain.held_body(&typed) else {
+                    return err_floor;
+                };
+                return match fmt {
+                    RestFmt::Bin => blk.total_size().saturating_add(64),
+                    RestFmt::Hex => blk.total_size().saturating_mul(2).saturating_add(64),
+                    RestFmt::Json if notx => blk
+                        .txdata
+                        .len()
+                        .saturating_mul(67)
+                        .saturating_add(blk.total_size().saturating_mul(2))
+                        .saturating_add(4096),
+                    RestFmt::Json => blk.total_size().saturating_mul(12).saturating_add(4096),
+                }
+                .max(err_floor);
+            };
             let blk_bytes = ctx
                 .query
                 .stamped_block_size_weight(header_fk)
                 .ok()
                 .flatten()
                 .map_or(4 * MIB, |(sz, _)| sz as usize);
-            (blk_bytes, n_tx)
+            (blk_bytes, n_tx as usize)
         }
         Ok(None) => {
             let typed = bitcoin::BlockHash::from_byte_array(hash);
@@ -594,18 +625,7 @@ fn rest_reply_estimate_meta(ctx: &crate::methods::RpcContext, path: &str, query:
 }
 
 #[cfg(debug_assertions)]
-type RestDispatchHook = Arc<dyn Fn(&str) + Send + Sync>;
-
-#[cfg(debug_assertions)]
-static REST_DISPATCH_HOOK: std::sync::Mutex<Option<RestDispatchHook>> = std::sync::Mutex::new(None);
-
-/// Test hook invoked inside `spawn_blocking` right before `dispatch_rest`
-/// with the request query string. Debug builds only.
-#[cfg(debug_assertions)]
-#[doc(hidden)]
-pub fn set_rest_dispatch_hook_for_test(hook: Option<RestDispatchHook>) {
-    *REST_DISPATCH_HOOK.lock().unwrap() = hook;
-}
+pub type RestDispatchHook = Arc<dyn Fn(&str) + Send + Sync>;
 
 pub async fn rest_entry(State(state): State<AppState>, req: axum::extract::Request) -> Response {
     if !state.rest {
@@ -624,18 +644,18 @@ pub async fn rest_entry(State(state): State<AppState>, req: axum::extract::Reque
     if state.rest_reply_bytes.available() == 0 {
         return rest_queue_full();
     }
-    let Ok(rest_permit) = Arc::clone(&state.rest_queue).try_acquire_owned() else {
+    let Ok(mut rest_permit) = Arc::clone(&state.rest_queue).try_acquire_owned() else {
         return rest_queue_full();
     };
     let ctx = Arc::clone(&state.ctx);
-    let (bound, rest_permit) = if let Some(est) = rest_reply_estimate_static(&path) {
-        (est, rest_permit)
+    let mut bound = if let Some(est) = rest_reply_estimate_static(&path) {
+        est
     } else {
         let meta_store = acquire_store_budget(&ctx, ApiSurface::Rest).await;
         let ctx_m = Arc::clone(&ctx);
         let path_m = path.clone();
         let query_m = query.clone();
-        let Ok((est, rest_permit)) = tokio::task::spawn_blocking(move || {
+        let Ok((est, rp)) = tokio::task::spawn_blocking(move || {
             let _g = BlockingRegion::enter();
             let _store = meta_store;
             let est = rest_reply_estimate_meta(&ctx_m, &path_m, &query_m);
@@ -650,61 +670,93 @@ pub async fn rest_entry(State(state): State<AppState>, req: axum::extract::Reque
             )
                 .into_response();
         };
-        (est, rest_permit)
+        rest_permit = rp;
+        est
     };
+    const MAX_REST_BUDGET_RETRIES: usize = 4;
     let deadline = state.rest_reply_bytes.deadline();
-    let (reply_permit, store_permit) = loop {
-        let Some(rp) = state
-            .rest_reply_bytes
-            .take_or_unpin_until(bound, deadline, || {})
-            .await
-        else {
-            return rest_queue_full();
+    let mut attempts = 0usize;
+    let (reply, _rest_permit, reply_permit) = loop {
+        let (mut reply_permit, store_permit) = loop {
+            let Some(rp) = state
+                .rest_reply_bytes
+                .take_or_unpin_until(bound, deadline, || {})
+                .await
+            else {
+                return rest_queue_full();
+            };
+            if let Some(sp) = ctx.query.api_read_budget().try_acquire(ApiSurface::Rest) {
+                break (rp, sp);
+            }
+            // Never hold reply_bytes while waiting for the store-read budget.
+            drop(rp);
+            let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+            if remaining.is_zero() {
+                return rest_queue_full();
+            }
+            let Ok(sp) =
+                tokio::time::timeout(remaining, acquire_store_budget(&ctx, ApiSurface::Rest)).await
+            else {
+                return rest_queue_full();
+            };
+            if let Some(rp) = state.rest_reply_bytes.try_take(bound) {
+                break (rp, sp);
+            }
+            drop(sp);
         };
-        if let Some(sp) = ctx.query.api_read_budget().try_acquire(ApiSurface::Rest) {
-            break (rp, sp);
-        }
-        // Never hold reply_bytes while waiting for the store-read budget.
-        drop(rp);
-        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
-        if remaining.is_zero() {
-            return rest_queue_full();
-        }
-        let Ok(sp) =
-            tokio::time::timeout(remaining, acquire_store_budget(&ctx, ApiSurface::Rest)).await
+        let ctx_b = Arc::clone(&ctx);
+        let path_b = path.clone();
+        let query_b = query.clone();
+        let body_b = body.clone();
+        let rb = state.rest_reply_bytes.clone();
+        #[cfg(debug_assertions)]
+        let hook = state.rest_dispatch_hook.clone();
+        let Ok((res, rp_queue, rp_bytes)) = tokio::task::spawn_blocking(move || {
+            let _g = BlockingRegion::enter();
+            let _store = store_permit;
+            #[cfg(debug_assertions)]
+            if let Some(hook) = hook {
+                hook(&query_b);
+            }
+            let mut build_budget = crate::http::RestBuildBudget::new(&rb, &mut reply_permit);
+            let mut res = crate::methods::rest::dispatch_rest_budgeted(
+                &ctx_b,
+                &path_b,
+                &query_b,
+                &body_b,
+                &mut build_budget,
+            );
+            if let Ok(reply) = &mut res {
+                reply.body.shrink_to_fit();
+            }
+            (res, rest_permit, reply_permit)
+        })
+        .await
         else {
-            return rest_queue_full();
+            return (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                [(header::CONTENT_TYPE, "text/plain")],
+                b"rest failed\n".to_vec(),
+            )
+                .into_response();
         };
-        if let Some(rp) = state.rest_reply_bytes.try_take(bound) {
-            break (rp, sp);
+        rest_permit = rp_queue;
+        match res {
+            Ok(reply) => break (reply, rest_permit, rp_bytes),
+            Err(need) => {
+                drop(rp_bytes);
+                attempts += 1;
+                if attempts >= MAX_REST_BUDGET_RETRIES || tokio::time::Instant::now() >= deadline {
+                    return rest_queue_full();
+                }
+                bound = need;
+            }
         }
-        drop(sp);
     };
-    let Ok((reply, _rest_permit, reply_permit)) = tokio::task::spawn_blocking(move || {
-        let _g = BlockingRegion::enter();
-        let _store = store_permit;
-        #[cfg(debug_assertions)]
-        let hook = REST_DISPATCH_HOOK.lock().unwrap().clone();
-        #[cfg(debug_assertions)]
-        if let Some(hook) = hook {
-            hook(&query);
-        }
-        let mut reply = crate::methods::dispatch_rest(&ctx, &path, &query, &body);
-        reply.body.shrink_to_fit();
-        (reply, rest_permit, reply_permit)
-    })
-    .await
-    else {
-        return (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            [(header::CONTENT_TYPE, "text/plain")],
-            b"rest failed\n".to_vec(),
-        )
-            .into_response();
-    };
+    let adjust_deadline = state.rest_reply_bytes.deadline();
     let Some(reply_permit) = state
         .rest_reply_bytes
-        .adjust_until(reply_permit, reply.body.len(), deadline, || {})
+        .adjust_until(reply_permit, reply.body.len(), adjust_deadline, || {})
         .await
     else {
         return rest_queue_full();

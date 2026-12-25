@@ -165,7 +165,6 @@ pub fn mempool_verbose_row_json(row: &MempoolVerboseRow) -> Value {
 }
 
 pub(crate) fn getrawmempool(ctx: &RpcContext, params: &RpcParams) -> Result<Value, Value> {
-    refuse_catch_up_pool(ctx)?;
     params.reject_unknown(&["verbose", "mempool_sequence"])?;
     let verbose = params.opt_bool(0, "verbose")?.unwrap_or(false);
     let want_seq = params.opt_bool(1, "mempool_sequence")?.unwrap_or(false);
@@ -175,30 +174,52 @@ pub(crate) fn getrawmempool(ctx: &RpcContext, params: &RpcParams) -> Result<Valu
             "Verbose results cannot contain mempool sequence number.",
         ));
     }
+    match getrawmempool_with_budget(ctx, verbose, want_seq, None) {
+        Ok(res) => res,
+        Err(_) => Err(rpc_error(ERR_MISC, "unexpected reply budget retry")),
+    }
+}
+
+pub(crate) fn getrawmempool_with_budget(
+    ctx: &RpcContext,
+    verbose: bool,
+    want_seq: bool,
+    budget: Option<&mut crate::http::RestBuildBudget<'_>>,
+) -> Result<Result<Value, Value>, usize> {
+    if let Err(e) = refuse_catch_up_pool(ctx) {
+        return Ok(Err(e));
+    }
     let mp = &ctx.mempool;
     if !verbose {
-        let (live, sequence) = mp.live_txids_and_sequence();
+        let (live, sequence) = match budget {
+            Some(b) => mp.live_txids_and_sequence_budgeted(|need| b.ensure(need))?,
+            None => mp.live_txids_and_sequence(),
+        };
         let mut ids: Vec<String> = live
             .iter()
             .map(|t| hash_hex_display(&t.to_byte_array()))
             .collect();
         ids.sort();
         if want_seq {
-            return Ok(json!({
+            return Ok(Ok(json!({
                 "txids": ids,
                 "mempool_sequence": sequence,
-            }));
+            })));
         }
-        return Ok(json!(ids));
+        return Ok(Ok(json!(ids)));
     }
-    let mut map = serde_json::Map::new();
-    for row in mp.verbose_mempool_snapshot(None) {
+    let rows = match budget {
+        Some(b) => mp.verbose_mempool_snapshot_budgeted(|need| b.ensure(need))?,
+        None => mp.verbose_mempool_snapshot(None),
+    };
+    let mut map = serde_json::Map::with_capacity(rows.len());
+    for row in rows {
         map.insert(
             hash_hex_display(&row.txid.to_byte_array()),
             mempool_verbose_row_json(&row),
         );
     }
-    Ok(Value::Object(map))
+    Ok(Ok(Value::Object(map)))
 }
 
 pub fn getmempoolentry(ctx: &RpcContext, params: &RpcParams) -> Result<Value, Value> {
@@ -319,6 +340,33 @@ pub(crate) enum UndoRead {
     Fee,
     /// `fee` and each input's `prevout`.
     Prevouts,
+}
+
+/// Lightweight total prevout script byte length for pre-build REST reply
+/// sizing. Allocates no `serde_json::Value`s; on any missing/corrupt edge,
+/// returns `0` so the real read path reports Core's `-32603`.
+pub(crate) fn raw_tx_prevout_script_bytes(ctx: &RpcContext, tx: &Transaction, fk: Fk) -> usize {
+    if tx.is_coinbase() {
+        return 0;
+    }
+    let store = ctx.query.store();
+    let Ok((_, edges)) = store.get_tx_meta_and_prevouts(fk) else {
+        return 0;
+    };
+    if edges.len() != tx.input.len() {
+        return 0;
+    }
+    let mut total = 0usize;
+    for (create_fk, vout) in edges {
+        if create_fk.is_null() {
+            return 0;
+        }
+        let Ok(out) = ctx.query.tx_output_at_fk(create_fk, vout) else {
+            return 0;
+        };
+        total = total.saturating_add(out.script.len());
+    }
+    total
 }
 
 /// Undo for verbosity >= 2: the fee, and with [`UndoRead::Prevouts`] each

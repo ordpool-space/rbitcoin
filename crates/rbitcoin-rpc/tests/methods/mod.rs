@@ -1812,8 +1812,14 @@ fn verbose_mempool_snapshot_parity_single_linearization_and_no_torn_rows() {
     let mp = Arc::clone(&ctx.mempool);
     let child_tid = child.compute_txid();
     let grandchild_tid = grandchild.compute_txid();
-    let (_, late_tx) = mature_coinbase_spend_hex(&ctx, generated_coinbase_value(&ctx, 2) - 1_000);
+    let (_, late_tx) = spend_generated_coinbase(
+        &ctx,
+        2,
+        generated_coinbase_value(&ctx, 2) - 1_000,
+        op_true_script(),
+    );
     let late_tid = late_tx.compute_txid();
+    let late_hex = late_tid.to_string();
     let barrier = Arc::new(std::sync::Barrier::new(2));
     let snaps = Arc::new(std::sync::atomic::AtomicUsize::new(0));
     let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
@@ -1861,7 +1867,7 @@ fn verbose_mempool_snapshot_parity_single_linearization_and_no_torn_rows() {
         }
     });
     barrier.wait();
-    let _ = send_tx(&ctx, &late_tx);
+    assert_eq!(send_tx(&ctx, &late_tx), late_hex);
     assert_eq!(mp.remove_expired_roots(&[child_tid]), 2);
     stop.store(true, std::sync::atomic::Ordering::Relaxed);
     reader.join().unwrap();
@@ -8329,6 +8335,8 @@ fn http_request_task_methods_mine_and_accept_a_package() {
         ),
         rest: false,
         require_auth: false,
+        #[cfg(debug_assertions)]
+        rest_dispatch_hook: None,
     };
     let call = |method: &'static str, params: serde_json::Value| {
         let state = state();
@@ -8488,6 +8496,8 @@ fn http_request_task_methods_mine_and_accept_a_package() {
                 ),
                 rest: false,
                 require_auth: false,
+                #[cfg(debug_assertions)]
+                rest_dispatch_hook: None,
             };
             let response = rbitcoin_rpc::server::rpc_post(
                 axum::extract::State(starved),
