@@ -645,32 +645,6 @@ impl TxGraph {
         })
     }
 
-    /// Same as [`Self::graph_stats`] with `prioritisetransaction` deltas in the fee sums.
-    pub fn graph_stats_delta(
-        &self,
-        txid: &Txid,
-        delta: impl Fn(Txid) -> i64,
-    ) -> Option<(MempoolGraphStats, i64, i64)> {
-        let anc = self.ancestor_set(txid)?;
-        let desc = self.descendant_set(txid)?;
-        let (a_fee, _) = self.set_fee_weight(&anc);
-        let (d_fee, _) = self.set_fee_weight(&desc);
-        let a_mod = self.set_modified_fee(&anc, &delta);
-        let d_mod = self.set_modified_fee(&desc, &delta);
-        Some((
-            MempoolGraphStats {
-                ancestorcount: anc.len() as u64,
-                ancestorsize: self.set_vsize(&anc),
-                ancestorfees: a_fee,
-                descendantcount: desc.len() as u64,
-                descendantsize: self.set_vsize(&desc),
-                descendantfees: d_fee,
-            },
-            a_mod,
-            d_mod,
-        ))
-    }
-
     fn set_modified_fee_i128(&self, set: &BTreeSet<Txid>, delta: &impl Fn(Txid) -> i64) -> i128 {
         let mut fee = 0i128;
         for t in set {

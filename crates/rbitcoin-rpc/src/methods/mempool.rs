@@ -4,8 +4,8 @@ use bitcoin::hashes::Hash;
 use bitcoin::{Amount, OutPoint, ScriptBuf, Transaction, Txid};
 use rbitcoin_consensus::policy::DEFAULT_MAX_RAW_TX_FEE_SAT_KVB;
 use rbitcoin_net::{
-    package_has_conflicts, submit_tx_version_nonstandard, MempoolHub, TestAcceptRow,
-    TestAcceptVerdict,
+    package_has_conflicts, submit_tx_version_nonstandard, MempoolHub, MempoolVerboseRow,
+    TestAcceptRow, TestAcceptVerdict,
 };
 use rbitcoin_primitives::Fk;
 use rbitcoin_primitives::Height;
@@ -115,75 +115,51 @@ pub fn sat_btc_json(sat: i64) -> Value {
     Value::Number(s.parse().expect("sat/BTC decimal"))
 }
 
-/// Shared getrawmempool-verbose / getmempoolentry graph + unbroadcast fields.
-pub fn mempool_graph_json(mp: &MempoolHub, txid: &Txid, fee: u64, weight: u64) -> Value {
+/// Shared getrawmempool-verbose / getmempoolentry / REST mempool-contents JSON
+/// rendered from an atomic [`MempoolVerboseRow`].
+pub fn mempool_verbose_row_json(row: &MempoolVerboseRow) -> Value {
     // Core `vsize` is sigop-adjusted; `weight` stays raw.
-    let adj = mp.get_live_adjusted_weight(txid).unwrap_or(weight);
-    let vsize = rbitcoin_consensus::policy::vbytes_ceil(adj);
-    let delta = mp.fee_delta(txid);
-    let modified = (fee as i64).saturating_add(delta);
-    let (ac, asz, afee, dc, dsz, dfee, a_mod, d_mod, chunk_fee, chunk_w) =
-        match mp.graph_fees_modified(txid) {
-            Some((s, am, dm, cf, cw)) => (
-                s.ancestorcount,
-                s.ancestorsize,
-                s.ancestorfees,
-                s.descendantcount,
-                s.descendantsize,
-                s.descendantfees,
-                am,
-                dm,
-                cf,
-                cw,
-            ),
-            None => (
-                1, vsize, fee, 1, vsize, fee, modified, modified, modified, adj,
-            ),
-        };
-    let (depends, spentby) = match mp.depends_spentby(txid) {
-        Some((d, s)) => (
-            d.into_iter()
-                .map(|t| hash_hex_display(&t.to_byte_array()))
-                .collect::<Vec<_>>(),
-            s.into_iter()
-                .map(|t| hash_hex_display(&t.to_byte_array()))
-                .collect::<Vec<_>>(),
-        ),
-        None => (Vec::new(), Vec::new()),
-    };
-    let wtxid = mp
-        .wtxid_of(txid)
-        .map(|w| hash_hex_display(&w.to_byte_array()))
-        .unwrap_or_default();
+    let vsize = rbitcoin_consensus::policy::vbytes_ceil(row.adjusted_weight);
+    let modified = (row.fee as i64).saturating_add(row.fee_delta);
+    let depends: Vec<String> = row
+        .depends
+        .iter()
+        .map(|t| hash_hex_display(&t.to_byte_array()))
+        .collect();
+    let spentby: Vec<String> = row
+        .spentby
+        .iter()
+        .map(|t| hash_hex_display(&t.to_byte_array()))
+        .collect();
     json!({
         "vsize": vsize,
         "vsize_adjusted": vsize,
-        "vsize_bip141": rbitcoin_consensus::policy::vbytes_ceil(weight),
-        "weight": weight,
-        "wtxid": wtxid,
-        "fee": sat_btc_json(fee as i64),
+        "vsize_bip141": rbitcoin_consensus::policy::vbytes_ceil(row.weight),
+        "weight": row.weight,
+        "wtxid": hash_hex_display(&row.wtxid.to_byte_array()),
+        "fee": sat_btc_json(row.fee as i64),
         // Top-level `modifiedfee` stays the base fee (same pattern as
         // ancestorfees/descendantfees). Real modified value is `fees.modified`.
-        "modifiedfee": sat_btc_json(fee as i64),
-        "time": mp.accept_time_txid(txid).unwrap_or(0),
-        "height": mp.accept_height_txid(txid).unwrap_or(0),
-        "descendantcount": dc,
-        "descendantsize": dsz,
-        "descendantfees": dfee,
-        "ancestorcount": ac,
-        "ancestorsize": asz,
-        "ancestorfees": afee,
-        "chunkweight": chunk_w,
-        "unbroadcast": mp.is_unbroadcast(txid),
-        "bip125-replaceable": mp.signals_bip125(txid),
+        "modifiedfee": sat_btc_json(row.fee as i64),
+        "time": row.accept_time,
+        "height": row.accept_height,
+        "descendantcount": row.descendantcount,
+        "descendantsize": row.descendantsize,
+        "descendantfees": row.descendantfees,
+        "ancestorcount": row.ancestorcount,
+        "ancestorsize": row.ancestorsize,
+        "ancestorfees": row.ancestorfees,
+        "chunkweight": row.chunk_weight,
+        "unbroadcast": row.unbroadcast,
+        "bip125-replaceable": row.signals_bip125,
         "depends": depends,
         "spentby": spentby,
         "fees": {
-            "base": sat_btc_json(fee as i64),
+            "base": sat_btc_json(row.fee as i64),
             "modified": sat_btc_json(modified),
-            "ancestor": sat_btc_json(a_mod),
-            "descendant": sat_btc_json(d_mod),
-            "chunk": sat_btc_json(chunk_fee),
+            "ancestor": sat_btc_json(row.ancestor_mod_fee),
+            "descendant": sat_btc_json(row.descendant_mod_fee),
+            "chunk": sat_btc_json(row.chunk_fee),
         },
     })
 }
@@ -216,10 +192,10 @@ pub(crate) fn getrawmempool(ctx: &RpcContext, params: &RpcParams) -> Result<Valu
         return Ok(json!(ids));
     }
     let mut map = serde_json::Map::new();
-    for (txid, fee, weight) in mp.list_live_meta() {
+    for row in mp.verbose_mempool_snapshot(None) {
         map.insert(
-            hash_hex_display(&txid.to_byte_array()),
-            mempool_graph_json(mp, &txid, fee, weight),
+            hash_hex_display(&row.txid.to_byte_array()),
+            mempool_verbose_row_json(&row),
         );
     }
     Ok(Value::Object(map))
@@ -232,8 +208,8 @@ pub fn getmempoolentry(ctx: &RpcContext, params: &RpcParams) -> Result<Value, Va
     refuse_catch_up_pool(ctx)?;
     let mp = &ctx.mempool;
     let tid = Txid::from_byte_array(want);
-    if let Some((fee, weight)) = mp.get_live_meta(&tid) {
-        return Ok(mempool_graph_json(mp, &tid, fee, weight));
+    if let Some(row) = mp.verbose_mempool_snapshot(Some(&[tid])).into_iter().next() {
+        return Ok(mempool_verbose_row_json(&row));
     }
     Err(rpc_error(
         ERR_INVALID_ADDRESS_OR_KEY,
@@ -1463,29 +1439,35 @@ pub fn mempool_relatives(
     let tid = Txid::from_byte_array(parse_hash32_display(hex)?);
     refuse_catch_up_pool(ctx)?;
     let mp = &ctx.mempool;
-    let ids = if ancestors {
-        mp.ancestor_txids(&tid)
-    } else {
-        mp.descendant_txids(&tid)
-    };
-    let Some(ids) = ids else {
-        return Err(rpc_error(
-            ERR_INVALID_ADDRESS_OR_KEY,
-            "Transaction not in mempool",
-        ));
-    };
     if !verbose {
+        let ids = if ancestors {
+            mp.ancestor_txids(&tid)
+        } else {
+            mp.descendant_txids(&tid)
+        };
+        let Some(ids) = ids else {
+            return Err(rpc_error(
+                ERR_INVALID_ADDRESS_OR_KEY,
+                "Transaction not in mempool",
+            ));
+        };
         let hexes: Vec<String> = ids
             .iter()
             .map(|t| hash_hex_display(&t.to_byte_array()))
             .collect();
         return Ok(json!(hexes));
     }
+    let Some(rows) = mp.verbose_relatives_snapshot(&tid, ancestors) else {
+        return Err(rpc_error(
+            ERR_INVALID_ADDRESS_OR_KEY,
+            "Transaction not in mempool",
+        ));
+    };
     let mut map = serde_json::Map::new();
-    for (id, fee, weight) in mp.live_meta_for(&ids) {
+    for row in rows {
         map.insert(
-            hash_hex_display(&id.to_byte_array()),
-            mempool_graph_json(mp, &id, fee, weight),
+            hash_hex_display(&row.txid.to_byte_array()),
+            mempool_verbose_row_json(&row),
         );
         #[cfg(debug_assertions)]
         if let Some(f) = AFTER_RELATIVE.take() {

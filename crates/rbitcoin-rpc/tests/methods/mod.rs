@@ -1749,6 +1749,86 @@ fn verbose_descendants_keep_both_rows_when_the_branch_expires_during_render() {
 }
 
 #[test]
+fn verbose_mempool_snapshot_parity_single_linearization_and_no_torn_rows() {
+    let (ctx, _dir, _hub) = mature_ctx();
+    let (_, root) = mature_coinbase_spend_hex(&ctx, generated_coinbase_value(&ctx, 1) - 1_000);
+    let child = op_true_child(&root, 0, 1_000, 1);
+    let grandchild = op_true_child(&child, 0, 1_000, 2);
+    let root_id = send_tx(&ctx, &root);
+    let child_id = send_tx(&ctx, &child);
+    let grandchild_id = send_tx(&ctx, &grandchild);
+    let _ = rpc_ok(
+        &ctx,
+        "prioritisetransaction",
+        vec![json!(child_id), json!(0), json!(500)],
+    );
+
+    #[cfg(debug_assertions)]
+    ctx.mempool
+        .verbose_cluster_linearizations
+        .store(0, std::sync::atomic::Ordering::SeqCst);
+    let raw = rpc_ok(&ctx, "getrawmempool", vec![json!(true)]);
+    #[cfg(debug_assertions)]
+    assert_eq!(
+        ctx.mempool
+            .verbose_cluster_linearizations
+            .load(std::sync::atomic::Ordering::SeqCst),
+        1,
+        "3-tx cluster must be linearized exactly once per verbose snapshot"
+    );
+    let rest_val = rbitcoin_rpc::methods::rest::mempool_contents(&ctx, "verbose=true")
+        .ok()
+        .expect("rest mempool/contents");
+    assert_eq!(
+        raw, rest_val,
+        "REST mempool/contents must match getrawmempool"
+    );
+    for id in [&root_id, &child_id, &grandchild_id] {
+        let entry = rpc_ok(&ctx, "getmempoolentry", vec![json!(id)]);
+        assert_eq!(
+            raw[id], entry,
+            "getrawmempool row must match getmempoolentry"
+        );
+    }
+    let anc = rpc_ok(
+        &ctx,
+        "getmempoolancestors",
+        vec![json!(grandchild_id), json!(true)],
+    );
+    assert_eq!(anc[&root_id], raw[&root_id]);
+    assert_eq!(anc[&child_id], raw[&child_id]);
+    let desc = rpc_ok(
+        &ctx,
+        "getmempooldescendants",
+        vec![json!(root_id), json!(true)],
+    );
+    assert_eq!(desc[&child_id], raw[&child_id]);
+    assert_eq!(desc[&grandchild_id], raw[&grandchild_id]);
+
+    // Concurrent expiry during snapshot must never emit a torn row.
+    let mp = Arc::clone(&ctx.mempool);
+    let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let stop_r = Arc::clone(&stop);
+    let mp_r = Arc::clone(&mp);
+    let reader = std::thread::spawn(move || {
+        while !stop_r.load(std::sync::atomic::Ordering::Relaxed) {
+            for row in mp_r.verbose_mempool_snapshot(None) {
+                assert!(row.weight > 0, "torn row: zero weight");
+                assert!(row.accept_height > 0, "torn row: zero height");
+                assert_ne!(
+                    row.wtxid,
+                    bitcoin::Wtxid::from_byte_array([0u8; 32]),
+                    "torn row: empty wtxid"
+                );
+            }
+        }
+    });
+    assert_eq!(mp.remove_expired_roots(&[child.compute_txid()]), 2);
+    stop.store(true, std::sync::atomic::Ordering::Relaxed);
+    reader.join().unwrap();
+}
+
+#[test]
 fn getmempoolentry_vsize_ceils_weight() {
     use bitcoin::Transaction;
 

@@ -4810,3 +4810,126 @@ async fn resp_json(response: axum::response::Response, limit: usize) -> serde_js
         .expect("body");
     serde_json::from_slice(&bytes).expect("json")
 }
+
+#[cfg(debug_assertions)]
+#[tokio::test]
+async fn rest_entry_holds_queue_on_drop_and_reserves_budget_before_build() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::{Arc, Condvar, Mutex};
+
+    struct ClearHook;
+    impl Drop for ClearHook {
+        fn drop(&mut self) {
+            rbitcoin_rpc::server::set_rest_dispatch_hook_for_test(None);
+        }
+    }
+
+    let (ctx, _dir) = http_wait_ctx();
+    let entered = Arc::new((Mutex::new(false), Condvar::new()));
+    let release = Arc::new((Mutex::new(false), Condvar::new()));
+    let calls = Arc::new(AtomicUsize::new(0));
+    let entered_h = Arc::clone(&entered);
+    let release_h = Arc::clone(&release);
+    let calls_h = Arc::clone(&calls);
+    rbitcoin_rpc::server::set_rest_dispatch_hook_for_test(Some(Box::new(move |q| {
+        if q == "p11_1=hold" {
+            {
+                let mut g = entered_h.0.lock().unwrap();
+                *g = true;
+                entered_h.1.notify_all();
+            }
+            let mut r = release_h.0.lock().unwrap();
+            while !*r {
+                r = release_h.1.wait(r).unwrap();
+            }
+        } else if q == "p11_1=nobuild" {
+            calls_h.fetch_add(1, Ordering::SeqCst);
+        }
+    })));
+    let _clear = ClearHook;
+
+    // 1. Aborting an in-flight REST request does not release rest_queue or
+    //    reply_bytes while the blocking task is still running.
+    const BUDGET: usize = 128 * 1024;
+    let mut state = rest_budget_state(Arc::clone(&ctx), BUDGET);
+    state.rest_queue = Arc::new(Semaphore::new(1));
+    let task = tokio::spawn(rest_entry(
+        State(state.clone()),
+        axum::http::Request::get("/rest/chaininfo.json?p11_1=hold")
+            .body(Body::empty())
+            .expect("request"),
+    ));
+    tokio::task::spawn_blocking({
+        let entered = Arc::clone(&entered);
+        move || {
+            let mut g = entered.0.lock().unwrap();
+            while !*g {
+                g = entered.1.wait(g).unwrap();
+            }
+        }
+    })
+    .await
+    .unwrap();
+    task.abort();
+    let _ = task.await;
+    assert_eq!(
+        state.rest_queue.available_permits(),
+        0,
+        "dropped REST request must keep rest_queue permit until blocking build ends"
+    );
+    assert!(
+        state.rest_reply_bytes.available() < BUDGET,
+        "dropped REST request must keep reserved reply_bytes until blocking build ends"
+    );
+    {
+        let mut r = release.0.lock().unwrap();
+        *r = true;
+        release.1.notify_all();
+    }
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    while state.rest_queue.available_permits() != 1 || state.rest_reply_bytes.available() != BUDGET
+    {
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "permits never returned after blocking REST build exited"
+        );
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+
+    // 2. When rest_reply_bytes cannot cover the pre-build estimate, the
+    //    request returns 503 without calling dispatch_rest.
+    let mut tight = rest_budget_state(Arc::clone(&ctx), BUDGET);
+    tight.rest_reply_bytes = ReplyBytes::with_wait(BUDGET, Duration::from_millis(100));
+    let hold = tight.rest_reply_bytes.try_take(1).expect("hold 1 B");
+    let refused = rest_entry(
+        State(tight.clone()),
+        axum::http::Request::get(format!("/rest/block/{}.bin?p11_1=nobuild", "00".repeat(32)))
+            .body(Body::empty())
+            .expect("request"),
+    )
+    .await;
+    assert_eq!(refused.status(), StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(
+        calls.load(Ordering::SeqCst),
+        0,
+        "REST request must refuse before dispatch_rest when estimate does not fit"
+    );
+    drop(hold);
+    let ok = rest_entry(
+        State(tight.clone()),
+        axum::http::Request::get("/rest/chaininfo.json")
+            .body(Body::empty())
+            .expect("request"),
+    )
+    .await;
+    assert_eq!(ok.status(), StatusCode::OK);
+    let held = BUDGET - tight.rest_reply_bytes.available();
+    let bytes = axum::body::to_bytes(ok.into_body(), BUDGET).await.unwrap();
+    assert_eq!(
+        held,
+        bytes.len(),
+        "REST reply permit must shrink to exact body.len() after build"
+    );
+    drop(bytes);
+    assert_eq!(tight.rest_reply_bytes.available(), BUDGET);
+}

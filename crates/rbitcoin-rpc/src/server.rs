@@ -424,6 +424,65 @@ pub fn rpc_app(state: AppState) -> Router {
         .with_state(state)
 }
 
+/// Conservative pre-build reply-byte estimate for a REST request path.
+/// `ReplyBytes::want` clamps estimates above the configured total budget.
+fn rest_reply_estimate(path: &str, query: &str) -> usize {
+    use crate::methods::rest::{query_flag, split_format, RestFmt};
+    const KIB: usize = 1024;
+    const MIB: usize = 1024 * 1024;
+    let path = path.split('?').next().unwrap_or(path);
+    let rest = path
+        .strip_prefix("/rest/")
+        .or_else(|| path.strip_prefix("/rest"))
+        .unwrap_or(path)
+        .trim_start_matches('/');
+    let Some((fmt, param)) = split_format(rest) else {
+        return 64 * KIB;
+    };
+    if param.starts_with("block/notxdetails/") {
+        return match fmt {
+            RestFmt::Json => MIB,
+            RestFmt::Bin => 4 * MIB,
+            RestFmt::Hex => 8 * MIB,
+        };
+    }
+    if param.starts_with("block/") {
+        return match fmt {
+            RestFmt::Bin => 4 * MIB,
+            RestFmt::Hex => 8 * MIB,
+            RestFmt::Json => 16 * MIB,
+        };
+    }
+    if param == "mempool/contents" && fmt == RestFmt::Json {
+        let verbose = query_flag(query, "verbose", true).unwrap_or(true);
+        return if verbose { 16 * MIB } else { 2 * MIB };
+    }
+    if param.starts_with("headers/") {
+        return match fmt {
+            RestFmt::Json => MIB,
+            RestFmt::Bin | RestFmt::Hex => 256 * KIB,
+        };
+    }
+    if param.starts_with("tx/") || param.starts_with("blockfilter/") {
+        return 512 * KIB;
+    }
+    64 * KIB
+}
+
+#[cfg(debug_assertions)]
+type RestDispatchHook = Box<dyn Fn(&str) + Send + Sync>;
+
+#[cfg(debug_assertions)]
+static REST_DISPATCH_HOOK: std::sync::Mutex<Option<RestDispatchHook>> = std::sync::Mutex::new(None);
+
+/// Test hook invoked inside `spawn_blocking` right before `dispatch_rest`
+/// with the request query string. Debug builds only.
+#[cfg(debug_assertions)]
+#[doc(hidden)]
+pub fn set_rest_dispatch_hook_for_test(hook: Option<RestDispatchHook>) {
+    *REST_DISPATCH_HOOK.lock().unwrap() = hook;
+}
+
 pub async fn rest_entry(State(state): State<AppState>, req: axum::extract::Request) -> Response {
     if !state.rest {
         return StatusCode::NOT_FOUND.into_response();
@@ -441,25 +500,52 @@ pub async fn rest_entry(State(state): State<AppState>, req: axum::extract::Reque
     if state.rest_reply_bytes.available() == 0 {
         return rest_queue_full();
     }
-    let Ok(_permit) = state.rest_queue.try_acquire() else {
+    let Ok(rest_permit) = Arc::clone(&state.rest_queue).try_acquire_owned() else {
+        return rest_queue_full();
+    };
+    let deadline = state.rest_reply_bytes.deadline();
+    let estimate = rest_reply_estimate(&path, &query);
+    let Some(reply_permit) = state
+        .rest_reply_bytes
+        .take_or_unpin_until(estimate, deadline, || {})
+        .await
+    else {
         return rest_queue_full();
     };
     let ctx = Arc::clone(&state.ctx);
     let store_permit = acquire_store_budget(&ctx, ApiSurface::Rest).await;
-    let reply = tokio::task::spawn_blocking(move || {
+    let Ok((reply, reply_permit)) = tokio::task::spawn_blocking(move || {
         let _g = BlockingRegion::enter();
+        let _rest = rest_permit;
         let _store = store_permit;
-        crate::methods::dispatch_rest(&ctx, &path, &query, &body)
+        #[cfg(debug_assertions)]
+        if let Some(hook) = REST_DISPATCH_HOOK.lock().unwrap().as_ref() {
+            hook(&query);
+        }
+        let mut reply = crate::methods::dispatch_rest(&ctx, &path, &query, &body);
+        reply.body.shrink_to_fit();
+        (reply, reply_permit)
     })
     .await
-    .unwrap_or_else(|_| crate::methods::RestReply {
-        status: StatusCode::INTERNAL_SERVER_ERROR,
-        content_type: "text/plain",
-        body: b"rest failed\n".to_vec(),
-    });
-    let Some(body) = state.rest_reply_bytes.body(reply.body).await else {
+    else {
+        return (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            [(header::CONTENT_TYPE, "text/plain")],
+            b"rest failed\n".to_vec(),
+        )
+            .into_response();
+    };
+    let Some(reply_permit) = state
+        .rest_reply_bytes
+        .adjust_until(reply_permit, reply.body.len(), deadline, || {})
+        .await
+    else {
         return rest_queue_full();
     };
+    let body = state
+        .rest_reply_bytes
+        .share(reply.body, reply_permit)
+        .into_body();
     (
         reply.status,
         [(header::CONTENT_TYPE, reply.content_type)],
