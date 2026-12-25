@@ -219,7 +219,13 @@ impl FramedMessage {
         self.is_block()
             || self.is_headers()
             || self.is_notfound()
-            || (self.is_inv_like() && self.payload.len() > INLINE_INV_BYTES)
+            || self.command == *b"cmpctblock\0\0"
+            || self.command == *b"blocktxn\0\0\0\0"
+            || ((self.is_inv_like()
+                || self.command == *b"tx\0\0\0\0\0\0\0\0\0\0"
+                || self.command == *b"addr\0\0\0\0\0\0\0\0"
+                || self.command == *b"addrv2\0\0\0\0\0\0")
+                && self.payload.len() > INLINE_INV_BYTES)
     }
 }
 
@@ -460,6 +466,18 @@ pub fn walk_tx_list(data: &mut &[u8], count: u64) -> Bound {
     Bound::Fits
 }
 
+fn walk_prefilled_tx(data: &mut &[u8]) -> Bound {
+    // Mirror `rbitcoin_consensus::wire::take_null_tx` so a 10-byte null tx
+    // does not disable bounds checks for later prefilled transactions.
+    if let Some((b, rest)) = data.split_first_chunk::<10>() {
+        if b[4] == 0 && b[5] == 0 {
+            *data = rest;
+            return Bound::Fits;
+        }
+    }
+    walk_tx(data)
+}
+
 #[doc(hidden)]
 pub fn walk_cmpctblock(data: &mut &[u8]) -> Bound {
     if !skip(data, 88) {
@@ -490,7 +508,7 @@ pub fn walk_cmpctblock(data: &mut &[u8]) -> Bound {
         if read_compact_size(data).is_none() {
             return Bound::Undecided;
         }
-        match walk_tx(data) {
+        match walk_prefilled_tx(data) {
             Bound::Fits => {}
             other => return other,
         }

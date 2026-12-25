@@ -44,9 +44,10 @@ pub fn block_decode_permits() -> usize {
     block_decode_permits_for(std::thread::available_parallelism().ok().map(|n| n.get()))
 }
 
-/// Concurrent **headers/notfound** decodes. At most `max(cores * 2, 8)` and
-/// never more than the blocking pool, so a header storm cannot take block
-/// permits or outnumber pool threads.
+/// Concurrent non-block heavy control decodes (`headers`, `notfound`,
+/// `cmpctblock`, `blocktxn`, and oversized `inv`/`getdata`/`tx`/`addr`/`addrv2`).
+/// At most `max(cores * 2, 8)` and never more than the blocking pool, so a
+/// control storm cannot take block permits or outnumber pool threads.
 #[doc(hidden)]
 pub fn ctrl_decode_permits_for(parallelism: Option<usize>) -> usize {
     let cores = parallelism.unwrap_or(1);

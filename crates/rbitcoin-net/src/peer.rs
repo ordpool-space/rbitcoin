@@ -394,13 +394,15 @@ pub fn note_frame_rate(
     first_body || rate.note(frame.payload_len())
 }
 
-/// Heavy frames (`block`, `headers`, `notfound`, and `inv` / `getdata` larger
-/// than 64 entries) already read while a decode permit is held. Tip-follow asks
-/// for [`MAX_SERVE_BLOCKS`] bodies, and a Core versionbits test sends a period
-/// of unsolicited bodies (144), so the cap leaves room for both without
-/// treating that burst as a flood. Cheap frames (`tx`, small `inv`, ping) use
+/// Heavy frames (`block`, `headers`, `notfound`, `cmpctblock`, `blocktxn`, and
+/// `inv` / `getdata` / `tx` / `addr` / `addrv2` larger than `INLINE_INV_BYTES`)
+/// already read while a decode permit is held. Tip-follow asks for
+/// [`MAX_SERVE_BLOCKS`] bodies, and a Core versionbits test sends a period of
+/// unsolicited bodies (144), so the cap leaves room for both without treating
+/// that burst as a flood. Cheap frames (small `inv` / `tx` / `addr`, ping) use
 /// [`DECODE_Q_MAX_CHEAP_FRAMES`], so a burst behind one block is not a
-/// disconnect. Heavy bytes also share a process cap of the blocking-pool size
+/// disconnect. All queued payload bytes (heavy and cheap) share the per-peer
+/// cap [`DECODE_Q_MAX_BYTES`] and the process cap of the blocking-pool size
 /// times [`DECODE_Q_MAX_BYTES`].
 pub const DECODE_Q_MAX_FRAMES: usize = 256;
 pub const DECODE_Q_MAX_CHEAP_FRAMES: usize = 1024;
@@ -411,43 +413,44 @@ pub const DECODE_Q_MAX_BYTES: usize =
 /// Comparison is `>`, so a queue sitting on the cap still fits.
 fn decode_queue_over_cap(
     heavy_frames: usize,
-    heavy_bytes: usize,
+    queued_bytes: usize,
     cheap_frames: usize,
-    global_heavy: usize,
+    global_queued: usize,
     global_cap: usize,
 ) -> bool {
     heavy_frames > DECODE_Q_MAX_FRAMES
         || cheap_frames > DECODE_Q_MAX_CHEAP_FRAMES
-        || heavy_bytes > DECODE_Q_MAX_BYTES
-        || global_heavy > global_cap
+        || queued_bytes > DECODE_Q_MAX_BYTES
+        || global_queued > global_cap
 }
 
 fn decode_q_global_byte_cap() -> usize {
     crate::msg_decode::blocking_pool_size().saturating_mul(DECODE_Q_MAX_BYTES)
 }
 
-/// Heavy bytes queued for decode in this process. Pop and drop subtract.
-static DECODE_Q_HEAVY_BYTES: AtomicUsize = AtomicUsize::new(0);
+/// Payload bytes queued for decode in this process (heavy and cheap frames).
+/// Pop and drop subtract.
+static DECODE_Q_QUEUED_BYTES: AtomicUsize = AtomicUsize::new(0);
 
-fn add_decode_q_heavy(n: usize) {
+fn add_decode_q_bytes(n: usize) {
     if n == 0 {
         return;
     }
-    DECODE_Q_HEAVY_BYTES.fetch_add(n, Ordering::Relaxed);
+    DECODE_Q_QUEUED_BYTES.fetch_add(n, Ordering::Relaxed);
 }
 
-fn sub_decode_q_heavy(n: usize) {
+fn sub_decode_q_bytes(n: usize) {
     if n == 0 {
         return;
     }
-    let _ = DECODE_Q_HEAVY_BYTES.try_update(Ordering::Relaxed, Ordering::Relaxed, |cur| {
+    let _ = DECODE_Q_QUEUED_BYTES.try_update(Ordering::Relaxed, Ordering::Relaxed, |cur| {
         Some(cur.saturating_sub(n))
     });
 }
 
 /// Disconnect a peer that queued more heavy frames than
 /// [`DECODE_Q_MAX_FRAMES`], more cheap frames than
-/// [`DECODE_Q_MAX_CHEAP_FRAMES`], or more heavy bytes than the per-peer
+/// [`DECODE_Q_MAX_CHEAP_FRAMES`], or more queued bytes than the per-peer
 /// window or the process cap.
 #[doc(hidden)]
 pub fn decode_queue_disconnect(session: Option<&crate::peers::LivePeer>) -> NetError {
@@ -465,20 +468,22 @@ struct QueuedDecode {
     heavy: bool,
 }
 
-struct DecodeQueue {
+#[doc(hidden)]
+pub struct DecodeQueue {
     q: VecDeque<QueuedDecode>,
     heavy_frames: usize,
     cheap_frames: usize,
-    heavy_bytes: usize,
+    queued_bytes: usize,
 }
 
 impl DecodeQueue {
-    fn new() -> Self {
+    #[doc(hidden)]
+    pub fn new() -> Self {
         Self {
             q: VecDeque::new(),
             heavy_frames: 0,
             cheap_frames: 0,
-            heavy_bytes: 0,
+            queued_bytes: 0,
         }
     }
 
@@ -501,24 +506,25 @@ impl DecodeQueue {
     fn account(&mut self, n: usize, heavy: bool) {
         if heavy {
             self.heavy_frames = self.heavy_frames.saturating_add(1);
-            self.heavy_bytes = self.heavy_bytes.saturating_add(n);
-            add_decode_q_heavy(n);
-            return;
+        } else {
+            self.cheap_frames = self.cheap_frames.saturating_add(1);
         }
-        self.cheap_frames = self.cheap_frames.saturating_add(1);
+        self.queued_bytes = self.queued_bytes.saturating_add(n);
+        add_decode_q_bytes(n);
     }
 
     fn release(&mut self, n: usize, heavy: bool) {
         if heavy {
             self.heavy_frames = self.heavy_frames.saturating_sub(1);
-            self.heavy_bytes = self.heavy_bytes.saturating_sub(n);
-            sub_decode_q_heavy(n);
-            return;
+        } else {
+            self.cheap_frames = self.cheap_frames.saturating_sub(1);
         }
-        self.cheap_frames = self.cheap_frames.saturating_sub(1);
+        self.queued_bytes = self.queued_bytes.saturating_sub(n);
+        sub_decode_q_bytes(n);
     }
 
-    fn pop_front(&mut self) -> Option<DecodeRx> {
+    #[doc(hidden)]
+    pub fn pop_front(&mut self) -> Option<DecodeRx> {
         let item = self.q.pop_front()?;
         self.release(item.n, item.heavy);
         Some(item.rx)
@@ -540,10 +546,12 @@ impl DecodeQueue {
 
     /// Queue one frame already taken off the socket. `heavy` matches
     /// [`crate::codec::FramedMessage::decode_is_cpu_heavy`] (`block`,
-    /// `headers`, `notfound`, and `inv` / `getdata` larger than 64 entries).
+    /// `headers`, `notfound`, `cmpctblock`, `blocktxn`, and `inv` / `getdata` /
+    /// `tx` / `addr` / `addrv2` larger than `INLINE_INV_BYTES`).
     /// `true` when the peer has now passed a cap and must be disconnected
     /// after a drain.
-    fn push(
+    #[doc(hidden)]
+    pub fn push(
         &mut self,
         rx: DecodeRx,
         n: usize,
@@ -560,9 +568,9 @@ impl DecodeQueue {
         let _ = session;
         decode_queue_over_cap(
             self.heavy_frames,
-            self.heavy_bytes,
+            self.queued_bytes,
             self.cheap_frames,
-            DECODE_Q_HEAVY_BYTES.load(Ordering::Relaxed),
+            DECODE_Q_QUEUED_BYTES.load(Ordering::Relaxed),
             decode_q_global_byte_cap(),
         )
     }
@@ -570,8 +578,8 @@ impl DecodeQueue {
 
 impl Drop for DecodeQueue {
     fn drop(&mut self) {
-        sub_decode_q_heavy(self.heavy_bytes);
-        self.heavy_bytes = 0;
+        sub_decode_q_bytes(self.queued_bytes);
+        self.queued_bytes = 0;
     }
 }
 
