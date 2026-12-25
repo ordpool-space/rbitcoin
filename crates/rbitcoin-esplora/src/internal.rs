@@ -28,7 +28,7 @@ use rbitcoin_query::ChainViewKind;
 use rbitcoin_store::StoreError;
 use serde::Deserialize;
 #[cfg(unix)]
-use serde_json::{json, Value};
+use serde_json::Value;
 
 #[doc(hidden)]
 pub const DEFAULT_MAX_TXS: usize = 10_000;
@@ -592,6 +592,7 @@ pub const MAX_OUTSPENDS_TXIDS: usize = 1_000;
 /// every txid (repeats included). Over it the request is a 400.
 pub const MAX_OUTSPENDS_ENTRIES: u64 = 250_000;
 
+#[allow(clippy::result_large_err)] // public error enum
 fn plan_outspends_for_txid_opts(
     st: &AppState,
     ids: &[Option<[u8; 32]>],
@@ -628,18 +629,17 @@ fn plan_outspends_for_txid_opts(
     Ok((settle0, nouts, total))
 }
 
+#[allow(clippy::result_large_err)] // public error enum
 fn build_outspends_for_txid_opts(
     st: &AppState,
     ids: &[Option<[u8; 32]>],
-    settle0: u64,
-    nouts: &[u32],
-    total: u64,
 ) -> Result<(Vec<u8>, Option<rbitcoin_query::ChainView>), Response> {
+    let (settle0, nouts, total) = plan_outspends_for_txid_opts(st, ids)?;
     let _turn = crate::handlers::outspends_heavy_turn(&st.query, total).map_err(store_err)?;
     let view = pin_or_reject(&st.query, ChainViewKind::Tip, None)?;
     let mp = st.mempool.as_deref();
     let mut body = vec![b'['];
-    for (i, (id, &nout)) in ids.iter().zip(nouts).enumerate() {
+    for (i, (id, &nout)) in ids.iter().zip(&nouts).enumerate() {
         if i > 0 {
             body.push(b',');
         }
@@ -654,7 +654,9 @@ fn build_outspends_for_txid_opts(
 
 /// One slot array per id, encoded slot by slot into the body. Output counts
 /// are summed first, and the request is refused as soon as the sum passes
-/// [`MAX_OUTSPENDS_ENTRIES`], before any slot is built.
+/// [`MAX_OUTSPENDS_ENTRIES`], before any slot is built. The plan is re-run
+/// inside the build closure on every attempt so `settle0`, listings, and
+/// output counts stay fresh across budget and heavy-turn waits.
 pub async fn outspends_for_txid_opts(st: &AppState, ids: Vec<Option<[u8; 32]>>) -> Response {
     let st_plan = st.clone();
     let ids_plan = ids.clone();
@@ -664,7 +666,7 @@ pub async fn outspends_for_txid_opts(st: &AppState, ids: Vec<Option<[u8; 32]>>) 
     else {
         return (StatusCode::INTERNAL_SERVER_ERROR, "outspends join failed").into_response();
     };
-    let (settle0, nouts, total) = match plan {
+    let (_settle0, _nouts, total) = match plan {
         Ok(p) => p,
         Err(r) => return r,
     };
@@ -684,7 +686,7 @@ pub async fn outspends_for_txid_opts(st: &AppState, ids: Vec<Option<[u8; 32]>>) 
     let mut held = Some(permit);
     let Ok((res, returned_permit)) = crate::handlers::store_blocking(move |prev| {
         let permit = prev.and_then(|(_, p)| p).or_else(|| held.take());
-        let res = build_outspends_for_txid_opts(&st_build, &ids, settle0, &nouts, total);
+        let res = build_outspends_for_txid_opts(&st_build, &ids);
         (res, permit)
     })
     .await
@@ -732,52 +734,107 @@ pub async fn post_outspends_by_txid(State(st): State<AppState>, body: Bytes) -> 
 }
 
 #[cfg(unix)]
+type OutpointEntry = Option<([u8; 32], u32)>;
+
+#[cfg(unix)]
+#[allow(clippy::result_large_err)] // public error enum
+fn parse_outpoint_array(body: &[u8]) -> Result<Vec<OutpointEntry>, Response> {
+    let v: Value = serde_json::from_slice(body).map_err(|_| bad_request("invalid json"))?;
+    let Some(arr) = v.as_array() else {
+        return Err(bad_request("body must be a JSON array of txid:vout"));
+    };
+    if arr.len() as u64 > MAX_OUTSPENDS_ENTRIES {
+        return Err(bad_request("Too many outputs requested"));
+    }
+    let out = arr
+        .iter()
+        .map(|x| {
+            let s = x.as_str()?;
+            let (tid_s, vout_s) = s.rsplit_once(':')?;
+            let txid = parse_hash32(tid_s).ok()?;
+            let vout = vout_s.parse::<u32>().ok()?;
+            Some((txid, vout))
+        })
+        .collect();
+    Ok(out)
+}
+
+#[cfg(unix)]
+#[allow(clippy::result_large_err)] // public error enum
+fn build_outspends_by_outpoint(
+    st: &AppState,
+    entries: &[OutpointEntry],
+) -> Result<(Vec<u8>, Option<rbitcoin_query::ChainView>), Response> {
+    let _turn = crate::handlers::outspends_heavy_turn(&st.query, entries.len() as u64)
+        .map_err(store_err)?;
+    let mp = st.mempool.as_deref();
+    let settle0 = pool_settle(mp);
+    let view = pin_or_reject(&st.query, ChainViewKind::Tip, None)?;
+    #[cfg(all(unix, debug_assertions, feature = "testutil"))]
+    outspends_pinned(&st.query);
+    let mut body = vec![b'['];
+    for (i, entry) in entries.iter().enumerate() {
+        if i > 0 {
+            body.push(b',');
+        }
+        let Some((txid, vout)) = entry else {
+            body.extend_from_slice(br#"{"spent":false}"#);
+            continue;
+        };
+        let slot =
+            outspend_json(&st.query, mp, txid, *vout, view.as_ref(), settle0).map_err(store_err)?;
+        serde_json::to_writer(&mut body, &slot).map_err(|_| {
+            (StatusCode::INTERNAL_SERVER_ERROR, "json encode failed").into_response()
+        })?;
+    }
+    body.push(b']');
+    Ok((body, view))
+}
+
+#[cfg(unix)]
 pub async fn post_outspends_by_outpoint(State(st): State<AppState>, body: Bytes) -> Response {
     if body.len() > st.max_body {
         return (StatusCode::PAYLOAD_TOO_LARGE, "body too large").into_response();
     }
-    spawn_join(move || {
-        let v: Value = match serde_json::from_slice(&body) {
-            Ok(v) => v,
-            Err(_) => return bad_request("invalid json"),
-        };
-        let Some(arr) = v.as_array() else {
-            return bad_request("body must be a JSON array of txid:vout");
-        };
-        let mp = st.mempool.as_deref();
-        let settle0 = pool_settle(mp);
-        let view = match pin_or_reject(&st.query, ChainViewKind::Tip, None) {
-            Ok(v) => v,
-            Err(r) => return r,
-        };
-        #[cfg(all(unix, debug_assertions, feature = "testutil"))]
-        outspends_pinned(&st.query);
-        let mut out = Vec::with_capacity(arr.len());
-        for x in arr {
-            let Some(s) = x.as_str() else {
-                out.push(json!({"spent": false}));
-                continue;
-            };
-            let Some((tid_s, vout_s)) = s.rsplit_once(':') else {
-                out.push(json!({"spent": false}));
-                continue;
-            };
-            let Ok(txid) = parse_hash32(tid_s) else {
-                out.push(json!({"spent": false}));
-                continue;
-            };
-            let Ok(vout) = vout_s.parse::<u32>() else {
-                out.push(json!({"spent": false}));
-                continue;
-            };
-            match outspend_json(&st.query, mp, &txid, vout, view.as_ref(), settle0) {
-                Ok(v) => out.push(v),
-                Err(e) => return store_err(e),
-            }
-        }
-        json_reply_here(out)
+    let Ok(parsed) = crate::handlers::store_blocking(move |_| parse_outpoint_array(&body)).await
+    else {
+        return (StatusCode::INTERNAL_SERVER_ERROR, "outspends join failed").into_response();
+    };
+    let entries = match parsed {
+        Ok(v) => v,
+        Err(r) => return r,
+    };
+    let deadline = st.reply_bytes.deadline();
+    let Some(permit) = st
+        .reply_bytes
+        .take_or_unpin_until(
+            crate::handlers::outspends_initial_bytes(entries.len() as u64, 1),
+            deadline,
+            || st.unpin_reply_caches(),
+        )
+        .await
+    else {
+        return (StatusCode::SERVICE_UNAVAILABLE, "reply budget exceeded").into_response();
+    };
+    let st_build = st.clone();
+    let mut held = Some(permit);
+    let Ok((res, returned_permit)) = crate::handlers::store_blocking(move |prev| {
+        let permit = prev.and_then(|(_, p)| p).or_else(|| held.take());
+        let res = build_outspends_by_outpoint(&st_build, &entries);
+        (res, permit)
     })
     .await
+    else {
+        return (StatusCode::INTERNAL_SERVER_ERROR, "outspends join failed").into_response();
+    };
+    let (body, view) = match res {
+        Ok(v) => v,
+        Err(r) => return r,
+    };
+    let Some(permit) = returned_permit else {
+        return (StatusCode::INTERNAL_SERVER_ERROR, "outspends permit lost").into_response();
+    };
+    crate::handlers::finish_outspends_reply(&st, body, view, permit, deadline).await
 }
 
 #[cfg(all(unix, debug_assertions, feature = "testutil"))]

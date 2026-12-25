@@ -484,7 +484,9 @@ paths:
         Same `?asof=` semantics as `/tx/{txid}/outspend/{vout}`. Without
         `start_index`, every output, as Esplora answers. A reply over 10,000
         entries waits for the node's single heavy turn, so one such reply is
-        built at a time.
+        built at a time. Bounded with `/mempool/txids`, `/block-template`, and
+        the other outspends routes by a 64 MiB reply-byte budget; answers 503
+        `reply budget exceeded` if the budget stays spent for 30 s.
       parameters:
         - { $ref: "#/components/parameters/Txid" }
         - { $ref: "#/components/parameters/AsOf" }
@@ -505,6 +507,7 @@ paths:
               schema: { type: array, items: { $ref: "#/components/schemas/Outspend" } }
         "400": { $ref: "#/components/responses/BadRequest" }
         "404": { $ref: "#/components/responses/AsOfNotFound" }
+        "503": { $ref: "#/components/responses/Unavailable" }
   /tx/{txid}/out/{vout}:
     get:
       tags: [transactions]
@@ -535,6 +538,7 @@ paths:
             A token that is not a hash is an empty array for that slot, not 400.
             The output counts of every listed txid (repeats included) may sum to at
             most 250,000; over that is 400 `Too many outputs requested`.
+            Bounded by the shared 64 MiB reply-byte budget (503 if spent for 30 s).
           schema: { type: string }
       responses:
         "200":
@@ -861,7 +865,7 @@ paths:
     get:
       tags: [mempool]
       summary: All mempool txids
-      description: Shared per `mempool_sequence` and bounded with `/block-template` by a 64 MiB reply-byte budget; answers 503 if the budget stays spent for 30 s.
+      description: Shared per `mempool_sequence` and bounded with `/block-template` and the outspends routes by a 64 MiB reply-byte budget; answers 503 if the budget stays spent for 30 s.
       responses:
         "200":
           description: Txids
@@ -1140,7 +1144,8 @@ paths:
       description: |
         At most 1,000 txids (more is 400 `Too many txids requested`). The output
         counts of every listed txid (repeats included) may sum to at most 250,000;
-        over that is 400 `Too many outputs requested`.
+        over that is 400 `Too many outputs requested`. Bounded by the shared
+        64 MiB reply-byte budget (503 if spent for 30 s).
       requestBody: { $ref: "#/components/requestBodies/TxidArray" }
       responses:
         "200":
@@ -1158,6 +1163,9 @@ paths:
     post:
       tags: [internal]
       summary: "Outspend per `txid:vout` (malformed → `{\"spent\": false}`)"
+      description: |
+        At most 250,000 entries (over that is 400 `Too many outputs requested`).
+        Bounded by the shared 64 MiB reply-byte budget (503 if spent for 30 s).
       requestBody:
         required: true
         content:

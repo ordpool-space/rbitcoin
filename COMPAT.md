@@ -767,8 +767,9 @@ Live `/outspend(s)` overlay mempool spends of confirmed coins.
 `?asof=<hash>` on `/status` and `/outspend(s)` gives confirmed/spent as of that ancestor.
 It is 404 if not on chain.
 `GET /tx/:txid/outspends` answers every output, as Esplora does.
-An outspends reply over 10,000 entries (this route, `GET /txs/outspends`, or `/internal/txs/outspends/by-txid`) is built under the node's single heavy turn, the one heavy unpaged SH joins take.
+An outspends reply over 10,000 entries (`GET /tx/:txid/outspends`, `GET /txs/outspends`, `/internal/txs/outspends/by-txid`, or `/internal/txs/outspends/by-outpoint`) is built under the node's single heavy turn, the one heavy unpaged SH joins take.
 Such replies are built one at a time and the rest wait.
+All four outspends routes share the 64 MiB Esplora reply-byte budget with `/mempool/txids` and `GET /block-template`, answering **503** `reply budget exceeded` if the budget stays spent for 30 s.
 `?start_index=N` (dialect, any offset) answers vouts `N..N+10,000` without the turn.
 A `start_index` past the last output is **404** `start index out of range`.
 0 on a tx with no outputs is `[]`.
@@ -882,7 +883,7 @@ This row covers `/mempool`, `/mempool/txids`, `/mempool/txids/page[/:last]`, `/m
 A `/mempool/recent` row's `value` is the sum of the tx's prevout values, so its outputs plus its fee, as mempool/electrs `e55bd2a` fills `TxOverview.value` (`src/new_index/mempool.rs:529`; Blockstream/electrs `a5e1bd6` `:459` the same).
 `/mempool/txids` is encoded directly to JSON bytes.
 It is shared across concurrent and sequential hits at the same `mempool_sequence` via singleflight.
-It is bounded with `GET /block-template` by a 64 MiB reply-byte budget held across 64 KiB write frames until dropped.
+It is bounded with `GET /block-template` and the outspends routes by a 64 MiB reply-byte budget held across 64 KiB write frames until dropped.
 A miss waits up to 30 s and answers **503** `reply budget exceeded` when spent.
 A single reply larger than 64 MiB takes the whole budget so one still goes out at a time.
 `/fee-estimates` is sat/vB at the estimator's 1 sat/kvB resolution, each at least `mempoolminfee`.
@@ -941,7 +942,7 @@ Public `/txs` stays 25/page.
 `POST /internal/txs/outspends/by-txid` returns same-length slots, unknown → `[]`.
 It takes at most 1,000 txids, else 400 `Too many txids requested`.
 Output counts summed over the txids are at most 250,000, else 400 `Too many outputs requested`.
-`POST /internal/txs/outspends/by-outpoint` takes `txid:vout`.
+`POST /internal/txs/outspends/by-outpoint` takes `txid:vout` (at most 250,000 entries, else 400 `Too many outputs requested`).
 Malformed → `{"spent":false}`.
 `GET /internal/address/:address` and `GET /internal/scripthash/:hash` return the public stats body, `?asof=`, and chain-tip headers, not refused by `--max-sh-creates`.
 The public routes on the socket keep the cap.

@@ -858,11 +858,12 @@ pub struct OutspendsPageQuery {
     pub start_index: Option<String>,
 }
 
-/// Conservative initial byte estimate for an outspends JSON reply:
-/// each slot is at least `{"spent":false}` (15 B) + `,` (1 B) = 16 B,
-/// plus array framing (`[]` + `,` = 3 B per inner array + 2 B outer).
+/// Upper-bound initial byte estimate for an outspends JSON reply:
+/// each confirmed spent slot encodes to ~255 B (at most 260 B), plus array
+/// framing (`[]` + `,` = 3 B per inner array + 2 B outer). `finish_outspends_reply`
+/// adjusts to the exact built length after encoding (typically shrinking).
 pub(crate) fn outspends_initial_bytes(slots: u64, arrays: usize) -> usize {
-    let slot_bytes = usize::try_from(slots.saturating_mul(16)).unwrap_or(usize::MAX);
+    let slot_bytes = usize::try_from(slots.saturating_mul(260)).unwrap_or(usize::MAX);
     slot_bytes.saturating_add(arrays.saturating_mul(3).saturating_add(2))
 }
 
@@ -884,6 +885,7 @@ pub(crate) async fn finish_outspends_reply(
     maybe_attach_view(crate::server::shared_json_response(shared), view)
 }
 
+#[allow(clippy::result_large_err)] // public error enum
 fn resolve_tx_outspends_plan(
     st: &AppState,
     txid_hex: &str,
@@ -917,14 +919,14 @@ fn resolve_tx_outspends_plan(
     Ok((txid, settle0, first, end))
 }
 
+#[allow(clippy::result_large_err)] // public error enum
 fn build_tx_outspends_body(
     st: &AppState,
-    txid: &[u8; 32],
+    txid_hex: &str,
     asof: Option<[u8; 32]>,
-    settle0: u64,
-    first: u32,
-    end: u32,
+    start: Option<u32>,
 ) -> Result<(Vec<u8>, Option<rbitcoin_query::ChainView>), Response> {
+    let (txid, settle0, first, end) = resolve_tx_outspends_plan(st, txid_hex, asof, start)?;
     let _turn = outspends_heavy_turn(&st.query, u64::from(end - first)).map_err(tx_store_err)?;
     let view = pin_or_reject(&st.query, ChainViewKind::Tip, asof)?;
     let mp = if asof.is_none() {
@@ -937,7 +939,7 @@ fn build_tx_outspends_body(
         &mut body,
         &st.query,
         mp,
-        txid,
+        &txid,
         first..end,
         view.as_ref(),
         settle0,
@@ -958,12 +960,13 @@ pub async fn tx_outspends(
         Some(Err(_)) => return (StatusCode::BAD_REQUEST, "invalid start_index").into_response(),
     };
     let st_plan = st.clone();
+    let hex_plan = txid_hex.clone();
     let Ok(plan) =
-        store_blocking(move |_| resolve_tx_outspends_plan(&st_plan, &txid_hex, asof, start)).await
+        store_blocking(move |_| resolve_tx_outspends_plan(&st_plan, &hex_plan, asof, start)).await
     else {
         return (StatusCode::INTERNAL_SERVER_ERROR, "outspends join failed").into_response();
     };
-    let (txid, settle0, first, end) = match plan {
+    let (_txid, _settle0, first, end) = match plan {
         Ok(p) => p,
         Err(r) => return r,
     };
@@ -983,7 +986,7 @@ pub async fn tx_outspends(
     let mut held = Some(permit);
     let Ok((res, returned_permit)) = store_blocking(move |prev| {
         let permit = prev.and_then(|(_, p)| p).or_else(|| held.take());
-        let res = build_tx_outspends_body(&st_build, &txid, asof, settle0, first, end);
+        let res = build_tx_outspends_body(&st_build, &txid_hex, asof, start);
         (res, permit)
     })
     .await
