@@ -859,12 +859,31 @@ pub struct OutspendsPageQuery {
 }
 
 /// Upper-bound initial byte estimate for an outspends JSON reply:
-/// each confirmed spent slot encodes to ~255 B (at most 260 B), plus array
-/// framing (`[]` + `,` = 3 B per inner array + 2 B outer). `finish_outspends_reply`
-/// adjusts to the exact built length after encoding (typically shrinking).
+/// each confirmed spent slot encodes to at most 263 B plus 1 B comma (264 B),
+/// plus array framing (`[]` + `,` = 3 B per inner array + 2 B outer).
+/// `finish_outspends_reply` adjusts to the exact built length after encoding
+/// (shrinking in the common case).
 pub(crate) fn outspends_initial_bytes(slots: u64, arrays: usize) -> usize {
-    let slot_bytes = usize::try_from(slots.saturating_mul(260)).unwrap_or(usize::MAX);
+    let slot_bytes = usize::try_from(slots.saturating_mul(264)).unwrap_or(usize::MAX);
     slot_bytes.saturating_add(arrays.saturating_mul(3).saturating_add(2))
+}
+
+/// Attach a fresh post-wait chain view to a re-planned 400/404 response so
+/// `stamp_chain_view_mw` does not replace it with a stale 503 `chain view moved`.
+pub(crate) fn attach_fresh_view_on_client_err(
+    st: &AppState,
+    asof: Option<[u8; 32]>,
+    resp: Response,
+) -> Response {
+    if matches!(
+        resp.status(),
+        StatusCode::BAD_REQUEST | StatusCode::NOT_FOUND
+    ) {
+        if let Ok(view) = pin_or_reject(&st.query, ChainViewKind::Tip, asof) {
+            return maybe_attach_view(resp, view);
+        }
+    }
+    resp
 }
 
 pub(crate) async fn finish_outspends_reply(
@@ -926,7 +945,8 @@ fn build_tx_outspends_body(
     asof: Option<[u8; 32]>,
     start: Option<u32>,
 ) -> Result<(Vec<u8>, Option<rbitcoin_query::ChainView>), Response> {
-    let (txid, settle0, first, end) = resolve_tx_outspends_plan(st, txid_hex, asof, start)?;
+    let (txid, settle0, first, end) = resolve_tx_outspends_plan(st, txid_hex, asof, start)
+        .map_err(|r| attach_fresh_view_on_client_err(st, asof, r))?;
     let _turn = outspends_heavy_turn(&st.query, u64::from(end - first)).map_err(tx_store_err)?;
     let view = pin_or_reject(&st.query, ChainViewKind::Tip, asof)?;
     let mp = if asof.is_none() {

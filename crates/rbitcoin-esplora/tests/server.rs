@@ -3863,7 +3863,7 @@ async fn outspends_enforce_shared_reply_bytes_budget() {
     let sp = spend_mempool_cb(cb, 1_000, 0xaa);
     hub.admit(&sp).expect("admit mempool spend");
 
-    // 512 B fits the 265 B upper-bound pre-reservation for one slot, then
+    // 512 B fits the 269 B upper-bound pre-reservation for one slot, then
     // shrinks to the exact encoded length (~127–129 B).
     const BUDGET: usize = 512;
     let st = AppState {
@@ -3933,7 +3933,7 @@ async fn outspends_enforce_shared_reply_bytes_budget() {
     drop(blocker);
     assert_eq!(st.reply_bytes.available(), BUDGET);
 
-    // 2. Only 200 B free (< 265 B upper-bound pre-reservation) -> 503 before build.
+    // 2. Only 200 B free (< 269 B upper-bound pre-reservation) -> 503 before build.
     let partial = st.reply_bytes.try_take(BUDGET - 200).expect("leave 200 B");
     for (name, req) in mk_reqs() {
         let (status, body) = oneshot_http(&app, req).await;
@@ -4047,6 +4047,7 @@ async fn outspends_enforce_shared_reply_bytes_budget() {
     assert_eq!(st.reply_bytes.available(), BUDGET);
 }
 
+#[cfg(debug_assertions)]
 #[tokio::test]
 async fn outspends_replan_across_reply_budget_wait() {
     use bitcoin::hashes::Hash as _;
@@ -4084,78 +4085,102 @@ async fn outspends_replan_across_reply_budget_wait() {
         reply_bytes: ReplyBytes::with_wait(BUDGET, Duration::from_secs(5)),
         ..test_app_state(Arc::clone(&q))
     };
+    let app = Router::new()
+        .route("/tx/{txid}/outspends", get(handlers::tx_outspends))
+        .route("/txs/outspends", get(handlers::get_txs_outspends))
+        .layer(axum::middleware::from_fn_with_state(
+            st.clone(),
+            rbitcoin_esplora::server::stamp_chain_view_mw,
+        ))
+        .with_state(st.clone());
 
-    // 1. Block connects while tx_outspends waits on reply_bytes -> fresh settle0,
-    //    returns 200 OK (not spurious 503 chain view moved).
+    let wait_for_queued = |rb: ReplyBytes, before: usize| async move {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while rb.wait_count() == before {
+            assert!(
+                Instant::now() < deadline,
+                "request never queued on reply_bytes"
+            );
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    };
+
+    // 1. Block connects under template_hold (bumping pool_settle) while
+    //    tx_outspends waits on reply_bytes -> fresh settle0, returns 200 OK.
     let cb0_hex = cbs[0].to_string();
     let blocker = st.reply_bytes.try_take(BUDGET).unwrap();
-    let st_req = st.clone();
+    let before = st.reply_bytes.wait_count();
+    let app_req = app.clone();
     let req_task = tokio::spawn(async move {
-        handlers::tx_outspends(
-            State(st_req),
-            axum::extract::Path(cb0_hex),
-            rbitcoin_esplora::server::AsOf(None),
-            axum::extract::Query(handlers::OutspendsPageQuery { start_index: None }),
+        oneshot_http(
+            &app_req,
+            axum::http::Request::get(format!("/tx/{cb0_hex}/outspends"))
+                .body(axum::body::Body::empty())
+                .unwrap(),
         )
         .await
     });
-    while st.reply_bytes.wait_count() == 0 {
-        tokio::time::sleep(Duration::from_millis(5)).await;
-    }
+    wait_for_queued(st.reply_bytes.clone(), before).await;
     tip_time += 1;
+    let hold = hub.template_hold();
     let b1 = mine_with(tip_hash, tip_time, tip_h, vec![]);
+    drop(hold);
     tip_hash = b1.block_hash();
     tip_h += 1;
     drop(blocker);
-    let resp = req_task.await.unwrap();
-    assert_eq!(resp.status(), StatusCode::OK, "fresh settle0 after wait");
-    drop(resp);
+    let (status, body) = req_task.await.unwrap();
+    assert_eq!(status, 200, "fresh settle0 after wait: {body}");
 
-    // 2. Mempool-only tx is evicted while tx_outspends waits -> 404, not phantom 200.
+    // 2. Mempool-only tx is evicted AND tip advances while tx_outspends waits
+    //    through stamp_chain_view_mw -> 404 (not phantom 200 or stale 503).
     let mp_tx = spend_mempool_cb(cbs[1], 1_000, 0xbb);
     let mp_txid = mp_tx.compute_txid();
     let mp_hex = mp_txid.to_string();
     hub.admit(&mp_tx).unwrap();
     let blocker = st.reply_bytes.try_take(BUDGET).unwrap();
-    let st_req = st.clone();
+    let before = st.reply_bytes.wait_count();
+    let app_req = app.clone();
     let req_task = tokio::spawn(async move {
-        handlers::tx_outspends(
-            State(st_req),
-            axum::extract::Path(mp_hex),
-            rbitcoin_esplora::server::AsOf(None),
-            axum::extract::Query(handlers::OutspendsPageQuery { start_index: None }),
+        oneshot_http(
+            &app_req,
+            axum::http::Request::get(format!("/tx/{mp_hex}/outspends"))
+                .body(axum::body::Body::empty())
+                .unwrap(),
         )
         .await
     });
-    while st.reply_bytes.wait_count() == 0 {
-        tokio::time::sleep(Duration::from_millis(5)).await;
-    }
+    wait_for_queued(st.reply_bytes.clone(), before).await;
     let conflict = spend_mempool_cb(cbs[1], 10_000, 0xcc);
     hub.admit(&conflict).expect("RBF replaces mp_tx");
     assert!(!hub.contains(&mp_txid));
+    tip_time += 1;
+    let hold = hub.template_hold();
+    let b2 = mine_with(tip_hash, tip_time, tip_h, vec![]);
+    drop(hold);
+    tip_hash = b2.block_hash();
+    tip_h += 1;
     drop(blocker);
-    let resp = req_task.await.unwrap();
+    let (status, body) = req_task.await.unwrap();
     assert_eq!(
-        resp.status(),
-        StatusCode::NOT_FOUND,
-        "evicted mempool tx must return 404 after wait, not phantom 200"
+        status, 404,
+        "evicted mempool tx after wait + tip move must return 404 (not phantom 200 or 503): {body}"
     );
-    drop(resp);
 
     // 3. Previously unknown tx confirms while bulk outspends waits -> returns
     //    its actual slot array (not stale `[[]]`) and adjusts permit to body.len().
     let late_tx = spend_mempool_cb(cbs[2], 1_000, 0xdd);
     let late_id = late_tx.compute_txid().to_byte_array();
     let blocker = st.reply_bytes.try_take(BUDGET).unwrap();
+    let before = st.reply_bytes.wait_count();
     let st_req = st.clone();
     let req_task = tokio::spawn(async move {
         rbitcoin_esplora::internal::outspends_for_txid_opts(&st_req, vec![Some(late_id)]).await
     });
-    while st.reply_bytes.wait_count() == 0 {
-        tokio::time::sleep(Duration::from_millis(5)).await;
-    }
+    wait_for_queued(st.reply_bytes.clone(), before).await;
     tip_time += 1;
+    let hold = hub.template_hold();
     mine_with(tip_hash, tip_time, tip_h, vec![late_tx]);
+    drop(hold);
     drop(blocker);
     let resp = req_task.await.unwrap();
     assert_eq!(resp.status(), StatusCode::OK);
@@ -4171,4 +4196,84 @@ async fn outspends_replan_across_reply_budget_wait() {
     assert_eq!(held, bytes.len());
     drop(bytes);
     assert_eq!(st.reply_bytes.available(), BUDGET);
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn outspends_by_outpoint_enforces_cap_and_heavy_turn() {
+    let (_dir, q) = temp_query("by-outpoint-cap");
+    let q = Arc::new(q);
+    let st = test_app_state(Arc::clone(&q));
+
+    // 250,001 short malformed entries fit under 1 MiB max_body and must 400.
+    let mut over = Vec::with_capacity(250_001 * 3 + 2);
+    over.push(b'[');
+    for i in 0..250_001 {
+        if i > 0 {
+            over.push(b',');
+        }
+        over.extend_from_slice(br#""""#);
+    }
+    over.push(b']');
+    assert!(over.len() <= st.max_body);
+    let resp = rbitcoin_esplora::internal::post_outspends_by_outpoint(
+        State(st.clone()),
+        axum::body::Bytes::from(over),
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+    let body = axum::body::to_bytes(resp.into_body(), 128).await.unwrap();
+    assert_eq!(&body[..], b"Too many outputs requested");
+
+    // 10,001 entries wait on the heavy turn when it is held.
+    // The refusal counter is debug-only.
+    #[cfg(debug_assertions)]
+    {
+        let mut big = Vec::with_capacity(10_001 * 3 + 2);
+        big.push(b'[');
+        for i in 0..10_001 {
+            if i > 0 {
+                big.push(b',');
+            }
+            big.extend_from_slice(br#""""#);
+        }
+        big.push(b']');
+        let turn = Arc::clone(&q.heavy_sh_join)
+            .try_acquire_owned()
+            .expect("turn free");
+        let refused_before = q
+            .heavy_turn_refusals
+            .load(std::sync::atomic::Ordering::SeqCst);
+        let task = tokio::spawn(rbitcoin_net::with_heavy_turn(
+            Arc::clone(&q.heavy_sh_join),
+            rbitcoin_esplora::internal::post_outspends_by_outpoint(
+                State(st),
+                axum::body::Bytes::from(big),
+            ),
+        ));
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while q
+            .heavy_turn_refusals
+            .load(std::sync::atomic::Ordering::SeqCst)
+            == refused_before
+        {
+            assert!(
+                Instant::now() < deadline,
+                "by-outpoint > 10,000 entries never waited on heavy turn"
+            );
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        assert!(
+            !task.is_finished(),
+            "by-outpoint > 10,000 entries answered while heavy turn was held"
+        );
+        drop(turn);
+        let resp = task.await.unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let body = axum::body::to_bytes(resp.into_body(), 4 * 1024 * 1024)
+            .await
+            .unwrap();
+        let rows: Vec<serde_json::Value> = serde_json::from_slice(&body).unwrap();
+        assert_eq!(rows.len(), 10_001);
+    }
 }

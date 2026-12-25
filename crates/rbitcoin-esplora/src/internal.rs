@@ -634,7 +634,8 @@ fn build_outspends_for_txid_opts(
     st: &AppState,
     ids: &[Option<[u8; 32]>],
 ) -> Result<(Vec<u8>, Option<rbitcoin_query::ChainView>), Response> {
-    let (settle0, nouts, total) = plan_outspends_for_txid_opts(st, ids)?;
+    let (settle0, nouts, total) = plan_outspends_for_txid_opts(st, ids)
+        .map_err(|r| crate::handlers::attach_fresh_view_on_client_err(st, None, r))?;
     let _turn = crate::handlers::outspends_heavy_turn(&st.query, total).map_err(store_err)?;
     let view = pin_or_reject(&st.query, ChainViewKind::Tip, None)?;
     let mp = st.mempool.as_deref();
