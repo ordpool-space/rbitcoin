@@ -13799,19 +13799,47 @@ mod peer_session_pins {
         let (_peers, live) = peer(PeerConnType::OutboundFullRelay);
         let mut follow = PeerFollowState::new();
         follow.cmpct_version = 2;
+        // Ensure `invalidated.set` is non-empty so `header_ancestry_invalid`
+        // would walk `prev_of` if called on the async worker.
+        hub.note_invalid_block(BlockHash::from_byte_array([0xee; 32]));
         let (tx, mut rx) = peer_out_channel();
         let rt = tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()
             .unwrap();
-        rt.block_on(on_cmpctblock(
-            &hub,
-            &tx,
-            &mut follow,
-            Some(live.as_ref()),
-            &cmpct_of(&side_grandchild),
-        ))
-        .expect("cmpctblock");
+        rt.block_on(async {
+            let permits = u32::try_from(rbitcoin_net::msg_decode::ctrl_decode_permits()).unwrap();
+            let held = std::sync::Arc::clone(rbitcoin_net::msg_decode::ctrl_decode_semaphore())
+                .acquire_many_owned(permits)
+                .await
+                .expect("hold every ctrl permit");
+            let cb = cmpct_of(&side_grandchild);
+            {
+                let mut fut = std::pin::pin!(on_cmpctblock(
+                    &hub,
+                    &tx,
+                    &mut follow,
+                    Some(live.as_ref()),
+                    &cb,
+                ));
+                let _ = hub.take_stored_header_lookups();
+                std::future::poll_fn(|cx| {
+                    assert!(
+                        fut.as_mut().poll(cx).is_pending(),
+                        "non-published side-branch on_cmpctblock must offload behind header permit"
+                    );
+                    assert_eq!(
+                        hub.take_stored_header_lookups(),
+                        0,
+                        "non-published side-branch on_cmpctblock must not read header store on worker"
+                    );
+                    std::task::Poll::Ready(())
+                })
+                .await;
+                drop(held);
+                fut.await.expect("cmpctblock");
+            }
+        });
         assert!(
             rx.try_recv().is_err(),
             "low-work side-branch compact block must not queue messages"
@@ -14233,6 +14261,7 @@ mod peer_session_pins {
 
             let (_peers, live) = peer(PeerConnType::OutboundFullRelay);
             let mut follow = PeerFollowState::new();
+            hub.note_invalid_block(BlockHash::from_byte_array([0xee; 32]));
             let (tx, _rx) = peer_out_channel();
             rt.block_on(async {
                 let permits =

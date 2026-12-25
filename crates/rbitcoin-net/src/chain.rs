@@ -2649,6 +2649,8 @@ impl ChainHub {
         if let Some((prev, _)) = self.header_tips.read().unwrap().get(hash) {
             return Some(prev);
         }
+        #[cfg(debug_assertions)]
+        self.note_stored_header_lookup();
         let (_, rec) = self
             .query
             .get_header_by_hash(&hash.to_byte_array())
@@ -2666,6 +2668,9 @@ impl ChainHub {
     #[doc(hidden)]
     pub fn header_ancestry_invalid(&self, tip: BlockHash) -> bool {
         let inv = self.invalidated.set.read().unwrap();
+        if inv.is_empty() {
+            return false;
+        }
         if inv.contains(&tip) {
             return true;
         }
