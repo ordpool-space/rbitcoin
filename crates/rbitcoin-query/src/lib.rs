@@ -2702,19 +2702,23 @@ impl Query {
             return Ok(false);
         }
         if self.prune_seqsigwit() && self.store.prune_seqsigwit_mode() {
-            if self.seqsigwit_ram_inputs(first_fk).is_some() {
-                return Ok(true);
-            }
-            let Some(height) = self.store.tx_height_get(first_fk)? else {
-                return Ok(false);
-            };
-            if !self.retained_for_height(height)? {
-                return Ok(false);
-            }
-            let (_first, _n_tx, keep_hash) = self.block_span_at(height)?;
-            return Ok(keep_hash == *hash);
+            return self.pruned_seqsigwit_kept_for(first_fk, hash);
         }
         Ok(true)
+    }
+
+    fn pruned_seqsigwit_kept_for(&self, first_fk: Fk, hash: &[u8; 32]) -> Result<bool, QueryError> {
+        if self.seqsigwit_ram_inputs(first_fk).is_some() {
+            return Ok(true);
+        }
+        let Some(height) = self.store.tx_height_get(first_fk)? else {
+            return Ok(false);
+        };
+        if !self.retained_for_height(height)? {
+            return Ok(false);
+        }
+        let (_first, _n_tx, keep_hash) = self.block_span_at(height)?;
+        Ok(keep_hash == *hash)
     }
 
     /// IBD sends a restore on the confirm-write channel. With no channel the

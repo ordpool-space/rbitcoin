@@ -169,3 +169,31 @@ fn reconstruct_pin_other_header_at_pruned_height_serves() {
         .expect("the other header is not the confirmed one");
     assert!(served.is_some(), "prune applies to the confirmed header");
 }
+
+#[test]
+fn has_reconstructable_archived_body_respects_prune_seqsigwit() {
+    let (_dir, q) = tiny_query_labeled("has-reconstructable-prune");
+    assert!(!q.has_reconstructable_archived_body(&[0xff; 32]).unwrap());
+
+    let (h0, cb0) = coinbase_at(0, Fk::NULL, None, 0x71);
+    let h0_fk = q.connect_block(Height(0), &h0, &[cb0]).unwrap();
+    let (h1, cb1) = coinbase_at(1, h0_fk, Some(h0.hash), 0x72);
+    q.connect_block(Height(1), &h1, &[cb1]).unwrap();
+    assert!(q.has_reconstructable_archived_body(&h0.hash).unwrap());
+    assert!(q.has_reconstructable_archived_body(&h1.hash).unwrap());
+
+    q.set_prune_seqsigwit(true).unwrap();
+    q.apply_prune_seqsigwit_tip().unwrap();
+    // Connected block still in the seqsigwit RAM window is reconstructable.
+    assert!(q.has_reconstructable_archived_body(&h1.hash).unwrap());
+
+    // An unconnected archived block has no tx height, so in pruned mode after
+    // clearing RAM it is not reconstructable.
+    let (unconn, unconn_cb) = coinbase_at(1, h0_fk, Some(h0.hash), 0x73);
+    q.commit_class_a_only(&unconn, &[unconn_cb]).unwrap();
+    q.set_pruneheight(Some(Height(0))).unwrap();
+    q.clear_seqsigwit_ram_window();
+    assert!(!q.has_reconstructable_archived_body(&h0.hash).unwrap());
+    assert!(q.has_reconstructable_archived_body(&h1.hash).unwrap());
+    assert!(!q.has_reconstructable_archived_body(&unconn.hash).unwrap());
+}
