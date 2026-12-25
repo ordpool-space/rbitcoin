@@ -8223,52 +8223,8 @@ pub async fn on_block(
         follow.requested_blocks.release_ask(&hash);
         return Ok(());
     }
-    let prev_published = prev.to_byte_array() == [0u8; 32]
-        || hub
-            .query
-            .published_height_of_hash(&prev.to_byte_array())
-            .is_some();
-    let mut header_ensured = false;
-    if !follow.requested_blocks.contains(&hash) {
-        if prev_published {
-            if on_block_unrequested_skip(hub, follow, session, block, hash)? {
-                return Ok(());
-            }
-        } else {
-            if !hub.knows_header(&prev) && !follow.pending_headers.contains_key(&prev) {
-                rbitcoin_log::info!("{}", accept_prev_not_found_log(hash));
-                misbehaving(&mut follow.ban_score, session);
-                return Ok(());
-            }
-            let header = block.header;
-            let verdict: Result<UnrequestedCheck, NetError> = run_header_job(hub, move |h| {
-                check_and_ensure_unrequested_block_header(h, &header)
-            })
-            .await?;
-            if apply_unrequested_check(hub, follow, session, hash, verdict) {
-                return Ok(());
-            }
-            header_ensured = true;
-        }
-    }
-    if !header_ensured {
-        let ensure_res = if prev_published {
-            ensure_peer_header(hub, &block.header)
-        } else {
-            let header = block.header;
-            run_header_job(hub, move |h| ensure_peer_header(h, &header)).await?
-        };
-        if let Err(e) = ensure_res {
-            if e.is_local_fault() || crate::chain::accept_err_is_temporary_time(&e) {
-                follow.requested_blocks.remove(&hash);
-                return Ok(());
-            }
-            misbehaving(&mut follow.ban_score, session);
-            if e.consensus_rules().is_some() {
-                hub.remember_failed_accept(hash, &e);
-            }
-            return Ok(());
-        }
+    if !ensure_block_header_for_accept(hub, follow, session, block, hash).await? {
+        return Ok(());
     }
     drop_pending_cmpct(follow, session, hash);
     let operator_ask = follow.requested_blocks.is_operator(&hash);
@@ -8300,6 +8256,64 @@ pub async fn on_block(
     }
     relay_new_pow_valid_block(hub, block, session).await;
     on_block_accept(hub, out_tx, follow, session, block, hash, ask, operator_ask).await
+}
+
+async fn ensure_block_header_for_accept(
+    hub: &ChainHub,
+    follow: &mut PeerFollowState,
+    session: Option<&crate::peers::LivePeer>,
+    block: &Block,
+    hash: BlockHash,
+) -> Result<bool, NetError> {
+    let prev = block.header.prev_blockhash;
+    let prev_published = prev.to_byte_array() == [0u8; 32]
+        || hub
+            .query
+            .published_height_of_hash(&prev.to_byte_array())
+            .is_some();
+    let mut header_ensured = false;
+    if !follow.requested_blocks.contains(&hash) {
+        if prev_published {
+            if on_block_unrequested_skip(hub, follow, session, block, hash)? {
+                return Ok(false);
+            }
+        } else {
+            if !hub.knows_header(&prev) && !follow.pending_headers.contains_key(&prev) {
+                rbitcoin_log::info!("{}", accept_prev_not_found_log(hash));
+                misbehaving(&mut follow.ban_score, session);
+                return Ok(false);
+            }
+            let header = block.header;
+            let verdict: Result<UnrequestedCheck, NetError> = run_header_job(hub, move |h| {
+                check_and_ensure_unrequested_block_header(h, &header)
+            })
+            .await?;
+            if apply_unrequested_check(hub, follow, session, hash, verdict) {
+                return Ok(false);
+            }
+            header_ensured = true;
+        }
+    }
+    if !header_ensured {
+        let ensure_res = if prev_published {
+            ensure_peer_header(hub, &block.header)
+        } else {
+            let header = block.header;
+            run_header_job(hub, move |h| ensure_peer_header(h, &header)).await?
+        };
+        if let Err(e) = ensure_res {
+            if e.is_local_fault() || crate::chain::accept_err_is_temporary_time(&e) {
+                follow.requested_blocks.remove(&hash);
+                return Ok(false);
+            }
+            misbehaving(&mut follow.ban_score, session);
+            if e.consensus_rules().is_some() {
+                hub.remember_failed_accept(hash, &e);
+            }
+            return Ok(false);
+        }
+    }
+    Ok(true)
 }
 
 enum UnrequestedCheck {
