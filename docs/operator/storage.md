@@ -283,11 +283,11 @@ For as long as the response is open the node keeps that sorted create list (a he
 
 Each wave holds the `--heavy-sh-creates` turn and the store-read budget only while it reads, not while it waits on the reader. A reader that leaves a chunk unread for the listener idle timeout ends the response, and its body fails.
 
-`--heavy-sh-creates N` (conf `heavy_sh_creates=`, default **10000**, **0** off) lets one unpaged join with more than N creates, or more than N outputs paying the script, run at a time across the node. A join admitted on its create count takes the turn once its expanded outputs pass N, and holds it until the read returns.
+`--heavy-sh-creates N` (conf `heavy_sh_creates=`, default **10000**, **0** off) lets one SH join, paged history read, or streaming history walk whose creates or accumulated decoded outputs (`create.loc` `n_out`) pass N run at a time across the node. Counted and short-page reads check `--max-sh-creates` before taking the turn when a wave could exceed the cap.
 
 One join near a raised cap of 100000 was measured at 2.1 GiB peak RSS, so several at once can push a small box into swap.
 
-A waiting join holds no blocking-pool thread and no store-read permit: it waits on its request, then runs again holding the turn for that whole request. Lighter joins and paged history do not wait.
+A waiting join holds no blocking-pool thread and no store-read permit: it waits on its request, then runs again holding the turn for that whole request. Lighter joins and pages stay parallel.
 
 Order-of-magnitude costs (mainnet-class SSD; not a warranty):
 

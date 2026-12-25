@@ -157,15 +157,18 @@ pub const SH_JOIN_WAVE_OUTPUTS: u64 = 16_384;
 /// Output-accounting mode for one [`ShWaveScan`].
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum WaveBudget {
-    /// Refuse past `--max-sh-creates` outputs (and single-tx `n_out`), and
-    /// escalate to the heavy turn past `--heavy-sh-creates` outputs.
+    /// Refuse past `--max-sh-creates` outputs paying the script (and single-tx
+    /// `n_out`), and escalate to the heavy turn once accumulated decoded `n_out`
+    /// passes `--heavy-sh-creates`.
     Counted,
     /// A newest-first page no longer than its limit: refuse single-tx `n_out`
     /// and extra outputs paying the script beyond the first of each tx past
-    /// `--max-sh-creates`.
+    /// `--max-sh-creates`, and escalate to the heavy turn once accumulated
+    /// decoded `n_out` passes `--heavy-sh-creates`.
     ShortPage,
     /// Esplora history walk: decode in output-bounded waves with no output
-    /// cap refusal and no mid-scan escalation (heavy turn admitted up front).
+    /// cap refusal; escalates to the heavy turn on create count up front or
+    /// accumulated decoded `n_out` before advancing each step.
     UncappedHeavy,
 }
 
@@ -178,6 +181,7 @@ pub struct ShWaveScan<'q> {
     view: &'q ChainView,
     budget: WaveBudget,
     heavy_held: bool,
+    decoded_outputs: u64,
     outputs: u64,
     extra: u64,
     _admit: Option<JoinAdmit>,
@@ -199,6 +203,7 @@ impl<'q> ShWaveScan<'q> {
             view,
             budget: WaveBudget::Counted,
             heavy_held,
+            decoded_outputs: 0,
             outputs: 0,
             extra: 0,
             _admit: Some(admit),
@@ -220,6 +225,7 @@ impl<'q> ShWaveScan<'q> {
             view,
             budget: WaveBudget::UncappedHeavy,
             heavy_held,
+            decoded_outputs: 0,
             outputs: 0,
             extra: 0,
             _admit: Some(admit),
@@ -247,6 +253,7 @@ impl<'q> ShWaveScan<'q> {
             view,
             budget,
             heavy_held,
+            decoded_outputs: 0,
             outputs: 0,
             extra: 0,
             _admit,
@@ -278,9 +285,62 @@ impl<'q> ShWaveScan<'q> {
         self._admit.is_some()
     }
 
+    fn escalate_heavy(&mut self) -> Result<(), QueryError> {
+        if !self.heavy_held {
+            let turn = self.q.take_heavy_turn()?;
+            self._admit = Some(turn);
+            self.heavy_held = true;
+        }
+        Ok(())
+    }
+
+    /// Take the heavy turn BEFORE decoding `wave_n_out` when crossing
+    /// `--heavy-sh-creates` is guaranteed not to be refused by `--max-sh-creates`.
+    /// When a wave could exceed the output cap, defer escalation until
+    /// [`Self::account_wave`] checks the cap first so doomed reads do not queue
+    /// behind legitimate heavy reads.
+    fn escalate_before_decode(
+        &mut self,
+        chunk_len: usize,
+        wave_n_out: u64,
+    ) -> Result<(), QueryError> {
+        let heavy = self.q.heavy_sh_creates();
+        if self.heavy_held
+            || heavy == 0
+            || self.decoded_outputs.saturating_add(wave_n_out) <= u64::from(heavy)
+        {
+            return Ok(());
+        }
+        let cap = self.q.sh_decode_cap();
+        let may_refuse_cap = match self.budget {
+            WaveBudget::Counted => {
+                cap > 0 && self.outputs.saturating_add(wave_n_out) > u64::from(cap)
+            }
+            WaveBudget::ShortPage => {
+                cap > 0
+                    && self
+                        .extra
+                        .saturating_add(wave_n_out.saturating_sub(chunk_len as u64))
+                        > u64::from(cap)
+            }
+            WaveBudget::UncappedHeavy => false,
+        };
+        if !may_refuse_cap {
+            self.escalate_heavy()?;
+        }
+        Ok(())
+    }
+
     /// Account one expanded wave BEFORE appending it to the caller's output
     /// buffer, keeping peak RAM bounded by one wave past the cap.
-    fn account_wave(&mut self, wave: &[ScriptHashOutpoint]) -> Result<(), QueryError> {
+    /// `--max-sh-creates` continues counting outputs *paying the script*;
+    /// accumulated decoded `n_out` escalates to the heavy turn only after the
+    /// cap check passes so doomed requests do not queue behind heavy reads.
+    fn account_wave(
+        &mut self,
+        wave: &[ScriptHashOutpoint],
+        wave_n_out: u64,
+    ) -> Result<(), QueryError> {
         match self.budget {
             WaveBudget::Counted => {
                 self.outputs = self
@@ -293,21 +353,20 @@ impl<'q> ShWaveScan<'q> {
                         cap,
                     });
                 }
-                let heavy = self.q.heavy_sh_creates();
-                if heavy > 0 && self.outputs > u64::from(heavy) && !self.heavy_held {
-                    let turn = self.q.take_heavy_turn()?;
-                    self._admit = Some(turn);
-                    self.heavy_held = true;
-                }
-                Ok(())
             }
             WaveBudget::ShortPage => {
                 let cap = self.q.sh_decode_cap();
                 self.extra = self.extra.saturating_add(extra_outputs_of(wave));
-                refuse_extra_outputs_past(self.extra, cap)
+                refuse_extra_outputs_past(self.extra, cap)?;
             }
-            WaveBudget::UncappedHeavy => Ok(()),
+            WaveBudget::UncappedHeavy => return Ok(()),
         }
+        self.decoded_outputs = self.decoded_outputs.saturating_add(wave_n_out);
+        let heavy = self.q.heavy_sh_creates();
+        if heavy > 0 && self.decoded_outputs > u64::from(heavy) && !self.heavy_held {
+            self.escalate_heavy()?;
+        }
+        Ok(())
     }
 
     /// Decode `fks` in output-bounded waves under this scan's budget.
@@ -326,9 +385,10 @@ impl<'q> ShWaveScan<'q> {
         q.for_each_create_wave(
             fks,
             |n_out| refuse_tx_outputs_past(n_out, decode_cap),
-            |chunk| {
+            |chunk, wave_n_out| {
+                self.escalate_before_decode(chunk.len(), wave_n_out)?;
                 let wave = q.expand_create_fks_wave(&scripthash, chunk, need)?;
-                self.account_wave(&wave)?;
+                self.account_wave(&wave, wave_n_out)?;
                 creates.extend(wave);
                 Ok(())
             },
@@ -1211,7 +1271,7 @@ impl Query {
         &self,
         fks: &[Fk],
         mut inspect: impl FnMut(u64) -> Result<(), QueryError>,
-        mut wave: impl FnMut(&[Fk]) -> Result<(), QueryError>,
+        mut wave: impl FnMut(&[Fk], u64) -> Result<(), QueryError>,
     ) -> Result<(), QueryError> {
         let wave_budget = self.sh_join_wave_budget();
         for chunk in fks.chunks(SH_JOIN_WAVE) {
@@ -1225,13 +1285,13 @@ impl Query {
                 let n_out = loc.map_or(1, |l| u64::from(l.n_out));
                 inspect(n_out)?;
                 if i > start && decoded.saturating_add(n_out) > wave_budget {
-                    wave(&chunk[start..i])?;
+                    wave(&chunk[start..i], decoded)?;
                     start = i;
                     decoded = 0;
                 }
                 decoded = decoded.saturating_add(n_out);
             }
-            wave(&chunk[start..])?;
+            wave(&chunk[start..], decoded)?;
         }
         Ok(())
     }
@@ -1556,9 +1616,24 @@ impl Query {
         let mut spends_us = 0u128;
         let mut i = 0usize;
         let mut stop_at: Option<usize> = None;
+        let mut decoded_outputs = 0u64;
+        let mut _heavy_turn: Option<JoinAdmit> = None;
+        let heavy = self.heavy_sh_creates();
         while i < fks.len() {
             if stop_at.is_some_and(|end| i >= end) {
                 break;
+            }
+            if heavy > 0 && _heavy_turn.is_none() {
+                let locs = self.store.tx_create_loc_range_batch(&fks[i..i + 1])?;
+                let n_out = locs
+                    .first()
+                    .copied()
+                    .flatten()
+                    .map_or(1, |l| u64::from(l.n_out));
+                decoded_outputs = decoded_outputs.saturating_add(n_out);
+                if decoded_outputs > u64::from(heavy) {
+                    _heavy_turn = Some(self.take_heavy_turn()?);
+                }
             }
             let t_a = std::time::Instant::now();
             let created = self.expand_create_fks_wave(scripthash, &fks[i..i + 1], need)?;
@@ -2809,6 +2884,7 @@ pub struct ShHistoryWalk {
     wave: usize,
     creates: Option<Vec<(u32, Fk)>>,
     next: usize,
+    decoded_outputs: u64,
     held: BTreeMap<(u32, [u8; 32]), Fk>,
     done: bool,
 }
@@ -2822,6 +2898,7 @@ impl ShHistoryWalk {
             wave: wave.max(1),
             creates: None,
             next: 0,
+            decoded_outputs: 0,
             held: BTreeMap::new(),
             done: false,
         }
@@ -2837,15 +2914,32 @@ impl ShHistoryWalk {
             return Ok(None);
         }
         let mut scan = ShWaveScan::uncapped_heavy(q, &self.scripthash, &self.view)?;
-        let creates = match self.creates.take() {
-            Some(creates) => creates,
-            None => Self::creates_by_height(q, &self.scripthash, &self.view)?,
+        if self.creates.is_none() {
+            self.creates = Some(Self::creates_by_height(q, &self.scripthash, &self.view)?);
+        }
+        let (fks, end, frontier) = {
+            let creates = self.creates.as_ref().expect("populated above");
+            let end = self.next.saturating_add(self.wave).min(creates.len());
+            let fks: Vec<Fk> = creates[self.next..end].iter().map(|(_, fk)| *fk).collect();
+            let frontier = creates.get(end).map(|(h, _)| *h);
+            (fks, end, frontier)
         };
-        let end = self.next.saturating_add(self.wave).min(creates.len());
-        let fks: Vec<Fk> = creates[self.next..end].iter().map(|(_, fk)| *fk).collect();
+        let heavy = q.heavy_sh_creates();
+        let mut step_n_out = 0u64;
+        if heavy > 0 && !scan.heavy_held() {
+            for chunk in fks.chunks(SH_JOIN_WAVE) {
+                let locs = q.store.tx_create_loc_range_batch(chunk)?;
+                for loc in locs {
+                    let n_out = loc.map_or(1, |l| u64::from(l.n_out));
+                    step_n_out = step_n_out.saturating_add(n_out);
+                }
+            }
+            if self.decoded_outputs.saturating_add(step_n_out) > u64::from(heavy) {
+                scan.escalate_heavy()?;
+            }
+        }
+        self.decoded_outputs = self.decoded_outputs.saturating_add(step_n_out);
         self.next = end;
-        let frontier = creates.get(end).map(|(h, _)| *h);
-        self.creates = Some(creates);
         // One step's creates decode in output-bounded waves: a wave holds at
         // most the wave budget of decoded outputs, except a create with more
         // outputs than the budget, which the walk does not refuse and decodes

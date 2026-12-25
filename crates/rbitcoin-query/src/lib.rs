@@ -762,8 +762,9 @@ pub struct Query {
     pub genesis_coinbase_fk: std::sync::OnceLock<Fk>,
     /// 0 = unlimited. Electrum + Esplora SH joins refuse above this create count.
     pub max_sh_creates: AtomicU32,
-    /// 0 = off. An unpaged SH join above this create count holds
-    /// [`Self::heavy_sh_join`] for its whole walk.
+    /// 0 = off. SH joins, paged history reads, and streaming history walks
+    /// whose creates or accumulated decoded outputs pass this hold
+    /// [`Self::heavy_sh_join`] for the rest of the read.
     pub heavy_sh_creates: AtomicU32,
     /// Shared API store-read slots ([`ApiReadBudget`]). Tests leave this at
     /// `tokio::sync::Semaphore::MAX_PERMITS`. The node replaces it once
