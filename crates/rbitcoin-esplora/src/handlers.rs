@@ -1030,11 +1030,25 @@ where
             OutspendsAttempt::NeedSettle => {
                 drop(returned_permit);
                 if let Some(mp) = st.mempool.clone() {
-                    let _ = tokio::task::spawn_blocking(move || {
+                    let store = rbitcoin_net::acquire_armed_store_budget().await;
+                    let sh_hold = crate::server::sh_read_hold();
+                    let settled = tokio::task::spawn_blocking(move || {
+                        let _store = store;
+                        let _sh_hold = sh_hold;
                         let _g = rbitcoin_net::BlockingRegion::enter();
-                        let _ = crate::tx_json::pool_settle(Some(&mp));
+                        crate::tx_json::pool_settle(Some(&mp))
                     })
                     .await;
+                    match settled {
+                        Ok(gen) if !gen.is_multiple_of(2) => {
+                            return tx_store_err(StoreError::Stale("chain view moved"));
+                        }
+                        Ok(_) => {}
+                        Err(_) => {
+                            return (StatusCode::INTERNAL_SERVER_ERROR, "outspends join failed")
+                                .into_response();
+                        }
+                    }
                 }
             }
         }

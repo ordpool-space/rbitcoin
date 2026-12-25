@@ -4357,11 +4357,16 @@ async fn outspends_heavy_turn_retry_releases_turn_on_odd_settle_gen() {
     let refused_before = q
         .heavy_turn_refusals
         .load(std::sync::atomic::Ordering::SeqCst);
-    let task = tokio::spawn(rbitcoin_net::with_heavy_turn(
-        Arc::clone(&q.heavy_sh_join),
-        rbitcoin_esplora::internal::post_outspends_by_outpoint(
-            State(st.clone()),
-            axum::body::Bytes::from(big),
+    let budget = rbitcoin_query::ApiReadBudget::new(1, &[rbitcoin_query::ApiSurface::Esplora]);
+    let task = tokio::spawn(rbitcoin_net::with_store_budget(
+        Arc::clone(&budget),
+        rbitcoin_query::ApiSurface::Esplora,
+        rbitcoin_net::with_heavy_turn(
+            Arc::clone(&q.heavy_sh_join),
+            rbitcoin_esplora::internal::post_outspends_by_outpoint(
+                State(st.clone()),
+                axum::body::Bytes::from(big),
+            ),
         ),
     ));
     let deadline = Instant::now() + Duration::from_secs(5);
@@ -4383,10 +4388,13 @@ async fn outspends_heavy_turn_retry_releases_turn_on_odd_settle_gen() {
     let deadline = Instant::now() + Duration::from_secs(5);
     while q.heavy_sh_join.available_permits() != 1
         || st.reply_bytes.available() != st.reply_bytes.total()
+        || budget
+            .try_acquire(rbitcoin_query::ApiSurface::Esplora)
+            .is_some()
     {
         assert!(
             Instant::now() < deadline,
-            "heavy-turn retry held heavy_sh_join across odd settle generation"
+            "heavy-turn retry must release heavy_sh_join and reply_bytes while holding the armed store permit in NeedSettle"
         );
         tokio::time::sleep(Duration::from_millis(5)).await;
     }
