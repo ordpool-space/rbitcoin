@@ -105,6 +105,10 @@ pub fn remove_ingest_files(head_path: &Path) -> Result<(), StoreError> {
     if ahead.exists() {
         std::fs::remove_file(&ahead).map_err(|e| StoreError::io(&ahead, e))?;
     }
+    let tmp = file::tmp_sidecar_path(head_path);
+    if tmp.exists() {
+        std::fs::remove_file(&tmp).map_err(|e| StoreError::io(&tmp, e))?;
+    }
     Ok(())
 }
 
@@ -335,18 +339,46 @@ impl ScriptHashHead {
     pub const SH_SEAL_LOAD: f64 = 0.80;
 
     pub fn create_with_slots(path: impl Into<PathBuf>, slots: u64) -> Result<Self, StoreError> {
+        struct UnlinkOnDrop<'a>(&'a Path, bool);
+        impl Drop for UnlinkOnDrop<'_> {
+            fn drop(&mut self) {
+                if self.1 {
+                    let _ = std::fs::remove_file(self.0);
+                }
+            }
+        }
+
+        let path = path.into();
         let slots = slots.max(2).next_power_of_two();
-        let file = TableFile::create(path, TableKind::HashHead)?;
+        let staging = file::tmp_sidecar_path(&path);
+        let _ = std::fs::remove_file(&staging);
+        let mut cleanup = UnlinkOnDrop(&staging, true);
+
+        // Stage the header, slot reservation, and SHMX footer in a temp file and
+        // rename atomically so a crash never leaves `path` header-only or with a zero footer.
+        let tmp = TableFile::create(&staging, TableKind::HashHead)?;
         let body_bytes = SH_HEAD_SLOT_SIZE as u64 * slots;
         let footer_off = FILE_HEADER_LEN as u64 + body_bytes;
         let need = footer_off + MIX_FOOTER_LEN as u64;
-        file.ensure_capacity(need)?;
-        file.set_logical_len(need)?;
         let mix = MixKey::generate();
         let mut footer = [0u8; MIX_FOOTER_LEN];
         mix.write_footer(&mut footer);
-        file.write_at(footer_off, &footer)?;
-        file.sync_data_only()?;
+        tmp.ensure_capacity(need)?;
+        tmp.write_uncommitted(footer_off, &footer)?;
+        // Sync the footer before publishing the length that names it (`LEN_AFTER_SYNC`).
+        tmp.sync_data_only()?;
+        tmp.set_logical_len(need)?;
+        tmp.flush()?;
+        drop(tmp);
+
+        std::fs::rename(&staging, &path).map_err(|e| StoreError::io(&path, e))?;
+        cleanup.1 = false;
+        if let Some(parent) = path.parent() {
+            if !parent.as_os_str().is_empty() {
+                file::fsync_parent_dir(parent).map_err(|e| StoreError::io(parent, e))?;
+            }
+        }
+        let file = TableFile::open(&path, TableKind::HashHead)?;
         let _ = store_occ_sidecar(file.path(), 0);
         Ok(Self {
             file,
@@ -361,7 +393,8 @@ impl ScriptHashHead {
 
     pub fn open(path: impl Into<PathBuf>) -> Result<Option<Self>, StoreError> {
         let path = path.into();
-        if !path.exists() {
+        let _ = std::fs::remove_file(file::tmp_sidecar_path(&path));
+        if !path.try_exists().map_err(|e| StoreError::io(&path, e))? {
             return Ok(None);
         }
         restore_ahead(&path)?;

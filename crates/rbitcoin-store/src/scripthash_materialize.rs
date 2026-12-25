@@ -1,7 +1,8 @@
 //! Two-scan SH tip extract: unique key16 per shard, then fuse-hit postings.
 //!
-//! Pass 1: each worker owns a contiguous create-fk span and `n_shards` unsized
-//! identity maps (`key16 → pack8 word`; `0` = multi). Cap is
+//! Pass 1 (`collect_keys_from_txs`): each worker owns a contiguous create-fk
+//! span and `n_shards` unsized per-process keyed SipHash-2-4 maps
+//! (`key16 → pack8 word`; `0` = multi). Cap is
 //! [`SH_EXTRACT_WORKER_RAM_BYTES`] (1.5 GiB estimate, 64 B/key). After each
 //! 64 k-fk loc/body batch, spill the largest shard map while over budget
 //! (`SHKSP01` under `keys/NN/`, one writer, 1-slot queue). Status is
@@ -1622,7 +1623,7 @@ pub fn write_multi_fuse_keys(
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent).map_err(|e| StoreError::io(parent, e))?;
     }
-    let (fuse, mix) = SealedFuse8::build_keyed(dupes)?;
+    let (fuse, mix) = SealedFuse8::build_keyed(dupes, dupes.len())?;
     fuse.write_keyed_to(&path, mix)?;
     Ok(dupes.len() as u64)
 }

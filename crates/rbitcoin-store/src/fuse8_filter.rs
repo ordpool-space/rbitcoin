@@ -9,6 +9,7 @@
 //! |--------:|------|
 //! | **1** | Historical: bincode of xorf `BinaryFuse8` (pre in-tree port) — **not** decoded |
 //! | **2** | Explicit LE: seed u64 · seg_len u32 · seg_mask u32 · seg_count_len u32 · fp_len u64 · fps |
+//! | **3** | Same as v2, plus trailing 24 B `SHMX` SipHash-2-4 footer inside `body_len` (`SortedHead` L0 and `multi/NN.fuse8`) |
 //!
 //! Opening a v1 file **refuses** the store. Wipe `store/tx.head` (and
 //! `store/scripthash*` if SH overflow fuses are v1); Class A is kept.
@@ -67,16 +68,19 @@ impl SealedFuse8 {
     /// Build from raw 16-byte keys hashed with a fresh CSPRNG SipHash-2-4 key,
     /// retrying with fresh salts on rare build failure.
     #[doc(hidden)]
-    pub fn build_keyed(keys: &[ShHeadKey]) -> Result<(Self, MixKey), StoreError> {
-        if keys.is_empty() {
-            return Ok((Self::build(&[])?, MixKey::generate()));
-        }
-        let mut hashed = Vec::with_capacity(keys.len());
+    pub fn build_keyed<'a>(
+        keys: impl IntoIterator<Item = &'a ShHeadKey> + Clone,
+        len_hint: usize,
+    ) -> Result<(Self, MixKey), StoreError> {
+        let mut hashed = Vec::with_capacity(len_hint);
         let mut last_err = StoreError::Corrupt("binary fuse8 build failed (dup keys?)");
         for _ in 0..MAX_KEYED_FUSE_SALTS {
             let mix = MixKey::generate();
             hashed.clear();
-            hashed.extend(keys.iter().map(|k| mix.mix(k)));
+            hashed.extend(keys.clone().into_iter().map(|k| mix.mix(k)));
+            if hashed.is_empty() {
+                return Ok((Self::build(&[])?, mix));
+            }
             hashed.sort_unstable();
             hashed.dedup();
             match Self::build(&hashed) {
@@ -122,17 +126,12 @@ impl SealedFuse8 {
         hdr[8..16].copy_from_slice(&body_len.to_le_bytes());
         hdr[16..44].copy_from_slice(&encode_v2_header(&self.filter));
         let mut f = File::create(path).map_err(|e| StoreError::io(path, e))?;
-        f.write_all(&hdr).map_err(|e| StoreError::io(path, e))?;
-        let payload: std::borrow::Cow<'_, [u8]> = match footer {
-            None => std::borrow::Cow::Borrowed(fp),
-            Some(footer) => {
-                let mut buf = Vec::with_capacity(fp.len().saturating_add(footer.len()));
-                buf.extend_from_slice(fp);
-                buf.extend_from_slice(footer);
-                std::borrow::Cow::Owned(buf)
+        let tail = footer.as_ref().map_or(&[][..], |b| &b[..]);
+        for slice in [&hdr[..], fp, tail] {
+            if !slice.is_empty() {
+                f.write_all(slice).map_err(|e| StoreError::io(path, e))?;
             }
-        };
-        f.write_all(&payload).map_err(|e| StoreError::io(path, e))?;
+        }
         f.durable_sync_all().map_err(|e| StoreError::io(path, e))?;
         Ok(())
     }
@@ -145,6 +144,11 @@ impl SealedFuse8 {
     /// Write keyed (v3) layout with trailing `SHMX` SipHash-2-4 footer inside `body_len`.
     #[doc(hidden)]
     pub fn write_keyed_to(&self, path: &Path, mix: MixKey) -> Result<(), StoreError> {
+        if matches!(mix, MixKey::Legacy) {
+            return Err(StoreError::Rejected(
+                "keyed fuse8 v3 requires a keyed SHMX key",
+            ));
+        }
         let mut footer = [0u8; MIX_FOOTER_LEN];
         mix.write_footer(&mut footer);
         self.write_with_footer(path, VERSION_V3, Some(&footer))
@@ -227,7 +231,7 @@ fn open_keyed_file(path: &Path) -> Result<(SealedFuse8, MixKey), StoreError> {
                 let geo = parse_v2_geometry(payload)
                     .map_err(|_| StoreError::Corrupt("fuse8 v2 body unreadable"))?;
                 rbitcoin_log::warn!(
-                    "store: {} is legacy BF8R v2; opening with unkeyed mix (next write emits keyed BF8R v3)",
+                    "store: {} is legacy BF8R v2; opening with unkeyed mix (rebuild with RBITCOIN_SH_FORCE_REBUILD=1 for keyed BF8R v3)",
                     path.display()
                 );
                 (geo, MixKey::Legacy)

@@ -100,8 +100,7 @@ impl SortedHead {
         }
         write_idx(&idx_path(path), &idx)?;
 
-        let fuse_keys: Vec<ShHeadKey> = recs.iter().map(|(k, _)| *k).collect();
-        let (fuse, mix) = SealedFuse8::build_keyed(&fuse_keys)?;
+        let (fuse, mix) = SealedFuse8::build_keyed(recs.iter().map(|(k, _)| k), recs.len())?;
         fuse.write_keyed_to(&fuse_path(path), mix)?;
 
         Self::open(path)
@@ -265,11 +264,6 @@ pub fn pread_file_exact(file: &File, offset: u64, buf: &mut [u8]) -> std::io::Re
 pub fn pwrite_file(file: &File, offset: u64, buf: &[u8]) -> std::io::Result<()> {
     crate::file::handle_pwrite_all(file, std::path::Path::new("scripthash"), offset, buf)
         .map_err(StoreError::into_io)
-}
-
-#[doc(hidden)]
-pub fn fuse_key16(key: &ShHeadKey) -> u64 {
-    MixKey::Legacy.mix(key)
 }
 
 #[doc(hidden)]

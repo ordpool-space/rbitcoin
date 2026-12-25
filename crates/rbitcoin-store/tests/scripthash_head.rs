@@ -849,3 +849,76 @@ fn keyed_slots_vary_across_heads_and_legacy_footerless_soft_opens() {
     assert!(legacy.clear_key(&full).unwrap());
     assert!(legacy.get(&full).unwrap().is_none());
 }
+
+/// `create_with_slots` stages the head and SHMX footer in a temp file, syncs
+/// the footer before publishing length, renames atomically onto `path`, syncs
+/// the parent dir, and `open` reclaims any leftover temp file.
+#[cfg(debug_assertions)]
+#[test]
+fn create_stages_and_renames_atomically_and_open_reclaims_tmp() {
+    use rbitcoin_store::file::{
+        arm_fsync_dir_trace, arm_sync_barrier_trace, arm_write_trace, take_fsynced_dirs,
+        take_sync_barrier_trace, take_write_trace, tmp_sidecar_path, TracedWrite,
+    };
+
+    let dir = rbitcoin_store::testutil::TempDir::labeled("shhead-create-atomic").unwrap();
+    let path = dir.path.join("head");
+    let staging = tmp_sidecar_path(&path);
+    let slots = 8u64;
+    let full_len =
+        FILE_HEADER_LEN as u64 + slots * SH_HEAD_SLOT_SIZE as u64 + MIX_FOOTER_LEN as u64;
+
+    arm_write_trace();
+    arm_sync_barrier_trace(std::slice::from_ref(&staging));
+    arm_fsync_dir_trace();
+    let h = ScriptHashHead::create_with_slots(&path, slots).unwrap();
+    let writes = take_write_trace();
+    let barriers = take_sync_barrier_trace();
+    let synced_dirs = take_fsynced_dirs();
+    assert!(
+        !staging.exists(),
+        "staging temp file must be renamed away on success"
+    );
+    assert!(
+        writes.iter().any(|w| matches!(
+            w,
+            TracedWrite::Write { path: p, .. } if p == &staging
+        )),
+        "expected writes to hit staging temp file, got {writes:?}"
+    );
+    assert!(
+        !writes.iter().any(|w| matches!(
+            w,
+            TracedWrite::Write { path: p, .. } if p == &path
+        )),
+        "create_with_slots must not write directly to the final path: {writes:?}"
+    );
+    let lens: Vec<u64> = barriers
+        .iter()
+        .filter_map(|b| {
+            b.headers
+                .iter()
+                .find(|(p, _)| p == &staging)
+                .map(|(_, len)| *len)
+        })
+        .collect();
+    assert!(
+        lens.len() >= 2 && lens[0] == FILE_HEADER_LEN as u64 && *lens.last().unwrap() == full_len,
+        "expected staging footer sync before length publish sync, got {lens:?}"
+    );
+    assert!(
+        synced_dirs.iter().any(|p| p == &dir.path),
+        "expected parent dir fsync after rename, got {synced_dirs:?}"
+    );
+    drop(h);
+
+    // A crash before rename leaves only the temp file; open returns None and cleans it up.
+    let missing = dir.path.join("never-renamed");
+    let leftover = tmp_sidecar_path(&missing);
+    std::fs::write(&leftover, b"partial").unwrap();
+    assert!(ScriptHashHead::open(&missing).unwrap().is_none());
+    assert!(
+        !leftover.exists(),
+        "open must remove leftover create staging file"
+    );
+}

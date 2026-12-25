@@ -311,7 +311,7 @@ The node does not rebuild the index by itself. An old file stays as it is until 
 
 To rebuild, start once with `--sh-index` and `RBITCOIN_SH_FORCE_REBUILD=1`, and unset the variable once the rebuild has finished. It takes hours on mainnet, and address lookups are unavailable until it is done. The chain is not touched. The same rebuild repairs an index that has already lost payments this way.
 
-**Going back to 0.10.x:** it cannot open a file with a key. A rebuild writes such files, and so can normal running when it merges overflow files. 0.10.x then stops at start with `sh mphf: tag length`, with or without `--sh-index`. On 0.10.3 or 0.10.4, start once with `RBITCOIN_SH_FORCE_REBUILD=1`. On 0.10.0 to 0.10.2, stop the node, remove `store/scripthash*`, and start again. Either way the index is built again from the chain data.
+**Going back to 0.10.x:** it cannot open a file with a key. A rebuild, creating a new ingest file, or sealing/merging overflow files writes such files. 0.10.x then stops at start with `sh mphf: tag length`, `scripthash head slots not power of two`, or `tx.head fuse version` (the last comes from a keyed scripthash `.fuse8` file, not necessarily `tx.head`), with or without `--sh-index`. On 0.10.3 or 0.10.4, start once with `RBITCOIN_SH_FORCE_REBUILD=1`. On 0.10.0 to 0.10.2, stop the node, remove `store/scripthash*`, and start again. Either way the index is built again from the chain data.
 
 ### Abort / resume (tip materialize)
 

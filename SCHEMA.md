@@ -270,7 +270,7 @@ itself changed.
     scripthash.runs              # leftover catalog (key_len=40); discarded at tip
     scripthash.include_hwm       # max create_fk fully in the durable SH index
     scripthash.cold_progress     # SHCOLDP1 cold-materialize resume marker
-    scripthash.unsorted/keys/NN/  # pass 1 dir of SHKSP01 spills (000000…); merge identity-map fold + one walk to head+multi fuse, unlinks; DONE.keys=SHKEYS02 last_fk marker
+    scripthash.unsorted/keys/NN/  # pass 1 dir of SHKSP01 spills (000000…); merge keyed-map fold + one walk to head+multi fuse, unlinks; DONE.keys=SHKEYS02 last_fk marker
     scripthash.unsorted/multi/NN.fuse8  # throwaway fuse8 of 0xFFFF keys for pass 2
     scripthash.unsorted/post/NN/  # pass 2 dir of SHPST01 spills (000000…); pack folds to one map then slot_for_key16 + 2+ body; DONE.post=SHPOST02 last_fk; unlinked after pack
     # previous DONE / 24 B NN (SHUNSRT3) with no SHKEYS02 is wiped and pass 1 restarts; no SCHEMA_VERSION bump

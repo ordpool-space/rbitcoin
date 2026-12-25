@@ -75,7 +75,7 @@ on-path getdata) and path high water at or within 1 of max peer height
 peer advertises a taller chain), or a proven header walk at the tip that
 no connected peer can extend. Competing
 `hash_height` and leftover explore getdata are not remainder. Tip entry
-bulk-materializes SH (two Class A `txout` scans → identity-map key spills
+bulk-materializes SH (two Class A `txout` scans → keyed-map key spills
 then fuse-hit postings → BDZ `scripthash.head/NN`; extract workers capped at
 one per 1.5 GiB free RAM, cgroup limit included). During materialize, each `scripthash.body/NN`
 is one writer: the pack worker that took shard `NN` off the queue. Overflow body

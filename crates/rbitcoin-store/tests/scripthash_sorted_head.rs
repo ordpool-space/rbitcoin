@@ -269,8 +269,15 @@ fn sorted_head_v3_keyed_and_legacy_v2_soft_open() {
         "distinct writes must use distinct CSPRNG SipHash keys"
     );
 
-    // v2-only reader (tx.head path) fails closed on BF8R v3.
+    // v2-only reader (tx.head path) fails closed on BF8R v3, and Legacy key is rejected for v3 write.
     assert!(SealedFuse8::read_from(&fuse_path(&p1)).is_err());
+    assert!(SealedFuse8::build(&[1, 2, 3])
+        .unwrap()
+        .write_keyed_to(
+            &dir.path.join("legacy-key-rejected.fuse8"),
+            rbitcoin_store::scripthash_mphf::MixKey::Legacy
+        )
+        .is_err());
 
     // Corrupt v3 SHMX magic/version/length reject on open.
     let mut bad = f1.clone();
@@ -287,8 +294,11 @@ fn sorted_head_v3_keyed_and_legacy_v2_soft_open() {
     std::fs::write(fuse_path(&p1), &bad).unwrap();
     assert!(SortedHead::open(&p1).is_err());
 
-    // Legacy BF8R v2 filter built with unkeyed fuse_key16 soft-opens cleanly.
-    let mut legacy_keys: Vec<u64> = data.iter().map(|(k, _)| fuse_key16(k)).collect();
+    // Legacy BF8R v2 filter built with unkeyed mix_key16 soft-opens cleanly.
+    let mut legacy_keys: Vec<u64> = data
+        .iter()
+        .map(|(k, _)| rbitcoin_store::scripthash_mphf::mix_key16(k))
+        .collect();
     legacy_keys.sort_unstable();
     legacy_keys.dedup();
     SealedFuse8::build(&legacy_keys)
