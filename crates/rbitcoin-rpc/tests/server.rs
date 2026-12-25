@@ -4899,51 +4899,111 @@ async fn rest_entry_holds_queue_on_drop_and_reserves_budget_before_build() {
         tokio::time::sleep(Duration::from_millis(5)).await;
     }
 
-    // 2. When rest_reply_bytes cannot cover the pre-build upper-bound estimate,
-    //    each route refuses with 503 without calling dispatch_rest.
-    let mut tight = rest_budget_state(Arc::clone(&ctx), BUDGET);
-    tight.rest_reply_bytes = ReplyBytes::with_wait(BUDGET, Duration::from_millis(100));
-    let hold = tight.rest_reply_bytes.try_take(1).expect("hold 1 B");
+    // 2. Small/missing requests do NOT reserve 64 MiB and succeed while
+    //    another reply holds part of the budget.
     let zero = "00".repeat(32);
-    for uri in [
-        format!("/rest/block/{zero}.bin?p11_1=nobuild"),
-        format!("/rest/block/{zero}.json?p11_1=nobuild"),
-        format!("/rest/block/notxdetails/{zero}.json?p11_1=nobuild"),
-        format!("/rest/tx/{zero}.hex?p11_1=nobuild"),
-        format!("/rest/tx/{zero}.json?p11_1=nobuild"),
-        "/rest/mempool/contents.json?verbose=true&p11_1=nobuild".to_string(),
-        "/rest/mempool/contents.json?verbose=false&p11_1=nobuild".to_string(),
-        format!("/rest/getutxos/checkmempool/{zero}-0.json?p11_1=nobuild"),
-        format!("/rest/headers/2000/{zero}.json?p11_1=nobuild"),
-    ] {
-        let refused = rest_entry(
-            State(tight.clone()),
-            axum::http::Request::get(&uri)
+    {
+        let conc = rest_budget_state(Arc::clone(&ctx), 1024 * 1024);
+        let hold_part = conc.rest_reply_bytes.try_take(256 * 1024).expect("hold");
+        let tx_miss = rest_entry(
+            State(conc.clone()),
+            axum::http::Request::get(format!("/rest/tx/{zero}.json"))
                 .body(Body::empty())
                 .expect("request"),
         )
         .await;
         assert_eq!(
-            refused.status(),
-            StatusCode::SERVICE_UNAVAILABLE,
-            "{uri} must refuse before build"
+            tx_miss.status(),
+            StatusCode::NOT_FOUND,
+            "missing tx.json must not reserve full budget"
         );
+        let info_ok = rest_entry(
+            State(conc.clone()),
+            axum::http::Request::get("/rest/chaininfo.json")
+                .body(Body::empty())
+                .expect("request"),
+        )
+        .await;
+        assert_eq!(info_ok.status(), StatusCode::OK);
+        let utxo_ok = rest_entry(
+            State(conc.clone()),
+            axum::http::Request::get(format!("/rest/getutxos/checkmempool/{zero}-0.json"))
+                .body(Body::empty())
+                .expect("request"),
+        )
+        .await;
+        assert_eq!(
+            utxo_ok.status(),
+            StatusCode::OK,
+            "1-outpoint getutxos.json must not reserve full budget"
+        );
+        let bad_hdr = rest_entry(
+            State(conc.clone()),
+            axum::http::Request::get(format!("/rest/headers/1/{}.bin", "z".repeat(200)))
+                .body(Body::empty())
+                .expect("request"),
+        )
+        .await;
+        assert_eq!(
+            bad_hdr.status(),
+            StatusCode::BAD_REQUEST,
+            "long malformed header hash must return 400 cleanly without panic"
+        );
+        drop(info_ok);
+        drop(utxo_ok);
+        drop(bad_hdr);
+        drop(tx_miss);
+        drop(hold_part);
+        assert_eq!(conc.rest_reply_bytes.available(), 1024 * 1024);
     }
-    assert_eq!(
-        calls.load(Ordering::SeqCst),
-        0,
-        "REST requests must refuse before dispatch_rest when estimate does not fit"
-    );
-    drop(hold);
-    let ok = rest_entry(
+
+    // 3. When a route's metadata/header bound exceeds available budget, it
+    //    refuses with 503 without calling dispatch_rest.
+    let mut tight = rest_budget_state(Arc::clone(&ctx), BUDGET);
+    tight.rest_reply_bytes = ReplyBytes::with_wait(BUDGET, Duration::from_millis(100));
+    let hold = tight.rest_reply_bytes.try_take(1).expect("hold 1 B");
+    let refused = rest_entry(
         State(tight.clone()),
-        axum::http::Request::get("/rest/chaininfo.json")
+        axum::http::Request::get(format!("/rest/headers/2000/{zero}.json?p11_1=nobuild"))
             .body(Body::empty())
             .expect("request"),
     )
     .await;
+    assert_eq!(
+        refused.status(),
+        StatusCode::SERVICE_UNAVAILABLE,
+        "headers/2000.json must refuse before build when bound exceeds budget"
+    );
+    assert_eq!(
+        calls.load(Ordering::SeqCst),
+        0,
+        "REST request must refuse before dispatch_rest when bound does not fit"
+    );
+    drop(hold);
+
+    // 4. While the REST store-read budget is held, a queued REST request does
+    //    NOT hold rest_reply_bytes.
+    ctx.query.set_api_read_budget(2);
+    let sb = ctx.query.api_read_budget();
+    let hold_store = sb.acquire(rbitcoin_query::ApiSurface::Rest).await;
+    let st_sb = rest_budget_state(Arc::clone(&ctx), BUDGET);
+    let queued = tokio::spawn(rest_entry(
+        State(st_sb.clone()),
+        axum::http::Request::get("/rest/chaininfo.json")
+            .body(Body::empty())
+            .expect("request"),
+    ));
+    wait_for_store_budget(&ctx).await;
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert_eq!(
+        st_sb.rest_reply_bytes.available(),
+        BUDGET,
+        "REST request waiting on store budget must not hold reply bytes"
+    );
+    drop(hold_store);
+    let ok = queued.await.unwrap();
     assert_eq!(ok.status(), StatusCode::OK);
-    let held = BUDGET - tight.rest_reply_bytes.available();
+    let held = BUDGET - st_sb.rest_reply_bytes.available();
     let bytes = axum::body::to_bytes(ok.into_body(), BUDGET).await.unwrap();
     assert_eq!(
         held,
@@ -4951,5 +5011,5 @@ async fn rest_entry_holds_queue_on_drop_and_reserves_budget_before_build() {
         "REST reply permit must shrink to exact body.len() after build"
     );
     drop(bytes);
-    assert_eq!(tight.rest_reply_bytes.available(), BUDGET);
+    assert_eq!(st_sb.rest_reply_bytes.available(), BUDGET);
 }

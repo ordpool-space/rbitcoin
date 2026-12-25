@@ -424,76 +424,173 @@ pub fn rpc_app(state: AppState) -> Router {
         .with_state(state)
 }
 
-/// Conservative pre-build reply-byte upper bound for a REST request path.
-/// `ReplyBytes::want` clamps estimates above the configured total budget.
-fn rest_reply_estimate(path: &str, _query: &str) -> usize {
-    use crate::methods::rest::{split_format, RestFmt, MAX_REST_HEADERS};
+/// Route-level byte estimate that needs no store/mempool lookup, or `None`
+/// when Phase-1 metadata sizing should inspect the pool or store first.
+fn rest_reply_estimate_static(path: &str) -> Option<usize> {
+    use crate::methods::rest::{split_format, RestFmt, MAX_GETUTXOS, MAX_REST_HEADERS};
     const KIB: usize = 1024;
-    const MIB: usize = 1024 * 1024;
-    let path = path.split('?').next().unwrap_or(path);
-    let rest = path
+    let err_floor = path.len().saturating_add(256);
+    let path_no_q = path.split('?').next().unwrap_or(path);
+    let rest = path_no_q
         .strip_prefix("/rest/")
-        .or_else(|| path.strip_prefix("/rest"))
-        .unwrap_or(path)
+        .or_else(|| path_no_q.strip_prefix("/rest"))
+        .unwrap_or(path_no_q)
         .trim_start_matches('/');
     let Some((fmt, param)) = split_format(rest) else {
-        return 64 * KIB;
+        return Some((64 * KIB).max(err_floor));
     };
     if let Some(hdr_rest) = param.strip_prefix("headers/") {
         let Some((count_s, _)) = hdr_rest.split_once('/') else {
-            return 64 * KIB;
+            return Some(err_floor);
         };
         let Ok(count) = count_s.parse::<usize>() else {
-            return 64 * KIB;
+            return Some(err_floor);
         };
         if !(1..=MAX_REST_HEADERS as usize).contains(&count) {
-            return 64 * KIB;
+            return Some(err_floor);
         }
-        return match fmt {
-            RestFmt::Bin => count * 80,
-            RestFmt::Hex => count * 160 + 1,
-            RestFmt::Json => count * 1024 + 64,
+        let est = match fmt {
+            RestFmt::Bin => count.saturating_mul(80),
+            RestFmt::Hex => count.saturating_mul(160).saturating_add(1),
+            RestFmt::Json => count.saturating_mul(1024).saturating_add(64),
         };
-    }
-    if param.starts_with("block/notxdetails/") {
-        return match fmt {
-            RestFmt::Bin => 4 * MIB,
-            RestFmt::Hex => 8 * MIB,
-            RestFmt::Json => 2 * MIB,
-        };
-    }
-    if param.starts_with("block/") {
-        return match fmt {
-            RestFmt::Bin => 4 * MIB,
-            RestFmt::Hex => 8 * MIB,
-            RestFmt::Json => REST_REPLY_BYTES,
-        };
-    }
-    if param.starts_with("tx/") {
-        return match fmt {
-            RestFmt::Bin => 4 * MIB,
-            RestFmt::Hex => 8 * MIB,
-            RestFmt::Json => REST_REPLY_BYTES,
-        };
-    }
-    if param == "mempool/contents" && fmt == RestFmt::Json {
-        return REST_REPLY_BYTES;
+        return Some(est.max(err_floor));
     }
     if param == "getutxos" || param.starts_with("getutxos/") {
-        return match fmt {
-            RestFmt::Bin => 4 * MIB,
-            RestFmt::Hex => 8 * MIB,
-            RestFmt::Json => REST_REPLY_BYTES,
-        };
+        if fmt != RestFmt::Json {
+            return Some((64 * KIB).max(err_floor));
+        }
+        let segs = param
+            .strip_prefix("getutxos/")
+            .unwrap_or("")
+            .split('/')
+            .filter(|s| !s.is_empty() && *s != "checkmempool")
+            .count()
+            .clamp(1, MAX_GETUTXOS);
+        return Some(segs.saturating_mul(64 * KIB).max(err_floor));
     }
-    if param.starts_with("blockfilter/") {
-        return match fmt {
-            RestFmt::Bin => 4 * MIB,
-            RestFmt::Hex => 8 * MIB,
-            RestFmt::Json => 8 * MIB,
-        };
+    if param.starts_with("block/notxdetails/")
+        || param.starts_with("block/")
+        || param.starts_with("tx/")
+        || param.starts_with("blockfilter/")
+        || (param == "mempool/contents" && fmt == RestFmt::Json)
+    {
+        return None;
     }
-    64 * KIB
+    Some((64 * KIB).max(err_floor))
+}
+
+fn rest_reply_estimate_meta(ctx: &crate::methods::RpcContext, path: &str, query: &str) -> usize {
+    use crate::methods::parse_hash32_display;
+    use crate::methods::rest::{query_flag, split_format, RestFmt};
+    use bitcoin::hashes::Hash as _;
+    const MIB: usize = 1024 * 1024;
+    let err_floor = path.len().saturating_add(256);
+    let path_no_q = path.split('?').next().unwrap_or(path);
+    let rest = path_no_q
+        .strip_prefix("/rest/")
+        .or_else(|| path_no_q.strip_prefix("/rest"))
+        .unwrap_or(path_no_q)
+        .trim_start_matches('/');
+    let Some((fmt, param)) = split_format(rest) else {
+        return err_floor;
+    };
+    if param == "mempool/contents" && fmt == RestFmt::Json {
+        let verbose = query_flag(query, "verbose", true).unwrap_or(true);
+        let n = ctx.mempool.live_count();
+        let per = if verbose { 4096 } else { 67 };
+        return n.saturating_mul(per).saturating_add(256).max(err_floor);
+    }
+    if let Some(hex) = param.strip_prefix("tx/") {
+        let Ok(hash) = parse_hash32_display(hex) else {
+            return err_floor;
+        };
+        let tid = bitcoin::Txid::from_byte_array(hash);
+        let raw = if let Some((_, weight)) = ctx.mempool.get_live_meta(&tid) {
+            weight as usize
+        } else if let Ok(Some(fk)) = ctx.query.tx_fk_by_txid(&hash) {
+            ctx.query
+                .txstat_row(fk)
+                .ok()
+                .flatten()
+                .map_or(4 * MIB, |r| r.size() as usize)
+        } else {
+            return err_floor;
+        };
+        let est = match fmt {
+            RestFmt::Bin => raw.saturating_add(64),
+            RestFmt::Hex => raw.saturating_mul(2).saturating_add(64),
+            RestFmt::Json => raw.saturating_mul(12).saturating_add(4096),
+        };
+        return est.max(err_floor);
+    }
+    if let Some(hex) = param.strip_prefix("blockfilter/") {
+        let hash_s = hex.rsplit('/').next().unwrap_or(hex);
+        let Ok(hash) = parse_hash32_display(hash_s) else {
+            return err_floor;
+        };
+        let Ok(Some((header_fk, _))) = ctx.query.get_header_by_hash(&hash) else {
+            return err_floor;
+        };
+        let blk_bytes = ctx
+            .query
+            .stamped_block_size_weight(header_fk)
+            .ok()
+            .flatten()
+            .map_or(4 * MIB, |(sz, _)| sz as usize);
+        let est = match fmt {
+            RestFmt::Bin => blk_bytes.saturating_add(64),
+            RestFmt::Hex | RestFmt::Json => blk_bytes.saturating_mul(2).saturating_add(64),
+        };
+        return est.max(err_floor);
+    }
+    let (notx, hex) = if let Some(h) = param.strip_prefix("block/notxdetails/") {
+        (true, h)
+    } else if let Some(h) = param.strip_prefix("block/") {
+        (false, h)
+    } else {
+        return err_floor;
+    };
+    let Ok(hash) = parse_hash32_display(hex) else {
+        return err_floor;
+    };
+    let (blk_bytes, n_tx) = match ctx.query.get_header_by_hash(&hash) {
+        Ok(Some((header_fk, _))) => {
+            let n_tx = ctx
+                .query
+                .store()
+                .header_txs
+                .get_range(header_fk)
+                .ok()
+                .flatten()
+                .map_or(0usize, |(_, n)| n as usize);
+            let blk_bytes = ctx
+                .query
+                .stamped_block_size_weight(header_fk)
+                .ok()
+                .flatten()
+                .map_or(4 * MIB, |(sz, _)| sz as usize);
+            (blk_bytes, n_tx)
+        }
+        Ok(None) => {
+            let typed = bitcoin::BlockHash::from_byte_array(hash);
+            let Some(blk) = ctx.chain.held_body(&typed) else {
+                return err_floor;
+            };
+            (blk.total_size(), blk.txdata.len())
+        }
+        Err(_) => return err_floor,
+    };
+    let est = match fmt {
+        RestFmt::Bin => blk_bytes.saturating_add(64),
+        RestFmt::Hex => blk_bytes.saturating_mul(2).saturating_add(64),
+        RestFmt::Json if notx => n_tx
+            .saturating_mul(67)
+            .saturating_add(blk_bytes.saturating_mul(2))
+            .saturating_add(4096),
+        RestFmt::Json => blk_bytes.saturating_mul(12).saturating_add(4096),
+    };
+    est.max(err_floor)
 }
 
 #[cfg(debug_assertions)]
@@ -530,17 +627,59 @@ pub async fn rest_entry(State(state): State<AppState>, req: axum::extract::Reque
     let Ok(rest_permit) = Arc::clone(&state.rest_queue).try_acquire_owned() else {
         return rest_queue_full();
     };
-    let deadline = state.rest_reply_bytes.deadline();
-    let estimate = rest_reply_estimate(&path, &query);
-    let Some(reply_permit) = state
-        .rest_reply_bytes
-        .take_or_unpin_until(estimate, deadline, || {})
-        .await
-    else {
-        return rest_queue_full();
-    };
     let ctx = Arc::clone(&state.ctx);
-    let store_permit = acquire_store_budget(&ctx, ApiSurface::Rest).await;
+    let (bound, rest_permit) = if let Some(est) = rest_reply_estimate_static(&path) {
+        (est, rest_permit)
+    } else {
+        let meta_store = acquire_store_budget(&ctx, ApiSurface::Rest).await;
+        let ctx_m = Arc::clone(&ctx);
+        let path_m = path.clone();
+        let query_m = query.clone();
+        let Ok((est, rest_permit)) = tokio::task::spawn_blocking(move || {
+            let _g = BlockingRegion::enter();
+            let _store = meta_store;
+            let est = rest_reply_estimate_meta(&ctx_m, &path_m, &query_m);
+            (est, rest_permit)
+        })
+        .await
+        else {
+            return (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                [(header::CONTENT_TYPE, "text/plain")],
+                b"rest failed\n".to_vec(),
+            )
+                .into_response();
+        };
+        (est, rest_permit)
+    };
+    let deadline = state.rest_reply_bytes.deadline();
+    let (reply_permit, store_permit) = loop {
+        let Some(rp) = state
+            .rest_reply_bytes
+            .take_or_unpin_until(bound, deadline, || {})
+            .await
+        else {
+            return rest_queue_full();
+        };
+        if let Some(sp) = ctx.query.api_read_budget().try_acquire(ApiSurface::Rest) {
+            break (rp, sp);
+        }
+        // Never hold reply_bytes while waiting for the store-read budget.
+        drop(rp);
+        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+        if remaining.is_zero() {
+            return rest_queue_full();
+        }
+        let Ok(sp) =
+            tokio::time::timeout(remaining, acquire_store_budget(&ctx, ApiSurface::Rest)).await
+        else {
+            return rest_queue_full();
+        };
+        if let Some(rp) = state.rest_reply_bytes.try_take(bound) {
+            break (rp, sp);
+        }
+        drop(sp);
+    };
     let Ok((reply, _rest_permit, reply_permit)) = tokio::task::spawn_blocking(move || {
         let _g = BlockingRegion::enter();
         let _store = store_permit;
@@ -563,10 +702,6 @@ pub async fn rest_entry(State(state): State<AppState>, req: axum::extract::Reque
         )
             .into_response();
     };
-    debug_assert!(
-        reply.body.len() <= reply_permit.num_permits()
-            || reply_permit.num_permits() >= state.rest_reply_bytes.total()
-    );
     let Some(reply_permit) = state
         .rest_reply_bytes
         .adjust_until(reply_permit, reply.body.len(), deadline, || {})
