@@ -301,10 +301,12 @@ Tip-follow readiness is **independent** of SH materialize (`tip_follow_ready` â‰
 
 Up to 0.10.x, a sealed index file finds a script by a 64-bit value that anyone can compute. Two scripts with the same value can be made on purpose. Paying both can make index builds fail, or make payments to them go missing from address lookups. Chain validation is not affected. From 0.11, each new file has its own random key, so such a pair cannot be prepared.
 
-After an upgrade the old files still work, and each logs this at every start:
+After an upgrade the old files still work, and each logs a warning at every start:
 
 ```text
 store: <file> is an address index file from 0.10.x or earlier. It still works, but has no random key. An index rebuild (RBITCOIN_SH_FORCE_REBUILD=1) replaces every such file. See "Address index files from 0.10.x" in docs/operator/storage.md
+store: <file> has no SHMX footer; opening with legacy unkeyed FNV-1a slots (new heads write keyed SHMX)
+store: <file> is legacy BF8R v2; opening with unkeyed mix (rebuild with RBITCOIN_SH_FORCE_REBUILD=1 for keyed BF8R v3)
 ```
 
 The node does not rebuild the index by itself. An old file stays as it is until you do, and only new files get a key. An attack takes deliberate work and none is known, so waiting for a convenient time is reasonable.

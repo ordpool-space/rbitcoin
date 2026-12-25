@@ -385,20 +385,6 @@ fn zero_pages(path: &std::path::Path, pages: &[u64]) {
     file.sync_all().unwrap();
 }
 
-/// Collect the 4 KiB blocks the write covers, computed from the keys, not the sidecar.
-fn ahead_block_pages(h: &ScriptHashHead, keys: &[[u8; 32]], slots: u64) -> Vec<u64> {
-    let mut pages = Vec::new();
-    for key in keys {
-        let chunk = h.hash_slot_of(&ScriptHashHead::to_key(key), slots) / SLOTS_PER_CHUNK;
-        for page in chunk_pages(chunk, slots) {
-            if !pages.contains(&page) {
-                pages.push(page);
-            }
-        }
-    }
-    pages
-}
-
 #[test]
 fn torn_chunk_restores_from_ahead_image() {
     let path = std::env::temp_dir().join(format!(
@@ -433,7 +419,11 @@ fn torn_chunk_restores_from_ahead_image() {
                 .is_err(),
             "the failpoint must stop before the chunk pwrite"
         );
-        ahead_block_pages(&h, &[keys[100]], 256)
+        // Zero the pages of the landing slot (which may wrap into the other chunk),
+        // not the home slot.
+        let all_k16: Vec<_> = keys.iter().map(ScriptHashHead::to_key).collect();
+        let landing_slot = h.assign_empty_slots_for(256, &all_k16).unwrap()[100];
+        chunk_pages(landing_slot / SLOTS_PER_CHUNK, 256)
     };
     zero_pages(&path, &pages_to_zero);
     let h = ScriptHashHead::open(&path).unwrap().expect("live head");
@@ -906,10 +896,13 @@ fn create_stages_and_renames_atomically_and_open_reclaims_tmp() {
         lens.len() >= 2 && lens[0] == FILE_HEADER_LEN as u64 && *lens.last().unwrap() == full_len,
         "expected staging footer sync before length publish sync, got {lens:?}"
     );
+    #[cfg(unix)]
     assert!(
         synced_dirs.iter().any(|p| p == &dir.path),
         "expected parent dir fsync after rename, got {synced_dirs:?}"
     );
+    #[cfg(not(unix))]
+    let _ = synced_dirs;
     drop(h);
 
     // A crash before rename leaves only the temp file; open returns None and cleans it up.
