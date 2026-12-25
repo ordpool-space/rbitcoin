@@ -858,6 +858,94 @@ pub struct OutspendsPageQuery {
     pub start_index: Option<String>,
 }
 
+/// Conservative initial byte estimate for an outspends JSON reply:
+/// each slot is at least `{"spent":false}` (15 B) + `,` (1 B) = 16 B,
+/// plus array framing (`[]` + `,` = 3 B per inner array + 2 B outer).
+pub(crate) fn outspends_initial_bytes(slots: u64, arrays: usize) -> usize {
+    let slot_bytes = usize::try_from(slots.saturating_mul(16)).unwrap_or(usize::MAX);
+    slot_bytes.saturating_add(arrays.saturating_mul(3).saturating_add(2))
+}
+
+pub(crate) async fn finish_outspends_reply(
+    st: &AppState,
+    body: Vec<u8>,
+    view: Option<rbitcoin_query::ChainView>,
+    permit: tokio::sync::OwnedSemaphorePermit,
+    deadline: tokio::time::Instant,
+) -> Response {
+    let Some(permit) = st
+        .reply_bytes
+        .adjust_until(permit, body.len(), deadline, || st.unpin_reply_caches())
+        .await
+    else {
+        return (StatusCode::SERVICE_UNAVAILABLE, "reply budget exceeded").into_response();
+    };
+    let shared = st.reply_bytes.share(body, permit);
+    maybe_attach_view(crate::server::shared_json_response(shared), view)
+}
+
+fn resolve_tx_outspends_plan(
+    st: &AppState,
+    txid_hex: &str,
+    asof: Option<[u8; 32]>,
+    start: Option<u32>,
+) -> Result<([u8; 32], u64, u32, u32), Response> {
+    let txid = hash_or_400(txid_hex)?;
+    let settle0 = settle_unless_asof(st.mempool.as_deref(), asof);
+    let fk = match st.query.tx_fk_by_txid(&txid) {
+        Ok(Some(fk)) if asof.is_none() => match stored_tx_listing(st, fk, &txid, settle0) {
+            Ok(Listing::Gone) => return Err(tx_not_found()),
+            Ok(_) => Some(fk),
+            Err(e) => return Err(tx_store_err(e)),
+        },
+        Ok(v) => v,
+        Err(e) => return Err(tx_store_err(e)),
+    };
+    let nout = if let Some(fk) = fk {
+        confirmed_output_count(&st.query, fk).map_err(tx_store_err)?
+    } else {
+        if asof.is_some() {
+            return Err(tx_not_found());
+        }
+        let mp = st.mempool.as_ref().ok_or_else(tx_not_found)?;
+        let tx = mp
+            .get_tx(&Txid::from_byte_array(txid))
+            .ok_or_else(tx_not_found)?;
+        tx.output.len() as u32
+    };
+    let (first, end) = outspends_page(start, nout)?;
+    Ok((txid, settle0, first, end))
+}
+
+fn build_tx_outspends_body(
+    st: &AppState,
+    txid: &[u8; 32],
+    asof: Option<[u8; 32]>,
+    settle0: u64,
+    first: u32,
+    end: u32,
+) -> Result<(Vec<u8>, Option<rbitcoin_query::ChainView>), Response> {
+    let _turn = outspends_heavy_turn(&st.query, u64::from(end - first)).map_err(tx_store_err)?;
+    let view = pin_or_reject(&st.query, ChainViewKind::Tip, asof)?;
+    let mp = if asof.is_none() {
+        st.mempool.as_deref()
+    } else {
+        None
+    };
+    let mut body = Vec::new();
+    write_outspends_range(
+        &mut body,
+        &st.query,
+        mp,
+        txid,
+        first..end,
+        view.as_ref(),
+        settle0,
+    )
+    .map_err(tx_store_err)?;
+    Ok((body, view))
+}
+
 pub async fn tx_outspends(
     State(st): State<AppState>,
     Path(txid_hex): Path<String>,
@@ -869,71 +957,47 @@ pub async fn tx_outspends(
         Some(Ok(n)) => Some(n),
         Some(Err(_)) => return (StatusCode::BAD_REQUEST, "invalid start_index").into_response(),
     };
-    spawn_join(move || {
-        let txid = match hash_or_400(&txid_hex) {
-            Ok(h) => h,
-            Err(r) => return r,
-        };
-        let settle0 = settle_unless_asof(st.mempool.as_deref(), asof);
-        let fk = match st.query.tx_fk_by_txid(&txid) {
-            Ok(Some(fk)) if asof.is_none() => match stored_tx_listing(&st, fk, &txid, settle0) {
-                Ok(Listing::Gone) => return tx_not_found(),
-                Ok(_) => Some(fk),
-                Err(e) => return tx_store_err(e),
-            },
-            Ok(v) => v,
-            Err(e) => return tx_store_err(e),
-        };
-        let nout = if let Some(fk) = fk {
-            match confirmed_output_count(&st.query, fk) {
-                Ok(n) => n,
-                Err(e) => return tx_store_err(e),
-            }
-        } else {
-            if asof.is_some() {
-                return tx_not_found();
-            }
-            let Some(mp) = st.mempool.as_ref() else {
-                return tx_not_found();
-            };
-            let tid = Txid::from_byte_array(txid);
-            let Some(tx) = mp.get_tx(&tid) else {
-                return tx_not_found();
-            };
-            tx.output.len() as u32
-        };
-        let (first, end) = match outspends_page(start, nout) {
-            Ok(r) => r,
-            Err(r) => return r,
-        };
-        let _turn = match outspends_heavy_turn(&st.query, u64::from(end - first)) {
-            Ok(t) => t,
-            Err(e) => return tx_store_err(e),
-        };
-        let view = match pin_or_reject(&st.query, ChainViewKind::Tip, asof) {
-            Ok(v) => v,
-            Err(r) => return r,
-        };
-        let mp = if asof.is_none() {
-            st.mempool.as_deref()
-        } else {
-            None
-        };
-        let mut body = Vec::new();
-        if let Err(e) = write_outspends_range(
-            &mut body,
-            &st.query,
-            mp,
-            &txid,
-            first..end,
-            view.as_ref(),
-            settle0,
-        ) {
-            return tx_store_err(e);
-        }
-        maybe_attach_view(crate::server::json_bytes_reply(body), view)
+    let st_plan = st.clone();
+    let Ok(plan) =
+        store_blocking(move |_| resolve_tx_outspends_plan(&st_plan, &txid_hex, asof, start)).await
+    else {
+        return (StatusCode::INTERNAL_SERVER_ERROR, "outspends join failed").into_response();
+    };
+    let (txid, settle0, first, end) = match plan {
+        Ok(p) => p,
+        Err(r) => return r,
+    };
+    let deadline = st.reply_bytes.deadline();
+    let Some(permit) = st
+        .reply_bytes
+        .take_or_unpin_until(
+            outspends_initial_bytes(u64::from(end - first), 1),
+            deadline,
+            || st.unpin_reply_caches(),
+        )
+        .await
+    else {
+        return (StatusCode::SERVICE_UNAVAILABLE, "reply budget exceeded").into_response();
+    };
+    let st_build = st.clone();
+    let mut held = Some(permit);
+    let Ok((res, returned_permit)) = store_blocking(move |prev| {
+        let permit = prev.and_then(|(_, p)| p).or_else(|| held.take());
+        let res = build_tx_outspends_body(&st_build, &txid, asof, settle0, first, end);
+        (res, permit)
     })
     .await
+    else {
+        return (StatusCode::INTERNAL_SERVER_ERROR, "outspends join failed").into_response();
+    };
+    let (body, view) = match res {
+        Ok(v) => v,
+        Err(r) => return r,
+    };
+    let Some(permit) = returned_permit else {
+        return (StatusCode::INTERNAL_SERVER_ERROR, "outspends permit lost").into_response();
+    };
+    finish_outspends_reply(&st, body, view, permit, deadline).await
 }
 
 /// A confirmed tx's output count from its `create.loc` row. No output is
@@ -3170,15 +3234,12 @@ pub async fn get_txs_outspends(
     let Some(raw) = q.txids.filter(|s| !s.is_empty()) else {
         return (StatusCode::BAD_REQUEST, "No txids specified").into_response();
     };
-    spawn_join(move || {
-        let parts: Vec<&str> = raw.split(',').collect();
-        if parts.len() > 50 {
-            return (StatusCode::BAD_REQUEST, "Too many txids requested").into_response();
-        }
-        let ids: Vec<Option<[u8; 32]>> = parts.iter().map(|p| parse_hash32(p).ok()).collect();
-        crate::internal::outspends_for_txid_opts(&st, ids)
-    })
-    .await
+    let parts: Vec<&str> = raw.split(',').collect();
+    if parts.len() > 50 {
+        return (StatusCode::BAD_REQUEST, "Too many txids requested").into_response();
+    }
+    let ids: Vec<Option<[u8; 32]>> = parts.iter().map(|p| parse_hash32(p).ok()).collect();
+    crate::internal::outspends_for_txid_opts(&st, ids).await
 }
 
 #[allow(clippy::result_large_err)] // public error enum
