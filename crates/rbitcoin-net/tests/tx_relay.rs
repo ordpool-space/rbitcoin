@@ -12027,3 +12027,175 @@ fn failed_1p1c_pair_never_exposes_parent_before_child_scripts() {
     assert!(hub.contains(&victim_id));
     assert!(!hub.contains(&parent_id));
 }
+
+/// Orphan promotion shares a single `MAX_1P1C_CANDIDATES_PER_PARENT` (3)
+/// budget across all announcers instead of running 3 attempts per announcer.
+#[tokio::test]
+async fn orphan_promote_shares_1p1c_candidate_cap_across_announcers() {
+    let (_store, q, cbs) = pad_cbs(12);
+    let (_dir, hub) = open_relay_hub(q);
+    hub.note_mock_now(1_000);
+    let spk = op_true_script();
+
+    let v2_spend = |prevs: &[OutPoint], outputs: Vec<TxOut>| Transaction {
+        version: Version::TWO,
+        lock_time: LockTime::ZERO,
+        input: prevs
+            .iter()
+            .map(|&previous_output| tx_in_out_rbf(previous_output))
+            .collect(),
+        output: outputs,
+    };
+    let zero_fee_child = |parent_txid: Txid, in_sat: u64| {
+        v2_spend(&[OutPoint::new(parent_txid, 0)], vec![pay_true(in_sat)])
+    };
+    let v2_cpfp = |parent: &Transaction, parent_sat: u64, fund: Txid, fee: u64| {
+        v2_spend(
+            &[
+                OutPoint::new(parent.compute_txid(), 0),
+                OutPoint::new(fund, 0),
+            ],
+            vec![pay_true(parent_sat + COINBASE_SAT - fee)],
+        )
+    };
+
+    // Case 1: peer 1 is primary (no child); peers 2, 3, 4 each park a failing
+    // dust 1p1c child (exhausting the shared budget of 3); peer 5 parks a valid
+    // paying child that must NOT be evaluated.
+    let gp = spend_true(cbs[0], 1_000, spk.clone());
+    let p_sat = COINBASE_SAT - 1_000;
+    let p = zero_fee_child(gp.compute_txid(), p_sat);
+    assert!(matches!(
+        hub.accept_tx_from_async(p.clone(), TxOrigin::Relay(Some(1)))
+            .await,
+        Err(AcceptError::Orphaned { .. })
+    ));
+    let mut bad_txids = Vec::new();
+    for peer_id in 2u64..=4 {
+        hub.orphan_write(|g| g.orphanage.add_announcer(&p.compute_wtxid(), peer_id));
+        let mut bad = v2_cpfp(&p, p_sat, cbs[peer_id as usize - 1], 50_000 + peer_id);
+        bad.output.push(pay_true(0));
+        bad_txids.push(bad.compute_txid());
+        assert!(matches!(
+            hub.accept_tx_from_async(bad, TxOrigin::Relay(Some(peer_id)))
+                .await,
+            Err(AcceptError::Orphaned { .. })
+        ));
+    }
+    hub.orphan_write(|g| g.orphanage.add_announcer(&p.compute_wtxid(), 5));
+    let good_5 = v2_cpfp(&p, p_sat, cbs[4], 50_000);
+    assert!(matches!(
+        hub.accept_tx_from_async(good_5.clone(), TxOrigin::Relay(Some(5)))
+            .await,
+        Err(AcceptError::Orphaned { .. })
+    ));
+    hub.accept_tx_async(gp).await.expect("admit grandparent");
+    assert!(
+        !hub.contains(&p.compute_txid()),
+        "shared 1p1c budget across peers 2..=4 must stop before peer 5"
+    );
+    assert!(!hub.contains(&good_5.compute_txid()));
+    assert!(
+        hub.lock_read().orphanage.contains(&good_5.compute_txid()),
+        "peer 5 child beyond shared budget must never be attempted"
+    );
+    for txid in &bad_txids {
+        assert!(
+            !hub.lock_read().orphanage.contains(txid),
+            "failing 1p1c candidate must have been attempted and dropped"
+        );
+    }
+
+    // Case 2: within the shared cap (peer 7 has 1 failing child, peer 8 has
+    // a valid paying child), peer 8's child IS reached and admitted.
+    let gp2 = spend_true(cbs[5], 1_000, spk);
+    let p2 = zero_fee_child(gp2.compute_txid(), p_sat);
+    assert!(matches!(
+        hub.accept_tx_from_async(p2.clone(), TxOrigin::Relay(Some(6)))
+            .await,
+        Err(AcceptError::Orphaned { .. })
+    ));
+    hub.orphan_write(|g| g.orphanage.add_announcer(&p2.compute_wtxid(), 7));
+    let mut bad_7 = v2_cpfp(&p2, p_sat, cbs[6], 50_001);
+    bad_7.output.push(pay_true(0));
+    assert!(matches!(
+        hub.accept_tx_from_async(bad_7, TxOrigin::Relay(Some(7)))
+            .await,
+        Err(AcceptError::Orphaned { .. })
+    ));
+    hub.orphan_write(|g| g.orphanage.add_announcer(&p2.compute_wtxid(), 8));
+    let good_8 = v2_cpfp(&p2, p_sat, cbs[7], 50_000);
+    assert!(matches!(
+        hub.accept_tx_from_async(good_8.clone(), TxOrigin::Relay(Some(8)))
+            .await,
+        Err(AcceptError::Orphaned { .. })
+    ));
+    hub.accept_tx_async(gp2).await.expect("admit grandparent 2");
+    assert!(
+        hub.contains(&p2.compute_txid()),
+        "valid child within shared 1p1c cap must promote parent"
+    );
+    assert!(hub.contains(&good_8.compute_txid()));
+}
+
+/// `take_released_invs` bounds total scanned rows (live or dead) by `limit`
+/// without rewinding past gaps, and `drain_inv_backlog` caps dead-row cleanup
+/// at `INV_DEAD_CLEANUP_MAX` per direction per call.
+#[test]
+fn inv_dead_cleanup_and_scan_are_bounded() {
+    use rbitcoin_net::inv_bucket::InvDirection;
+    use rbitcoin_net::tx_relay::INV_DEAD_CLEANUP_MAX;
+    let (_store, q, _cbs) = pad_cbs(1);
+    let (_dir, hub) = open_relay_hub(q);
+    let total = INV_DEAD_CLEANUP_MAX + 500;
+    {
+        let mut g = hub.inv_buckets.lock().unwrap();
+        for i in 0..total {
+            let mut b = [0u8; 32];
+            b[..8].copy_from_slice(&(i as u64).to_le_bytes());
+            g.push_released(
+                InvDirection::Inbound,
+                Txid::from_byte_array(b),
+                Wtxid::from_byte_array(b),
+            );
+            g.inbound.enqueue(Wtxid::from_byte_array(b), 100);
+        }
+        g.inbound.set_tokens(100.0, 100_000.0);
+    }
+
+    // 1. take_released_invs scans at most `limit` dead rows.
+    let (last, rows) = hub.take_released_invs(InvDirection::Inbound, 0, 10);
+    assert!(rows.is_empty());
+    assert_eq!(last, 10, "scan must stop after 10 dead rows");
+
+    // 2. Pruned gap before dead rows must advance cursor to scanned row, never rewind.
+    {
+        let mut g = hub.inv_buckets.lock().unwrap();
+        for _ in 0..4 {
+            g.released_inbound.pop_first();
+        }
+    }
+    let (last, rows) = hub.take_released_invs(InvDirection::Inbound, 0, 3);
+    assert!(rows.is_empty());
+    assert_eq!(
+        last, 7,
+        "scanning 3 dead rows starting at seq 5 must advance cursor to 7"
+    );
+
+    // 3. drain_inv_backlog drops at most INV_DEAD_CLEANUP_MAX dead entries per
+    //    direction in both backlog and released log per call.
+    hub.drain_inv_backlog(1_000_000);
+    {
+        let g = hub.inv_buckets.lock().unwrap();
+        assert_eq!(
+            g.backlog_len(InvDirection::Inbound),
+            500,
+            "backlog dead cleanup must be capped at INV_DEAD_CLEANUP_MAX"
+        );
+        assert_eq!(
+            g.released_inbound.len(),
+            total - 4 - INV_DEAD_CLEANUP_MAX,
+            "released log dead cleanup must be capped at INV_DEAD_CLEANUP_MAX"
+        );
+    }
+}
