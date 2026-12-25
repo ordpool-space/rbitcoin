@@ -876,23 +876,46 @@ pub(crate) enum OutspendsAttempt {
     Reply(Response),
 }
 
+/// Run `f` under `heavy_turn_job` with `grant` ONLY after `pool_settle` and
+/// planning finish, so `SettleGate::wait_even` never holds `heavy_sh_join` on
+/// either the first attempt or a heavy-turn retry.
+pub(crate) fn with_outspends_turn<F>(
+    grant: Option<tokio::sync::OwnedSemaphorePermit>,
+    f: F,
+) -> OutspendsAttempt
+where
+    F: FnOnce() -> OutspendsAttempt,
+{
+    let (attempt, refused) = rbitcoin_query::scripthash::heavy_turn_job(grant, f);
+    if refused {
+        OutspendsAttempt::NeedHeavyTurn
+    } else {
+        attempt
+    }
+}
+
 /// Run a budgeted outspends build with deadlock-free permit ordering:
 /// - Never builds past `reserved` (unless `reserved >= reply_bytes.total()`).
 ///   If a re-plan grows past `reserved`, returns `NeedBytes` and adjusts the
 ///   permit before retrying the build.
 /// - Never holds `reply_bytes` while queued for `heavy_sh_join`: drops the
-///   reply permit before awaiting the heavy turn.
+///   reply permit before awaiting the heavy turn, and refreshes the reply
+///   deadline once the turn is granted.
 /// - Never waits on `reply_bytes` while holding `heavy_sh_join`: tries a
 ///   non-blocking take when holding the turn and drops the turn before waiting.
+/// - Passes `grant` into `build` so each builder takes the heavy turn only
+///   after `pool_settle` / planning completes.
 pub(crate) async fn run_budgeted_outspends<F>(
     st: &AppState,
     initial_bytes: usize,
     mut build: F,
 ) -> Response
 where
-    F: FnMut(usize, bool) -> OutspendsAttempt + Send + 'static,
+    F: FnMut(usize, bool, Option<tokio::sync::OwnedSemaphorePermit>) -> OutspendsAttempt
+        + Send
+        + 'static,
 {
-    let deadline = st.reply_bytes.deadline();
+    let mut deadline = st.reply_bytes.deadline();
     let mut want_bytes = initial_bytes;
     let mut grant: Option<tokio::sync::OwnedSemaphorePermit> = None;
     let mut permit: Option<tokio::sync::OwnedSemaphorePermit> = None;
@@ -937,13 +960,7 @@ where
             let _store = store;
             let _sh_hold = sh_hold;
             let _g = rbitcoin_net::BlockingRegion::enter();
-            let (attempt, refused) =
-                rbitcoin_query::scripthash::heavy_turn_job(held_turn, || build(reserved, at_cap));
-            let attempt = if refused {
-                OutspendsAttempt::NeedHeavyTurn
-            } else {
-                attempt
-            };
+            let attempt = build(reserved, at_cap, held_turn);
             (build, attempt, held_permit)
         })
         .await
@@ -983,6 +1000,7 @@ where
                 let Ok(turn) = Arc::clone(&st.query.heavy_sh_join).acquire_owned().await else {
                     return (StatusCode::SERVICE_UNAVAILABLE, "heavy turn closed").into_response();
                 };
+                deadline = st.reply_bytes.deadline();
                 grant = Some(turn);
             }
         }
@@ -1048,6 +1066,7 @@ fn build_tx_outspends_attempt(
     start: Option<u32>,
     reserved: usize,
     at_cap: bool,
+    grant: Option<tokio::sync::OwnedSemaphorePermit>,
 ) -> OutspendsAttempt {
     let (txid, settle0, first, end) = match resolve_tx_outspends_plan(st, txid_hex, asof, start) {
         Ok(p) => p,
@@ -1057,32 +1076,34 @@ fn build_tx_outspends_attempt(
     if needed > reserved && !at_cap {
         return OutspendsAttempt::NeedBytes(needed);
     }
-    let _turn = match outspends_heavy_turn(&st.query, u64::from(end - first)) {
-        Ok(t) => t,
-        Err(e) => return OutspendsAttempt::Reply(tx_store_err(e)),
-    };
-    let view = match pin_or_reject(&st.query, ChainViewKind::Tip, asof) {
-        Ok(v) => v,
-        Err(r) => return OutspendsAttempt::Reply(r),
-    };
-    let mp = if asof.is_none() {
-        st.mempool.as_deref()
-    } else {
-        None
-    };
-    let mut body = Vec::new();
-    if let Err(e) = write_outspends_range(
-        &mut body,
-        &st.query,
-        mp,
-        &txid,
-        first..end,
-        view.as_ref(),
-        settle0,
-    ) {
-        return OutspendsAttempt::Reply(tx_store_err(e));
-    }
-    OutspendsAttempt::Done(body, view)
+    with_outspends_turn(grant, || {
+        let _turn = match outspends_heavy_turn(&st.query, u64::from(end - first)) {
+            Ok(t) => t,
+            Err(e) => return OutspendsAttempt::Reply(tx_store_err(e)),
+        };
+        let view = match pin_or_reject(&st.query, ChainViewKind::Tip, asof) {
+            Ok(v) => v,
+            Err(r) => return OutspendsAttempt::Reply(r),
+        };
+        let mp = if asof.is_none() {
+            st.mempool.as_deref()
+        } else {
+            None
+        };
+        let mut body = Vec::new();
+        if let Err(e) = write_outspends_range(
+            &mut body,
+            &st.query,
+            mp,
+            &txid,
+            first..end,
+            view.as_ref(),
+            settle0,
+        ) {
+            return OutspendsAttempt::Reply(tx_store_err(e));
+        }
+        OutspendsAttempt::Done(body, view)
+    })
 }
 
 pub async fn tx_outspends(
@@ -1111,8 +1132,8 @@ pub async fn tx_outspends(
     run_budgeted_outspends(
         &st,
         outspends_initial_bytes(u64::from(end - first), 1),
-        move |reserved, at_cap| {
-            build_tx_outspends_attempt(&st_build, &txid_hex, asof, start, reserved, at_cap)
+        move |reserved, at_cap, grant| {
+            build_tx_outspends_attempt(&st_build, &txid_hex, asof, start, reserved, at_cap, grant)
         },
     )
     .await

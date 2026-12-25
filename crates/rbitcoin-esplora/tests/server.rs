@@ -4210,7 +4210,7 @@ async fn outspends_replan_across_reply_budget_wait() {
     let late2_id = late2_tx.compute_txid().to_byte_array();
     let st_tight = AppState {
         mempool: Some(Arc::clone(&hub)),
-        reply_bytes: ReplyBytes::with_wait(BUDGET, Duration::from_millis(200)),
+        reply_bytes: ReplyBytes::with_wait(BUDGET, Duration::from_secs(2)),
         ..test_app_state(Arc::clone(&q))
     };
     let mut blocker = st_tight.reply_bytes.try_take(BUDGET).unwrap();
@@ -4230,6 +4230,11 @@ async fn outspends_replan_across_reply_budget_wait() {
         resp.status(),
         StatusCode::SERVICE_UNAVAILABLE,
         "bulk replan growth must refuse to build past its reserved upper bound"
+    );
+    assert!(
+        st_tight.reply_bytes.wait_count() >= before + 2,
+        "request must wait once for the initial 5 B and again for the post-replan 269 B resize (before={before}, after={})",
+        st_tight.reply_bytes.wait_count()
     );
     drop(blocker);
     assert_eq!(st_tight.reply_bytes.available(), BUDGET);
@@ -4300,14 +4305,17 @@ async fn outspends_by_outpoint_enforces_cap_and_heavy_turn() {
             );
             tokio::time::sleep(Duration::from_millis(5)).await;
         }
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while st.reply_bytes.available() != st.reply_bytes.total() {
+            assert!(
+                Instant::now() < deadline,
+                "heavy-turn waiter never released reply_bytes permit while queued"
+            );
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
         assert!(
             !task.is_finished(),
             "by-outpoint > 10,000 entries answered while heavy turn was held"
-        );
-        assert_eq!(
-            st.reply_bytes.available(),
-            st.reply_bytes.total(),
-            "heavy-turn waiter must release reply_bytes permit while queued"
         );
         drop(turn);
         let resp = task.await.unwrap();

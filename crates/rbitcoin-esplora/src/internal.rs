@@ -634,6 +634,7 @@ fn build_outspends_for_txid_opts_attempt(
     ids: &[Option<[u8; 32]>],
     reserved: usize,
     at_cap: bool,
+    grant: Option<tokio::sync::OwnedSemaphorePermit>,
 ) -> crate::handlers::OutspendsAttempt {
     let (settle0, nouts, total) = match plan_outspends_for_txid_opts(st, ids) {
         Ok(p) => p,
@@ -643,29 +644,32 @@ fn build_outspends_for_txid_opts_attempt(
     if needed > reserved && !at_cap {
         return crate::handlers::OutspendsAttempt::NeedBytes(needed);
     }
-    let _turn = match crate::handlers::outspends_heavy_turn(&st.query, total) {
-        Ok(t) => t,
-        Err(e) => return crate::handlers::OutspendsAttempt::Reply(store_err(e)),
-    };
-    let view = match pin_or_reject(&st.query, ChainViewKind::Tip, None) {
-        Ok(v) => v,
-        Err(r) => return crate::handlers::OutspendsAttempt::Reply(r),
-    };
-    let mp = st.mempool.as_deref();
-    let mut body = vec![b'['];
-    for (i, (id, &nout)) in ids.iter().zip(&nouts).enumerate() {
-        if i > 0 {
-            body.push(b',');
+    crate::handlers::with_outspends_turn(grant, || {
+        let _turn = match crate::handlers::outspends_heavy_turn(&st.query, total) {
+            Ok(t) => t,
+            Err(e) => return crate::handlers::OutspendsAttempt::Reply(store_err(e)),
+        };
+        let view = match pin_or_reject(&st.query, ChainViewKind::Tip, None) {
+            Ok(v) => v,
+            Err(r) => return crate::handlers::OutspendsAttempt::Reply(r),
+        };
+        let mp = st.mempool.as_deref();
+        let mut body = vec![b'['];
+        for (i, (id, &nout)) in ids.iter().zip(&nouts).enumerate() {
+            if i > 0 {
+                body.push(b',');
+            }
+            // An unparseable id has `nout == 0`, so it writes `[]`.
+            let id = id.as_ref().unwrap_or(&[0; 32]);
+            if let Err(e) =
+                write_outspends(&mut body, &st.query, mp, id, nout, view.as_ref(), settle0)
+            {
+                return crate::handlers::OutspendsAttempt::Reply(store_err(e));
+            }
         }
-        // An unparseable id has `nout == 0`, so it writes `[]`.
-        let id = id.as_ref().unwrap_or(&[0; 32]);
-        if let Err(e) = write_outspends(&mut body, &st.query, mp, id, nout, view.as_ref(), settle0)
-        {
-            return crate::handlers::OutspendsAttempt::Reply(store_err(e));
-        }
-    }
-    body.push(b']');
-    crate::handlers::OutspendsAttempt::Done(body, view)
+        body.push(b']');
+        crate::handlers::OutspendsAttempt::Done(body, view)
+    })
 }
 
 /// One slot array per id, encoded slot by slot into the body. Output counts
@@ -690,8 +694,8 @@ pub async fn outspends_for_txid_opts(st: &AppState, ids: Vec<Option<[u8; 32]>>) 
     };
     let initial = crate::handlers::outspends_initial_bytes(total, ids.len());
     let st_build = st.clone();
-    crate::handlers::run_budgeted_outspends(st, initial, move |reserved, at_cap| {
-        build_outspends_for_txid_opts_attempt(&st_build, &ids, reserved, at_cap)
+    crate::handlers::run_budgeted_outspends(st, initial, move |reserved, at_cap, grant| {
+        build_outspends_for_txid_opts_attempt(&st_build, &ids, reserved, at_cap, grant)
     })
     .await
 }
@@ -754,42 +758,45 @@ fn parse_outpoint_array(body: &[u8]) -> Result<Vec<OutpointEntry>, Response> {
 fn build_outspends_by_outpoint_attempt(
     st: &AppState,
     entries: &[OutpointEntry],
+    grant: Option<tokio::sync::OwnedSemaphorePermit>,
 ) -> crate::handlers::OutspendsAttempt {
     let mp = st.mempool.as_deref();
     // Settle before taking the global heavy turn so SettleGate::wait_even
-    // does not stall other heavy joins on the first attempt.
+    // never stalls other heavy joins on either attempt.
     let settle0 = pool_settle(mp);
-    let _turn = match crate::handlers::outspends_heavy_turn(&st.query, entries.len() as u64) {
-        Ok(t) => t,
-        Err(e) => return crate::handlers::OutspendsAttempt::Reply(store_err(e)),
-    };
-    let view = match pin_or_reject(&st.query, ChainViewKind::Tip, None) {
-        Ok(v) => v,
-        Err(r) => return crate::handlers::OutspendsAttempt::Reply(r),
-    };
-    #[cfg(all(unix, debug_assertions, feature = "testutil"))]
-    outspends_pinned(&st.query);
-    let mut body = vec![b'['];
-    for (i, entry) in entries.iter().enumerate() {
-        if i > 0 {
-            body.push(b',');
-        }
-        let Some((txid, vout)) = entry else {
-            body.extend_from_slice(br#"{"spent":false}"#);
-            continue;
-        };
-        let slot = match outspend_json(&st.query, mp, txid, *vout, view.as_ref(), settle0) {
-            Ok(s) => s,
+    crate::handlers::with_outspends_turn(grant, || {
+        let _turn = match crate::handlers::outspends_heavy_turn(&st.query, entries.len() as u64) {
+            Ok(t) => t,
             Err(e) => return crate::handlers::OutspendsAttempt::Reply(store_err(e)),
         };
-        if serde_json::to_writer(&mut body, &slot).is_err() {
-            return crate::handlers::OutspendsAttempt::Reply(
-                (StatusCode::INTERNAL_SERVER_ERROR, "json encode failed").into_response(),
-            );
+        let view = match pin_or_reject(&st.query, ChainViewKind::Tip, None) {
+            Ok(v) => v,
+            Err(r) => return crate::handlers::OutspendsAttempt::Reply(r),
+        };
+        #[cfg(all(unix, debug_assertions, feature = "testutil"))]
+        outspends_pinned(&st.query);
+        let mut body = vec![b'['];
+        for (i, entry) in entries.iter().enumerate() {
+            if i > 0 {
+                body.push(b',');
+            }
+            let Some((txid, vout)) = entry else {
+                body.extend_from_slice(br#"{"spent":false}"#);
+                continue;
+            };
+            let slot = match outspend_json(&st.query, mp, txid, *vout, view.as_ref(), settle0) {
+                Ok(s) => s,
+                Err(e) => return crate::handlers::OutspendsAttempt::Reply(store_err(e)),
+            };
+            if serde_json::to_writer(&mut body, &slot).is_err() {
+                return crate::handlers::OutspendsAttempt::Reply(
+                    (StatusCode::INTERNAL_SERVER_ERROR, "json encode failed").into_response(),
+                );
+            }
         }
-    }
-    body.push(b']');
-    crate::handlers::OutspendsAttempt::Done(body, view)
+        body.push(b']');
+        crate::handlers::OutspendsAttempt::Done(body, view)
+    })
 }
 
 #[cfg(unix)]
@@ -807,8 +814,8 @@ pub async fn post_outspends_by_outpoint(State(st): State<AppState>, body: Bytes)
     };
     let initial = crate::handlers::outspends_initial_bytes(entries.len() as u64, 1);
     let st_build = st.clone();
-    crate::handlers::run_budgeted_outspends(&st, initial, move |_reserved, _at_cap| {
-        build_outspends_by_outpoint_attempt(&st_build, &entries)
+    crate::handlers::run_budgeted_outspends(&st, initial, move |_reserved, _at_cap, grant| {
+        build_outspends_by_outpoint_attempt(&st_build, &entries, grant)
     })
     .await
 }
