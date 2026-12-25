@@ -434,6 +434,23 @@ impl Query {
             }
             meta_outs.push((rec_tx, stored_outputs));
         }
+        self.load_class_a_spill_inputs(spill_by_height, &mut inputs_by_idx)?;
+        let mut rows = Vec::with_capacity(tx_fks.len());
+        for ((fk, (rec_tx, stored_outputs)), slot_ins) in
+            tx_fks.iter().zip(meta_outs).zip(inputs_by_idx)
+        {
+            let mut stored_inputs = self.load_class_a_tx_inputs(*fk, &rec_tx, slot_ins)?;
+            self.fill_input_prev_txids_cached(&mut stored_inputs, &mut prev_txid_cache)?;
+            rows.push((rec_tx, stored_inputs, stored_outputs));
+        }
+        Ok(rows)
+    }
+
+    fn load_class_a_spill_inputs(
+        &self,
+        spill_by_height: std::collections::HashMap<u32, Vec<(usize, Fk, u32)>>,
+        inputs_by_idx: &mut [Option<Vec<InputRecord>>],
+    ) -> Result<(), QueryError> {
         for (height, items) in spill_by_height {
             let wants: Vec<(Fk, u32)> = items.iter().map(|&(_, fk, n_in)| (fk, n_in)).collect();
             let mut got = self.read_spill_rows(height, &wants)?;
@@ -443,33 +460,30 @@ impl Query {
                 }
             }
         }
-        let mut rows = Vec::with_capacity(tx_fks.len());
-        for ((fk, (rec_tx, stored_outputs)), slot_ins) in
-            tx_fks.iter().zip(meta_outs).zip(inputs_by_idx)
-        {
-            let mut stored_inputs = match slot_ins {
-                Some(ins) => {
-                    if ins.len() as u32 != rec_tx.input_count {
-                        return Err(StoreError::Corrupt("packed input count mismatch"));
-                    }
-                    ins
-                }
-                None => {
-                    self.require_seqsigwit_fk(*fk)?;
-                    match self.store.get_tx_full(*fk) {
-                        Ok((_, ins, _)) => ins,
-                        Err(StoreError::NotFound) if self.prune_seqsigwit() => {
-                            let height = self.store.tx_height_get(*fk)?.unwrap_or(0);
-                            return Err(StoreError::Pruned { height });
-                        }
-                        Err(e) => return Err(e),
-                    }
-                }
-            };
-            self.fill_input_prev_txids_cached(&mut stored_inputs, &mut prev_txid_cache)?;
-            rows.push((rec_tx, stored_inputs, stored_outputs));
+        Ok(())
+    }
+
+    fn load_class_a_tx_inputs(
+        &self,
+        fk: Fk,
+        rec_tx: &TxRecord,
+        slot_ins: Option<Vec<InputRecord>>,
+    ) -> Result<Vec<InputRecord>, QueryError> {
+        if let Some(ins) = slot_ins {
+            if ins.len() as u32 != rec_tx.input_count {
+                return Err(StoreError::Corrupt("packed input count mismatch"));
+            }
+            return Ok(ins);
         }
-        Ok(rows)
+        self.require_seqsigwit_fk(fk)?;
+        match self.store.get_tx_full(fk) {
+            Ok((_, ins, _)) => Ok(ins),
+            Err(StoreError::NotFound) if self.prune_seqsigwit() => {
+                let height = self.store.tx_height_get(fk)?.unwrap_or(0);
+                Err(StoreError::Pruned { height })
+            }
+            Err(e) => Err(e),
+        }
     }
 
     /// Consensus block payload (header + witness txs) without a `bitcoin::Block` AST.
