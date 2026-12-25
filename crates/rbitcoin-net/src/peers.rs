@@ -2995,7 +2995,7 @@ impl PeerHub {
 
     /// Ordinary loopback may carry externally forwarded Tor peers.
     fn loopback_forwarded(&self, table: &crate::net_permissions::NetPermTable, ip: IpAddr) -> bool {
-        ip.is_loopback() && self.external_onion_may_share_loopback(table)
+        ip.to_canonical().is_loopback() && self.external_onion_may_share_loopback(table)
     }
 
     /// An inbound `--net-permission` grant covers loopback while loopback
@@ -4162,11 +4162,20 @@ impl PeerHub {
             .contains_key(&key)
     }
 
-    /// Exact-IP refusals apply to every listener.
+    /// Exact-IP refusals and slot-eviction group pauses apply to every
+    /// listener except `noban` sessions (manual bans are checked separately).
     /// [`Self::forwarded_ingress`] skips eviction group cooldowns at
-    /// admission: one evicted overlay peer would refuse every other.
+    /// admission and ignores whitelist grants so forwarded Tor peers cannot
+    /// inherit `noban` from loopback whitelist rules.
     #[doc(hidden)]
     pub fn inbound_discouraged(&self, addr: SocketAddr, bind: SocketAddr) -> bool {
+        if self.is_noban()
+            || self
+                .permission_flags(addr, true, bind)
+                .has(crate::net_permissions::NetPermissionFlags::NOBAN)
+        {
+            return false;
+        }
         // `key_refused` drops expired rows.
         if self.key_refused(DiscourageKey::Ip(addr.ip())) {
             return true;
@@ -4182,7 +4191,9 @@ impl PeerHub {
             .is_some()
     }
 
-    /// Apply inbound admission policy to the logical remote and local endpoints.
+    /// Apply inbound admission discouragement policy to the logical remote and
+    /// local endpoints. Hub-wide `noban` and socket-matched `NOBAN` grants
+    /// exempt discouragement and slot pauses (manual bans still apply).
     #[doc(hidden)]
     pub fn inbound_endpoint_discouraged(&self, endpoint: &PeerEndpoint) -> bool {
         use std::hash::BuildHasher;
@@ -4190,6 +4201,9 @@ impl PeerHub {
             if let Some(bind) = endpoint.addrbind.socket_addr() {
                 return self.inbound_discouraged(addr, bind);
             }
+        }
+        if self.is_noban() {
+            return false;
         }
         if self.net_discouraged(endpoint.net) {
             return true;
@@ -5942,7 +5956,12 @@ impl PeerHub {
             return false;
         };
         if let Some(p) = self.get(id).filter(|p| {
-            p.net.socket_addr().is_none() || self.onion_bind() != p.addrbind.socket_addr()
+            let Some(addr) = p.net.socket_addr() else {
+                return true;
+            };
+            !p.addrbind
+                .socket_addr()
+                .is_some_and(|bind| self.forwarded_ingress(addr.ip(), bind))
         }) {
             let group = p.net.socket_addr().map_or_else(
                 || self.netgroup_key.hash_one(DiscourageKey::from_net(p.net)),

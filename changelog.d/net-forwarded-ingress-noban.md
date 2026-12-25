@@ -1,0 +1,3 @@
+Security
+
+- **Skip loopback slot pauses on forwarded-ingress eviction and exempt `noban` from inbound discouragement.** `PeerHub::evict_inbound_from` now skips `note_slot_evict` for any peer arriving via `forwarded_ingress` (covering explicit `onion_bind` and forwarded IPv4 / IPv4-mapped loopback), preventing evicted Tor peers from pausing a `v1@127.0.0.1` wallet bind. `PeerHub::loopback_forwarded` canonicalizes IPv4-mapped loopback addresses, and `inbound_discouraged` / `inbound_endpoint_discouraged` exempt hub-wide or matched `NOBAN` grants (preserving `apply_whitelist == false` on forwarded Tor listeners and keeping manual `setban` enforcement unchanged).
