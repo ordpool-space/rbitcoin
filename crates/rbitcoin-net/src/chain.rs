@@ -1954,8 +1954,10 @@ impl ChainHub {
     /// cached, held, or stored side branch). Walks all stored ancestors up to
     /// the total stored-header count (plus a small safety margin for
     /// cache/held entries) and caches strided checkpoints plus the leaf in
-    /// `side_work_cache`. Returns `None` on missing parents, invalid claimed
-    /// PoW, store faults, concurrent disconnects, or corrupt cycles.
+    /// `side_work_cache`. On concurrent disconnects or same-height replacements
+    /// at the active chain, falls through to the stored-header walk to resolve
+    /// the new ancestor's work. Returns `None` on missing parents, invalid
+    /// claimed PoW, store faults, or corrupt cycles.
     pub(crate) fn exact_stored_header_work(&self, hash: &BlockHash) -> Option<Work> {
         const SIDE_WORK_CACHE_CAP: usize = 65_536;
         const SIDE_WORK_CACHE_STRIDE: usize = 64;

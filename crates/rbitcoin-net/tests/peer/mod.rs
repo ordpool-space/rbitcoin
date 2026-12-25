@@ -13866,10 +13866,16 @@ mod peer_session_pins {
                     Some(live.as_ref()),
                     &side_grandchild_2,
                 ));
+                let _ = hub.take_stored_header_lookups();
                 std::future::poll_fn(|cx| {
                     assert!(
                         fut.as_mut().poll(cx).is_pending(),
                         "non-published side-branch on_block check must offload behind header permit"
+                    );
+                    assert_eq!(
+                        hub.take_stored_header_lookups(),
+                        0,
+                        "non-published side-branch on_block must not read header store on worker"
                     );
                     std::task::Poll::Ready(())
                 })
@@ -14127,10 +14133,16 @@ mod peer_session_pins {
                         Some(live.as_ref()),
                         &low_p_cmpct,
                     ));
+                    let _ = hub.take_stored_header_lookups();
                     std::future::poll_fn(|cx| {
                         assert!(
                             fut.as_mut().poll(cx).is_pending(),
                             "cmpctblock minwork check must wait for a control-decode permit"
+                        );
+                        assert_eq!(
+                            hub.take_stored_header_lookups(),
+                            0,
+                            "non-published side-branch on_cmpctblock must not read header store on worker"
                         );
                         std::task::Poll::Ready(())
                     })
@@ -14237,10 +14249,16 @@ mod peer_session_pins {
                         Some(live.as_ref()),
                         &accepted,
                     ));
+                    let _ = hub.take_stored_header_lookups();
                     std::future::poll_fn(|cx| {
                         assert!(
                             fut.as_mut().poll(cx).is_pending(),
                             "accepted side-branch on_block must offload validation and persist"
+                        );
+                        assert_eq!(
+                            hub.take_stored_header_lookups(),
+                            0,
+                            "accepted side-branch on_block must not read header store on worker"
                         );
                         assert!(
                             !header_is_stored(&hub, &accepted_hash),

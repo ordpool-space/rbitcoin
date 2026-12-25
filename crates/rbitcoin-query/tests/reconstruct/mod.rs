@@ -178,14 +178,18 @@ fn has_reconstructable_archived_body_respects_prune_seqsigwit() {
     let (h0, cb0) = coinbase_at(0, Fk::NULL, None, 0x71);
     let h0_fk = q.connect_block(Height(0), &h0, &[cb0]).unwrap();
     let (h1, cb1) = coinbase_at(1, h0_fk, Some(h0.hash), 0x72);
-    q.connect_block(Height(1), &h1, &[cb1]).unwrap();
+    let h1_fk = q.connect_block(Height(1), &h1, &[cb1]).unwrap();
     assert!(q.has_reconstructable_archived_body(&h0.hash).unwrap());
     assert!(q.has_reconstructable_archived_body(&h1.hash).unwrap());
 
     q.set_prune_seqsigwit(true).unwrap();
     q.apply_prune_seqsigwit_tip().unwrap();
-    // Connected block still in the seqsigwit RAM window is reconstructable.
-    assert!(q.has_reconstructable_archived_body(&h1.hash).unwrap());
+    // Connect a block with pruning enabled so seqsigwit_ram_inputs is populated.
+    let (h2, cb2) = coinbase_at(2, h1_fk, Some(h1.hash), 0x74);
+    q.connect_block(Height(2), &h2, &[cb2]).unwrap();
+    let h2_first = q.block_tx_fks(Height(2)).unwrap()[0];
+    assert!(q.seqsigwit_ram_inputs(h2_first).is_some());
+    assert!(q.has_reconstructable_archived_body(&h2.hash).unwrap());
 
     // An unconnected archived block has no tx height, so in pruned mode after
     // clearing RAM it is not reconstructable.
@@ -195,5 +199,6 @@ fn has_reconstructable_archived_body_respects_prune_seqsigwit() {
     q.clear_seqsigwit_ram_window();
     assert!(!q.has_reconstructable_archived_body(&h0.hash).unwrap());
     assert!(q.has_reconstructable_archived_body(&h1.hash).unwrap());
+    assert!(q.has_reconstructable_archived_body(&h2.hash).unwrap());
     assert!(!q.has_reconstructable_archived_body(&unconn.hash).unwrap());
 }
