@@ -232,31 +232,23 @@ async fn multi_page_is_one_newest_window_per_script() {
 
     #[cfg(debug_assertions)]
     let _ = q.store().txs.sample_reset_body_decodes();
+    let all: Vec<&str> = [&page1[..], &page2[..], &page3[..]].concat();
     let rows = post_wallet_rows(&app, "/scripthashes/txs", &body, None).await;
-    assert_eq!(row_txids(&rows), page1);
+    assert_eq!(row_txids(&rows), all[..50]);
     #[cfg(debug_assertions)]
     assert_eq!(
         q.store().txs.sample_reset_body_decodes(),
-        25,
-        "page 1 must reconstruct only the 25 surviving confirmed txs"
+        50,
+        "page 1 must reconstruct only the 50 surviving confirmed txs"
     );
     assert_eq!(cache.lock().unwrap().bulk_len("wallet"), 0);
-    let rows = post_wallet_rows(&app, "/scripthashes/txs", &body, Some(page1[24])).await;
-    assert_eq!(row_txids(&rows), page2);
-    #[cfg(debug_assertions)]
-    assert_eq!(
-        q.store().txs.sample_reset_body_decodes(),
-        25,
-        "page 2 must reconstruct only the 25 surviving confirmed txs"
-    );
-    assert_eq!(cache.lock().unwrap().bulk_len("wallet"), 0);
-    let rows = post_wallet_rows(&app, "/scripthashes/txs", &body, Some(page2[24])).await;
-    assert_eq!(row_txids(&rows), page3);
+    let rows = post_wallet_rows(&app, "/scripthashes/txs", &body, Some(all[49])).await;
+    assert_eq!(row_txids(&rows), all[50..]);
     #[cfg(debug_assertions)]
     assert_eq!(
         q.store().txs.sample_reset_body_decodes(),
         10,
-        "page 3 must reconstruct only the 10 surviving confirmed txs"
+        "page 2 must reconstruct only the 10 surviving confirmed txs"
     );
 
     let rows = post_wallet_rows(&app, "/scripthashes/txs/summary", &body, None).await;
@@ -1200,8 +1192,9 @@ async fn paged_routes_above_the_cap_answer_from_the_spend_index() {
     let paths = |last: Option<&str>| -> Vec<String> {
         match last {
             None => vec![
-                format!("/address/{addr}/txs"),
+                // The cursor comes from the first of these.
                 format!("/address/{addr}/txs/chain"),
+                format!("/address/{addr}/txs"),
                 format!("/address/{addr}/txs/summary"),
                 format!("/scripthash/{sh}/txs"),
                 format!("/scripthash/{sh}/txs/chain"),
@@ -1306,7 +1299,12 @@ async fn limit_and_order_are_validated_and_default_to_the_esplora_page() {
             }
             let (st, plain) = http_get(handle.local_addr, r).await;
             assert_eq!(st, 200, "{r}: {plain}");
-            for same in ["order=desc", "limit=25", "limit=25&order=desc"] {
+            let page = if r.ends_with("/txs") { 50 } else { 25 };
+            for same in [
+                "order=desc".to_string(),
+                format!("limit={page}"),
+                format!("limit={page}&order=desc"),
+            ] {
                 let (st, body) = http_get(handle.local_addr, &format!("{r}?{same}")).await;
                 assert_eq!(st, 200, "{r}?{same}: {body}");
                 assert_eq!(body, plain, "{r}?{same}");
@@ -1666,9 +1664,9 @@ async fn the_byte_limit_of_txs_counts_its_mempool_rows() {
     assert!(alone.len() < max, "{} bytes alone", alone.len());
     assert_eq!(st, 400, "{} bytes", over.len());
     let (st, default) = http_get(handle.local_addr, &format!("/address/{addr}/txs")).await;
-    assert_eq!(st, 200, "a page of 25");
+    assert_eq!(st, 200, "a page without a limit");
     let ids = page_txids(&default);
-    assert_eq!((ids.len(), &ids[0]), (26, &pending));
+    assert_eq!((ids.len(), &ids[0]), (50, &pending));
     handle.shutdown().await;
     let _ = std::fs::remove_dir_all(&dir);
 }

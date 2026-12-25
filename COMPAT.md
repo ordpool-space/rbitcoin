@@ -905,10 +905,11 @@ This row covers stats + `/utxo` + `/txs` + `/txs/mempool` + `/txs/chain[/:last_s
 `/utxo` matches Electrum listunspent (mempool funding + drop mempool-spent confirmed).
 `/txs` and `/txs/mempool` use full Esplora tx JSON for mempool-only rows (wire from the hub).
 `?after_txid=` on `/txs` and `/txs/summary` skips through that tx (mempool then chain).
+Without `limit`, `/txs` answers at most 50 rows in all, its mempool rows first and confirmed rows after them up to that total, as mempool/electrs `e55bd2a` answers its `max_txs` default (`--rest-default-max-mempool-txs` 50, `src/config.rs:253-257`, `src/rest.rs:1011-1020`): 50 mempool rows leave no confirmed row, and a confirmed cursor gives 50 confirmed rows. Blockstream/electrs `a5e1bd6` answers up to 50 mempool rows plus 25 confirmed rows (`src/rest.rs:1428-1436`). `/txs/chain` stays 25 rows.
 Unknown or unparseable → **422** `after_txid not found`.
 A mempool-only cursor past the first 50 mempool rows returns the confirmed page.
 `?limit=N` and `?order=asc|desc` (an extension; not in Esplora) on `/txs`, `/txs/chain[/:last_seen_txid]` and `/txs/summary[/:last_seen_txid]` of `/address/:address` and `/scripthash/:hash` set the confirmed page's length and direction.
-`limit` is 1 to **1000** on `/txs` and `/txs/chain` and 1 to **5000** on `/txs/summary`; without it a page is 25 rows.
+`limit` is 1 to **1000** on `/txs` and `/txs/chain` and 1 to **5000** on `/txs/summary`; without it a page is 25 rows, and on `/txs` 50 in all, mempool rows included.
 A page of more than 25 confirmed full transactions holds at most 4000000 bytes of reply, prevouts and the mempool rows of `/txs` included; above that it is **400** `the page's transactions are over 4000000 bytes, use a smaller limit`.
 `order=desc` is newest first, the default; `order=asc` is oldest first, the exact reverse, and a cursor gives the rows after that tx in that order.
 With `order=asc` a txid confirmed twice (BIP30, two on mainnet) has a row for each; as a cursor it stands for the later one, so a walk ends, and a page that ends at the first passes over the rows between the two.
@@ -923,7 +924,7 @@ On `/txs` and `/txs/summary` an `offset` is **400** `offset is supported on /txs
 A skip reads the script's lists from the page's end up to its row; one that reads more than the read budget is refused as any page is, **503** `page read budget exceeded`, also below that bound.
 `--sh-unspent` changes nothing about `offset`.
 `POST /addresses/txs` and `POST /scripthashes/txs` (and `/txs/summary`) take a JSON array (max **300**; over → **422** `body too long`).
-Unique scripts join once per request and merge newest-first into one page of 25 confirmed rows (mempool rows stay in front on `/txs`, up to 50 per page merged from each script's first 50; continuing through mempool rows beyond 50 requires passing the 50th mempool txid as `?after_txid=`, since a confirmed cursor advances only the confirmed page).
+Unique scripts join once per request and merge newest-first into one page: on `/txs` 50 rows in all as for one script, on `/txs/summary` 25 confirmed rows (mempool rows stay in front on `/txs`, up to 50 per page merged from each script's first 50; continuing through mempool rows beyond 50 requires passing the 50th mempool txid as `?after_txid=`, since a confirmed cursor advances only the confirmed page).
 A later page walks past each script's first 25.
 On a unix listener, `X-Rbitcoin-Client`: last-1 GET join + last-bulk POST (16 MiB packed/client), 30s idle, 256 clients, singleflight on the same `(client, sh)`.
 TCP ignores the header, loopback too (stack-local join).

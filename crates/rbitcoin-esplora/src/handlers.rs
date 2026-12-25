@@ -41,6 +41,13 @@ pub const MULTI_ADDRESS_LIMIT: usize = 300;
 /// Esplora mempool history on `/txs` and `/txs/mempool`.
 #[doc(hidden)]
 pub const MEMPOOL_TX_PAGE: usize = 50;
+/// Rows of one `/txs` page in all without `limit`, mempool rows first and
+/// confirmed rows after them up to that total: mempool/electrs `e55bd2a`
+/// `max_txs`, whose default is `--rest-default-max-mempool-txs`, 50
+/// (`src/config.rs:253-257`, read at `src/rest.rs:978` for one script and
+/// `:1077` for `POST /scripthashes/txs`).
+#[doc(hidden)]
+pub const TXS_PAGE: usize = 50;
 
 #[doc(hidden)]
 pub type JoinBag = HashMap<[u8; 32], Arc<ShJoinSlot>>;
@@ -2069,6 +2076,22 @@ pub fn chain_page_sh(
     }
 }
 
+/// The confirmed rows of a `/txs` page without `limit`, answered whatever
+/// their size: rendered in runs that [`history_items_to_tx_json`] does not
+/// count.
+fn default_page_json(
+    st: &AppState,
+    items: &[rbitcoin_query::ScriptHashHistoryItem],
+    view: &ChainView,
+) -> Result<Vec<Value>, rbitcoin_query::QueryError> {
+    let mut rows = Vec::with_capacity(items.len());
+    for run in items.chunks(crate::tx_json::HISTORY_TXS_PAGE) {
+        let run = history_items_to_tx_json(&st.query, &[], run, st.network, view)?;
+        rows.extend(run.unwrap_or_default());
+    }
+    Ok(rows)
+}
+
 #[doc(hidden)]
 pub fn combined_txs(
     st: &AppState,
@@ -2116,7 +2139,18 @@ pub fn combined_txs(
         },
         MempoolPage::Absent => after,
     };
-    let filter = spec.filter(chain_after);
+    let mut filter = spec.filter(chain_after);
+    if spec.limit.is_none() {
+        let rest = TXS_PAGE.saturating_sub(pooled.len());
+        if rest == 0 {
+            // The mempool rows fill the page, so no chain is read.
+            return match mempool_rows_json(st, &pooled, None) {
+                Ok(rows) => json_reply_here(rows),
+                Err(e) => store_err(e),
+            };
+        }
+        filter.limit = Some(rest);
+    }
     let (page, view) = match sh_at_view(
         st,
         sh,
@@ -2141,7 +2175,12 @@ pub fn combined_txs(
     let Some(view) = view else {
         return json_reply_here(out);
     };
-    match history_items_to_tx_json(&st.query, &out, &items, st.network, &view) {
+    let chain = if spec.limit.is_none() {
+        default_page_json(st, &items, &view).map(Some)
+    } else {
+        history_items_to_tx_json(&st.query, &out, &items, st.network, &view)
+    };
+    match chain {
         Ok(Some(chain)) => {
             out.extend(chain);
             attach_chain_view(json_reply_here(out), view)
@@ -2513,7 +2552,19 @@ pub fn multi_txs(
                 (None, Some(id)) if tx_confirmed_at_view(&st.query, &id, view)? => Some(id),
                 _ => None,
             };
-            let filter = multi_page_filter(chain_after, scripts.len());
+            let mut filter = multi_page_filter(chain_after, scripts.len());
+            let pooled = if chain_after.is_none() {
+                mempool.entries.len()
+            } else {
+                0
+            };
+            let rest = TXS_PAGE.saturating_sub(pooled);
+            if rest == 0 {
+                // The mempool rows fill the page, so no chain is read.
+                return build_multi_mempool_rows(st, &mempool.entries, Some(view))
+                    .map(BulkPage::Rows);
+            }
+            filter.limit = Some(rest);
             let chain_items = match collect_bulk_pages(
                 &st.query,
                 &scripts,
@@ -2531,10 +2582,7 @@ pub fn multi_txs(
             } else {
                 Vec::new()
             };
-            // At most 25 rows, which are never too large a page.
-            let chain = history_items_to_tx_json(&st.query, &rows, &chain_items, st.network, view)?
-                .unwrap_or_default();
-            rows.extend(chain);
+            rows.extend(default_page_json(st, &chain_items, view)?);
             Ok(BulkPage::Rows(rows))
         },
         || {
@@ -3258,7 +3306,8 @@ pub const HISTORY_SUMMARY_MAX_LIMIT: usize = 5000;
 /// the page holds the rows after that txid in the page's order.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
 pub struct PageSpec {
-    /// `None` is Esplora's 25.
+    /// `None` is Esplora's 25, and on `/txs` what [`TXS_PAGE`] leaves after
+    /// the mempool rows.
     pub limit: Option<usize>,
     /// Oldest first (height, then txid ascending): the exact reverse of
     /// the default newest first.
