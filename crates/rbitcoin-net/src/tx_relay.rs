@@ -1827,6 +1827,7 @@ pub struct MempoolHub {
     /// Cluster linearizations performed by [`Self::verbose_mempool_snapshot`] /
     /// [`Self::verbose_relatives_snapshot`]. Debug builds only.
     #[cfg(debug_assertions)]
+    #[doc(hidden)]
     pub verbose_cluster_linearizations: AtomicU64,
     #[cfg(debug_assertions)]
     #[doc(hidden)]
@@ -8892,27 +8893,17 @@ impl MempoolHub {
     /// Atomic snapshot of verbose mempool rows for `getrawmempool(true)`,
     /// `/rest/mempool/contents.json`, and `getmempoolentry`.
     ///
-    /// Acquires `fee_deltas`, `unbroadcast`, and the graph read lock once,
-    /// linearizes each cluster at most once across the snapshot, and omits
-    /// any txid not present under the read lock so no torn rows are emitted.
+    /// Holds one `inner` read lock across `unbroadcast`, `relay_index`,
+    /// `TxGraph::fee_delta`, and cluster linearization (linearizing each
+    /// cluster at most once across the snapshot). Omits any txid not present
+    /// under the read lock so no torn rows are emitted.
     pub fn verbose_mempool_snapshot(&self, filter: Option<&[Txid]>) -> Vec<MempoolVerboseRow> {
-        let deltas = self.snapshot_fee_deltas();
-        let unbroadcast: HashSet<Txid> = match filter {
-            Some(ids) => {
-                let u = self.unbroadcast.lock().unwrap();
-                ids.iter()
-                    .copied()
-                    .filter(|id| u.live.contains(id))
-                    .collect()
-            }
-            None => self.unbroadcast.lock().unwrap().live.clone(),
-        };
         let g = self.lock_read();
         let targets: Vec<Txid> = match filter {
             Some(ids) => ids.to_vec(),
             None => g.graph.iter().map(|(id, _)| *id).collect(),
         };
-        self.verbose_rows_in(&g, &deltas, &unbroadcast, &targets)
+        self.verbose_rows_in(&g, &targets)
     }
 
     /// Atomic snapshot of verbose ancestor or descendant rows (excluding
@@ -8922,8 +8913,6 @@ impl MempoolHub {
         txid: &Txid,
         ancestors: bool,
     ) -> Option<Vec<MempoolVerboseRow>> {
-        let deltas = self.snapshot_fee_deltas();
-        let unbroadcast = self.unbroadcast.lock().unwrap().live.clone();
         let g = self.lock_read();
         let mut set = if ancestors {
             g.graph.ancestor_set(txid)?
@@ -8932,19 +8921,21 @@ impl MempoolHub {
         };
         set.remove(txid);
         let targets: Vec<Txid> = set.into_iter().collect();
-        Some(self.verbose_rows_in(&g, &deltas, &unbroadcast, &targets))
+        Some(self.verbose_rows_in(&g, &targets))
     }
 
-    fn verbose_rows_in(
-        &self,
-        g: &ActiveMempool,
-        deltas: &HashMap<Txid, i64>,
-        unbroadcast: &HashSet<Txid>,
-        targets: &[Txid],
-    ) -> Vec<MempoolVerboseRow> {
-        let d = |id: Txid| deltas.get(&id).copied().unwrap_or(0);
+    fn verbose_rows_in(&self, g: &ActiveMempool, targets: &[Txid]) -> Vec<MempoolVerboseRow> {
+        let d = |id: Txid| g.graph.fee_delta(id);
+        // Canonical lock order: inner -> unbroadcast / relay_index.
+        let unbroadcast: HashSet<Txid> = {
+            let u = self.unbroadcast.lock().unwrap();
+            targets
+                .iter()
+                .copied()
+                .filter(|id| u.live.contains(id))
+                .collect()
+        };
         let accept_times: HashMap<Txid, u64> = {
-            // Canonical lock order: inner -> relay_index.
             let ix = self.relay_index.lock().unwrap();
             targets
                 .iter()
@@ -8973,7 +8964,10 @@ impl MempoolHub {
             };
             let (chunk_fee, chunk_weight) = if let Some(&cached) = chunk_by_txid.get(&txid) {
                 cached
-            } else if let Some(cluster) = g.graph.cluster_of_delta(&txid, &d) {
+            } else {
+                let Some(cluster) = g.graph.cluster_of_delta(&txid, &d) else {
+                    continue;
+                };
                 #[cfg(debug_assertions)]
                 self.verbose_cluster_linearizations
                     .fetch_add(1, Ordering::Relaxed);
@@ -8988,62 +8982,24 @@ impl MempoolHub {
                         }
                     }
                 }
-                found.unwrap_or_else(|| {
-                    let adj = e.adjusted_weight(bps);
-                    let m = (e.fee_sat as i64).saturating_add(d(txid));
-                    (m, adj)
-                })
-            } else {
-                let adj = e.adjusted_weight(bps);
-                let m = (e.fee_sat as i64).saturating_add(d(txid));
-                (m, adj)
+                let Some(cf) = found else {
+                    continue;
+                };
+                cf
             };
+            let Some(anc) = g.graph.ancestor_set(&txid) else {
+                continue;
+            };
+            let Some(desc) = g.graph.descendant_set(&txid) else {
+                continue;
+            };
+            let (ancestorfees, _) = g.graph.set_fee_weight(&anc);
+            let (descendantfees, _) = g.graph.set_fee_weight(&desc);
+            let ancestor_mod_fee = g.graph.set_modified_fee(&anc, &d);
+            let descendant_mod_fee = g.graph.set_modified_fee(&desc, &d);
+            let signals_bip125 = anc.iter().any(&mut is_rbf);
             let fee_delta = d(txid);
             let adjusted_weight = e.adjusted_weight(bps);
-            let vsize = rbitcoin_consensus::policy::vbytes_ceil(adjusted_weight);
-            let modified = (e.fee_sat as i64).saturating_add(fee_delta);
-            let (anc_set, desc_set) = (g.graph.ancestor_set(&txid), g.graph.descendant_set(&txid));
-            let (
-                ancestorcount,
-                ancestorsize,
-                ancestorfees,
-                ancestor_mod_fee,
-                descendantcount,
-                descendantsize,
-                descendantfees,
-                descendant_mod_fee,
-                signals_bip125,
-            ) = match (anc_set, desc_set) {
-                (Some(anc), Some(desc)) => {
-                    let (a_fee, _) = g.graph.set_fee_weight(&anc);
-                    let (d_fee, _) = g.graph.set_fee_weight(&desc);
-                    let a_mod = g.graph.set_modified_fee(&anc, &d);
-                    let d_mod = g.graph.set_modified_fee(&desc, &d);
-                    let rbf = anc.iter().any(&mut is_rbf);
-                    (
-                        anc.len() as u64,
-                        g.graph.set_vsize(&anc),
-                        a_fee,
-                        a_mod,
-                        desc.len() as u64,
-                        g.graph.set_vsize(&desc),
-                        d_fee,
-                        d_mod,
-                        rbf,
-                    )
-                }
-                _ => (
-                    1,
-                    vsize,
-                    e.fee_sat,
-                    modified,
-                    1,
-                    vsize,
-                    e.fee_sat,
-                    modified,
-                    is_rbf(&txid),
-                ),
-            };
             rows.push(MempoolVerboseRow {
                 txid,
                 wtxid: e.wtxid,
@@ -9057,12 +9013,12 @@ impl MempoolHub {
                 signals_bip125,
                 depends: e.parents.iter().copied().collect(),
                 spentby: e.children.iter().copied().collect(),
-                ancestorcount,
-                ancestorsize,
+                ancestorcount: anc.len() as u64,
+                ancestorsize: g.graph.set_vsize(&anc),
                 ancestorfees,
                 ancestor_mod_fee,
-                descendantcount,
-                descendantsize,
+                descendantcount: desc.len() as u64,
+                descendantsize: g.graph.set_vsize(&desc),
                 descendantfees,
                 descendant_mod_fee,
                 chunk_fee,
@@ -9457,20 +9413,6 @@ impl MempoolHub {
 
     pub fn min_relay_sat_kvb(&self) -> u64 {
         self.min_relay_sat_kvb.load(Ordering::Acquire)
-    }
-
-    /// Core `IsRBFOptIn` for a live tx: it or an in-mempool ancestor has an
-    /// input sequence at or below `0xfffffffd`. Full RBF replaces either way.
-    /// `false` when `txid` is not live.
-    pub fn signals_bip125(&self, txid: &Txid) -> bool {
-        let g = self.lock_read();
-        let signals = |id: &Txid| g.get_tx(id).is_some_and(Transaction::is_explicitly_rbf);
-        if signals(txid) {
-            return true;
-        }
-        g.graph
-            .ancestor_set(txid)
-            .is_some_and(|ancestors| ancestors.iter().any(signals))
     }
 
     /// In-mempool ancestors of `txid`, **excluding** itself (Core RPC).

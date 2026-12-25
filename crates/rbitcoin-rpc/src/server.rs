@@ -424,10 +424,10 @@ pub fn rpc_app(state: AppState) -> Router {
         .with_state(state)
 }
 
-/// Conservative pre-build reply-byte estimate for a REST request path.
+/// Conservative pre-build reply-byte upper bound for a REST request path.
 /// `ReplyBytes::want` clamps estimates above the configured total budget.
-fn rest_reply_estimate(path: &str, query: &str) -> usize {
-    use crate::methods::rest::{query_flag, split_format, RestFmt};
+fn rest_reply_estimate(path: &str, _query: &str) -> usize {
+    use crate::methods::rest::{split_format, RestFmt, MAX_REST_HEADERS};
     const KIB: usize = 1024;
     const MIB: usize = 1024 * 1024;
     let path = path.split('?').next().unwrap_or(path);
@@ -439,38 +439,65 @@ fn rest_reply_estimate(path: &str, query: &str) -> usize {
     let Some((fmt, param)) = split_format(rest) else {
         return 64 * KIB;
     };
+    if let Some(hdr_rest) = param.strip_prefix("headers/") {
+        let Some((count_s, _)) = hdr_rest.split_once('/') else {
+            return 64 * KIB;
+        };
+        let Ok(count) = count_s.parse::<usize>() else {
+            return 64 * KIB;
+        };
+        if !(1..=MAX_REST_HEADERS as usize).contains(&count) {
+            return 64 * KIB;
+        }
+        return match fmt {
+            RestFmt::Bin => count * 80,
+            RestFmt::Hex => count * 160 + 1,
+            RestFmt::Json => count * 1024 + 64,
+        };
+    }
     if param.starts_with("block/notxdetails/") {
         return match fmt {
-            RestFmt::Json => MIB,
             RestFmt::Bin => 4 * MIB,
             RestFmt::Hex => 8 * MIB,
+            RestFmt::Json => 2 * MIB,
         };
     }
     if param.starts_with("block/") {
         return match fmt {
             RestFmt::Bin => 4 * MIB,
             RestFmt::Hex => 8 * MIB,
-            RestFmt::Json => 16 * MIB,
+            RestFmt::Json => REST_REPLY_BYTES,
+        };
+    }
+    if param.starts_with("tx/") {
+        return match fmt {
+            RestFmt::Bin => 4 * MIB,
+            RestFmt::Hex => 8 * MIB,
+            RestFmt::Json => REST_REPLY_BYTES,
         };
     }
     if param == "mempool/contents" && fmt == RestFmt::Json {
-        let verbose = query_flag(query, "verbose", true).unwrap_or(true);
-        return if verbose { 16 * MIB } else { 2 * MIB };
+        return REST_REPLY_BYTES;
     }
-    if param.starts_with("headers/") {
+    if param == "getutxos" || param.starts_with("getutxos/") {
         return match fmt {
-            RestFmt::Json => MIB,
-            RestFmt::Bin | RestFmt::Hex => 256 * KIB,
+            RestFmt::Bin => 4 * MIB,
+            RestFmt::Hex => 8 * MIB,
+            RestFmt::Json => REST_REPLY_BYTES,
         };
     }
-    if param.starts_with("tx/") || param.starts_with("blockfilter/") {
-        return 512 * KIB;
+    if param.starts_with("blockfilter/") {
+        return match fmt {
+            RestFmt::Bin => 4 * MIB,
+            RestFmt::Hex => 8 * MIB,
+            RestFmt::Json => 8 * MIB,
+        };
     }
     64 * KIB
 }
 
 #[cfg(debug_assertions)]
-type RestDispatchHook = Box<dyn Fn(&str) + Send + Sync>;
+type RestDispatchHook = Arc<dyn Fn(&str) + Send + Sync>;
 
 #[cfg(debug_assertions)]
 static REST_DISPATCH_HOOK: std::sync::Mutex<Option<RestDispatchHook>> = std::sync::Mutex::new(None);
@@ -514,17 +541,18 @@ pub async fn rest_entry(State(state): State<AppState>, req: axum::extract::Reque
     };
     let ctx = Arc::clone(&state.ctx);
     let store_permit = acquire_store_budget(&ctx, ApiSurface::Rest).await;
-    let Ok((reply, reply_permit)) = tokio::task::spawn_blocking(move || {
+    let Ok((reply, _rest_permit, reply_permit)) = tokio::task::spawn_blocking(move || {
         let _g = BlockingRegion::enter();
-        let _rest = rest_permit;
         let _store = store_permit;
         #[cfg(debug_assertions)]
-        if let Some(hook) = REST_DISPATCH_HOOK.lock().unwrap().as_ref() {
+        let hook = REST_DISPATCH_HOOK.lock().unwrap().clone();
+        #[cfg(debug_assertions)]
+        if let Some(hook) = hook {
             hook(&query);
         }
         let mut reply = crate::methods::dispatch_rest(&ctx, &path, &query, &body);
         reply.body.shrink_to_fit();
-        (reply, reply_permit)
+        (reply, rest_permit, reply_permit)
     })
     .await
     else {
@@ -535,6 +563,10 @@ pub async fn rest_entry(State(state): State<AppState>, req: axum::extract::Reque
         )
             .into_response();
     };
+    debug_assert!(
+        reply.body.len() <= reply_permit.num_permits()
+            || reply_permit.num_permits() >= state.rest_reply_bytes.total()
+    );
     let Some(reply_permit) = state
         .rest_reply_bytes
         .adjust_until(reply_permit, reply.body.len(), deadline, || {})

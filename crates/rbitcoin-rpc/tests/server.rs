@@ -4817,10 +4817,13 @@ async fn rest_entry_holds_queue_on_drop_and_reserves_budget_before_build() {
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::{Arc, Condvar, Mutex};
 
-    struct ClearHook;
+    struct ClearHook(Arc<(Mutex<bool>, Condvar)>);
     impl Drop for ClearHook {
         fn drop(&mut self) {
             rbitcoin_rpc::server::set_rest_dispatch_hook_for_test(None);
+            let mut r = self.0 .0.lock().unwrap();
+            *r = true;
+            self.0 .1.notify_all();
         }
     }
 
@@ -4831,7 +4834,7 @@ async fn rest_entry_holds_queue_on_drop_and_reserves_budget_before_build() {
     let entered_h = Arc::clone(&entered);
     let release_h = Arc::clone(&release);
     let calls_h = Arc::clone(&calls);
-    rbitcoin_rpc::server::set_rest_dispatch_hook_for_test(Some(Box::new(move |q| {
+    rbitcoin_rpc::server::set_rest_dispatch_hook_for_test(Some(Arc::new(move |q| {
         if q == "p11_1=hold" {
             {
                 let mut g = entered_h.0.lock().unwrap();
@@ -4842,11 +4845,11 @@ async fn rest_entry_holds_queue_on_drop_and_reserves_budget_before_build() {
             while !*r {
                 r = release_h.1.wait(r).unwrap();
             }
-        } else if q == "p11_1=nobuild" {
+        } else if q.contains("p11_1=nobuild") {
             calls_h.fetch_add(1, Ordering::SeqCst);
         }
     })));
-    let _clear = ClearHook;
+    let _clear = ClearHook(Arc::clone(&release));
 
     // 1. Aborting an in-flight REST request does not release rest_queue or
     //    reply_bytes while the blocking task is still running.
@@ -4896,23 +4899,40 @@ async fn rest_entry_holds_queue_on_drop_and_reserves_budget_before_build() {
         tokio::time::sleep(Duration::from_millis(5)).await;
     }
 
-    // 2. When rest_reply_bytes cannot cover the pre-build estimate, the
-    //    request returns 503 without calling dispatch_rest.
+    // 2. When rest_reply_bytes cannot cover the pre-build upper-bound estimate,
+    //    each route refuses with 503 without calling dispatch_rest.
     let mut tight = rest_budget_state(Arc::clone(&ctx), BUDGET);
     tight.rest_reply_bytes = ReplyBytes::with_wait(BUDGET, Duration::from_millis(100));
     let hold = tight.rest_reply_bytes.try_take(1).expect("hold 1 B");
-    let refused = rest_entry(
-        State(tight.clone()),
-        axum::http::Request::get(format!("/rest/block/{}.bin?p11_1=nobuild", "00".repeat(32)))
-            .body(Body::empty())
-            .expect("request"),
-    )
-    .await;
-    assert_eq!(refused.status(), StatusCode::SERVICE_UNAVAILABLE);
+    let zero = "00".repeat(32);
+    for uri in [
+        format!("/rest/block/{zero}.bin?p11_1=nobuild"),
+        format!("/rest/block/{zero}.json?p11_1=nobuild"),
+        format!("/rest/block/notxdetails/{zero}.json?p11_1=nobuild"),
+        format!("/rest/tx/{zero}.hex?p11_1=nobuild"),
+        format!("/rest/tx/{zero}.json?p11_1=nobuild"),
+        "/rest/mempool/contents.json?verbose=true&p11_1=nobuild".to_string(),
+        "/rest/mempool/contents.json?verbose=false&p11_1=nobuild".to_string(),
+        format!("/rest/getutxos/checkmempool/{zero}-0.json?p11_1=nobuild"),
+        format!("/rest/headers/2000/{zero}.json?p11_1=nobuild"),
+    ] {
+        let refused = rest_entry(
+            State(tight.clone()),
+            axum::http::Request::get(&uri)
+                .body(Body::empty())
+                .expect("request"),
+        )
+        .await;
+        assert_eq!(
+            refused.status(),
+            StatusCode::SERVICE_UNAVAILABLE,
+            "{uri} must refuse before build"
+        );
+    }
     assert_eq!(
         calls.load(Ordering::SeqCst),
         0,
-        "REST request must refuse before dispatch_rest when estimate does not fit"
+        "REST requests must refuse before dispatch_rest when estimate does not fit"
     );
     drop(hold);
     let ok = rest_entry(

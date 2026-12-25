@@ -1805,14 +1805,30 @@ fn verbose_mempool_snapshot_parity_single_linearization_and_no_torn_rows() {
     assert_eq!(desc[&child_id], raw[&child_id]);
     assert_eq!(desc[&grandchild_id], raw[&grandchild_id]);
 
-    // Concurrent expiry during snapshot must never emit a torn row.
+    // Concurrent admit (unbroadcast) and expiry during snapshot must never
+    // emit a torn row: any snapshot containing a live row must agree on
+    // unbroadcast, depends/spentby membership, ancestor/descendant bounds,
+    // and fee_delta.
     let mp = Arc::clone(&ctx.mempool);
+    let child_tid = child.compute_txid();
+    let grandchild_tid = grandchild.compute_txid();
+    let (_, late_tx) = mature_coinbase_spend_hex(&ctx, generated_coinbase_value(&ctx, 2) - 1_000);
+    let late_tid = late_tx.compute_txid();
+    let barrier = Arc::new(std::sync::Barrier::new(2));
+    let snaps = Arc::new(std::sync::atomic::AtomicUsize::new(0));
     let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let stop_r = Arc::clone(&stop);
+    let barrier_r = Arc::clone(&barrier);
+    let snaps_r = Arc::clone(&snaps);
     let mp_r = Arc::clone(&mp);
     let reader = std::thread::spawn(move || {
-        while !stop_r.load(std::sync::atomic::Ordering::Relaxed) {
-            for row in mp_r.verbose_mempool_snapshot(None) {
+        barrier_r.wait();
+        while !stop_r.load(std::sync::atomic::Ordering::Relaxed)
+            || snaps_r.load(std::sync::atomic::Ordering::Relaxed) < 50
+        {
+            let rows = mp_r.verbose_mempool_snapshot(None);
+            let present: std::collections::HashSet<_> = rows.iter().map(|r| r.txid).collect();
+            for row in &rows {
                 assert!(row.weight > 0, "torn row: zero weight");
                 assert!(row.accept_height > 0, "torn row: zero height");
                 assert_ne!(
@@ -1820,12 +1836,36 @@ fn verbose_mempool_snapshot_parity_single_linearization_and_no_torn_rows() {
                     bitcoin::Wtxid::from_byte_array([0u8; 32]),
                     "torn row: empty wtxid"
                 );
+                if row.txid == late_tid {
+                    assert!(
+                        row.unbroadcast,
+                        "atomic snapshot must never show unbroadcast:false for local admit"
+                    );
+                }
+                if row.txid == child_tid {
+                    assert_eq!(row.fee_delta, 500, "fee_delta must match graph state");
+                }
+                for dep in &row.depends {
+                    assert!(present.contains(dep), "torn depends missing from snapshot");
+                }
+                for kid in &row.spentby {
+                    assert!(present.contains(kid), "torn spentby missing from snapshot");
+                }
+                assert!(row.ancestorcount > row.depends.len() as u64);
+                assert!(row.descendantcount > row.spentby.len() as u64);
             }
+            if present.contains(&child_tid) {
+                assert!(present.contains(&grandchild_tid));
+            }
+            snaps_r.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         }
     });
-    assert_eq!(mp.remove_expired_roots(&[child.compute_txid()]), 2);
+    barrier.wait();
+    let _ = send_tx(&ctx, &late_tx);
+    assert_eq!(mp.remove_expired_roots(&[child_tid]), 2);
     stop.store(true, std::sync::atomic::Ordering::Relaxed);
     reader.join().unwrap();
+    assert!(snaps.load(std::sync::atomic::Ordering::Relaxed) >= 50);
 }
 
 #[test]
