@@ -3947,7 +3947,7 @@ async fn outspends_enforce_shared_reply_bytes_budget() {
     drop(partial);
     assert_eq!(st.reply_bytes.available(), BUDGET);
 
-    // 3. Direct responses shrink from the 265 B upper bound to exact body.len()
+    // 3. Direct responses shrink from the 269 B upper bound to exact body.len()
     //    and hold permits until the zero-copy Bytes handle is dropped.
     let mut expected_single_len = 0usize;
     let mut names = vec!["tx_outspends", "get_txs_outspends"];
@@ -4051,7 +4051,7 @@ async fn outspends_enforce_shared_reply_bytes_budget() {
 #[tokio::test]
 async fn outspends_replan_across_reply_budget_wait() {
     use bitcoin::hashes::Hash as _;
-    let (_dir, q, hub, cbs) = regtest_mempool_pad("outspends-replan", 3);
+    let (_dir, q, hub, cbs) = regtest_mempool_pad("outspends-replan", 4);
     let params = rbitcoin_consensus::ChainParams::regtest();
     let tip_fk = q.tip_header_fk().unwrap().unwrap();
     let tip_hdr = q.get_header(tip_fk).unwrap();
@@ -4130,6 +4130,10 @@ async fn outspends_replan_across_reply_budget_wait() {
     drop(blocker);
     let (status, body) = req_task.await.unwrap();
     assert_eq!(status, 200, "fresh settle0 after wait: {body}");
+    assert_eq!(
+        body, r#"[{"spent":false}]"#,
+        "unspent coin exercises require_settled"
+    );
 
     // 2. Mempool-only tx is evicted AND tip advances while tx_outspends waits
     //    through stamp_chain_view_mw -> 404 (not phantom 200 or stale 503).
@@ -4179,8 +4183,10 @@ async fn outspends_replan_across_reply_budget_wait() {
     wait_for_queued(st.reply_bytes.clone(), before).await;
     tip_time += 1;
     let hold = hub.template_hold();
-    mine_with(tip_hash, tip_time, tip_h, vec![late_tx]);
+    let b3 = mine_with(tip_hash, tip_time, tip_h, vec![late_tx]);
     drop(hold);
+    tip_hash = b3.block_hash();
+    tip_h += 1;
     drop(blocker);
     let resp = req_task.await.unwrap();
     assert_eq!(resp.status(), StatusCode::OK);
@@ -4196,6 +4202,37 @@ async fn outspends_replan_across_reply_budget_wait() {
     assert_eq!(held, bytes.len());
     drop(bytes);
     assert_eq!(st.reply_bytes.available(), BUDGET);
+
+    // 4. Re-plan growth past the initial reservation must resize to the
+    //    post-replan upper bound (269 B) BEFORE encoding; releasing only
+    //    100 B (above Phase-1 5 B and final 19 B body, below 269 B) must 503.
+    let late2_tx = spend_mempool_cb(cbs[3], 1_000, 0xee);
+    let late2_id = late2_tx.compute_txid().to_byte_array();
+    let st_tight = AppState {
+        mempool: Some(Arc::clone(&hub)),
+        reply_bytes: ReplyBytes::with_wait(BUDGET, Duration::from_millis(200)),
+        ..test_app_state(Arc::clone(&q))
+    };
+    let mut blocker = st_tight.reply_bytes.try_take(BUDGET).unwrap();
+    let before = st_tight.reply_bytes.wait_count();
+    let st_req = st_tight.clone();
+    let req_task = tokio::spawn(async move {
+        rbitcoin_esplora::internal::outspends_for_txid_opts(&st_req, vec![Some(late2_id)]).await
+    });
+    wait_for_queued(st_tight.reply_bytes.clone(), before).await;
+    tip_time += 1;
+    let hold = hub.template_hold();
+    mine_with(tip_hash, tip_time, tip_h, vec![late2_tx]);
+    drop(hold);
+    drop(blocker.split(100).expect("100 B split"));
+    let resp = req_task.await.unwrap();
+    assert_eq!(
+        resp.status(),
+        StatusCode::SERVICE_UNAVAILABLE,
+        "bulk replan growth must refuse to build past its reserved upper bound"
+    );
+    drop(blocker);
+    assert_eq!(st_tight.reply_bytes.available(), BUDGET);
 }
 
 #[cfg(unix)]
@@ -4247,7 +4284,7 @@ async fn outspends_by_outpoint_enforces_cap_and_heavy_turn() {
         let task = tokio::spawn(rbitcoin_net::with_heavy_turn(
             Arc::clone(&q.heavy_sh_join),
             rbitcoin_esplora::internal::post_outspends_by_outpoint(
-                State(st),
+                State(st.clone()),
                 axum::body::Bytes::from(big),
             ),
         ));
@@ -4266,6 +4303,11 @@ async fn outspends_by_outpoint_enforces_cap_and_heavy_turn() {
         assert!(
             !task.is_finished(),
             "by-outpoint > 10,000 entries answered while heavy turn was held"
+        );
+        assert_eq!(
+            st.reply_bytes.available(),
+            st.reply_bytes.total(),
+            "heavy-turn waiter must release reply_bytes permit while queued"
         );
         drop(turn);
         let resp = task.await.unwrap();

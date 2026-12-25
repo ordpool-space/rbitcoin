@@ -868,22 +868,125 @@ pub(crate) fn outspends_initial_bytes(slots: u64, arrays: usize) -> usize {
     slot_bytes.saturating_add(arrays.saturating_mul(3).saturating_add(2))
 }
 
-/// Attach a fresh post-wait chain view to a re-planned 400/404 response so
-/// `stamp_chain_view_mw` does not replace it with a stale 503 `chain view moved`.
-pub(crate) fn attach_fresh_view_on_client_err(
+/// Result of one blocking attempt inside [`run_budgeted_outspends`].
+pub(crate) enum OutspendsAttempt {
+    Done(Vec<u8>, Option<rbitcoin_query::ChainView>),
+    NeedBytes(usize),
+    NeedHeavyTurn,
+    Reply(Response),
+}
+
+/// Run a budgeted outspends build with deadlock-free permit ordering:
+/// - Never builds past `reserved` (unless `reserved >= reply_bytes.total()`).
+///   If a re-plan grows past `reserved`, returns `NeedBytes` and adjusts the
+///   permit before retrying the build.
+/// - Never holds `reply_bytes` while queued for `heavy_sh_join`: drops the
+///   reply permit before awaiting the heavy turn.
+/// - Never waits on `reply_bytes` while holding `heavy_sh_join`: tries a
+///   non-blocking take when holding the turn and drops the turn before waiting.
+pub(crate) async fn run_budgeted_outspends<F>(
     st: &AppState,
-    asof: Option<[u8; 32]>,
-    resp: Response,
-) -> Response {
-    if matches!(
-        resp.status(),
-        StatusCode::BAD_REQUEST | StatusCode::NOT_FOUND
-    ) {
-        if let Ok(view) = pin_or_reject(&st.query, ChainViewKind::Tip, asof) {
-            return maybe_attach_view(resp, view);
+    initial_bytes: usize,
+    mut build: F,
+) -> Response
+where
+    F: FnMut(usize, bool) -> OutspendsAttempt + Send + 'static,
+{
+    let deadline = st.reply_bytes.deadline();
+    let mut want_bytes = initial_bytes;
+    let mut grant: Option<tokio::sync::OwnedSemaphorePermit> = None;
+    let mut permit: Option<tokio::sync::OwnedSemaphorePermit> = None;
+    loop {
+        let held_permit = if let Some(p) = permit.take() {
+            p
+        } else if grant.is_some() {
+            let taken = st.reply_bytes.try_take(want_bytes).or_else(|| {
+                st.unpin_reply_caches();
+                st.reply_bytes.try_take(want_bytes)
+            });
+            if let Some(p) = taken {
+                p
+            } else {
+                drop(grant.take());
+                let Some(p) = st
+                    .reply_bytes
+                    .take_or_unpin_until(want_bytes, deadline, || st.unpin_reply_caches())
+                    .await
+                else {
+                    return (StatusCode::SERVICE_UNAVAILABLE, "reply budget exceeded")
+                        .into_response();
+                };
+                p
+            }
+        } else {
+            let Some(p) = st
+                .reply_bytes
+                .take_or_unpin_until(want_bytes, deadline, || st.unpin_reply_caches())
+                .await
+            else {
+                return (StatusCode::SERVICE_UNAVAILABLE, "reply budget exceeded").into_response();
+            };
+            p
+        };
+        let reserved = held_permit.num_permits();
+        let at_cap = reserved >= st.reply_bytes.total();
+        let store = rbitcoin_net::acquire_armed_store_budget().await;
+        let sh_hold = crate::server::sh_read_hold();
+        let held_turn = grant.take();
+        let Ok((back, attempt, returned_permit)) = tokio::task::spawn_blocking(move || {
+            let _store = store;
+            let _sh_hold = sh_hold;
+            let _g = rbitcoin_net::BlockingRegion::enter();
+            let (attempt, refused) =
+                rbitcoin_query::scripthash::heavy_turn_job(held_turn, || build(reserved, at_cap));
+            let attempt = if refused {
+                OutspendsAttempt::NeedHeavyTurn
+            } else {
+                attempt
+            };
+            (build, attempt, held_permit)
+        })
+        .await
+        else {
+            return (StatusCode::INTERNAL_SERVER_ERROR, "outspends join failed").into_response();
+        };
+        build = back;
+        match attempt {
+            OutspendsAttempt::Done(mut body, view) => {
+                body.shrink_to_fit();
+                debug_assert!(
+                    body.len() <= returned_permit.num_permits()
+                        || returned_permit.num_permits() >= st.reply_bytes.total()
+                );
+                return finish_outspends_reply(st, body, view, returned_permit, deadline).await;
+            }
+            OutspendsAttempt::Reply(resp) => {
+                drop(returned_permit);
+                return resp;
+            }
+            OutspendsAttempt::NeedBytes(needed) => {
+                want_bytes = needed;
+                let Some(adjusted) = st
+                    .reply_bytes
+                    .adjust_until(returned_permit, want_bytes, deadline, || {
+                        st.unpin_reply_caches()
+                    })
+                    .await
+                else {
+                    return (StatusCode::SERVICE_UNAVAILABLE, "reply budget exceeded")
+                        .into_response();
+                };
+                permit = Some(adjusted);
+            }
+            OutspendsAttempt::NeedHeavyTurn => {
+                drop(returned_permit);
+                let Ok(turn) = Arc::clone(&st.query.heavy_sh_join).acquire_owned().await else {
+                    return (StatusCode::SERVICE_UNAVAILABLE, "heavy turn closed").into_response();
+                };
+                grant = Some(turn);
+            }
         }
     }
-    resp
 }
 
 pub(crate) async fn finish_outspends_reply(
@@ -938,24 +1041,37 @@ fn resolve_tx_outspends_plan(
     Ok((txid, settle0, first, end))
 }
 
-#[allow(clippy::result_large_err)] // public error enum
-fn build_tx_outspends_body(
+fn build_tx_outspends_attempt(
     st: &AppState,
     txid_hex: &str,
     asof: Option<[u8; 32]>,
     start: Option<u32>,
-) -> Result<(Vec<u8>, Option<rbitcoin_query::ChainView>), Response> {
-    let (txid, settle0, first, end) = resolve_tx_outspends_plan(st, txid_hex, asof, start)
-        .map_err(|r| attach_fresh_view_on_client_err(st, asof, r))?;
-    let _turn = outspends_heavy_turn(&st.query, u64::from(end - first)).map_err(tx_store_err)?;
-    let view = pin_or_reject(&st.query, ChainViewKind::Tip, asof)?;
+    reserved: usize,
+    at_cap: bool,
+) -> OutspendsAttempt {
+    let (txid, settle0, first, end) = match resolve_tx_outspends_plan(st, txid_hex, asof, start) {
+        Ok(p) => p,
+        Err(r) => return OutspendsAttempt::Reply(r),
+    };
+    let needed = outspends_initial_bytes(u64::from(end - first), 1);
+    if needed > reserved && !at_cap {
+        return OutspendsAttempt::NeedBytes(needed);
+    }
+    let _turn = match outspends_heavy_turn(&st.query, u64::from(end - first)) {
+        Ok(t) => t,
+        Err(e) => return OutspendsAttempt::Reply(tx_store_err(e)),
+    };
+    let view = match pin_or_reject(&st.query, ChainViewKind::Tip, asof) {
+        Ok(v) => v,
+        Err(r) => return OutspendsAttempt::Reply(r),
+    };
     let mp = if asof.is_none() {
         st.mempool.as_deref()
     } else {
         None
     };
     let mut body = Vec::new();
-    write_outspends_range(
+    if let Err(e) = write_outspends_range(
         &mut body,
         &st.query,
         mp,
@@ -963,9 +1079,10 @@ fn build_tx_outspends_body(
         first..end,
         view.as_ref(),
         settle0,
-    )
-    .map_err(tx_store_err)?;
-    Ok((body, view))
+    ) {
+        return OutspendsAttempt::Reply(tx_store_err(e));
+    }
+    OutspendsAttempt::Done(body, view)
 }
 
 pub async fn tx_outspends(
@@ -990,37 +1107,15 @@ pub async fn tx_outspends(
         Ok(p) => p,
         Err(r) => return r,
     };
-    let deadline = st.reply_bytes.deadline();
-    let Some(permit) = st
-        .reply_bytes
-        .take_or_unpin_until(
-            outspends_initial_bytes(u64::from(end - first), 1),
-            deadline,
-            || st.unpin_reply_caches(),
-        )
-        .await
-    else {
-        return (StatusCode::SERVICE_UNAVAILABLE, "reply budget exceeded").into_response();
-    };
     let st_build = st.clone();
-    let mut held = Some(permit);
-    let Ok((res, returned_permit)) = store_blocking(move |prev| {
-        let permit = prev.and_then(|(_, p)| p).or_else(|| held.take());
-        let res = build_tx_outspends_body(&st_build, &txid_hex, asof, start);
-        (res, permit)
-    })
+    run_budgeted_outspends(
+        &st,
+        outspends_initial_bytes(u64::from(end - first), 1),
+        move |reserved, at_cap| {
+            build_tx_outspends_attempt(&st_build, &txid_hex, asof, start, reserved, at_cap)
+        },
+    )
     .await
-    else {
-        return (StatusCode::INTERNAL_SERVER_ERROR, "outspends join failed").into_response();
-    };
-    let (body, view) = match res {
-        Ok(v) => v,
-        Err(r) => return r,
-    };
-    let Some(permit) = returned_permit else {
-        return (StatusCode::INTERNAL_SERVER_ERROR, "outspends permit lost").into_response();
-    };
-    finish_outspends_reply(&st, body, view, permit, deadline).await
 }
 
 /// A confirmed tx's output count from its `create.loc` row. No output is
