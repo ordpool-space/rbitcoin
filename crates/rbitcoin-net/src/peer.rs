@@ -7673,7 +7673,9 @@ fn hash_meets_work_floor(
     };
     // The pending map and the tip index can both forget a side header.
     // The work measured when we stored the hash still counts.
-    let work = pending_path_work_in(hub, pending, hash, no_base).or(remembered);
+    let work = PathWorkMemo::default()
+        .pending_path_work_stopping_published(hub, pending, hash, no_base)
+        .or(remembered);
     match work {
         Some(work) => work.to_be_bytes() >= min,
         None => false,
@@ -7691,12 +7693,12 @@ fn best_known_moves_forward(
     remembered_old: Option<bitcoin::Work>,
     no_base: &NoBaseMap,
 ) -> Option<bitcoin::Work> {
-    let next_work = memo.pending_path_work_stopping(hub, pending, next, no_base)?;
+    let next_work = memo.pending_path_work_stopping_published(hub, pending, next, no_base)?;
     let Some(old) = current else {
         return Some(next_work);
     };
     let old_work = memo
-        .pending_path_work_stopping(hub, pending, old, no_base)
+        .pending_path_work_stopping_published(hub, pending, old, no_base)
         .or(remembered_old);
     match old_work {
         Some(old_work) if next_work >= old_work => Some(next_work),
@@ -10471,7 +10473,8 @@ impl PathWorkMemo {
     /// Pending headers plus our tip or another indexed block's cached chain
     /// work. It does not walk parent headers in the store. `None` means the
     /// walk never reached an indexed block. A hash in `no_base` whose unknown
-    /// parent is still unknown ends the walk.
+    /// parent is still unknown ends the walk. Blocking-pool only: probes
+    /// `hub.knows_header` for stored non-connected roots.
     fn pending_path_work_stopping(
         &mut self,
         hub: &ChainHub,
@@ -10479,8 +10482,21 @@ impl PathWorkMemo {
         tip: BlockHash,
         no_base: &NoBaseMap,
     ) -> Option<bitcoin::Work> {
-        // Only published heights resolve a base here; unpublished stored
-        // headers stop at `WorkStep::Dead`, so never probe `knows_header`.
+        self.pending_path_work_stopping_with(hub, pending, tip, no_base, |root| {
+            hub.knows_header(root)
+        })
+    }
+
+    /// Async-worker safe variant of [`Self::pending_path_work_stopping`]:
+    /// resolves `no_base` roots from published heights only and never probes
+    /// `hub.knows_header`.
+    fn pending_path_work_stopping_published(
+        &mut self,
+        hub: &ChainHub,
+        pending: &HashMap<BlockHash, bitcoin::block::Header>,
+        tip: BlockHash,
+        no_base: &NoBaseMap,
+    ) -> Option<bitcoin::Work> {
         self.pending_path_work_stopping_with(hub, pending, tip, no_base, |root| {
             hub.query
                 .published_height_of_hash(&root.to_byte_array())
