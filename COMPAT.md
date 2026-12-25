@@ -527,6 +527,7 @@ Cake isolate may still hardcode `electrs.cakewallet.com`.
 Unconfirmed rows appear when the mempool is attached.
 `get_history` takes optional BCH-style `from_height` / exclusive `to_height` (`-1` = tip + mempool).
 With 1 argument it is full history.
+Confirmed rows are ordered by height, then by position in the block. The subscribe status hashes them in that order.
 A `from_height` above 0 (at most 8,064 heights) reads every create and the spend slots of the script's outputs, not the window's blocks.
 That read takes the same `--max-sh-creates` refusal and heavy-join turn as open history.
 Unconfirmed `get_history` rows include `fee` (same as `get_mempool`).
@@ -1046,7 +1047,7 @@ The public routes on the socket keep the cap.
 An unused scripthash such as 64 zeros is 200 with zero counters, so a client can probe for the route.
 `GET /internal/address/:address/history` and `GET /internal/scripthash/:hash/history` are served.
 `:hash` is `sha256(scriptPubKey)` hex in digest order, not Electrum's reversed scripthash, same as public `/scripthash/:hash`.
-The body is one JSON array of `{"tx_hash", "height"}` objects, one object per confirmed transaction. Order is Electrum `get_history`: height, then txid bytes.
+The body is one JSON array of `{"tx_hash", "height"}` objects, one object per confirmed transaction. Order is Electrum `get_history`: height, then position in the block.
 There is one row per confirmed instance, so a BIP30 duplicate coinbase is listed at both heights, as the stats' `tx_count` counts it, where `get_history` keeps only the first.
 The route accepts `?asof=` and the stats' chain-tip headers.
 It has no mempool rows.

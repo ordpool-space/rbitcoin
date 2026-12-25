@@ -1163,8 +1163,8 @@ async fn history_body_cut_short_is_not_a_complete_body() {
 }
 
 /// `(height, display txid)` rows of a history body, checked to be strictly
-/// ascending by height, then internal txid bytes.
-fn history_rows(body: &str) -> Vec<(i64, String)> {
+/// ascending by height, then position in the block.
+fn history_rows(q: &Query, body: &str) -> Vec<(i64, String)> {
     let v: Value = serde_json::from_str(body).unwrap_or_else(|e| panic!("{e}: {body}"));
     let rows: Vec<(i64, String)> = v
         .as_array()
@@ -1177,11 +1177,15 @@ fn history_rows(body: &str) -> Vec<(i64, String)> {
             )
         })
         .collect();
-    let key =
-        |(h, id): &(i64, String)| (*h, rbitcoin_primitives::parse_display_hash32(id).unwrap());
+    let key = |(h, id): &(i64, String)| {
+        let txid = rbitcoin_primitives::parse_display_hash32(id).unwrap();
+        let block = q.block_tx_fks(Height(*h as u32)).unwrap();
+        let ids = q.store().txids_get_many(&block).unwrap();
+        (*h, ids.iter().position(|t| *t == Some(txid)).unwrap())
+    };
     assert!(
         rows.windows(2).all(|w| key(&w[0]) < key(&w[1])),
-        "height, then txid bytes: {rows:?}"
+        "height, then position in the block: {rows:?}"
     );
     rows
 }
@@ -1197,17 +1201,18 @@ async fn internal_history_lifts_the_cap(
     p2wsh: &ScriptBuf,
 ) {
     let q = &pad.q;
-    let cb5 = q
-        .store()
-        .txids_get_many(&q.block_tx_fks(Height(5)).unwrap())
-        .unwrap()[0]
-        .unwrap();
-    let spend = spend_true(
-        <Txid as bitcoin::hashes::Hash>::from_byte_array(cb5),
-        1_000,
-        p2wsh.clone(),
-    );
-    mine_paying(q, p2wsh, 1, vec![spend]);
+    let mut spends = [5, 6].map(|h| {
+        let block = q.block_tx_fks(Height(h)).unwrap();
+        let cb = q.store().txids_get_many(&block).unwrap()[0].unwrap();
+        spend_true(
+            <Txid as bitcoin::hashes::Hash>::from_byte_array(cb),
+            1_000,
+            p2wsh.clone(),
+        )
+    });
+    // Block order against txid order, so the list shows which one it uses.
+    spends.sort_by_key(|tx| std::cmp::Reverse(tx.compute_txid()));
+    mine_paying(q, p2wsh, 1, spends.to_vec());
     let addr = bitcoin::Address::from_script(p2wsh, bitcoin::Network::Regtest)
         .unwrap()
         .to_string();
@@ -1224,7 +1229,7 @@ async fn internal_history_lifts_the_cap(
     let (st, head, body) = http_get_unix_head(sock, &listed, None).await;
     assert_eq!(st, 200, "{listed}: {body}");
     tip_headers(&head, q, view.height.0);
-    let rows = history_rows(&body);
+    let rows = history_rows(q, &body);
     let totals: Value = serde_json::from_str(&totals).unwrap();
     assert_eq!(totals["chain_stats"]["tx_count"], rows.len(), "{rows:?}");
     let digest = rbitcoin_primitives::hex_encode(rbitcoin_store::script_hash(p2wsh.as_bytes()));
@@ -1233,7 +1238,7 @@ async fn internal_history_lifts_the_cap(
     let by_digest = format!("/internal/scripthash/{digest}/history{pin}");
     let (st, body) = http_get_unix(sock, &by_digest).await;
     assert_eq!(st, 200, "{by_digest}: {body}");
-    assert_eq!(history_rows(&body), rows, "digest order is this script");
+    assert_eq!(history_rows(q, &body), rows, "digest order is this script");
     let by_reversed = format!("/internal/scripthash/{reversed}/history{pin}");
     let (st, body) = http_get_unix(sock, &by_reversed).await;
     assert_eq!(

@@ -928,8 +928,8 @@ fn pay_txid(n: u32) -> [u8; 32] {
 
 /// More creates than one txout wave, split by a spent-body hole wider than
 /// the pin merge. Chain stats, balance, and listunspent see every create.
-/// A height-ascending page is the two height-0 pays, then the lexicographic
-/// txid at height 1. The same page with the spend index off is those two
+/// A height-ascending page is the two height-0 pays, then the first pay in
+/// the block at height 1. The same page with the spend index off is those two
 /// pays: a create with no spend slots still closes the page.
 #[test]
 fn height_page_and_unpaged_join_follow_spend_groups() {
@@ -965,7 +965,7 @@ fn height_page_and_unpaged_join_follow_spend_groups() {
     let wider = q.scripthash_history_filtered(&sh, &asc(3)).unwrap().rows;
     assert_eq!(wider.len(), 3);
     assert_eq!(wider[2].height, 1);
-    assert_eq!(wider[2].txid, pay_txid(256));
+    assert_eq!(wider[2].txid, pay_txid(2));
 
     let stats = q.scripthash_chain_stats(&sh).unwrap();
     assert_eq!(stats.funded_txo_count, N);

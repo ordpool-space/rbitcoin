@@ -672,7 +672,8 @@ pub fn connect_script_block(
 
 /// Old creates, a tip create, and a tip spend of the oldest coin. A
 /// `from_height` above 0 scans that window for every create, so it takes the
-/// same create cap as open history. With the cap off it returns the window.
+/// same create cap as open history. With the cap off it returns the window,
+/// and rows of one block come in their order in the block, also in the status.
 #[tokio::test]
 async fn from_height_window_obeys_the_create_cap() {
     let (_dir, q) = tmp_store();
@@ -702,7 +703,10 @@ async fn from_height_window_obeys_the_create_cap() {
     }];
     let spend_txid = spend.tx.txid;
     let tip = 5u32;
-    let (_fk, _hash, tip_cb) = connect_script_block(&q, tip, prev, parent, vec![spend]);
+    let mut last = op_true_apply(0x01);
+    last.tx.txid[31] = 0xca;
+    let last_txid = last.tx.txid;
+    let (_fk, _hash, tip_cb) = connect_script_block(&q, tip, prev, parent, vec![spend, last]);
 
     q.set_max_sh_creates(2);
     let (handle, mut stream) = electrum_tcp_client(&q, cfg, None).await;
@@ -749,20 +753,31 @@ async fn from_height_window_obeys_the_create_cap() {
     )
     .await
     .expect("cap 0 serves the window");
+    let hashes_of = |rows: &serde_json::Value| -> Vec<String> {
+        let rows = rows.as_array().unwrap().iter();
+        rows.map(|r| r["tx_hash"].as_str().unwrap().to_owned())
+            .collect()
+    };
+    let in_block = [tip_cb, spend_txid, last_txid].map(rbitcoin_primitives::display_hash_hex);
+    assert_eq!(hashes_of(&rows), in_block);
+    let all = electrum_tcp_call(
+        &mut stream,
+        "blockchain.scripthash.get_history",
+        json!([sh]),
+    )
+    .await
+    .unwrap();
+    assert!(hashes_of(&all).ends_with(&in_block), "{all}");
+    let status = electrum_tcp_call(&mut stream, "blockchain.scripthash.subscribe", json!([sh]))
+        .await
+        .unwrap();
     handle.shutdown().await;
-    let hashes: Vec<&str> = rows
-        .as_array()
-        .unwrap()
-        .iter()
-        .filter_map(|r| r["tx_hash"].as_str())
-        .collect();
-    let tip_hex = rbitcoin_primitives::display_hash_hex(tip_cb);
-    let spend_hex = rbitcoin_primitives::display_hash_hex(spend_txid);
-    let old_hex = rbitcoin_primitives::display_hash_hex(oldest);
-    assert!(hashes.contains(&tip_hex.as_str()), "{hashes:?}");
-    assert!(hashes.contains(&spend_hex.as_str()), "{hashes:?}");
-    assert!(!hashes.contains(&old_hex.as_str()), "{hashes:?}");
-    assert_eq!(hashes.len(), 2, "{hashes:?}");
+    let mut line = String::new();
+    for row in all.as_array().unwrap() {
+        line += &format!("{}:{}:", row["tx_hash"].as_str().unwrap(), row["height"]);
+    }
+    let want = bitcoin::hashes::sha256::Hash::hash(line.as_bytes());
+    assert_eq!(status, json!(want.to_string()));
 }
 
 /// `blockchain.scripthash.subscribe` keeps a hash only after its status is

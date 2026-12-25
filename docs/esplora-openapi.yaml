@@ -1236,8 +1236,8 @@ paths:
       summary: Every confirmed transaction of the script, without `--max-sh-creates`
       description: |
         Electrum `blockchain.scripthash.get_history` rows for the confirmed chain
-        as of the pinned view, in its order: height ascending, then txid bytes
-        (internal byte order, the reverse of the hex). One row per confirmed
+        as of the pinned view, in its order: height ascending, then position
+        in the block. One row per confirmed
         instance: a BIP30 duplicate coinbase (one txid in two blocks) is listed
         at both heights, where `get_history` keeps only the first. No mempool rows. `?asof=`
         and the chain-tip headers are those of `/internal/scripthash/{scripthash}`,

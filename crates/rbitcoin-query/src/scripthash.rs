@@ -731,7 +731,7 @@ pub struct ScriptHashTxSummary {
 /// Sort order for [`apply_history_filter`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
 pub enum HistoryOrder {
-    /// Electrum: ascending height.
+    /// Electrum: ascending height, then position in the block.
     #[default]
     HeightAsc,
     /// Esplora chain pages: newest first (height desc, then txid desc for stability).
@@ -861,7 +861,8 @@ pub fn apply_history_filter(
 
     match filter.order {
         HistoryOrder::HeightAsc => {
-            out.sort_by(|a, b| a.height.cmp(&b.height).then_with(|| a.txid.cmp(&b.txid)));
+            // A block's rows are stored in block order, so the key is too.
+            out.sort_by_key(|i| (i.height, i.tx_fk.0));
         }
         HistoryOrder::NewestFirst => {
             out.sort_by(|a, b| b.height.cmp(&a.height).then_with(|| b.txid.cmp(&a.txid)));
@@ -4197,7 +4198,7 @@ impl Query {
 }
 
 /// The confirmed history of one script as of a pinned view, handed out in
-/// `get_history` order (height, then txid bytes) one create wave at a time,
+/// `get_history` order (height, then position in the block) one create wave at a time,
 /// so a caller can write rows while later waves are still unread.
 ///
 /// The first step reads the script's creates and sorts them by height
@@ -4216,7 +4217,7 @@ pub struct ShHistoryWalk {
     wave: usize,
     creates: Option<Vec<(u32, Fk)>>,
     next: usize,
-    held: BTreeMap<(u32, [u8; 32]), Fk>,
+    held: BTreeMap<(u32, u64), [u8; 32]>,
     done: bool,
 }
 
@@ -4258,10 +4259,12 @@ impl ShHistoryWalk {
         // outputs than the budget, which the walk does not refuse and decodes
         // alone.
         for rec in scan.join_creates(&fks, ShJoinNeed::HISTORY)? {
-            self.held
-                .insert((rec.out.create_height, rec.out.txid), rec.out.create_tx_fk);
+            self.held.insert(
+                (rec.out.create_height, rec.out.create_tx_fk.0),
+                rec.out.txid,
+            );
             for sp in rec.spenders {
-                self.held.insert((sp.height, sp.txid), sp.fk);
+                self.held.insert((sp.height, sp.fk.0), sp.txid);
             }
         }
         if !self.view.still_live(q)? {
@@ -4269,7 +4272,7 @@ impl ShHistoryWalk {
         }
         let rows = match frontier {
             Some(frontier) => {
-                let later = self.held.split_off(&(frontier, [0u8; 32]));
+                let later = self.held.split_off(&(frontier, 0));
                 std::mem::replace(&mut self.held, later)
             }
             None => {
@@ -4279,10 +4282,10 @@ impl ShHistoryWalk {
         };
         Ok(Some(
             rows.into_iter()
-                .map(|((height, txid), tx_fk)| ScriptHashHistoryItem {
+                .map(|((height, fk), txid)| ScriptHashHistoryItem {
                     height: i64::from(height),
                     txid,
-                    tx_fk,
+                    tx_fk: Fk(fk),
                     fee: None,
                 })
                 .collect(),

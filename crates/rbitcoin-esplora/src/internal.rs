@@ -387,7 +387,7 @@ pub async fn get_internal_address_history(
 
 /// `GET /internal/scripthash/:h/history`: every confirmed transaction of the
 /// script as of the pinned view, as Electrum `get_history` rows
-/// (`[{"tx_hash","height"}, ...]`, height then txid bytes). No
+/// (`[{"tx_hash","height"}, ...]`, height then position in the block). No
 /// `--max-sh-creates`: the socket's caller is trusted. The body is written
 /// one create wave at a time. A failure after the headers aborts the body
 /// without its closing chunk or `]`, so a short list never reads as whole.
