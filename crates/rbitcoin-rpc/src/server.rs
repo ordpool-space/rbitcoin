@@ -493,10 +493,7 @@ pub(crate) fn rest_reply_estimate_meta(
     path: &str,
     query: &str,
 ) -> usize {
-    use crate::methods::parse_hash32_display;
     use crate::methods::rest::{query_flag, split_format, RestFmt};
-    use bitcoin::hashes::Hash as _;
-    const MIB: usize = 1024 * 1024;
     let err_floor = path.len().saturating_add(256);
     let path_no_q = path.split('?').next().unwrap_or(path);
     let rest = path_no_q
@@ -515,48 +512,10 @@ pub(crate) fn rest_reply_estimate_meta(
             .max(err_floor);
     }
     if let Some(hex) = param.strip_prefix("tx/") {
-        let Ok(hash) = parse_hash32_display(hex) else {
-            return err_floor;
-        };
-        let tid = bitcoin::Txid::from_byte_array(hash);
-        let raw = if let Some((_, weight)) = ctx.mempool.get_live_meta(&tid) {
-            weight as usize
-        } else if let Ok(Some(fk)) = ctx.query.tx_fk_by_txid(&hash) {
-            ctx.query
-                .txstat_row(fk)
-                .ok()
-                .flatten()
-                .map_or(4 * MIB, |r| r.size() as usize)
-        } else {
-            return err_floor;
-        };
-        let est = match fmt {
-            RestFmt::Bin => raw.saturating_add(64),
-            RestFmt::Hex => raw.saturating_mul(2).saturating_add(64),
-            // 32x covers opcode-expanded scriptPubKey asm + desc + hex.
-            RestFmt::Json => raw.saturating_mul(32).saturating_add(4096),
-        };
-        return est.max(err_floor);
+        return rest_tx_estimate_meta(ctx, fmt, hex, err_floor);
     }
     if let Some(hex) = param.strip_prefix("blockfilter/") {
-        let hash_s = hex.rsplit('/').next().unwrap_or(hex);
-        let Ok(hash) = parse_hash32_display(hash_s) else {
-            return err_floor;
-        };
-        let Ok(Some((header_fk, _))) = ctx.query.get_header_by_hash(&hash) else {
-            return err_floor;
-        };
-        let blk_bytes = ctx
-            .query
-            .stamped_block_size_weight(header_fk)
-            .ok()
-            .flatten()
-            .map_or(4 * MIB, |(sz, _)| sz as usize);
-        let est = match fmt {
-            RestFmt::Bin => blk_bytes.saturating_add(64),
-            RestFmt::Hex | RestFmt::Json => blk_bytes.saturating_mul(2).saturating_add(64),
-        };
-        return est.max(err_floor);
+        return rest_blockfilter_estimate_meta(ctx, fmt, hex, err_floor);
     }
     let (notx, hex) = if let Some(h) = param.strip_prefix("block/notxdetails/") {
         (true, h)
@@ -565,52 +524,118 @@ pub(crate) fn rest_reply_estimate_meta(
     } else {
         return err_floor;
     };
+    rest_block_estimate_meta(ctx, fmt, notx, hex, err_floor)
+}
+
+fn rest_tx_estimate_meta(
+    ctx: &crate::methods::RpcContext,
+    fmt: crate::methods::rest::RestFmt,
+    hex: &str,
+    err_floor: usize,
+) -> usize {
+    use crate::methods::parse_hash32_display;
+    use crate::methods::rest::RestFmt;
+    use bitcoin::hashes::Hash as _;
+    const MIB: usize = 1024 * 1024;
     let Ok(hash) = parse_hash32_display(hex) else {
         return err_floor;
     };
-    let (blk_bytes, n_tx) = match ctx.query.get_header_by_hash(&hash) {
+    let tid = bitcoin::Txid::from_byte_array(hash);
+    let raw = if let Some((_, weight)) = ctx.mempool.get_live_meta(&tid) {
+        weight as usize
+    } else if let Ok(Some(fk)) = ctx.query.tx_fk_by_txid(&hash) {
+        ctx.query
+            .txstat_row(fk)
+            .ok()
+            .flatten()
+            .map_or(4 * MIB, |r| r.size() as usize)
+    } else {
+        return err_floor;
+    };
+    let est = match fmt {
+        RestFmt::Bin => raw.saturating_add(64),
+        RestFmt::Hex => raw.saturating_mul(2).saturating_add(64),
+        // 32x covers opcode-expanded scriptPubKey asm + desc + hex.
+        RestFmt::Json => raw.saturating_mul(32).saturating_add(4096),
+    };
+    est.max(err_floor)
+}
+
+fn rest_blockfilter_estimate_meta(
+    ctx: &crate::methods::RpcContext,
+    fmt: crate::methods::rest::RestFmt,
+    hex: &str,
+    err_floor: usize,
+) -> usize {
+    use crate::methods::parse_hash32_display;
+    use crate::methods::rest::RestFmt;
+    const MIB: usize = 1024 * 1024;
+    let hash_s = hex.rsplit('/').next().unwrap_or(hex);
+    let Ok(hash) = parse_hash32_display(hash_s) else {
+        return err_floor;
+    };
+    let Ok(Some((header_fk, _))) = ctx.query.get_header_by_hash(&hash) else {
+        return err_floor;
+    };
+    let blk_bytes = ctx
+        .query
+        .stamped_block_size_weight(header_fk)
+        .ok()
+        .flatten()
+        .map_or(4 * MIB, |(sz, _)| sz as usize);
+    let est = match fmt {
+        RestFmt::Bin => blk_bytes.saturating_add(64),
+        RestFmt::Hex | RestFmt::Json => blk_bytes.saturating_mul(2).saturating_add(64),
+    };
+    est.max(err_floor)
+}
+
+fn rest_block_estimate_meta(
+    ctx: &crate::methods::RpcContext,
+    fmt: crate::methods::rest::RestFmt,
+    notx: bool,
+    hex: &str,
+    err_floor: usize,
+) -> usize {
+    use crate::methods::parse_hash32_display;
+    use crate::methods::rest::RestFmt;
+    use bitcoin::hashes::Hash as _;
+    const MIB: usize = 1024 * 1024;
+    let Ok(hash) = parse_hash32_display(hex) else {
+        return err_floor;
+    };
+    let held_size = || {
+        let typed = bitcoin::BlockHash::from_byte_array(hash);
+        ctx.chain
+            .held_body(&typed)
+            .map(|blk| (blk.total_size(), blk.txdata.len()))
+    };
+    let Some((blk_bytes, n_tx)) = (match ctx.query.get_header_by_hash(&hash) {
         Ok(Some((header_fk, _))) => {
-            let range = ctx
+            match ctx
                 .query
                 .store()
                 .header_txs
                 .get_range(header_fk)
                 .ok()
-                .flatten();
-            let Some((_, n_tx)) = range else {
-                let typed = bitcoin::BlockHash::from_byte_array(hash);
-                let Some(blk) = ctx.chain.held_body(&typed) else {
-                    return err_floor;
-                };
-                return match fmt {
-                    RestFmt::Bin => blk.total_size().saturating_add(64),
-                    RestFmt::Hex => blk.total_size().saturating_mul(2).saturating_add(64),
-                    RestFmt::Json if notx => blk
-                        .txdata
-                        .len()
-                        .saturating_mul(67)
-                        .saturating_add(blk.total_size().saturating_mul(2))
-                        .saturating_add(4096),
-                    RestFmt::Json => blk.total_size().saturating_mul(12).saturating_add(4096),
-                }
-                .max(err_floor);
-            };
-            let blk_bytes = ctx
-                .query
-                .stamped_block_size_weight(header_fk)
-                .ok()
                 .flatten()
-                .map_or(4 * MIB, |(sz, _)| sz as usize);
-            (blk_bytes, n_tx as usize)
+            {
+                Some((_, n_tx)) => {
+                    let sz = ctx
+                        .query
+                        .stamped_block_size_weight(header_fk)
+                        .ok()
+                        .flatten()
+                        .map_or(4 * MIB, |(sz, _)| sz as usize);
+                    Some((sz, n_tx as usize))
+                }
+                None => held_size(),
+            }
         }
-        Ok(None) => {
-            let typed = bitcoin::BlockHash::from_byte_array(hash);
-            let Some(blk) = ctx.chain.held_body(&typed) else {
-                return err_floor;
-            };
-            (blk.total_size(), blk.txdata.len())
-        }
-        Err(_) => return err_floor,
+        Ok(None) => held_size(),
+        Err(_) => None,
+    }) else {
+        return err_floor;
     };
     let est = match fmt {
         RestFmt::Bin => blk_bytes.saturating_add(64),
