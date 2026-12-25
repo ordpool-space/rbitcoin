@@ -2740,7 +2740,7 @@ impl ChainHub {
 
     /// Whether `hash` is marked invalid (`invalidateblock` or rejected `submitblock`).
     pub fn is_block_invalid(&self, hash: &BlockHash) -> bool {
-        self.invalidated.set.read().unwrap().contains(hash) || self.header_ancestry_invalid(*hash)
+        self.header_ancestry_invalid(*hash)
     }
 
     /// Remember a consensus-invalid block (not a mutated merkle).

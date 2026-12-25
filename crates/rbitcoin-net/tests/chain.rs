@@ -8276,6 +8276,14 @@ fn equal_work_sibling_does_not_deadlock_with_park_body() {
             drop(hub_w.held_bodies.write().unwrap());
         }
     });
+    let stop_i = Arc::clone(&stop);
+    let hub_i = Arc::clone(&hub);
+    let inv_writer = std::thread::spawn(move || {
+        let mark = BlockHash::from_byte_array([0xee; 32]);
+        while !stop_i.load(Ordering::Relaxed) {
+            hub_i.note_invalid_block(mark);
+        }
+    });
 
     let (tx, rx) = std::sync::mpsc::channel();
     let hub_r = Arc::clone(&hub);
@@ -8302,6 +8310,7 @@ fn equal_work_sibling_does_not_deadlock_with_park_body() {
         .expect("equal_work_sibling must not deadlock with concurrent held_bodies writer");
     stop.store(true, Ordering::Relaxed);
     writer.join().unwrap();
+    inv_writer.join().unwrap();
     assert!(
         iters >= 1,
         "expected at least one deadlock-window iteration, ran {iters}"
