@@ -37,6 +37,53 @@ impl Default for ThinTweakRangeLimits {
 }
 
 #[doc(hidden)]
+pub const MAX_THIN_TWEAK_SPAN: u64 = 4 * 1024 * 1024;
+#[doc(hidden)]
+pub const THIN_TWEAK_SPAN_GAP: u64 = 64 * 1024;
+
+#[doc(hidden)]
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ThinTweakSpan {
+    pub offset: u64,
+    pub len: u64,
+    pub order_range: std::ops::Range<usize>,
+}
+
+/// Sort `txout.body` ranges by offset and coalesce into bounded spans
+/// (`<= MAX_THIN_TWEAK_SPAN`, splitting on gaps `> THIN_TWEAK_SPAN_GAP`).
+/// An entry larger than `MAX_THIN_TWEAK_SPAN` runs alone in its own span.
+#[doc(hidden)]
+pub fn partition_thin_tweak_spans(ranges: &[(u64, u64)]) -> (Vec<usize>, Vec<ThinTweakSpan>) {
+    let mut order: Vec<usize> = (0..ranges.len()).collect();
+    order.sort_unstable_by_key(|&i| ranges[i]);
+    let mut spans: Vec<ThinTweakSpan> = Vec::new();
+    let mut idx = 0usize;
+    while idx < order.len() {
+        let (span_off, first_len) = ranges[order[idx]];
+        let mut span_end = span_off.saturating_add(first_len);
+        let start = idx;
+        idx += 1;
+        while idx < order.len() {
+            let (off, len) = ranges[order[idx]];
+            let next_end = span_end.max(off.saturating_add(len));
+            let gap = off.saturating_sub(span_end);
+            if gap > THIN_TWEAK_SPAN_GAP || next_end.saturating_sub(span_off) > MAX_THIN_TWEAK_SPAN
+            {
+                break;
+            }
+            span_end = next_end;
+            idx += 1;
+        }
+        spans.push(ThinTweakSpan {
+            offset: span_off,
+            len: span_end.saturating_sub(span_off),
+            order_range: start..idx,
+        });
+    }
+    (order, spans)
+}
+
+#[doc(hidden)]
 pub fn require_thin_body_range(r: Option<(u64, u64)>) -> Result<(u64, u64), StoreError> {
     match r {
         None => Err(StoreError::Corrupt(
@@ -843,46 +890,57 @@ impl Query {
             Vec::new()
         } else {
             let (txids, loc) = thin_join_txids_and_loc(&self.store, &elig_fks)?;
-            let mut span_off = u64::MAX;
-            let mut span_end = 0u64;
+            let mut ranges = Vec::with_capacity(loc.len());
             for p in &loc {
-                let (off, len) = require_thin_body_range(p.as_ref().map(|x| x.txout))?;
-                span_off = span_off.min(off);
-                span_end = span_end.max(off.saturating_add(len));
+                ranges.push(require_thin_body_range(p.as_ref().map(|x| x.txout))?);
             }
-            let span_len = span_end - span_off;
+            let (order, spans) = partition_thin_tweak_spans(&ranges);
+            let mut rows_by_idx: Vec<Option<ThinTweakRow>> = (0..loc.len()).map(|_| None).collect();
             let mut span_buf = Vec::new();
-            self.store
-                .txs
-                .with_body_span_into(span_off, span_len, &mut span_buf, |raw| {
-                    for (i, p) in loc.iter().enumerate() {
-                        let pair = p.as_ref().ok_or(StoreError::Corrupt(
-                            "invariant: thin tweak eligible loc missing",
-                        ))?;
-                        let (off, len) = pair.txout;
-                        let rel = (off - span_off) as usize;
-                        let sl = raw.get(rel..rel.saturating_add(len as usize)).ok_or(
-                            StoreError::Corrupt(
-                                "invariant: thin tweak eligible body span truncated",
-                            ),
-                        )?;
-                        let Some(txid) = txids.get(i).copied().flatten() else {
-                            return Err(StoreError::Corrupt(
-                                "invariant: thin tweak eligible txid missing",
-                            ));
-                        };
-                        let (pi, ei) = tag[i];
-                        let p2tr = self.store.txs.packed_p2tr_from_raw(sl, pair.n_out)?;
-                        out_rows[pi].push(ThinTweakRow {
-                            txid,
-                            tweak: plans[pi].elig[ei].1,
-                            p2tr,
-                        });
-                    }
-                    Ok(())
-                })?;
+            let mut total_span_bytes = 0u64;
+            for span in spans {
+                total_span_bytes = total_span_bytes.saturating_add(span.len);
+                let span_off = span.offset;
+                let members = &order[span.order_range];
+                self.store
+                    .txs
+                    .with_body_span_into(span_off, span.len, &mut span_buf, |raw| {
+                        for &i in members {
+                            let pair = loc[i].as_ref().ok_or(StoreError::Corrupt(
+                                "invariant: thin tweak eligible loc missing",
+                            ))?;
+                            let (off, len) = pair.txout;
+                            let rel = (off - span_off) as usize;
+                            let sl = raw.get(rel..rel.saturating_add(len as usize)).ok_or(
+                                StoreError::Corrupt(
+                                    "invariant: thin tweak eligible body span truncated",
+                                ),
+                            )?;
+                            let Some(txid) = txids.get(i).copied().flatten() else {
+                                return Err(StoreError::Corrupt(
+                                    "invariant: thin tweak eligible txid missing",
+                                ));
+                            };
+                            let (pi, ei) = tag[i];
+                            let p2tr = self.store.txs.packed_p2tr_from_raw(sl, pair.n_out)?;
+                            rows_by_idx[i] = Some(ThinTweakRow {
+                                txid,
+                                tweak: plans[pi].elig[ei].1,
+                                p2tr,
+                            });
+                        }
+                        Ok(())
+                    })?;
+            }
+            for (i, row) in rows_by_idx.into_iter().enumerate() {
+                let row = row.ok_or(StoreError::Corrupt(
+                    "invariant: thin tweak eligible row missing",
+                ))?;
+                let (pi, _) = tag[i];
+                out_rows[pi].push(row);
+            }
             #[cfg(debug_assertions)]
-            self.note_thin_tweak_body_bytes(span_len);
+            self.note_thin_tweak_body_bytes(total_span_bytes);
             loc
         };
 
