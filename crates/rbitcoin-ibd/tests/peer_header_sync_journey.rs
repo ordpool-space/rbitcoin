@@ -830,7 +830,7 @@ fn walk_forgetting_and_non_beating_challenge_replies() {
 
 #[test]
 fn side_header_writes_distinguish_short_forks_from_unlinked_and_off_walk() {
-    // Unlinked batch off a stored side header is still written without dropping the peer.
+    // Unlinked batch off a stored side header is dropped without dropping the peer.
     let (_dir, hub, mut st, _rx) = fresh("sup-or", 100_000);
     plant_origin(&mut st, &hub);
     let side = mine(hub.tip_hash().unwrap(), 7);
@@ -845,7 +845,7 @@ fn side_header_writes_distinguish_short_forks_from_unlinked_and_off_walk() {
         vec![mine(side_hash, 8), mine(side_hash, 9)],
     );
     assert!(st.slots[0].alive);
-    assert_eq!(hub.query.store().header_count(), before + 2);
+    assert_eq!(hub.query.store().header_count(), before);
 
     // Short fork off a side header on the walk is not stored and does not drop the peer.
     let (_dir, hub, mut st, _rx) = fresh("sup-and", 100_000);

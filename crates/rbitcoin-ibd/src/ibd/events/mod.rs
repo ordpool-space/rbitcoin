@@ -362,9 +362,6 @@ pub fn on_headers_batch(
             {
                 disconnect_peer(st, peer);
             }
-            if st.is_on_path(&hash, h) {
-                hub.query.note_milestone_header(h, hash.to_byte_array());
-            }
             batch_prev = Some((hash, h));
         }
         if try_enqueue_ordered_header(st, hub, hash, prev) {
@@ -379,6 +376,7 @@ pub fn on_headers_batch(
         st.reorg.register_explore(std::iter::empty(), Some(last));
     }
     super::header_walk::note_stored_candidate(st, hub, peer, &stored, headers.len());
+    super::header_walk::note_proven_milestone_headers(st, hub, &stored);
     added
 }
 
@@ -718,8 +716,8 @@ pub fn plan_header_batch(
     note_peer_headers(st, hub, peer, &headers);
     let clock_refused = st.header_walk.clock_refused;
     // Failed proof disconnects in `plan_header_reply`. This mark is the
-    // low-work miss, so a proof failure must not take it. Headers that do
-    // not connect still have a target, and those are stored.
+    // low-work miss, so a proof failure must not take it. Non-contiguous
+    // batches are dropped in `plan_header_reply` without storing.
     let bad_pow = headers
         .iter()
         .any(|hdr| hdr.validate_pow(hdr.target()).is_err());
@@ -836,8 +834,11 @@ pub fn plan_header_reply(
         return HeaderPlan::Done;
     }
     let linked = super::header_walk::pow_linked(&headers);
-    super::header_walk::note_header_witness(st, hub, peer, ask, &headers, linked);
-    if super::header_walk::refuse_invalid_linked(st, peer, &headers, linked) {
+    if !headers.is_empty() && !linked {
+        return HeaderPlan::Done;
+    }
+    super::header_walk::note_header_witness(st, hub, peer, ask, &headers, true);
+    if super::header_walk::refuse_invalid_linked(st, peer, &headers, true) {
         return HeaderPlan::Done;
     }
     // Before the batch is judged: a fork or alternate that starts at an
@@ -848,7 +849,7 @@ pub fn plan_header_reply(
     let hashes: Vec<BlockHash> = headers.iter().map(|h| h.block_hash()).collect();
     let before = super::header_walk::candidate_tip(st);
     let challenger = st.header_walk.challenger.clone();
-    let plan = plan_linked(st, hub, peer, ask, headers, linked, inflight);
+    let plan = plan_linked(st, hub, peer, ask, headers, inflight);
     // A candidate that moved onto the batch holds it up to its new tip, at
     // the soft cap with nothing stored.
     let after = super::header_walk::candidate_tip(st);
@@ -894,11 +895,10 @@ fn plan_linked(
     peer: usize,
     ask: super::header_walk::HeaderAsk,
     headers: Vec<bitcoin::block::Header>,
-    linked: bool,
     inflight: super::header_walk::InFlight,
 ) -> HeaderPlan {
     st.header_walk.refetched = false;
-    let class = super::header_walk::classify_linked(st, hub, ask, &headers, linked);
+    let class = super::header_walk::classify_linked(st, hub, ask, &headers, true);
     let mut headers = headers;
     let keep = match class {
         super::header_walk::HeaderClass::WalkAbsorb => {

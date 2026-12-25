@@ -287,15 +287,46 @@ fn resume_seed_notes_stored_headers_on_the_milestone_path() {
     );
     assert_eq!(
         hub.query.milestone_header_at(1),
+        None,
+        "an unproved stored header must not be noted without a checkpoint or anchor"
+    );
+    assert!(
+        !hub.milestone
+            .skips_scripts(1, &first.to_byte_array(), |h| hub
+                .query
+                .milestone_header_at(h)),
+        "script checks stay on until a checkpoint links the stored header"
+    );
+    assert_eq!(
+        hub.query.milestone_header_at(100),
+        Some(anchor.to_byte_array()),
+        "noting the queue keeps the restored anchor"
+    );
+
+    st.header_walk
+        .checkpoints
+        .push(rbitcoin_ibd::ibd::header_walk::Checkpoint {
+            hash: prev,
+            height: 2,
+            height_wide: 2,
+            work: [0u8; 32],
+            header: None,
+            times: Vec::new(),
+            diff: rbitcoin_ibd::ibd::header_walk::DiffSnap::default(),
+            supplied_by: None,
+        });
+    seed_work_path_from_store(&mut st, &hub);
+    assert_eq!(
+        hub.query.milestone_header_at(1),
         Some(first.to_byte_array()),
-        "a seeded header on the stored path is on the milestone path"
+        "a seeded header backed by a stored checkpoint is on the milestone path"
     );
     assert!(
         hub.milestone
             .skips_scripts(1, &first.to_byte_array(), |h| hub
                 .query
                 .milestone_header_at(h)),
-        "script checks stay off for a stored header under the restored anchor"
+        "script checks turn off once a checkpoint links the stored header"
     );
     assert_eq!(
         hub.query.milestone_header_at(100),

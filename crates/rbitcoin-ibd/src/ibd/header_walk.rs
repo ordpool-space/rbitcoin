@@ -487,6 +487,11 @@ pub fn install_origin(st: &mut IbdWorkState, hub: &ChainHub, loaded: OriginLoade
     st.header_walk.clock_refused = false;
     st.header_walk.origin = true;
     publish_work(st, hub);
+    if let Some(anchor) = hub.milestone.anchor {
+        if st.header_walk.tip.milestone_hash == Some(anchor.hash) {
+            note_proven_ancestors(st, hub, hub.milestone.height, anchor.hash);
+        }
+    }
 }
 
 fn refuse_walk_clock(st: &mut IbdWorkState) {
@@ -2268,6 +2273,7 @@ pub fn adopt_heavier(
         stamp_supplier(&mut st.header_walk.checkpoints, supplier);
     }
     publish_work(st, hub);
+    note_proven_ancestors(st, hub, fork_height, prev);
     st.header_walk.emptied.clear();
     st.empty_header_peers.clear();
     st.header_walk.dead_ends.clear();
@@ -2995,6 +3001,7 @@ fn extend_connected(
     let Some(start) = st.header_walk.tip.hash else {
         return false;
     };
+    let start_h = st.header_walk.tip.height;
     for hdr in headers {
         if !push_header(&mut st.header_walk.tip, hub, hdr) {
             break;
@@ -3016,6 +3023,7 @@ fn extend_connected(
     st.empty_header_peers.clear();
     st.header_walk.restored_unproved = false;
     publish_work(st, hub);
+    note_proven_ancestors(st, hub, start_h, start);
     if adopt_checkpoint_due(
         st.header_walk.proven,
         was_proven,
@@ -4486,8 +4494,8 @@ fn clock_warning_due(logged: bool) -> bool {
 }
 
 /// Read `header.adopt`. A file that does not parse does not restore
-/// checkpoints. Headers already queued and linked from the confirmed tip are
-/// still noted on the milestone path.
+/// checkpoints. Stored headers are still noted only when they link backward
+/// from the milestone anchor.
 pub fn restore_adopt(st: &mut IbdWorkState, hub: &ChainHub) -> bool {
     let report_epoch = hub.ibd_header_epoch();
     retire_adopt_if_confirmed(st, hub);
@@ -5158,27 +5166,108 @@ pub fn note_off_path(st: &mut IbdWorkState, hub: &ChainHub, peer: usize, hash: B
     seen.len() > OFF_PATH_HEADER_BUDGET as usize
 }
 
-/// Note stored work-path headers on the milestone map.
-///
-/// Restart restores the anchor before the resume seed fills this map, so
-/// the seed calls this again. A height that links from the confirmed tip is
-/// on the path that reached the anchor.
+/// Note stored work-path headers on the milestone map only when they link
+/// backward from the milestone anchor or a walk checkpoint at or below it.
 pub fn renote_stored_path(st: &IbdWorkState, hub: &ChainHub) {
-    let mut height = hub.tip_height().unwrap_or(0);
-    let mut prev = hub.tip_hash();
-    while let Some(next_h) = height.checked_add(1) {
-        let Some(next) = st.height_to_hash.get(&next_h).copied() else {
-            break;
-        };
-        let Some(hdr) = hub.header_of(&next) else {
-            break;
-        };
-        if prev.is_some_and(|p| hdr.prev_blockhash != p) {
+    let Some(anchor) = hub.milestone.anchor else {
+        return;
+    };
+    if hub.milestone.height == 0 {
+        return;
+    }
+    if st
+        .header_walk
+        .milestone_hash()
+        .is_some_and(|m| m != anchor.hash)
+    {
+        return;
+    }
+    let anchor_start = (st.height_to_hash.get(&hub.milestone.height) == Some(&anchor.hash)
+        && hub.header_of(&anchor.hash).is_some())
+    .then_some((hub.milestone.height, anchor.hash));
+    let start = anchor_start.or_else(|| {
+        st.header_walk
+            .checkpoints
+            .iter()
+            .rev()
+            .find(|c| {
+                c.height <= hub.milestone.height
+                    && st.height_to_hash.get(&c.height) == Some(&c.hash)
+                    && hub.header_of(&c.hash).is_some()
+            })
+            .map(|c| (c.height, c.hash))
+    });
+    if let Some((h, hash)) = start {
+        note_proven_ancestors(st, hub, h, hash);
+    }
+}
+
+fn note_proven_ancestors(st: &IbdWorkState, hub: &ChainHub, start_h: u32, start_hash: BlockHash) {
+    let Some(anchor) = hub.milestone.anchor else {
+        return;
+    };
+    if hub.milestone.height == 0 || start_h > hub.milestone.height {
+        return;
+    }
+    if st
+        .header_walk
+        .milestone_hash()
+        .is_some_and(|m| m != anchor.hash)
+    {
+        return;
+    }
+    let tip_h = hub.tip_height().unwrap_or(0);
+    let (mut h, mut cur) = (start_h, start_hash);
+    let mut proven = Vec::new();
+    while h > tip_h {
+        if st.height_to_hash.get(&h) != Some(&cur) {
             break;
         }
-        hub.query
-            .note_milestone_header(next_h, next.to_byte_array());
-        height = next_h;
-        prev = Some(next);
+        if h < hub.milestone.height && hub.query.milestone_header_at(h) == Some(cur.to_byte_array())
+        {
+            break;
+        }
+        proven.push((h, cur.to_byte_array()));
+        let Some(prev) = st
+            .path_prev
+            .get(&cur)
+            .copied()
+            .or_else(|| hub.header_of(&cur).map(|hdr| hdr.prev_blockhash))
+        else {
+            break;
+        };
+        h -= 1;
+        cur = prev;
+    }
+    // Note ascending so `MilestonePath::note_below` reallocates at most once.
+    for (h, hash) in proven.into_iter().rev() {
+        hub.query.note_milestone_header(h, hash);
+    }
+}
+
+/// Record milestone-path entries only for headers proved by a backward link
+/// from a walk checkpoint or the milestone anchor itself.
+pub(super) fn note_proven_milestone_headers(st: &IbdWorkState, hub: &ChainHub, stored: &[Header]) {
+    let Some(anchor) = hub.milestone.anchor else {
+        return;
+    };
+    for hdr in stored.iter().rev() {
+        let hash = hdr.block_hash();
+        let Some(&h) = st.hash_height.get(&hash) else {
+            continue;
+        };
+        if h > hub.milestone.height {
+            continue;
+        }
+        let is_anchor = h == hub.milestone.height && hash == anchor.hash;
+        let is_checkpoint = st
+            .header_walk
+            .checkpoints
+            .iter()
+            .any(|c| c.height == h && c.hash == hash);
+        if is_anchor || is_checkpoint {
+            note_proven_ancestors(st, hub, h, hash);
+            return;
+        }
     }
 }
