@@ -12199,3 +12199,44 @@ fn inv_dead_cleanup_and_scan_are_bounded() {
         );
     }
 }
+
+#[test]
+fn package_eval_enforces_dynamic_mempool_min_fee() {
+    let (_store, owned_q, owned_cbs) = pad_cbs(4);
+    let q = &owned_q;
+    let cbs = owned_cbs.as_slice();
+    let dir = tmp();
+    let hub = MempoolHub::open_with_weight(&dir, Arc::clone(q), 50_000).unwrap();
+    hub.set_relay_enabled(true);
+    let heavy = ScriptBuf::from_bytes(vec![0x51; 9_000]);
+    let filler = spend_true(cbs[0], 100_000, heavy.clone());
+    let bumper = spend_true(cbs[1], 200_000, heavy);
+    hub.admit(&filler).expect("filler");
+    hub.admit(&bumper).expect("bumper");
+    let floor = hub.mempool_min_fee_sat_kvb();
+    assert!(
+        floor > rbitcoin_consensus::policy::MIN_RELAY_FEE_RATE_SAT_PER_KVB,
+        "eviction must raise the dynamic floor, got {floor}"
+    );
+    // Combined fee clears static min relay (0.1 sat/vB) but is far below the
+    // raised dynamic mempool min fee.
+    let parent = spend_true(cbs[2], 100, op_true_script());
+    let child = tx_v2(
+        vec![tx_in_rbf(parent.compute_txid(), 0)],
+        vec![tx_out(50_0000_0000 - 200, op_true_script())],
+    );
+    let atomic = block_on_test(hub.accept_package_async(vec![parent.clone(), child.clone()]));
+    assert!(
+        atomic.is_err(),
+        "accept_package_async must reject package below dynamic floor, got {atomic:?}"
+    );
+    let rpc =
+        block_on_test(hub.submit_package_rpc_eval_async(vec![parent.clone(), child.clone()], true));
+    assert!(
+        rpc.rows.iter().all(|r| r.result.is_err()),
+        "submit_package_rpc_eval_async must reject package below dynamic floor, got {:?}",
+        rpc.rows
+    );
+    assert!(!hub.try_contains(&parent.compute_txid()));
+    assert!(!hub.try_contains(&child.compute_txid()));
+}

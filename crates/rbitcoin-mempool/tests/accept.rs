@@ -2685,20 +2685,35 @@ fn a_pool_with_no_slot_left_makes_room_for_the_next_tx() {
 #[test]
 fn sustained_slot_reuse_compacts_the_dead_body() {
     let dir = tmp_dir();
-    let values = [100_000u64; 64];
+    let values = [10_000_000u64; 64];
     let (ops, utxos) = chain_coins(&values);
     let mut mp = ActiveMempool::open_or_create(&dir).unwrap();
+    let pad = ScriptBuf::from_bytes(vec![0x51; 9_000]);
+    let padded_spend = |op: OutPoint, fee: u64| {
+        let mut tx = spend_tx(op, 10_000_000 - fee - 10_000);
+        for _ in 0..10 {
+            tx.output.push(bitcoin::TxOut {
+                value: Amount::from_sat(1_000),
+                script_pubkey: pad.clone(),
+            });
+        }
+        tx
+    };
     for op in &ops[..16] {
-        mp.accept_tx(&spend_tx(*op, 90_000), &utxos, TIP_OK)
+        mp.accept_tx(&padded_spend(*op, 10_000), &utxos, TIP_OK)
             .unwrap();
     }
     rbitcoin_mempool::testutil::pin_live_limit(&mut mp.store);
     let live_body = mp.store.body_logical_len().unwrap();
+    assert!(
+        live_body as u64 >= rbitcoin_mempool::store::Mempool::MIN_COMPACT_ORPHAN_BYTES,
+        "live body must exceed orphan floor so slot-reuse compaction is exercised, got {live_body}"
+    );
     for (i, op) in ops[16..].iter().enumerate() {
         // Each admit raises the evicted-rate floor, so the next one pays more
         // than the chunk the last admit evicted.
         let fee = 12_000 + i as u64 * 1_500;
-        mp.accept_tx(&spend_tx(*op, 100_000 - fee), &utxos, TIP_OK)
+        mp.accept_tx(&padded_spend(*op, fee), &utxos, TIP_OK)
             .unwrap();
     }
     let (_free, live, dead) = mp.store.slot_stats();
@@ -2745,6 +2760,36 @@ fn restored_victims_keep_their_trust_across_a_compaction() {
         mp.store.mark_slot_dead(slot).unwrap();
         mp.trust_kept.insert(txid);
         victims.push(tx);
+    }
+    // Add orphaned bytes past MIN_COMPACT_ORPHAN_BYTES so the first restore
+    // triggers body compaction while the victims stay standard-sized.
+    let pad = ScriptBuf::from_bytes(vec![0x51; 9_000]);
+    let mut big_dead = victims[0].clone();
+    for _ in 0..10 {
+        big_dead.output.push(bitcoin::TxOut {
+            value: Amount::from_sat(1_000),
+            script_pubkey: pad.clone(),
+        });
+    }
+    let mut nonce = 1u32;
+    while !mp.store.body_compaction_due().unwrap() {
+        let mut t = big_dead.clone();
+        t.lock_time = LockTime::from_height(nonce).unwrap();
+        nonce += 1;
+        let slot = mp
+            .store
+            .append_live_tx(
+                &t,
+                &t.compute_txid(),
+                &t.compute_wtxid(),
+                1_000,
+                t.weight().to_wu(),
+                0,
+                1,
+                &[],
+            )
+            .unwrap();
+        mp.store.mark_slot_dead(slot).unwrap();
     }
     assert!(
         mp.store.body_compaction_due().unwrap(),
@@ -4548,5 +4593,36 @@ fn assert_rbf_snapshot_consistency(
     assert!(
         matches!(err, AcceptError::Policy("min relay fee")),
         "got {err}"
+    );
+}
+
+#[test]
+fn accept_package_enforces_dynamic_mempool_min_fee() {
+    let dir = tmp_dir();
+    let (ops, utxos) = chain_coins(&[1_000_000, 1_000_000, 1_000_000]);
+    let mut mp = ActiveMempool::open_or_create(&dir).unwrap();
+    mp.max_weight = 50_000;
+    let heavy = ScriptBuf::from_bytes(vec![0x51; 9_000]);
+    let mut filler = spend_tx(ops[0], 900_000);
+    filler.output[0].script_pubkey = heavy.clone();
+    let mut bumper = spend_tx(ops[1], 800_000);
+    bumper.output[0].script_pubkey = heavy;
+    mp.accept_tx(&filler, &utxos, TIP_OK).unwrap();
+    mp.accept_tx(&bumper, &utxos, TIP_OK).unwrap();
+    let floor = mp.mempool_min_fee_sat_kvb();
+    assert!(
+        floor > policy::MIN_RELAY_FEE_RATE_SAT_PER_KVB,
+        "expected raised dynamic floor, got {floor}"
+    );
+    // Parent + child together clear static min relay (0.1 sat/vB) but sit below
+    // the raised dynamic mempool min fee.
+    let parent = spend_tx(ops[2], 1_000_000 - 100);
+    let child = spend_tx(OutPoint::new(parent.compute_txid(), 0), 1_000_000 - 200);
+    let err = mp
+        .accept_package(&[parent, child], &utxos, TIP_OK)
+        .unwrap_err();
+    assert!(
+        matches!(err, AcceptError::Policy("mempool min fee")),
+        "package below dynamic mempool min fee must be rejected, got {err}"
     );
 }

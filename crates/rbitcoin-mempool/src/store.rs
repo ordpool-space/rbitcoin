@@ -572,14 +572,20 @@ impl Mempool {
         Ok((self.body_payload_len()? as u64).saturating_sub(self.live_body_bytes))
     }
 
-    /// True when dead payloads are at least the live payload bytes.
+    /// Minimum orphaned body bytes before [`Self::body_compaction_due`]
+    /// triggers a full rewrite and sync of the slot table.
+    pub const MIN_COMPACT_ORPHAN_BYTES: u64 = 1024 * 1024;
+
+    /// True when dead payloads are at least [`Self::MIN_COMPACT_ORPHAN_BYTES`]
+    /// and at least the live payload bytes.
     ///
     /// A full pool reuses the slot its eviction freed but appends the new
     /// payload, so DEAD slot counts stay near zero while the body grows. This
-    /// is the trigger that bounds those bytes between block compactions.
+    /// is the trigger that bounds those bytes between block compactions while
+    /// avoiding full slot-table rewrites for tiny replacements in a small pool.
     pub fn body_compaction_due(&self) -> Result<bool, MempoolError> {
         let dead = self.orphaned_body_bytes()?;
-        Ok(dead > 0 && dead >= self.live_body_bytes)
+        Ok(dead >= Self::MIN_COMPACT_ORPHAN_BYTES && dead >= self.live_body_bytes)
     }
 
     /// Rewrite body/slots to contain only LIVE payloads packed from the header.

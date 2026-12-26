@@ -3413,7 +3413,7 @@ impl ActiveMempool {
         let member_min = if self.package_meets_min_relay(
             txs,
             utxos,
-            self.min_relay_sat_kvb,
+            self.mempool_min_fee_sat_kvb(),
             self.graph.bytes_per_sigop(),
         ) {
             Some(0)

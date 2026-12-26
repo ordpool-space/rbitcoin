@@ -105,21 +105,44 @@ fn ids(txs: &[&Transaction]) -> Vec<Txid> {
     txs.iter().map(|t| t.compute_txid()).collect()
 }
 
-/// Replace the singles funded by coins `1..5` until their dead bodies weigh
-/// as much as the live pool. The replacement that gets there does not
-/// compact; the next accept does.
+/// Replace the singles funded by coins `1..5` and ensure orphaned body bytes
+/// clear `MIN_COMPACT_ORPHAN_BYTES` and catch up with live bytes. The call
+/// that gets there does not compact; the next accept does.
 /// `fee` is the last replacement fee paid; each round pays more.
 fn replace_until_compaction_due(mp: &mut ActiveMempool, utxos: &MapUtxoProvider, fee: &mut u64) {
     let before = mp.compact_stats();
+    *fee += FEE_SAT;
+    for i in 1..5u32 {
+        mp.accept_tx(&spend(chain_op(i), COIN_SAT, 1, *fee), utxos, TIP_OK)
+            .expect("replacement");
+    }
+    let pad = ScriptBuf::from_bytes(vec![0x51; 9_000]);
+    let mut big_dead = spend(chain_op(1), COIN_SAT, 1, 20_000);
+    for _ in 0..10 {
+        big_dead.output.push(bitcoin::TxOut {
+            value: Amount::from_sat(1_000),
+            script_pubkey: pad.clone(),
+        });
+    }
+    let mut nonce = *fee as u32;
     while !mp.store.body_compaction_due().unwrap() {
-        *fee += FEE_SAT;
-        for i in 1..5u32 {
-            mp.accept_tx(&spend(chain_op(i), COIN_SAT, 1, *fee), utxos, TIP_OK)
-                .expect("replacement");
-            if mp.store.body_compaction_due().unwrap() {
-                break;
-            }
-        }
+        let mut t = big_dead.clone();
+        t.lock_time = bitcoin::absolute::LockTime::from_height(nonce).unwrap();
+        nonce = nonce.wrapping_add(1);
+        let slot = mp
+            .store
+            .append_live_tx(
+                &t,
+                &t.compute_txid(),
+                &t.compute_wtxid(),
+                1_000,
+                t.weight().to_wu(),
+                0,
+                1,
+                &[],
+            )
+            .unwrap();
+        mp.store.mark_slot_dead(slot).unwrap();
     }
     assert_eq!(mp.compact_stats(), before, "no compaction yet");
 }
@@ -821,4 +844,62 @@ fn a_strip_indexes_a_cluster_both_phases_touch_once() {
     assert_eq!(mp.graph.cluster_index_runs() - runs, 1);
     assert_index_fresh(&mp);
     assert_in_step(&mp);
+}
+
+#[test]
+fn body_compaction_due_waits_for_orphan_byte_floor() {
+    let dir = tmp_dir();
+    let utxos = chain_coins(2);
+    let mut mp = ActiveMempool::open_or_create(dir.path()).unwrap();
+    let small_live = spend(chain_op(0), COIN_SAT, 1, FEE_SAT);
+    let small_dead = spend(chain_op(1), COIN_SAT, 1, FEE_SAT);
+    mp.accept_tx(&small_live, &utxos, TIP_OK).unwrap();
+    let dead_res = mp.accept_tx(&small_dead, &utxos, TIP_OK).unwrap();
+    mp.store.mark_slot_dead(dead_res.slot).unwrap();
+    assert!(
+        mp.store.orphaned_body_bytes().unwrap() >= mp.store.live_body_bytes,
+        "dead bytes have caught up with live bytes"
+    );
+    assert!(
+        !mp.store.body_compaction_due().unwrap(),
+        "tiny orphaned payloads below the minimum byte floor must not trigger compaction"
+    );
+
+    // Push dead bytes past MIN_COMPACT_ORPHAN_BYTES while keeping dead >= live.
+    let pad = ScriptBuf::from_bytes(vec![0x51; 9_000]);
+    let mut big_outputs = Vec::new();
+    for _ in 0..10 {
+        big_outputs.push(bitcoin::TxOut {
+            value: Amount::from_sat(1_000),
+            script_pubkey: pad.clone(),
+        });
+    }
+    let mut big_dead = spend(chain_op(1), COIN_SAT, 1, 20_000);
+    big_dead.output.extend(big_outputs);
+    for i in 0..13u32 {
+        let mut t = big_dead.clone();
+        t.lock_time = bitcoin::absolute::LockTime::from_height(i).unwrap();
+        let slot = mp
+            .store
+            .append_live_tx(
+                &t,
+                &t.compute_txid(),
+                &t.compute_wtxid(),
+                1_000,
+                t.weight().to_wu(),
+                0,
+                1,
+                &[],
+            )
+            .unwrap();
+        mp.store.mark_slot_dead(slot).unwrap();
+    }
+    assert!(
+        mp.store.orphaned_body_bytes().unwrap()
+            >= rbitcoin_mempool::store::Mempool::MIN_COMPACT_ORPHAN_BYTES
+    );
+    assert!(
+        mp.store.body_compaction_due().unwrap(),
+        "dead >= MIN_COMPACT_ORPHAN_BYTES and dead >= live must trigger compaction"
+    );
 }
