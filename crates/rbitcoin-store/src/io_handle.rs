@@ -353,6 +353,15 @@ fn take_fail_locked(rules: &mut Vec<FaultRule>, handle: IoHandle, op: FaultOp) -
         }
         _ => (false, false),
     };
+    if op == FaultOp::Pread {
+        // One write, so another thread's line cannot land inside it.
+        let line = format!(
+            "\nDIAG take fire={fire} handle={handle:?} thread={:?}\n{}\n",
+            std::thread::current().name(),
+            std::backtrace::Backtrace::force_capture()
+        );
+        let _ = std::io::Write::write_all(&mut std::io::stderr().lock(), line.as_bytes());
+    }
     if remove {
         rules.swap_remove(i);
         FAULT_COUNT.store(rules.len(), std::sync::atomic::Ordering::Release);
@@ -369,6 +378,15 @@ pub fn disarm_handle(handle: IoHandle) {
     }
     let mut rules = lock_faults();
     let before = rules.len();
+    if rules
+        .iter()
+        .any(|r| r.handle == handle && r.op == FaultOp::Pread)
+    {
+        eprintln!(
+            "DIAG disarm handle={handle:?} thread={:?}",
+            std::thread::current().name()
+        );
+    }
     rules.retain(|r| r.handle != handle);
     if rules.len() != before {
         FAULT_COUNT.store(rules.len(), std::sync::atomic::Ordering::Release);

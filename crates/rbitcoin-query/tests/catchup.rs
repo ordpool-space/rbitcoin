@@ -408,7 +408,17 @@ fn backfill_includes_create_that_lands_after_count_sample() {
         let mut sample = q.sample_sh_backfill_tail().unwrap();
         sample.chunk = 1;
         rbitcoin_store::io_handle::arm_fail_pread_after(body, skip, 1);
+        eprintln!(
+            "DIAG armed skip={skip} handle={body:?} count={} hwm={}",
+            q.store.txs.settled_count(),
+            q.store.scripthash.include_hwm()
+        );
         let r = q.apply_sh_backfill_sample(sample);
+        eprintln!(
+            "DIAG applied ok={} hwm={}",
+            r.is_ok(),
+            q.store.scripthash.include_hwm()
+        );
         rbitcoin_store::io_handle::arm_fail_preads(body, 0);
         if r.is_ok() {
             break;
