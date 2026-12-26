@@ -67,6 +67,10 @@ impl IoHandle {
             return 0;
         }
         #[cfg(debug_assertions)]
+        if let Some(d) = take_pread_delay(self) {
+            std::thread::sleep(d);
+        }
+        #[cfg(debug_assertions)]
         if take_fail_pread(self) || take_fail_pread_len(buf.len()) {
             return -disk_full_errno();
         }
@@ -193,6 +197,7 @@ impl IoHandle {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum FaultOp {
     Pread,
+    PreadDelay,
     Pwrite,
     ShortPwrite,
     HwmPwrite,
@@ -540,22 +545,40 @@ pub fn arm_sync_delay(handle: IoHandle, delay: std::time::Duration) {
     set_rule(handle, FaultOp::SyncDelay, Some(FaultAction::Delay(delay)));
 }
 
-/// Consume one armed delay on `handle`, if any.
+/// The next `pread` on `handle` sleeps `delay` first, so a test can hold a
+/// pooled read wave in flight.
 #[cfg(debug_assertions)]
-pub(crate) fn take_sync_delay(handle: IoHandle) -> Option<std::time::Duration> {
+#[doc(hidden)]
+pub fn arm_pread_delay(handle: IoHandle, delay: std::time::Duration) {
+    set_rule(handle, FaultOp::PreadDelay, Some(FaultAction::Delay(delay)));
+}
+
+#[cfg(debug_assertions)]
+fn take_delay(handle: IoHandle, op: FaultOp) -> Option<std::time::Duration> {
     if !has_faults() {
         return None;
     }
     let mut rules = lock_faults();
     let i = rules
         .iter()
-        .position(|r| r.handle == handle && r.op == FaultOp::SyncDelay)?;
+        .position(|r| r.handle == handle && r.op == op)?;
     let rule = rules.swap_remove(i);
     FAULT_COUNT.store(rules.len(), std::sync::atomic::Ordering::Release);
     match rule.action {
         FaultAction::Delay(d) => Some(d),
         _ => None,
     }
+}
+
+/// Consume one armed delay on `handle`, if any.
+#[cfg(debug_assertions)]
+pub(crate) fn take_sync_delay(handle: IoHandle) -> Option<std::time::Duration> {
+    take_delay(handle, FaultOp::SyncDelay)
+}
+
+#[cfg(debug_assertions)]
+fn take_pread_delay(handle: IoHandle) -> Option<std::time::Duration> {
+    take_delay(handle, FaultOp::PreadDelay)
 }
 
 /// Armed delay and failure for one `sync_data` on a session worker.

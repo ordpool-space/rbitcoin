@@ -697,6 +697,81 @@ fn stream_g_pages_empty_file_is_a_short_read() {
     }
 }
 
+/// Panicking inside `stream_g_pages`'s `fill` callback while pooled SQEs are
+/// still in flight must abort via `DrainOnDrop` before `bufs` is freed, rather
+/// than unwinding with live requests targeting freed buffers.
+#[cfg(all(target_os = "linux", debug_assertions))]
+#[test]
+fn stream_g_pages_aborts_on_fill_panic_with_in_flight_sqes() {
+    use rbitcoin_store::bdz::{stream_g_pages, G_PAGE_BYTES};
+    use rbitcoin_store::io_handle::{arm_pread_delay, FaultGuard, IoHandle};
+    use rbitcoin_store::uring_session::SessionKind;
+    use std::os::unix::process::ExitStatusExt;
+    use std::time::Duration;
+
+    if std::env::var_os("RBITCOIN_BDZ_PANIC_CHILD").is_some() {
+        let dir = rbitcoin_store::testutil::TempDir::labeled("bdz-g-panic").unwrap();
+        let path = dir.join("g");
+        let n_pages = 8u32;
+        let bytes: Vec<u8> = (0..n_pages as usize * G_PAGE_BYTES)
+            .map(|i| (i % 251) as u8)
+            .collect();
+        std::fs::write(&path, &bytes).unwrap();
+        let file = std::fs::File::open(&path).unwrap();
+        let fd = IoHandle::from_file(&file);
+        let _fault_guard = FaultGuard::handle(fd);
+        arm_pread_delay(fd, Duration::from_secs(30));
+        let pages: Vec<u32> = (0..n_pages).collect();
+        let mut session = rbitcoin_store::uring_session::UringSession::try_open_kind(
+            SessionKind::Pool,
+            rbitcoin_store::uring_session::DEFAULT_ENTRIES,
+        )
+        .unwrap();
+        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let mut seen = 0u32;
+            let _ = stream_g_pages(
+                &mut session,
+                &file,
+                &path,
+                0,
+                bytes.len() as u64,
+                &pages,
+                &mut |_page, _got| {
+                    seen += 1;
+                    if seen == 1 {
+                        panic!("injected fill panic");
+                    }
+                },
+            );
+        }));
+        let left = session.in_flight();
+        if left > 0 {
+            let _ = session.drain_all();
+        }
+        eprintln!("survived-without-guard left={left}");
+        std::process::exit(0);
+    }
+
+    let out = std::process::Command::new(std::env::current_exe().unwrap())
+        .arg("--exact")
+        .arg("bdz::stream_g_pages_aborts_on_fill_panic_with_in_flight_sqes")
+        .env("RBITCOIN_BDZ_PANIC_CHILD", "1")
+        .env("RBITCOIN_BULK_IO_WORKERS", "4")
+        .output()
+        .unwrap();
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(
+        out.status.signal(),
+        Some(6),
+        "expected SIGABRT from DrainOnDrop, got {:?}\n{stderr}",
+        out.status
+    );
+    assert!(
+        stderr.contains("panic with in-flight SQEs during drop"),
+        "expected DrainOnDrop abort reason, got:\n{stderr}"
+    );
+}
+
 /// Mix, hash3 collision repair, resident sizes, one-key assigned index,
 /// compact vertex count, occupancy rank, and a directory pread. Construction
 /// already reaches these cells; the goldens distinguish the arithmetic.

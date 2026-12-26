@@ -745,6 +745,9 @@ pub fn stream_g_pages(
     if bufs.len() < pool_n {
         bufs.resize(pool_n, [0u8; G_PAGE_BYTES]);
     }
+    // Declare after `bufs` so unwind aborts via `DrainOnDrop` before `bufs` drops;
+    // normal and error returns drain explicitly via `drain_all()` below.
+    let mut session = session.drain_guard();
     let mut slot_page: Vec<Option<usize>> = vec![None; pool_n];
     let mut free_slots: Vec<usize> = (0..pool_n).collect();
     let mut next_page = 0usize;
@@ -833,7 +836,9 @@ pub fn stream_g_pages(
         }
         Ok(())
     })();
-    session.drain_all()?;
+    let drain = session.drain_all();
+    drop(session);
+    drain?;
     G_PAGE_POOL.with(|kept| *kept.borrow_mut() = bufs);
     run
 }
