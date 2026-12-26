@@ -31,15 +31,17 @@ use std::time::Instant;
 use tokio::sync::{mpsc, OwnedSemaphorePermit, Semaphore};
 use tokio::task::JoinHandle;
 
+fn block_inventory_iter(inv: &[Inventory]) -> impl Iterator<Item = BlockHash> + '_ {
+    inv.iter().filter_map(|i| match i {
+        Inventory::Block(h) | Inventory::WitnessBlock(h) => Some(*h),
+        _ => None,
+    })
+}
+
 /// Block and witness-block entries from an `inv` or `notfound`.
 #[doc(hidden)]
 pub fn block_inventory_hashes(inv: &[Inventory]) -> Vec<BlockHash> {
-    inv.iter()
-        .filter_map(|i| match i {
-            Inventory::Block(h) | Inventory::WitnessBlock(h) => Some(*h),
-            _ => None,
-        })
-        .collect()
+    block_inventory_iter(inv).collect()
 }
 
 pub enum PeerCmd {
@@ -626,9 +628,16 @@ pub fn relay_addrv2(
     }
 }
 
+/// Cap on deduplicated block hashes relayed from one `inv` message.
+const MAX_BLOCKS_INV_PER_MSG: usize = 128;
+
 #[doc(hidden)]
 pub fn relay_blocks_inv(id: usize, sinks: &PeerEventSinks, inv: &[Inventory]) {
-    let hashes = block_inventory_hashes(inv);
+    let mut seen = std::collections::HashSet::new();
+    let hashes: Vec<BlockHash> = block_inventory_iter(inv)
+        .filter(|h| seen.insert(*h))
+        .take(MAX_BLOCKS_INV_PER_MSG)
+        .collect();
     if !hashes.is_empty() {
         sinks.send_ctrl(PeerEvent::BlocksInv { peer: id, hashes });
     }
