@@ -681,29 +681,13 @@ fn build_outspends_for_txid_opts_attempt(
 
 /// One slot array per id, encoded slot by slot into the body. Output counts
 /// are summed first, and the request is refused as soon as the sum passes
-/// [`MAX_OUTSPENDS_ENTRIES`], before any slot is built. The plan is re-run
-/// inside the build closure on every attempt so `settle0`, listings, and
-/// output counts stay fresh across budget and heavy-turn waits, and if the
-/// re-plan grows past the reserved upper bound the permit is resized before
-/// building.
+/// [`MAX_OUTSPENDS_ENTRIES`], before any slot is built. Replies estimated at or
+/// below `OUTSPENDS_BUDGET_SKIP_MAX` plan and build in a single blocking pass
+/// without touching `outspends_reply_bytes`; larger replies return `NeedBytes`,
+/// acquire from `outspends_reply_bytes`, and re-plan fresh before building.
 pub async fn outspends_for_txid_opts(st: &AppState, ids: Vec<Option<[u8; 32]>>) -> Response {
-    let st_plan = st.clone();
-    let ids_plan = ids.clone();
-    let Ok(plan) = crate::handlers::store_blocking(move |_| {
-        let settle0 = pool_settle(st_plan.mempool.as_deref());
-        plan_outspends_for_txid_opts(&st_plan, &ids_plan, settle0)
-    })
-    .await
-    else {
-        return (StatusCode::INTERNAL_SERVER_ERROR, "outspends join failed").into_response();
-    };
-    let (_nouts, total) = match plan {
-        Ok(p) => p,
-        Err(r) => return r,
-    };
-    let initial = crate::handlers::outspends_initial_bytes(total, ids.len());
     let st_build = st.clone();
-    crate::handlers::run_budgeted_outspends(st, initial, move |reserved, at_cap, grant| {
+    crate::handlers::run_budgeted_outspends(st, 0, move |reserved, at_cap, grant| {
         build_outspends_for_txid_opts_attempt(&st_build, &ids, reserved, at_cap, grant)
     })
     .await

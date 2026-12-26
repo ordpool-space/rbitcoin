@@ -769,7 +769,9 @@ It is 404 if not on chain.
 `GET /tx/:txid/outspends` answers every output, as Esplora does.
 An outspends reply over 10,000 entries (`GET /tx/:txid/outspends`, `GET /txs/outspends`, `/internal/txs/outspends/by-txid`, or `/internal/txs/outspends/by-outpoint`) is built under the node's single heavy turn, the one heavy unpaged SH joins take.
 Such replies are built one at a time and the rest wait.
-All four outspends routes share the 64 MiB Esplora reply-byte budget with `/mempool/txids` and `GET /block-template`, answering **503** `reply budget exceeded` if the budget stays spent for 30 s.
+All four outspends routes (`GET /tx/:txid/outspends`, `GET /txs/outspends`, `/internal/txs/outspends/by-txid`, and `/internal/txs/outspends/by-outpoint`) use a dedicated **32 MiB** outspends reply-byte budget for replies estimated over **64 KiB**, isolated from `/mempool/txids` and `GET /block-template`.
+Replies estimated at or below 64 KiB skip that budget so a slow large client cannot starve them, and a single reply larger than 32 MiB takes the whole outspends budget so one still goes out at a time.
+If the budget stays spent for 30 s, those routes answer **503** `reply budget exceeded`.
 `?start_index=N` (dialect, any offset) answers vouts `N..N+10,000` without the turn.
 A `start_index` past the last output is **404** `start index out of range`.
 0 on a tx with no outputs is `[]`.
@@ -883,7 +885,7 @@ This row covers `/mempool`, `/mempool/txids`, `/mempool/txids/page[/:last]`, `/m
 A `/mempool/recent` row's `value` is the sum of the tx's prevout values, so its outputs plus its fee, as mempool/electrs `e55bd2a` fills `TxOverview.value` (`src/new_index/mempool.rs:529`; Blockstream/electrs `a5e1bd6` `:459` the same).
 `/mempool/txids` is encoded directly to JSON bytes.
 It is shared across concurrent and sequential hits at the same `mempool_sequence` via singleflight.
-It is bounded with `GET /block-template` and the outspends routes by a 64 MiB reply-byte budget held across 64 KiB write frames until dropped.
+It is bounded with `GET /block-template` by a 64 MiB reply-byte budget held across 64 KiB write frames until dropped.
 A miss waits up to 30 s and answers **503** `reply budget exceeded` when spent.
 A single reply larger than 64 MiB takes the whole budget so one still goes out at a time.
 `/fee-estimates` is sat/vB at the estimator's 1 sat/kvB resolution, each at least `mempoolminfee`.

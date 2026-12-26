@@ -915,15 +915,54 @@ where
     }
 }
 
-/// Run a budgeted outspends build with deadlock-free permit ordering:
-/// - Never builds past `reserved` (unless `reserved >= reply_bytes.total()`).
-///   If a re-plan grows past `reserved`, returns `NeedBytes` and adjusts the
-///   permit before retrying the build.
-/// - Never holds `reply_bytes` while queued for `heavy_sh_join`: drops the
-///   reply permit before awaiting the heavy turn, and refreshes the reply
+/// Outspends replies whose upper-bound estimate (and final encoded body) fit
+/// within this threshold skip `outspends_reply_bytes`, so slow large replies
+/// cannot starve small lookups. The listener connection cap bounds total RAM.
+#[doc(hidden)]
+pub const OUTSPENDS_BUDGET_SKIP_MAX: usize = 64 * 1024;
+
+/// Acquire a permit from `st.outspends_reply_bytes` when `want_bytes` exceeds
+/// [`OUTSPENDS_BUDGET_SKIP_MAX`], returning `Ok(None)` for small replies.
+/// Never waits on the budget while holding `grant`.
+async fn acquire_outspends_permit(
+    st: &AppState,
+    want_bytes: usize,
+    deadline: tokio::time::Instant,
+    grant: &mut Option<tokio::sync::OwnedSemaphorePermit>,
+    permit: &mut Option<tokio::sync::OwnedSemaphorePermit>,
+) -> Result<Option<tokio::sync::OwnedSemaphorePermit>, Response> {
+    if let Some(p) = permit.take() {
+        return Ok(Some(p));
+    }
+    if want_bytes <= OUTSPENDS_BUDGET_SKIP_MAX {
+        return Ok(None);
+    }
+    if grant.is_some() {
+        if let Some(p) = st.outspends_reply_bytes.try_take(want_bytes) {
+            return Ok(Some(p));
+        }
+        drop(grant.take());
+    }
+    st.outspends_reply_bytes
+        .take_or_unpin_until(want_bytes, deadline, || {})
+        .await
+        .map(Some)
+        .ok_or_else(|| (StatusCode::SERVICE_UNAVAILABLE, "reply budget exceeded").into_response())
+}
+
+/// Run an outspends build with a dedicated reply-byte budget for large replies
+/// (> [`OUTSPENDS_BUDGET_SKIP_MAX`]) and deadlock-free permit ordering:
+/// - Small replies (`<= OUTSPENDS_BUDGET_SKIP_MAX`) skip `outspends_reply_bytes`
+///   entirely so a slow large reader cannot starve them.
+/// - Isolated from `st.reply_bytes` (`/mempool/txids` and `/block-template`).
+/// - Never builds past `reserved` (unless `reserved >= outspends_reply_bytes.total()`).
+///   If a re-plan grows past `reserved`, returns `NeedBytes` and acquires or
+///   adjusts the permit before retrying the build.
+/// - Never holds `outspends_reply_bytes` while queued for `heavy_sh_join`: drops
+///   the reply permit before awaiting the heavy turn, and refreshes the reply
 ///   deadline once the turn is granted.
-/// - Never waits on `reply_bytes` while holding `heavy_sh_join`: tries a
-///   non-blocking take when holding the turn and drops the turn before waiting.
+/// - Never waits on `outspends_reply_bytes` while holding `heavy_sh_join`: tries
+///   a non-blocking take when holding the turn and drops the turn before waiting.
 /// - Takes the heavy turn before the store permit (matching
 ///   `blocking_heavy_turn`) so queued heavy-turn waiters never hold store
 ///   permits.
@@ -940,44 +979,24 @@ where
         + Send
         + 'static,
 {
-    let mut deadline = st.reply_bytes.deadline();
+    let mut deadline = st.outspends_reply_bytes.deadline();
     let mut want_bytes = initial_bytes;
     let mut grant: Option<tokio::sync::OwnedSemaphorePermit> = None;
     let mut permit: Option<tokio::sync::OwnedSemaphorePermit> = None;
     loop {
-        let held_permit = if let Some(p) = permit.take() {
-            p
-        } else if grant.is_some() {
-            let taken = st.reply_bytes.try_take(want_bytes).or_else(|| {
-                st.unpin_reply_caches();
-                st.reply_bytes.try_take(want_bytes)
-            });
-            if let Some(p) = taken {
-                p
-            } else {
-                drop(grant.take());
-                let Some(p) = st
-                    .reply_bytes
-                    .take_or_unpin_until(want_bytes, deadline, || st.unpin_reply_caches())
-                    .await
-                else {
-                    return (StatusCode::SERVICE_UNAVAILABLE, "reply budget exceeded")
-                        .into_response();
-                };
-                p
-            }
-        } else {
-            let Some(p) = st
-                .reply_bytes
-                .take_or_unpin_until(want_bytes, deadline, || st.unpin_reply_caches())
-                .await
-            else {
-                return (StatusCode::SERVICE_UNAVAILABLE, "reply budget exceeded").into_response();
+        let held_permit =
+            match acquire_outspends_permit(st, want_bytes, deadline, &mut grant, &mut permit).await
+            {
+                Ok(p) => p,
+                Err(resp) => return resp,
             };
-            p
+        let (reserved, at_cap) = match held_permit.as_ref() {
+            Some(p) => (
+                p.num_permits(),
+                p.num_permits() >= st.outspends_reply_bytes.total(),
+            ),
+            None => (OUTSPENDS_BUDGET_SKIP_MAX, false),
         };
-        let reserved = held_permit.num_permits();
-        let at_cap = reserved >= st.reply_bytes.total();
         let store = rbitcoin_net::acquire_armed_store_budget().await;
         let sh_hold = crate::server::sh_read_hold();
         let held_turn = grant.take();
@@ -995,11 +1014,29 @@ where
         build = back;
         match attempt {
             OutspendsAttempt::Done(body, view) => {
+                if body.len() <= OUTSPENDS_BUDGET_SKIP_MAX {
+                    drop(returned_permit);
+                    return maybe_attach_view(crate::server::json_bytes_reply(body), view);
+                }
+                let p = match returned_permit {
+                    Some(p) => p,
+                    None => {
+                        let Some(p) = st
+                            .outspends_reply_bytes
+                            .take_or_unpin_until(body.len(), deadline, || {})
+                            .await
+                        else {
+                            return (StatusCode::SERVICE_UNAVAILABLE, "reply budget exceeded")
+                                .into_response();
+                        };
+                        p
+                    }
+                };
                 debug_assert!(
-                    body.len() <= returned_permit.num_permits()
-                        || returned_permit.num_permits() >= st.reply_bytes.total()
+                    body.len() <= p.num_permits()
+                        || p.num_permits() >= st.outspends_reply_bytes.total()
                 );
-                return finish_outspends_reply(st, body, view, returned_permit, deadline).await;
+                return finish_outspends_reply(st, body, view, p, deadline).await;
             }
             OutspendsAttempt::Reply(resp) => {
                 drop(returned_permit);
@@ -1007,24 +1044,24 @@ where
             }
             OutspendsAttempt::NeedBytes(needed) => {
                 want_bytes = needed;
-                let Some(adjusted) = st
-                    .reply_bytes
-                    .adjust_until(returned_permit, want_bytes, deadline, || {
-                        st.unpin_reply_caches()
-                    })
-                    .await
-                else {
-                    return (StatusCode::SERVICE_UNAVAILABLE, "reply budget exceeded")
-                        .into_response();
-                };
-                permit = Some(adjusted);
+                if let Some(p) = returned_permit {
+                    let Some(adjusted) = st
+                        .outspends_reply_bytes
+                        .adjust_until(p, want_bytes, deadline, || {})
+                        .await
+                    else {
+                        return (StatusCode::SERVICE_UNAVAILABLE, "reply budget exceeded")
+                            .into_response();
+                    };
+                    permit = Some(adjusted);
+                }
             }
             OutspendsAttempt::NeedHeavyTurn => {
                 drop(returned_permit);
                 let Ok(turn) = Arc::clone(&st.query.heavy_sh_join).acquire_owned().await else {
                     return (StatusCode::SERVICE_UNAVAILABLE, "heavy turn closed").into_response();
                 };
-                deadline = st.reply_bytes.deadline();
+                deadline = st.outspends_reply_bytes.deadline();
                 grant = Some(turn);
             }
             OutspendsAttempt::NeedSettle => {
@@ -1063,13 +1100,13 @@ pub(crate) async fn finish_outspends_reply(
     deadline: tokio::time::Instant,
 ) -> Response {
     let Some(permit) = st
-        .reply_bytes
-        .adjust_until(permit, body.len(), deadline, || st.unpin_reply_caches())
+        .outspends_reply_bytes
+        .adjust_until(permit, body.len(), deadline, || {})
         .await
     else {
         return (StatusCode::SERVICE_UNAVAILABLE, "reply budget exceeded").into_response();
     };
-    let shared = st.reply_bytes.share(body, permit);
+    let shared = st.outspends_reply_bytes.share(body, permit);
     maybe_attach_view(crate::server::shared_json_response(shared), view)
 }
 
@@ -1171,28 +1208,10 @@ pub async fn tx_outspends(
         Some(Ok(n)) => Some(n),
         Some(Err(_)) => return (StatusCode::BAD_REQUEST, "invalid start_index").into_response(),
     };
-    let st_plan = st.clone();
-    let hex_plan = txid_hex.clone();
-    let Ok(plan) = store_blocking(move |_| {
-        let settle0 = settle_unless_asof(st_plan.mempool.as_deref(), asof);
-        resolve_tx_outspends_plan(&st_plan, &hex_plan, asof, start, settle0)
-    })
-    .await
-    else {
-        return (StatusCode::INTERNAL_SERVER_ERROR, "outspends join failed").into_response();
-    };
-    let (_txid, first, end) = match plan {
-        Ok(p) => p,
-        Err(r) => return r,
-    };
     let st_build = st.clone();
-    run_budgeted_outspends(
-        &st,
-        outspends_initial_bytes(u64::from(end - first), 1),
-        move |reserved, at_cap, grant| {
-            build_tx_outspends_attempt(&st_build, &txid_hex, asof, start, reserved, at_cap, grant)
-        },
-    )
+    run_budgeted_outspends(&st, 0, move |reserved, at_cap, grant| {
+        build_tx_outspends_attempt(&st_build, &txid_hex, asof, start, reserved, at_cap, grant)
+    })
     .await
 }
 
