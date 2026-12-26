@@ -8,12 +8,13 @@
 
 use crate::durability::Durable as _;
 use crate::error::StoreError;
-use crate::fuse8_filter::{fuse_key_from_mixed, SealedFuse8};
+use crate::fuse8_filter::SealedFuse8;
 use crate::io_handle::IoHandle;
 use crate::scripthash_layout::{
     pack8_bytes, unpack8_bytes, ShHeadKey, ShHeadValue, SH_HEAD_KEY_LEN, SH_HEAD_SLOT_SIZE,
     SH_HEAD_VALUE_LEN,
 };
+use crate::scripthash_mphf::MixKey;
 use rbitcoin_primitives::{bytes, le_u16, le_u32, le_u64};
 use std::fs::{File, OpenOptions};
 use std::io::Write;
@@ -44,6 +45,7 @@ pub struct SortedHead {
     /// First key of each 4 KiB data page + file offset of that page.
     pub idx: Vec<(ShHeadKey, u64)>,
     pub fuse: Option<SealedFuse8>,
+    fuse_mix: MixKey,
     /// Data pages read by [`Self::get`]. Debug builds only.
     #[cfg(debug_assertions)]
     pub preads: AtomicU64,
@@ -98,11 +100,8 @@ impl SortedHead {
         }
         write_idx(&idx_path(path), &idx)?;
 
-        let mut fuse_keys: Vec<u64> = recs.iter().map(|(k, _)| fuse_key16(k)).collect();
-        fuse_keys.sort_unstable();
-        fuse_keys.dedup();
-        let fuse = SealedFuse8::build(&fuse_keys)?;
-        fuse.write_to(&fuse_path(path))?;
+        let (fuse, mix) = SealedFuse8::build_keyed(recs.iter().map(|(k, _)| k), recs.len())?;
+        fuse.write_keyed_to(&fuse_path(path), mix)?;
 
         Self::open(path)
     }
@@ -127,13 +126,14 @@ impl SortedHead {
         }
         let count = le_u64!(header, 6);
         let idx = read_idx(&idx_path(&path))?;
-        let fuse = Some(SealedFuse8::read_from(&fuse_path(&path))?);
+        let (fuse, fuse_mix) = SealedFuse8::read_keyed_from(&fuse_path(&path))?;
         Ok(Self {
             path,
             file,
             count,
             idx,
-            fuse,
+            fuse: Some(fuse),
+            fuse_mix,
             #[cfg(debug_assertions)]
             preads: AtomicU64::new(0),
         })
@@ -141,7 +141,7 @@ impl SortedHead {
 
     pub fn get(&self, key: &ShHeadKey) -> Result<Option<ShHeadValue>, StoreError> {
         if let Some(ref fuse) = self.fuse {
-            if !fuse.contains(fuse_key16(key)) {
+            if !fuse.contains(self.fuse_mix.mix(key)) {
                 return Ok(None);
             }
         }
@@ -176,7 +176,7 @@ impl SortedHead {
     /// In-place `value16` update. `Ok(false)` if the key is not on this file.
     pub fn update_value(&self, key: &ShHeadKey, value: &ShHeadValue) -> Result<bool, StoreError> {
         if let Some(ref fuse) = self.fuse {
-            if !fuse.contains(fuse_key16(key)) {
+            if !fuse.contains(self.fuse_mix.mix(key)) {
                 return Ok(false);
             }
         }
@@ -264,13 +264,6 @@ pub fn pread_file_exact(file: &File, offset: u64, buf: &mut [u8]) -> std::io::Re
 pub fn pwrite_file(file: &File, offset: u64, buf: &[u8]) -> std::io::Result<()> {
     crate::file::handle_pwrite_all(file, std::path::Path::new("scripthash"), offset, buf)
         .map_err(StoreError::into_io)
-}
-
-#[doc(hidden)]
-pub fn fuse_key16(key: &ShHeadKey) -> u64 {
-    let mut pad = [0u8; 32];
-    pad[..SH_HEAD_KEY_LEN].copy_from_slice(key);
-    fuse_key_from_mixed(&pad)
 }
 
 #[doc(hidden)]

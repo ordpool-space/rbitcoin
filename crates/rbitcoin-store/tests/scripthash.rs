@@ -3052,8 +3052,9 @@ fn unsorted_collect_merge_mphf_and_postings_pipeline() {
         .unwrap()
         .unwrap()
         .is_empty());
-    let fuse = SealedFuse8::read_from(&unsorted_multi_fuse_path(&udir, si)).unwrap();
-    assert!(fuse.contains(mix_key16(&k_multi)));
+    let (fuse, fuse_mix) =
+        SealedFuse8::read_keyed_from(&unsorted_multi_fuse_path(&udir, si)).unwrap();
+    assert!(fuse.contains(fuse_mix.mix(&k_multi)));
     let post_info = capture_info_logs(|| {
         rbitcoin_store::scripthash_materialize::collect_posts_covering(
             &s.txs,
@@ -4966,8 +4967,9 @@ fn sh_materialize_handles_colliding_mix_key16_scripts() {
     rbitcoin_store::scripthash_materialize::insert_key_pack(&mut map, k_s2, Fk(40));
     rbitcoin_store::scripthash_materialize::seal_pack_map_to_head_and_fuse(&t, &udir, 0, 1, map)
         .unwrap();
-    let fuse = SealedFuse8::read_from(&unsorted_multi_fuse_path(&udir, 0)).unwrap();
-    assert!(fuse.contains(mix_key16(&k_m1)));
+    let (fuse, fuse_mix) =
+        SealedFuse8::read_keyed_from(&unsorted_multi_fuse_path(&udir, 0)).unwrap();
+    assert!(fuse.contains(fuse_mix.mix(&k_m1)));
 
     write_post_spill_entries(&udir, 0, 0, &[(k_m1, &[10, 11]), (k_m2, &[20, 21])]).unwrap();
     let pack = rbitcoin_store::scripthash_materialize::pack_post_shard(&t, &udir, 0, None).unwrap();

@@ -95,6 +95,7 @@ Table file headers **22–31** remain `schema_file_openable`. A 22 binary refuse
 **26→27 open** (schema 27 binaries): rewrote `store/meta` to 27. No table rewrite. A 26 binary refuses 27 `meta`. The sync lands before a witness stem cut, so a crash cannot leave schema 26 beside an empty witness locator. This binary continues from 27 to 31.
 **24→25 open:** rewrite `meta` to 31; create or zero-extend `txstat.body` to `create.loc` count. Do **not** rewrite `txout.body`. Unlink leftover `txfixed.body`. A 24 binary refuses 25 `meta`.
 **Sealed scripthash `.mphf` `SHMX` footer (no `SCHEMA_VERSION` bump; stays 31):** newly written `scripthash.head/NN.mphf` and `scripthash.ovf/NNNNNN.mphf` append a 24 B `SHMX` footer (magic, version `1u32` LE, SipHash-2-4 `k0, k1` u64 LE) after the `n` tag words. Existing footerless files soft-open with a `warn!` and the legacy unkeyed `lo ^ hi` mix; a file stays footerless until the index is rebuilt, and only newly written files get `SHMX`. Older v0.10.x binaries reject a footered file as `Corrupt("sh mphf: tag length")` on clean open (fail-closed); if `scripthash.dirty` is also present after an unclean stop, `open_scripthash` wipes and rebuilds the scripthash index only (Class A is kept), and that older binary's rebuild still uses the unkeyed mix.
+**Scripthash ingest OA `SHMX` footer and `BF8R` v3 `.fuse8` (no `SCHEMA_VERSION` bump; stays 31):** newly created `ScriptHashHead` ingest files append the same 24 B `SHMX` footer after the `slots × 24 B` slot table for per-file SipHash-2-4 slot hashing; existing footerless files soft-open with a `warn!` and legacy FNV-1a slots, and older v0.10.x binaries reject footered files fail-closed (`slots + 1` is not a power of two). Newly written `SortedHead` L0 `.fuse8` and Pass-1 `scripthash.unsorted/multi/NN.fuse8` write `BF8R` version `3` with the 24 B `SHMX` footer inside `body_len` (`28 + fp_len + 24`); existing `BF8R` v2 files soft-open with a `warn!` and the legacy unkeyed `lo ^ hi` mix, and older v0.10.x binaries reject v3 fail-closed on `tx.head fuse version`. `tx.head` and L1 ovf `.fuse8` remain on `BF8R` v2.
 **Endianness:** little-endian for all multi-byte integers.
 
 Older versions and migration notes live in [`SCHEMA_HISTORY.md`](./SCHEMA_HISTORY.md).
@@ -187,7 +188,8 @@ live `SCHEMA_VERSION`, not from 17.
 | Packed Class A again / merge stems | Yes | Wipe |
 | SH `key_len` ≠ 40 or raw-u64 pages | Yes | 17 already refuses leftovers |
 | `txid.body` not dense 32 B/fk | Yes | Soft-open only if dual-read is explicit |
-| Fuse8 envelope v3 | No | Soft-migrate like v1→v2 (log + rewrite; no wipe) |
+| Fuse8 envelope v3 | No | `SortedHead` and `multi/NN.fuse8` write v3 (`SHMX` footer inside `body_len`); v2 soft-opens with `warn!` and unkeyed `lo ^ hi` mix; older v0.10.x binaries fail closed |
+| SH ingest OA `SHMX` footer | No | Footerless `ScriptHashHead` soft-opens with `warn!` and legacy FNV-1a slots; older v0.10.x binaries fail closed (`slots + 1` not power of two) |
 | Sealed SH `.mphf` `SHMX` footer | No | Soft-open footerless files with `warn!` and legacy `lo ^ hi` mix; older v0.10.x binaries fail closed on length mismatch |
 | Independent rolls / L2 strong / no DONTCACHE | No | Writer/RAM only |
 
@@ -268,7 +270,7 @@ itself changed.
     scripthash.runs              # leftover catalog (key_len=40); discarded at tip
     scripthash.include_hwm       # max create_fk fully in the durable SH index
     scripthash.cold_progress     # SHCOLDP1 cold-materialize resume marker
-    scripthash.unsorted/keys/NN/  # pass 1 dir of SHKSP01 spills (000000…); merge identity-map fold + one walk to head+multi fuse, unlinks; DONE.keys=SHKEYS02 last_fk marker
+    scripthash.unsorted/keys/NN/  # pass 1 dir of SHKSP01 spills (000000…); merge keyed-map fold + one walk to head+multi fuse, unlinks; DONE.keys=SHKEYS02 last_fk marker
     scripthash.unsorted/multi/NN.fuse8  # throwaway fuse8 of 0xFFFF keys for pass 2
     scripthash.unsorted/post/NN/  # pass 2 dir of SHPST01 spills (000000…); pack folds to one map then slot_for_key16 + 2+ body; DONE.post=SHPOST02 last_fk; unlinked after pack
     # previous DONE / 24 B NN (SHUNSRT3) with no SHKEYS02 is wiped and pass 1 restarts; no SCHEMA_VERSION bump
@@ -794,8 +796,9 @@ pages if `n ≥ 257`). One write per key. No half-empty 4 KiB.
   magic `SHMX`, version `1u32` LE, and per-file SipHash-2-4 key `k0, k1` u64 LE) +
   `NN.val` (`n × 8` pack8). Files written without the `SHMX` footer soft-open with
   a `warn!` and the legacy unkeyed `lo ^ hi` mix. Older binaries reject a footered
-  file on `tag length`. Pass-1 `scripthash.unsorted/multi/NN.fuse8` stays on the
-  deduplicated unkeyed `lo ^ hi` mix. Packed `g` is FdOnly 4 KiB pages; occupancy is a
+  file on `tag length`. Pass-1 `scripthash.unsorted/multi/NN.fuse8` uses `BF8R`
+  version `3` (24 B `SHMX` footer inside `body_len`; legacy v2 soft-opens with a
+  `warn!` and `lo ^ hi`). Packed `g` is FdOnly 4 KiB pages; occupancy is a
   read-only map of the header+`g`+occ prefix (not tags; `HEADER+g` is not
   8-aligned, so rank popcounts bytes). MPHF maps into `[0, n)`; a miss fails the
   tag check (no main `.fuse8`). Record count is immutable after seal. Existing

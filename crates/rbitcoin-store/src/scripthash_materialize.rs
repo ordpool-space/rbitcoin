@@ -1,7 +1,8 @@
 //! Two-scan SH tip extract: unique key16 per shard, then fuse-hit postings.
 //!
-//! Pass 1: each worker owns a contiguous create-fk span and `n_shards` unsized
-//! identity maps (`key16 → pack8 word`; `0` = multi). Cap is
+//! Pass 1 (`collect_keys_from_txs`): each worker owns a contiguous create-fk
+//! span and `n_shards` unsized per-process keyed SipHash-2-4 maps
+//! (`key16 → pack8 word`; `0` = multi). Cap is
 //! [`SH_EXTRACT_WORKER_RAM_BYTES`] (1.5 GiB estimate, 64 B/key). After each
 //! 64 k-fk loc/body batch, spill the largest shard map while over budget
 //! (`SHKSP01` under `keys/NN/`, one writer, 1-slot queue). Status is
@@ -19,14 +20,14 @@ use crate::fuse8_filter::SealedFuse8;
 use crate::scripthash::{sorted_main_shard_path, ColdProgress, ScriptHashTable, ShShardPack};
 use crate::scripthash_head::prefix_shard_of;
 use crate::scripthash_layout::{head_key_from_full, ShHeadKey, SH_HEAD_KEY_LEN};
-use crate::scripthash_mphf::{mix_key16, mphf_path, val_path, MphfHead};
+use crate::scripthash_mphf::{mphf_path, val_path, MixKey, MphfHead};
 use crate::store::Store;
 use crate::tx_table::TxTable;
 use rbitcoin_primitives::{le_u32, le_u64, read_uleb128, write_uleb128, Fk};
 use std::collections::hash_map::Entry;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::fs;
-use std::hash::{BuildHasherDefault, Hasher};
+use std::hash::Hasher;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver, SyncSender};
@@ -420,43 +421,51 @@ pub fn note_scanned_fks(scanned: &AtomicU64, lo: u64, hi: u64) -> u64 {
     scanned.fetch_add(n, Ordering::Relaxed).saturating_add(n)
 }
 
-#[doc(hidden)]
-pub fn key16_halves_bytes(bytes: &[u8; KEY16_LEN]) -> (u64, u64) {
-    (le_u64!(bytes, 0), le_u64!(bytes, 8))
+fn key16_sip_keys() -> (u64, u64) {
+    static KEYS: std::sync::OnceLock<(u64, u64)> = std::sync::OnceLock::new();
+    *KEYS.get_or_init(|| {
+        let mut raw = [0u8; 16];
+        getrandom::fill(&mut raw).expect("CSPRNG for key16 map hasher");
+        (le_u64!(raw, 0), le_u64!(raw, 8))
+    })
 }
 
-/// Identity hasher for uniform key16: `finish()` is the xor of the two LE u64 halves.
-/// Does not FNV-mix bytes ([`crate::int_map::U64IdentityHasher::write`]).
-#[derive(Default, Clone, Copy)]
+/// Process-keyed SipHash-2-4 hasher for `Key16PackMap` and `Key16FkMap`.
+#[derive(Clone)]
 #[doc(hidden)]
-pub struct Key16IdentityHasher(u64);
+pub struct Key16SipHasher(bitcoin_hashes::siphash24::HashEngine);
 
-impl Hasher for Key16IdentityHasher {
+impl Hasher for Key16SipHasher {
     #[inline]
     fn write(&mut self, bytes: &[u8]) {
-        if bytes.len() == KEY16_LEN {
-            let mut key = [0u8; KEY16_LEN];
-            key.copy_from_slice(bytes);
-            let (a, b) = key16_halves_bytes(&key);
-            self.0 = a ^ b;
-        }
-    }
-
-    #[inline]
-    fn write_u64(&mut self, i: u64) {
-        if i > KEY16_LEN as u64 {
-            self.0 = i;
-        }
+        use bitcoin_hashes::HashEngine as _;
+        self.0.input(bytes);
     }
 
     #[inline]
     fn finish(&self) -> u64 {
-        self.0
+        use bitcoin_hashes::Hash as _;
+        bitcoin_hashes::siphash24::Hash::from_engine(self.0.clone()).as_u64()
+    }
+}
+
+/// BuildHasher using the per-process CSPRNG SipHash-2-4 key for key16 maps.
+#[derive(Default, Clone, Copy)]
+#[doc(hidden)]
+pub struct Key16SipBuildHasher;
+
+impl std::hash::BuildHasher for Key16SipBuildHasher {
+    type Hasher = Key16SipHasher;
+
+    #[inline]
+    fn build_hasher(&self) -> Self::Hasher {
+        let (k0, k1) = key16_sip_keys();
+        Key16SipHasher(bitcoin_hashes::siphash24::HashEngine::with_keys(k0, k1))
     }
 }
 
 #[doc(hidden)]
-pub type Key16PackMap = HashMap<ShHeadKey, u64, BuildHasherDefault<Key16IdentityHasher>>;
+pub type Key16PackMap = HashMap<ShHeadKey, u64, Key16SipBuildHasher>;
 #[doc(hidden)]
 pub type KeysSpillJob = (usize, Key16PackMap);
 #[doc(hidden)]
@@ -900,7 +909,7 @@ pub fn unlink_keys_shard(dir: &Path, shard: usize) {
 }
 
 #[doc(hidden)]
-pub type Key16FkMap = HashMap<ShHeadKey, Vec<u64>, BuildHasherDefault<Key16IdentityHasher>>;
+pub type Key16FkMap = HashMap<ShHeadKey, Vec<u64>, Key16SipBuildHasher>;
 
 #[derive(Default, Debug)]
 #[doc(hidden)]
@@ -1601,7 +1610,11 @@ pub fn collect_unsorted_covering_txs(
 }
 
 #[doc(hidden)]
-pub fn write_multi_fuse_keys(dir: &Path, si: usize, dupes: &[u64]) -> Result<u64, StoreError> {
+pub fn write_multi_fuse_keys(
+    dir: &Path,
+    si: usize,
+    dupes: &[ShHeadKey],
+) -> Result<u64, StoreError> {
     let path = unsorted_multi_fuse_path(dir, si);
     if dupes.is_empty() {
         let _ = fs::remove_file(&path);
@@ -1610,8 +1623,8 @@ pub fn write_multi_fuse_keys(dir: &Path, si: usize, dupes: &[u64]) -> Result<u64
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent).map_err(|e| StoreError::io(parent, e))?;
     }
-    let fuse = SealedFuse8::build(dupes)?;
-    fuse.write_to(&path)?;
+    let (fuse, mix) = SealedFuse8::build_keyed(dupes, dupes.len())?;
+    fuse.write_keyed_to(&path, mix)?;
     Ok(dupes.len() as u64)
 }
 
@@ -1632,7 +1645,7 @@ pub fn seal_pack_map_to_head_and_fuse(
     // Consuming the map drops its buckets before fuse8 and BDZ.
     for (k, w) in map {
         if w == 0 {
-            dupes.push(mix_key16(&k));
+            dupes.push(k);
         } else {
             n_singles += 1;
         }
@@ -1760,12 +1773,12 @@ pub fn seal_one_mphf_shard(
 pub fn open_multi_fuses(
     dir: &Path,
     n_shards: usize,
-) -> Result<Vec<Option<SealedFuse8>>, StoreError> {
+) -> Result<Vec<Option<(SealedFuse8, MixKey)>>, StoreError> {
     let mut out = Vec::with_capacity(n_shards);
     for si in 0..n_shards {
         let p = unsorted_multi_fuse_path(dir, si);
         if p.is_file() {
-            out.push(Some(SealedFuse8::read_from(&p)?));
+            out.push(Some(SealedFuse8::read_keyed_from(&p)?));
         } else {
             out.push(None);
         }
@@ -1855,11 +1868,11 @@ pub fn collect_posts_from_txs(
                     let r = txs.for_each_script_hashes_in_fk_span(lo, hi, |fk, sh| {
                         tally.recs = tally.recs.saturating_add(1);
                         let si = prefix_shard_of(&sh, n_shards);
-                        let Some(fuse) = fuses[si].as_ref() else {
+                        let Some((fuse, mix)) = fuses[si].as_ref() else {
                             return Ok(());
                         };
                         let key = head_key_from_full(&sh);
-                        if !fuse.contains(mix_key16(&key)) {
+                        if !fuse.contains(mix.mix(&key)) {
                             return Ok(());
                         }
                         insert_post_fk(&mut locals[si], key, fk.0);

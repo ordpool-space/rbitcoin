@@ -240,3 +240,77 @@ fn read_idx_exact_header_with_zero_rows() {
     std::fs::write(&path, &hdr).unwrap();
     assert!(read_idx(&path).unwrap().is_empty());
 }
+
+#[test]
+fn sorted_head_v3_keyed_and_legacy_v2_soft_open() {
+    use rbitcoin_store::fuse8_filter::{SealedFuse8, MAGIC, VERSION_V3};
+    use rbitcoin_store::scripthash_mphf::MIX_FOOTER_LEN;
+
+    let dir = rbitcoin_store::testutil::TempDir::labeled("shsort-v3").unwrap();
+    let p1 = dir.path.join("h1");
+    let p2 = dir.path.join("h2");
+    let data = recs(16);
+    SortedHead::write(&p1, &data).unwrap();
+    SortedHead::write(&p2, &data).unwrap();
+
+    let f1 = std::fs::read(fuse_path(&p1)).unwrap();
+    let f2 = std::fs::read(fuse_path(&p2)).unwrap();
+    assert_eq!(&f1[0..4], MAGIC);
+    assert_eq!(u32::from_le_bytes(f1[4..8].try_into().unwrap()), VERSION_V3);
+    assert_eq!(
+        &f1[f1.len() - MIX_FOOTER_LEN..f1.len() - MIX_FOOTER_LEN + 4],
+        b"SHMX"
+    );
+    let body_len = u64::from_le_bytes(f1[8..16].try_into().unwrap());
+    assert_eq!(16 + body_len as usize, f1.len());
+    assert_ne!(
+        &f1[f1.len() - 16..],
+        &f2[f2.len() - 16..],
+        "distinct writes must use distinct CSPRNG SipHash keys"
+    );
+
+    // v2-only reader (tx.head path) fails closed on BF8R v3, and Legacy key is rejected for v3 write.
+    assert!(SealedFuse8::read_from(&fuse_path(&p1)).is_err());
+    assert!(SealedFuse8::build(&[1, 2, 3])
+        .unwrap()
+        .write_keyed_to(
+            &dir.path.join("legacy-key-rejected.fuse8"),
+            rbitcoin_store::scripthash_mphf::MixKey::Legacy
+        )
+        .is_err());
+
+    // Corrupt v3 SHMX magic/version/length reject on open.
+    let mut bad = f1.clone();
+    let tail = bad.len() - MIX_FOOTER_LEN;
+    bad[tail] ^= 0xff;
+    std::fs::write(fuse_path(&p1), &bad).unwrap();
+    assert!(SortedHead::open(&p1).is_err());
+    bad[tail] ^= 0xff;
+    bad[tail + 4] ^= 0x02;
+    std::fs::write(fuse_path(&p1), &bad).unwrap();
+    assert!(SortedHead::open(&p1).is_err());
+    bad[tail + 4] ^= 0x02;
+    bad.truncate(bad.len() - 4);
+    std::fs::write(fuse_path(&p1), &bad).unwrap();
+    assert!(SortedHead::open(&p1).is_err());
+
+    // Legacy BF8R v2 filter built with unkeyed mix_key16 soft-opens cleanly.
+    let mut legacy_keys: Vec<u64> = data
+        .iter()
+        .map(|(k, _)| rbitcoin_store::scripthash_mphf::mix_key16(k))
+        .collect();
+    legacy_keys.sort_unstable();
+    legacy_keys.dedup();
+    SealedFuse8::build(&legacy_keys)
+        .unwrap()
+        .write_to(&fuse_path(&p1))
+        .unwrap();
+    let legacy = SortedHead::open(&p1).unwrap();
+    assert_eq!(
+        legacy.get(&key_of(5)).unwrap().unwrap().inline_fks(),
+        vec![Fk(6)]
+    );
+    let updated = ShHeadValue::inline_one(Fk(999));
+    assert!(legacy.update_value(&key_of(5), &updated).unwrap());
+    assert_eq!(legacy.get(&key_of(5)).unwrap().unwrap(), updated);
+}

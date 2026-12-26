@@ -6,7 +6,7 @@ use rbitcoin_store::scripthash_materialize::*;
 use rbitcoin_store::scripthash_mphf::{mix_key16, MphfHead};
 use rbitcoin_store::testutil::TempDir;
 use std::fs;
-use std::hash::{Hash, Hasher};
+use std::hash::{BuildHasher, Hasher};
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use std::sync::{mpsc, Mutex};
 
@@ -18,32 +18,24 @@ fn prefix_key(b0: u8) -> ShHeadKey {
 
 #[test]
 fn key16_hasher_pack_map_fuse_and_constants() {
-    let mut k = [0u8; KEY16_LEN];
-    k[0..8].copy_from_slice(&0x0102_0304_0506_0708u64.to_le_bytes());
-    k[8..16].copy_from_slice(&0x1112_1314_1516_1718u64.to_le_bytes());
-    let (mut h, mut h2) = (
-        Key16IdentityHasher::default(),
-        Key16IdentityHasher::default(),
-    );
-    k.hash(&mut h);
-    k.hash(&mut h2);
-    assert_eq!(h.finish(), 0x0102_0304_0506_0708u64 ^ 0x1112_1314_1516_1718);
-    assert_eq!(h.finish(), h2.finish());
+    // Two distinct keys that collide under legacy `lo ^ hi`.
+    let mut k_a = [0u8; KEY16_LEN];
+    k_a[0..8].copy_from_slice(&0x0102_0304_0506_0708u64.to_le_bytes());
+    k_a[8..16].copy_from_slice(&0x1112_1314_1516_1718u64.to_le_bytes());
+    let mut k_b = [0u8; KEY16_LEN];
+    k_b[0..8].copy_from_slice(&0x1112_1314_1516_1718u64.to_le_bytes());
+    k_b[8..16].copy_from_slice(&0x0102_0304_0506_0708u64.to_le_bytes());
+    assert_eq!(mix_key16(&k_a), mix_key16(&k_b));
 
-    let mut w = Key16IdentityHasher::default();
-    w.write_u64(KEY16_LEN as u64);
-    assert_eq!(w.finish(), 0, "write_u64 of KEY16_LEN is a no-op");
-    w.write_u64(KEY16_LEN as u64 + 1);
-    assert_eq!(w.finish(), KEY16_LEN as u64 + 1);
-
-    let mut short = [0u8; KEY16_LEN];
-    short[0..8].copy_from_slice(&9u64.to_le_bytes());
-    short[8..16].copy_from_slice(&4u64.to_le_bytes());
-    let mut h3 = Key16IdentityHasher::default();
-    h3.write(&short);
-    assert_eq!(h3.finish(), 9 ^ 4);
-    h3.write(&[1, 2, 3, 4]);
-    assert_eq!(h3.finish(), 9 ^ 4);
+    let bh = Key16SipBuildHasher;
+    let mut single = bh.build_hasher();
+    single.write(&k_a);
+    let mut chunked = bh.build_hasher();
+    chunked.write(&k_a[..8]);
+    chunked.write(&k_a[8..]);
+    assert_eq!(chunked.finish(), single.finish());
+    assert_ne!(bh.hash_one(k_a), bh.hash_one(k_b));
+    assert_ne!(bh.hash_one(k_a), mix_key16(&k_a));
 
     let mut map = Key16PackMap::default();
     let k1 = prefix_key(1);
@@ -73,6 +65,45 @@ fn key16_hasher_pack_map_fuse_and_constants() {
     assert_eq!(POSTS_SPILL_MAGIC, b"SHPST01\0");
     assert_eq!(POST_MAP_KEY_BYTES, 80);
     assert_eq!(POST_MAP_FK_BYTES, 8);
+}
+
+#[test]
+fn multi_fuse_writes_v3_and_soft_opens_legacy_v2() {
+    use rbitcoin_store::fuse8_filter::{MAGIC, VERSION_V3};
+    use rbitcoin_store::scripthash_mphf::MixKey;
+
+    let dir = TempDir::labeled("sh-multi-fuse-v3").unwrap();
+    let dupes = [prefix_key(1), prefix_key(2), prefix_key(3)];
+    assert_eq!(write_multi_fuse_keys(&dir.path, 0, &dupes).unwrap(), 3);
+    let path = unsorted_multi_fuse_path(&dir.path, 0);
+    let raw = fs::read(&path).unwrap();
+    assert_eq!(&raw[0..4], MAGIC);
+    assert_eq!(
+        u32::from_le_bytes(raw[4..8].try_into().unwrap()),
+        VERSION_V3
+    );
+
+    let opened = open_multi_fuses(&dir.path, 1).unwrap();
+    let (fuse, mix) = opened[0].as_ref().unwrap();
+    assert!(matches!(mix, MixKey::Keyed { .. }));
+    for k in &dupes {
+        assert!(fuse.contains(mix.mix(k)));
+    }
+
+    // Legacy v2 multi/NN.fuse8 soft-opens with MixKey::Legacy.
+    let mut legacy: Vec<u64> = dupes.iter().map(mix_key16).collect();
+    legacy.sort_unstable();
+    legacy.dedup();
+    SealedFuse8::build(&legacy)
+        .unwrap()
+        .write_to(&path)
+        .unwrap();
+    let opened = open_multi_fuses(&dir.path, 1).unwrap();
+    let (fuse, mix) = opened[0].as_ref().unwrap();
+    assert_eq!(*mix, MixKey::Legacy);
+    for k in &dupes {
+        assert!(fuse.contains(mix.mix(k)));
+    }
 }
 
 #[test]

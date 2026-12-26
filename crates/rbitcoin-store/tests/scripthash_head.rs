@@ -4,9 +4,10 @@ use rbitcoin_store::file::FILE_HEADER_LEN;
 use rbitcoin_store::open_address::{MAX_LOAD_DEN, MAX_LOAD_NUM};
 use rbitcoin_store::scripthash_head::*;
 use rbitcoin_store::scripthash_layout::{ShHeadValue, SH_HEAD_SLOT_SIZE};
+use rbitcoin_store::scripthash_mphf::MIX_FOOTER_LEN;
 use std::time::Instant;
 
-/// The ingest head reserves exactly its slot table, like a hash head.
+/// The ingest head reserves exactly its slot table plus the trailing SHMX footer.
 #[cfg(target_os = "linux")]
 #[test]
 fn create_reserves_exactly_the_slot_table() {
@@ -15,7 +16,7 @@ fn create_reserves_exactly_the_slot_table() {
     let path = dir.join("scripthash.ingest");
     let slots = 1 << 16;
     let h = ScriptHashHead::create_with_slots(&path, slots).unwrap();
-    let need = FILE_HEADER_LEN as u64 + SH_HEAD_SLOT_SIZE as u64 * slots;
+    let need = FILE_HEADER_LEN as u64 + SH_HEAD_SLOT_SIZE as u64 * slots + MIX_FOOTER_LEN as u64;
     crate::hashhead::assert_reserves_exactly(&path, need);
     drop(h);
     let _ = std::fs::remove_dir_all(&dir);
@@ -340,16 +341,14 @@ fn occ_sidecar_reads_the_count_and_ignores_short() {
     let _ = std::fs::remove_file(occ_sidecar_path(&path));
 }
 
-fn key_in_chunk(chunk: u64, slots: u64, skip: &[[u8; 32]]) -> [u8; 32] {
+fn key_in_chunk(h: &ScriptHashHead, chunk: u64, slots: u64, skip: &[[u8; 32]]) -> [u8; 32] {
     for i in 0u64.. {
         let mut key = [0u8; 32];
         key[0..8].copy_from_slice(&i.to_le_bytes());
         if skip.contains(&key) {
             continue;
         }
-        if ScriptHashHead::hash_slot(&ScriptHashHead::to_key(&key), slots) / SLOTS_PER_CHUNK
-            == chunk
-        {
+        if h.hash_slot_of(&ScriptHashHead::to_key(&key), slots) / SLOTS_PER_CHUNK == chunk {
             return key;
         }
     }
@@ -386,21 +385,6 @@ fn zero_pages(path: &std::path::Path, pages: &[u64]) {
     file.sync_all().unwrap();
 }
 
-/// Zero the 4 KiB blocks the write covers, computed from the keys, not the sidecar.
-fn zero_ahead_blocks(path: &std::path::Path, keys: &[[u8; 32]], slots: u64) {
-    let mut pages = Vec::new();
-    for key in keys {
-        let chunk =
-            ScriptHashHead::hash_slot(&ScriptHashHead::to_key(key), slots) / SLOTS_PER_CHUNK;
-        for page in chunk_pages(chunk, slots) {
-            if !pages.contains(&page) {
-                pages.push(page);
-            }
-        }
-    }
-    zero_pages(path, &pages);
-}
-
 #[test]
 fn torn_chunk_restores_from_ahead_image() {
     let path = std::env::temp_dir().join(format!(
@@ -420,7 +404,7 @@ fn torn_chunk_restores_from_ahead_image() {
             k
         })
         .collect();
-    {
+    let pages_to_zero = {
         let h = ScriptHashHead::create_with_slots(&path, 256).unwrap();
         let batch: Vec<_> = keys[..100]
             .iter()
@@ -435,8 +419,13 @@ fn torn_chunk_restores_from_ahead_image() {
                 .is_err(),
             "the failpoint must stop before the chunk pwrite"
         );
-    }
-    zero_ahead_blocks(&path, &[keys[100]], 256);
+        // Zero the pages of the landing slot (which may wrap into the other chunk),
+        // not the home slot.
+        let all_k16: Vec<_> = keys.iter().map(ScriptHashHead::to_key).collect();
+        let landing_slot = h.assign_empty_slots_for(256, &all_k16).unwrap()[100];
+        chunk_pages(landing_slot / SLOTS_PER_CHUNK, 256)
+    };
+    zero_pages(&path, &pages_to_zero);
     let h = ScriptHashHead::open(&path).unwrap().expect("live head");
     for (i, key) in keys.iter().enumerate() {
         assert_eq!(
@@ -462,13 +451,13 @@ fn leftover_ahead_pages_survive_a_later_write() {
     let _ = std::fs::remove_file(&path);
     let _ = std::fs::remove_file(occ_sidecar_path(&path));
     let slots = 1024u64;
-    let a = key_in_chunk(0, slots, &[]);
-    let b = key_in_chunk(3, slots, std::slice::from_ref(&a));
-    let c = key_in_chunk(6, slots, &[a, b]);
-    let a2 = key_in_chunk(0, slots, &[a, b, c]);
-    let b2 = key_in_chunk(3, slots, &[a, b, c, a2]);
     {
         let h = ScriptHashHead::create_with_slots(&path, slots).unwrap();
+        let a = key_in_chunk(&h, 0, slots, &[]);
+        let b = key_in_chunk(&h, 3, slots, std::slice::from_ref(&a));
+        let c = key_in_chunk(&h, 6, slots, &[a, b]);
+        let a2 = key_in_chunk(&h, 0, slots, &[a, b, c]);
+        let b2 = key_in_chunk(&h, 3, slots, &[a, b, c, a2]);
         h.insert_many(&[
             (a, ShHeadValue::inline_one(Fk(1))),
             (b, ShHeadValue::inline_one(Fk(2))),
@@ -490,14 +479,15 @@ fn leftover_ahead_pages_survive_a_later_write() {
                 .is_err(),
             "the later write must replace the sidecar"
         );
+        drop(h);
+        zero_pages(&path, &chunk_pages(0, slots));
+        let h = ScriptHashHead::open(&path).unwrap().expect("live head");
+        assert_eq!(
+            h.get(&a).unwrap(),
+            Some(ShHeadValue::inline_one(Fk(1))),
+            "the committed key on the first page was lost"
+        );
     }
-    zero_pages(&path, &chunk_pages(0, slots));
-    let h = ScriptHashHead::open(&path).unwrap().expect("live head");
-    assert_eq!(
-        h.get(&a).unwrap(),
-        Some(ShHeadValue::inline_one(Fk(1))),
-        "the committed key on the first page was lost"
-    );
     let _ = std::fs::remove_file(&path);
     let _ = std::fs::remove_file(occ_sidecar_path(&path));
 }
@@ -519,22 +509,6 @@ fn cache_eviction_leaves_one_wave_in_the_ahead_image() {
     let distant = CHUNK_CACHE_MAX as u64 + 50;
     let slots = (distant + 1) * SLOTS_PER_CHUNK;
     let slots = slots.next_power_of_two();
-    let mut want = vec![false; distant as usize + 1];
-    let mut keys = Vec::with_capacity(CHUNK_CACHE_MAX + 1);
-    for i in 0u64.. {
-        let mut key = [0u8; 32];
-        key[0..8].copy_from_slice(&i.to_le_bytes());
-        let chunk =
-            ScriptHashHead::hash_slot(&ScriptHashHead::to_key(&key), slots) / SLOTS_PER_CHUNK;
-        let hit = (chunk as usize) < CHUNK_CACHE_MAX || chunk == distant;
-        if hit && !want[chunk as usize] {
-            want[chunk as usize] = true;
-            keys.push(key);
-            if keys.len() == CHUNK_CACHE_MAX + 1 {
-                break;
-            }
-        }
-    }
     let mut wave_pages: Vec<u64> = (0..CHUNK_CACHE_MAX as u64)
         .flat_map(|chunk| chunk_pages(chunk, slots))
         .collect();
@@ -548,14 +522,29 @@ fn cache_eviction_leaves_one_wave_in_the_ahead_image() {
         all_pages.len() > wave_pages.len(),
         "the extra chunk must add a page or the pin cannot see a merged sidecar"
     );
-    let batch: Vec<_> = keys
-        .iter()
-        .enumerate()
-        .map(|(i, key)| (*key, ShHeadValue::inline_one(Fk(i as u64 + 1))))
-        .collect();
     {
         let h = ScriptHashHead::create_with_slots(&path, slots).unwrap();
-        let seed = key_in_chunk(CHUNK_CACHE_MAX as u64 + 2, slots, &keys);
+        let mut want = vec![false; distant as usize + 1];
+        let mut keys = Vec::with_capacity(CHUNK_CACHE_MAX + 1);
+        for i in 0u64.. {
+            let mut key = [0u8; 32];
+            key[0..8].copy_from_slice(&i.to_le_bytes());
+            let chunk = h.hash_slot_of(&ScriptHashHead::to_key(&key), slots) / SLOTS_PER_CHUNK;
+            let hit = (chunk as usize) < CHUNK_CACHE_MAX || chunk == distant;
+            if hit && !want[chunk as usize] {
+                want[chunk as usize] = true;
+                keys.push(key);
+                if keys.len() == CHUNK_CACHE_MAX + 1 {
+                    break;
+                }
+            }
+        }
+        let batch: Vec<_> = keys
+            .iter()
+            .enumerate()
+            .map(|(i, key)| (*key, ShHeadValue::inline_one(Fk(i as u64 + 1))))
+            .collect();
+        let seed = key_in_chunk(&h, CHUNK_CACHE_MAX as u64 + 2, slots, &keys);
         h.insert_many(&[(seed, ShHeadValue::inline_one(Fk(1)))])
             .unwrap();
         h.flush().unwrap();
@@ -605,7 +594,7 @@ fn bulk_fill_writes_each_run_of_adjacent_slots_once() {
         })
         .collect();
     let keys: Vec<ShHeadKey> = entries.iter().map(|(k, _)| *k).collect();
-    let mut assigned = ScriptHashHead::assign_empty_slots(slots, &keys).unwrap();
+    let mut assigned = h.assign_empty_slots_for(slots, &keys).unwrap();
     assigned.sort_unstable();
     assigned.dedup();
     // Each run of adjacent slots is one expected (offset, len) write.
@@ -646,14 +635,14 @@ fn bulk_fill_writes_each_run_of_adjacent_slots_once() {
     }
 }
 
-fn key_at_slot(want: u64, slots: u64, skip: &[[u8; 32]]) -> [u8; 32] {
+fn key_at_slot(h: &ScriptHashHead, want: u64, slots: u64, skip: &[[u8; 32]]) -> [u8; 32] {
     for i in 0u64.. {
         let mut key = [0u8; 32];
         key[0..8].copy_from_slice(&i.to_le_bytes());
         if skip.contains(&key) {
             continue;
         }
-        if ScriptHashHead::hash_slot(&ScriptHashHead::to_key(&key), slots) == want {
+        if h.hash_slot_of(&ScriptHashHead::to_key(&key), slots) == want {
             return key;
         }
     }
@@ -669,8 +658,8 @@ fn value_word_offset_and_clear_wrap_from_last_slot() {
     let slots = 8u64;
     let h = ScriptHashHead::create_with_slots(&path, slots).unwrap();
     let last = slots - 1;
-    let a = key_at_slot(last, slots, &[]);
-    let b = key_at_slot(last, slots, &[a]);
+    let a = key_at_slot(&h, last, slots, &[]);
+    let b = key_at_slot(&h, last, slots, &[a]);
     let va = ShHeadValue::inline_one(Fk(11));
     let vb = ShHeadValue::inline_one(Fk(22));
     h.insert(&a, &va).unwrap();
@@ -696,7 +685,7 @@ fn scan_occupied_walks_the_second_1024_slot_chunk() {
     let h = ScriptHashHead::create_with_slots(&path, slots).unwrap();
     let mut keys = Vec::new();
     for chunk in [0u64, 8] {
-        keys.push(key_in_chunk(chunk, slots, &[]));
+        keys.push(key_in_chunk(&h, chunk, slots, &[]));
     }
     for (i, key) in keys.iter().enumerate() {
         h.insert(key, &ShHeadValue::inline_one(Fk(i as u64 + 1)))
@@ -720,7 +709,7 @@ fn for_each_occupied_sees_only_the_second_scan_window() {
     let path = dir.path.join("head");
     let slots = 2048u64;
     let h = ScriptHashHead::create_with_slots(&path, slots).unwrap();
-    let key = key_in_chunk(8, slots, &[]);
+    let key = key_in_chunk(&h, 8, slots, &[]);
     let val = ShHeadValue::inline_one(Fk(9));
     h.insert(&key, &val).unwrap();
     let mut seen = Vec::new();
@@ -741,7 +730,7 @@ fn scan_occupied_remainder_stops_at_the_last_slot() {
     let dir = rbitcoin_store::testutil::TempDir::labeled("shhead-scan-tail").unwrap();
     let path = dir.path.join("head");
     let h = ScriptHashHead::create_with_slots(&path, 2048).unwrap();
-    let key = key_in_chunk(0, 2048, &[]);
+    let key = key_in_chunk(&h, 0, 2048, &[]);
     h.insert(&key, &ShHeadValue::inline_one(Fk(1))).unwrap();
     let keep = FILE_HEADER_LEN as u64 + 1025 * SH_HEAD_SLOT_SIZE as u64;
     h.file.set_logical_len(keep).unwrap();
@@ -777,4 +766,152 @@ fn from_file_zero_and_short_body_are_head_size() {
         Err(StoreError::Corrupt(m)) => assert!(m.contains("head size"), "{m}"),
         _ => panic!("short body must be head size"),
     }
+}
+
+#[test]
+fn keyed_slots_vary_across_heads_and_legacy_footerless_soft_opens() {
+    use rbitcoin_primitives::TableKind;
+    use rbitcoin_store::file::TableFile;
+    use rbitcoin_store::open_address::primary_slot;
+    use rbitcoin_store::scripthash_layout::{pack8_bytes, SH_HEAD_KEY_LEN};
+
+    let dir = rbitcoin_store::testutil::TempDir::labeled("shhead-shmx").unwrap();
+    let slots = 64u64;
+    let h1 = ScriptHashHead::create_with_slots(dir.path.join("h1"), slots).unwrap();
+    let h2 = ScriptHashHead::create_with_slots(dir.path.join("h2"), slots).unwrap();
+    let differs = (0u64..64).any(|i| {
+        let mut full = [0u8; 32];
+        full[..8].copy_from_slice(&i.to_le_bytes());
+        let k = ScriptHashHead::to_key(&full);
+        h1.hash_slot_of(&k, slots) != h2.hash_slot_of(&k, slots)
+    });
+    assert!(
+        differs,
+        "two fresh heads must use distinct CSPRNG slot keys"
+    );
+
+    // Corrupt SHMX magic and version reject on open.
+    let bad_path = dir.path.join("bad-magic");
+    let hk = ScriptHashHead::create_with_slots(&bad_path, 8).unwrap();
+    drop(hk);
+    let mut raw = std::fs::read(&bad_path).unwrap();
+    let footer_at = raw.len() - MIX_FOOTER_LEN;
+    raw[footer_at] ^= 0xff;
+    std::fs::write(&bad_path, &raw).unwrap();
+    assert!(matches!(
+        ScriptHashHead::open(&bad_path),
+        Err(StoreError::Corrupt(m)) if m.contains("bad mix footer magic")
+    ));
+    raw[footer_at] ^= 0xff;
+    raw[footer_at + 4] ^= 0x02;
+    std::fs::write(&bad_path, &raw).unwrap();
+    assert!(matches!(
+        ScriptHashHead::open(&bad_path),
+        Err(StoreError::Corrupt(m)) if m.contains("bad mix footer version")
+    ));
+
+    // Legacy footerless file soft-opens with FNV-1a slot math.
+    let legacy_path = dir.path.join("legacy");
+    let tf = TableFile::create(&legacy_path, TableKind::HashHead).unwrap();
+    let need = FILE_HEADER_LEN as u64 + slots * SH_HEAD_SLOT_SIZE as u64;
+    tf.ensure_capacity(need).unwrap();
+    tf.set_logical_len(need).unwrap();
+    let mut full = [0u8; 32];
+    full[0] = 0x5a;
+    full[1] = 0x33;
+    let key = ScriptHashHead::to_key(&full);
+    let val = ShHeadValue::inline_one(Fk(77));
+    let mut rec = [0u8; SH_HEAD_SLOT_SIZE];
+    rec[..SH_HEAD_KEY_LEN].copy_from_slice(&key);
+    rec[SH_HEAD_KEY_LEN..].copy_from_slice(&pack8_bytes(&val).unwrap());
+    let slot = primary_slot(&key, slots);
+    tf.write_at(ScriptHashHead::slot_file_off(slot), &rec)
+        .unwrap();
+    tf.sync_data_only().unwrap();
+    drop(tf);
+
+    let legacy = ScriptHashHead::open(&legacy_path).unwrap().expect("legacy");
+    assert_eq!(legacy.hash_slot_of(&key, slots), slot);
+    assert_eq!(legacy.get(&full).unwrap(), Some(val));
+    let updated = ShHeadValue::inline_one(Fk(88));
+    legacy.insert(&full, &updated).unwrap();
+    assert_eq!(legacy.get(&full).unwrap(), Some(updated));
+    assert!(legacy.clear_key(&full).unwrap());
+    assert!(legacy.get(&full).unwrap().is_none());
+}
+
+/// `create_with_slots` stages the head and SHMX footer in a temp file, syncs
+/// the footer before publishing length, renames atomically onto `path`, syncs
+/// the parent dir, and `open` reclaims any leftover temp file.
+#[cfg(debug_assertions)]
+#[test]
+fn create_stages_and_renames_atomically_and_open_reclaims_tmp() {
+    use rbitcoin_store::file::{
+        arm_fsync_dir_trace, arm_sync_barrier_trace, arm_write_trace, take_fsynced_dirs,
+        take_sync_barrier_trace, take_write_trace, tmp_sidecar_path, TracedWrite,
+    };
+
+    let dir = rbitcoin_store::testutil::TempDir::labeled("shhead-create-atomic").unwrap();
+    let path = dir.path.join("head");
+    let staging = tmp_sidecar_path(&path);
+    let slots = 8u64;
+    let full_len =
+        FILE_HEADER_LEN as u64 + slots * SH_HEAD_SLOT_SIZE as u64 + MIX_FOOTER_LEN as u64;
+
+    arm_write_trace();
+    arm_sync_barrier_trace(std::slice::from_ref(&staging));
+    arm_fsync_dir_trace();
+    let h = ScriptHashHead::create_with_slots(&path, slots).unwrap();
+    let writes = take_write_trace();
+    let barriers = take_sync_barrier_trace();
+    let synced_dirs = take_fsynced_dirs();
+    assert!(
+        !staging.exists(),
+        "staging temp file must be renamed away on success"
+    );
+    assert!(
+        writes.iter().any(|w| matches!(
+            w,
+            TracedWrite::Write { path: p, .. } if p == &staging
+        )),
+        "expected writes to hit staging temp file, got {writes:?}"
+    );
+    assert!(
+        !writes.iter().any(|w| matches!(
+            w,
+            TracedWrite::Write { path: p, .. } if p == &path
+        )),
+        "create_with_slots must not write directly to the final path: {writes:?}"
+    );
+    let lens: Vec<u64> = barriers
+        .iter()
+        .filter_map(|b| {
+            b.headers
+                .iter()
+                .find(|(p, _)| p == &staging)
+                .map(|(_, len)| *len)
+        })
+        .collect();
+    assert!(
+        lens.len() >= 2 && lens[0] == FILE_HEADER_LEN as u64 && *lens.last().unwrap() == full_len,
+        "expected staging footer sync before length publish sync, got {lens:?}"
+    );
+    #[cfg(unix)]
+    assert!(
+        synced_dirs.iter().any(|p| p == &dir.path),
+        "expected parent dir fsync after rename, got {synced_dirs:?}"
+    );
+    #[cfg(not(unix))]
+    let _ = synced_dirs;
+    drop(h);
+
+    // A crash before rename leaves only the temp file; open returns None and cleans it up.
+    let missing = dir.path.join("never-renamed");
+    let leftover = tmp_sidecar_path(&missing);
+    std::fs::write(&leftover, b"partial").unwrap();
+    assert!(ScriptHashHead::open(&missing).unwrap().is_none());
+    assert!(
+        !leftover.exists(),
+        "open must remove leftover create staging file"
+    );
 }

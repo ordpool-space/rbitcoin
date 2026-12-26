@@ -19,11 +19,12 @@
 use crate::durability::Durable as _;
 use crate::error::StoreError;
 use crate::file::{self, TableFile, FILE_HEADER_LEN};
-use crate::open_address::{self, MAX_LOAD_DEN, MAX_LOAD_NUM};
+use crate::open_address::{MAX_LOAD_DEN, MAX_LOAD_NUM};
 use crate::scripthash_layout::{
     head_key_from_full, pack8_bytes, unpack8_bytes, ShHeadKey, ShHeadValue, SH_HEAD_KEY_LEN,
     SH_HEAD_SLOT_SIZE, SH_HEAD_VALUE_LEN,
 };
+use crate::scripthash_mphf::{MixKey, MIX_FOOTER_LEN};
 use bitcoin_hashes::{sha256, Hash, HashEngine};
 use rbitcoin_primitives::{bytes, TableKind};
 use std::collections::BTreeMap;
@@ -77,6 +78,7 @@ pub fn prefix_shard_of(full: &[u8; 32], n_shards: usize) -> usize {
 pub struct ScriptHashHead {
     pub file: TableFile,
     pub state: Mutex<HashState>,
+    mix: MixKey,
 }
 
 #[doc(hidden)]
@@ -102,6 +104,10 @@ pub fn remove_ingest_files(head_path: &Path) -> Result<(), StoreError> {
     let ahead = ahead_path(head_path);
     if ahead.exists() {
         std::fs::remove_file(&ahead).map_err(|e| StoreError::io(&ahead, e))?;
+    }
+    let tmp = file::tmp_sidecar_path(head_path);
+    if tmp.exists() {
+        std::fs::remove_file(&tmp).map_err(|e| StoreError::io(&tmp, e))?;
     }
     Ok(())
 }
@@ -333,12 +339,46 @@ impl ScriptHashHead {
     pub const SH_SEAL_LOAD: f64 = 0.80;
 
     pub fn create_with_slots(path: impl Into<PathBuf>, slots: u64) -> Result<Self, StoreError> {
+        struct UnlinkOnDrop<'a>(&'a Path, bool);
+        impl Drop for UnlinkOnDrop<'_> {
+            fn drop(&mut self) {
+                if self.1 {
+                    let _ = std::fs::remove_file(self.0);
+                }
+            }
+        }
+
+        let path = path.into();
         let slots = slots.max(2).next_power_of_two();
-        let file = TableFile::create(path, TableKind::HashHead)?;
+        let staging = file::tmp_sidecar_path(&path);
+        let _ = std::fs::remove_file(&staging);
+        let mut cleanup = UnlinkOnDrop(&staging, true);
+
+        // Stage the header, slot reservation, and SHMX footer in a temp file and
+        // rename atomically so a crash never leaves `path` header-only or with a zero footer.
+        let tmp = TableFile::create(&staging, TableKind::HashHead)?;
         let body_bytes = SH_HEAD_SLOT_SIZE as u64 * slots;
-        let need = FILE_HEADER_LEN as u64 + body_bytes;
-        file.ensure_capacity(need)?;
-        file.set_logical_len(need)?;
+        let footer_off = FILE_HEADER_LEN as u64 + body_bytes;
+        let need = footer_off + MIX_FOOTER_LEN as u64;
+        let mix = MixKey::generate();
+        let mut footer = [0u8; MIX_FOOTER_LEN];
+        mix.write_footer(&mut footer);
+        tmp.ensure_capacity(need)?;
+        tmp.write_uncommitted(footer_off, &footer)?;
+        // Sync the footer before publishing the length that names it (`LEN_AFTER_SYNC`).
+        tmp.sync_data_only()?;
+        tmp.set_logical_len(need)?;
+        tmp.flush()?;
+        drop(tmp);
+
+        std::fs::rename(&staging, &path).map_err(|e| StoreError::io(&path, e))?;
+        cleanup.1 = false;
+        if let Some(parent) = path.parent() {
+            if !parent.as_os_str().is_empty() {
+                file::fsync_parent_dir(parent).map_err(|e| StoreError::io(parent, e))?;
+            }
+        }
+        let file = TableFile::open(&path, TableKind::HashHead)?;
         let _ = store_occ_sidecar(file.path(), 0);
         Ok(Self {
             file,
@@ -347,12 +387,14 @@ impl ScriptHashHead {
                 occupied: 0,
                 occ_known: true,
             }),
+            mix,
         })
     }
 
     pub fn open(path: impl Into<PathBuf>) -> Result<Option<Self>, StoreError> {
         let path = path.into();
-        if !path.exists() {
+        let _ = std::fs::remove_file(file::tmp_sidecar_path(&path));
+        if !path.try_exists().map_err(|e| StoreError::io(&path, e))? {
             return Ok(None);
         }
         restore_ahead(&path)?;
@@ -375,16 +417,35 @@ impl ScriptHashHead {
 
     #[doc(hidden)]
     pub fn from_file(file: TableFile) -> Result<Self, StoreError> {
-        let body = file.logical_len().saturating_sub(FILE_HEADER_LEN as u64);
-        if !body.is_multiple_of(SH_HEAD_SLOT_SIZE as u64) || body == 0 {
+        let raw_body = file.logical_len().saturating_sub(FILE_HEADER_LEN as u64);
+        let (body, slots, mix) = if raw_body > 0
+            && raw_body.is_multiple_of(SH_HEAD_SLOT_SIZE as u64)
+            && (raw_body / SH_HEAD_SLOT_SIZE as u64) >= 2
+            && (raw_body / SH_HEAD_SLOT_SIZE as u64).is_power_of_two()
+        {
+            let slots = raw_body / SH_HEAD_SLOT_SIZE as u64;
+            rbitcoin_log::warn!(
+                "store: {} has no SHMX footer; opening with legacy unkeyed FNV-1a slots (new heads write keyed SHMX)",
+                file.path().display()
+            );
+            (raw_body, slots, MixKey::Legacy)
+        } else if let Some(slot_bytes) = raw_body.checked_sub(MIX_FOOTER_LEN as u64) {
+            if slot_bytes == 0 || !slot_bytes.is_multiple_of(SH_HEAD_SLOT_SIZE as u64) {
+                return Err(StoreError::Corrupt("scripthash head size"));
+            }
+            let slots = slot_bytes / SH_HEAD_SLOT_SIZE as u64;
+            if slots < 2 || !slots.is_power_of_two() {
+                return Err(StoreError::Corrupt(
+                    "scripthash head slots not power of two",
+                ));
+            }
+            let mut footer = [0u8; MIX_FOOTER_LEN];
+            file.pread_all(FILE_HEADER_LEN as u64 + slot_bytes, &mut footer)?;
+            let mix = MixKey::from_footer(&footer)?;
+            (slot_bytes, slots, mix)
+        } else {
             return Err(StoreError::Corrupt("scripthash head size"));
-        }
-        let slots = body / SH_HEAD_SLOT_SIZE as u64;
-        if !slots.is_power_of_two() {
-            return Err(StoreError::Corrupt(
-                "scripthash head slots not power of two",
-            ));
-        }
+        };
         let (occupied, occ_known) = if body <= OCC_SCAN_BYTE_CAP {
             // Tiny heads: always walk slots so leftover pack8 Paged refuses on open.
             let occ = scan_occupied(&file, slots)?;
@@ -423,6 +484,7 @@ impl ScriptHashHead {
                 occupied,
                 occ_known,
             }),
+            mix,
         })
     }
 
@@ -442,8 +504,8 @@ impl ScriptHashHead {
     }
 
     #[doc(hidden)]
-    pub fn hash_slot(key: &ShHeadKey, slots: u64) -> u64 {
-        open_address::primary_slot(key, slots)
+    pub fn hash_slot_of(&self, key: &ShHeadKey, slots: u64) -> u64 {
+        self.mix.slot(key, slots)
     }
 
     #[doc(hidden)]
@@ -469,7 +531,7 @@ impl ScriptHashHead {
         let key = Self::to_key(full);
         let slots = self.state.lock().unwrap().slots;
         let mut cache = SlotPageCache::new(self, slots);
-        let mut slot = Self::hash_slot(&key, slots);
+        let mut slot = self.hash_slot_of(&key, slots);
         for _ in 0..slots {
             let (k, v) = cache.read_slot(slot)?;
             if is_empty_slot(&k, &v) {
@@ -496,7 +558,7 @@ impl ScriptHashHead {
         let key = Self::to_key(full);
         let slots = self.state.lock().unwrap().slots;
         let mut cache = SlotPageCache::new(self, slots);
-        let mut slot = Self::hash_slot(&key, slots);
+        let mut slot = self.hash_slot_of(&key, slots);
         for _ in 0..slots {
             let (k, v) = cache.read_slot(slot)?;
             if is_empty_slot(&k, &v) {
@@ -529,7 +591,7 @@ impl ScriptHashHead {
         let key = Self::to_key(full);
         let slots = self.state.lock().unwrap().slots;
         let mut cache = SlotPageCache::new(self, slots);
-        let mut slot = Self::hash_slot(&key, slots);
+        let mut slot = self.hash_slot_of(&key, slots);
         for _ in 0..slots {
             let (k, v) = cache.read_slot(slot)?;
             if is_empty_slot(&k, &v) {
@@ -587,7 +649,7 @@ impl ScriptHashHead {
         let slots_now = self.state.lock().unwrap().slots;
         let cap = slots_now.saturating_mul(MAX_LOAD_NUM) / MAX_LOAD_DEN;
         let mut rows = rows.to_vec();
-        rows.sort_unstable_by_key(|(full, _)| Self::hash_slot(&Self::to_key(full), slots_now));
+        rows.sort_unstable_by_key(|(full, _)| self.hash_slot_of(&Self::to_key(full), slots_now));
         let mut cache = SlotPageCache::new(self, slots_now);
         for (full, val) in &rows {
             let key = Self::to_key(full);
@@ -692,14 +754,18 @@ impl ScriptHashHead {
     /// Slot each key takes on an empty table, including a later key displaced
     /// by an earlier one in the same batch.
     #[doc(hidden)]
-    pub fn assign_empty_slots(slots: u64, keys: &[ShHeadKey]) -> Result<Vec<u64>, StoreError> {
+    pub fn assign_empty_slots_for(
+        &self,
+        slots: u64,
+        keys: &[ShHeadKey],
+    ) -> Result<Vec<u64>, StoreError> {
         if slots == 0 || !slots.is_power_of_two() {
             return Err(StoreError::Corrupt("scripthash head bulk_fill full"));
         }
         let mut owner: BTreeMap<u64, usize> = BTreeMap::new();
         let mut out = Vec::with_capacity(keys.len());
         for (i, key) in keys.iter().enumerate() {
-            let mut slot = Self::hash_slot(key, slots);
+            let mut slot = self.hash_slot_of(key, slots);
             let mut placed = false;
             for _ in 0..slots {
                 if let Some(prev) = owner.get(&slot).copied() {
@@ -728,7 +794,7 @@ impl ScriptHashHead {
         debug_assert!(self.is_known_empty());
         let slots = self.state.lock().unwrap().slots;
         let keys: Vec<ShHeadKey> = entries.iter().map(|(key, _)| *key).collect();
-        let assigned = Self::assign_empty_slots(slots, &keys)?;
+        let assigned = self.assign_empty_slots_for(slots, &keys)?;
         let mut final_slot: BTreeMap<u64, [u8; SH_HEAD_SLOT_SIZE]> = BTreeMap::new();
         for (i, (key, val)) in entries.iter().enumerate() {
             let enc = pack8_bytes(val)?;
@@ -819,7 +885,7 @@ impl ScriptHashHead {
 }
 
 fn write_clear(cache: &mut SlotPageCache<'_>, key: &ShHeadKey) -> Result<bool, StoreError> {
-    let mut slot = ScriptHashHead::hash_slot(key, cache.slots);
+    let mut slot = cache.head.hash_slot_of(key, cache.slots);
     for _ in 0..cache.slots {
         let (k, v) = cache.read_slot(slot)?;
         if is_empty_slot(&k, &v) {
@@ -945,7 +1011,7 @@ impl<'a> SlotPageCache<'a> {
         value: &[u8; SH_HEAD_VALUE_LEN],
         allow_new: bool,
     ) -> Result<InsertResult, StoreError> {
-        let mut slot = ScriptHashHead::hash_slot(key, self.slots);
+        let mut slot = self.head.hash_slot_of(key, self.slots);
         for _ in 0..self.slots {
             let (k, old_v) = self.read_slot(slot)?;
             if is_empty_slot(&k, &old_v) {

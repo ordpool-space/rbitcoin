@@ -1,8 +1,10 @@
 //! Shared open-address helpers for hash heads (`HashHead`, `ScriptHashHead`).
 //!
-//! Both tables use 16-byte key prefixes, linear probing, and the same FNV-1a
-//! primary hash. Full strategy merge (one generic table) is deferred; this
-//! module keeps probe math / load factor from drifting.
+//! Both tables use 16-byte key prefixes and linear probing. `HashHead` and
+//! legacy footerless `ScriptHashHead` files use the same FNV-1a primary hash;
+//! newly created `ScriptHashHead` files use a per-file SipHash-2-4 key from
+//! their `SHMX` footer. Full strategy merge (one generic table) is deferred;
+//! this module keeps probe math / load factor from drifting.
 
 /// Occupied/slots ceiling; insert past this is full (not an in-place rehash).
 pub const MAX_LOAD_NUM: u64 = 7;

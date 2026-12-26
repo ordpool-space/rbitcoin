@@ -26,14 +26,15 @@ const SEEDS_PER_SALT: u32 = 8;
 #[doc(hidden)]
 pub const MIX_FOOTER_LEN: usize = 24;
 
-#[derive(Clone, Copy)]
-enum MixKey {
+#[doc(hidden)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MixKey {
     Legacy,
     Keyed { k0: u64, k1: u64 },
 }
 
 impl MixKey {
-    fn generate() -> Self {
+    pub(crate) fn generate() -> Self {
         let mut raw = [0u8; 16];
         getrandom::fill(&mut raw).expect("CSPRNG for sh mphf mix key");
         Self::Keyed {
@@ -42,7 +43,7 @@ impl MixKey {
         }
     }
 
-    fn from_footer(footer: &[u8; MIX_FOOTER_LEN]) -> Result<Self, StoreError> {
+    pub(crate) fn from_footer(footer: &[u8; MIX_FOOTER_LEN]) -> Result<Self, StoreError> {
         if &footer[0..4] != MIX_FOOTER_MAGIC {
             return Err(StoreError::Corrupt("sh mphf: bad mix footer magic"));
         }
@@ -55,7 +56,7 @@ impl MixKey {
         })
     }
 
-    fn write_footer(self, dst: &mut [u8]) {
+    pub(crate) fn write_footer(self, dst: &mut [u8]) {
         let Self::Keyed { k0, k1 } = self else {
             unreachable!("new mphf heads always write a keyed SHMX footer");
         };
@@ -65,11 +66,24 @@ impl MixKey {
         dst[16..24].copy_from_slice(&k1.to_le_bytes());
     }
 
+    #[doc(hidden)]
     #[inline]
-    fn mix(self, key: &ShHeadKey) -> u64 {
+    pub fn mix(self, key: &ShHeadKey) -> u64 {
         match self {
             Self::Legacy => mix_key16(key),
             Self::Keyed { k0, k1 } => siphash24::Hash::hash_to_u64_with_keys(k0, k1, key),
+        }
+    }
+
+    /// Open-addressing slot for `ScriptHashHead` (`Legacy` preserves FNV-1a).
+    #[inline]
+    pub(crate) fn slot(self, key: &ShHeadKey, slots: u64) -> u64 {
+        debug_assert!(slots.is_power_of_two() && slots >= 2);
+        match self {
+            Self::Legacy => crate::open_address::primary_slot(key, slots),
+            Self::Keyed { k0, k1 } => {
+                siphash24::Hash::hash_to_u64_with_keys(k0, k1, key) & (slots - 1)
+            }
         }
     }
 }
