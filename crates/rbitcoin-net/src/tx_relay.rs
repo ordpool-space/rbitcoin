@@ -809,6 +809,177 @@ pub enum MempoolOutpoint {
     Unspent(Option<TxOut>),
 }
 
+/// Verbose mempool entry captured under a single read lock of the pool.
+#[derive(Debug, Clone)]
+pub struct MempoolVerboseRow {
+    pub txid: Txid,
+    pub wtxid: Wtxid,
+    pub fee: u64,
+    pub weight: u64,
+    pub adjusted_weight: u64,
+    pub fee_delta: i64,
+    pub accept_time: u64,
+    pub accept_height: u32,
+    pub unbroadcast: bool,
+    pub signals_bip125: bool,
+    pub depends: Vec<Txid>,
+    pub spentby: Vec<Txid>,
+    pub ancestorcount: u64,
+    pub ancestorsize: u64,
+    pub ancestorfees: u64,
+    pub ancestor_mod_fee: i64,
+    pub descendantcount: u64,
+    pub descendantsize: u64,
+    pub descendantfees: u64,
+    pub descendant_mod_fee: i64,
+    pub chunk_fee: i64,
+    pub chunk_weight: u64,
+}
+
+struct VerboseRawNode {
+    txid: Txid,
+    wtxid: Wtxid,
+    fee_sat: u64,
+    weight: u64,
+    sigop_cost: u64,
+    fee_delta: i64,
+    accept_time: u64,
+    accept_height: u32,
+    unbroadcast: bool,
+    own_rbf: bool,
+    parents: Vec<Txid>,
+    children: Vec<Txid>,
+}
+
+struct VerboseCopy {
+    bytes_per_sigop: u64,
+    nodes: Vec<VerboseRawNode>,
+    /// `None` means every entry in `nodes`, in order.
+    targets: Option<Vec<usize>>,
+}
+
+#[derive(Clone, Copy)]
+struct ClusterNodeStats {
+    ancestorcount: u64,
+    ancestorsize: u64,
+    ancestorfees: u64,
+    ancestor_mod_fee: i64,
+    descendantcount: u64,
+    descendantsize: u64,
+    descendantfees: u64,
+    descendant_mod_fee: i64,
+    chunk_fee: i64,
+    chunk_weight: u64,
+    signals_bip125: bool,
+}
+
+fn verbose_relative_targets(nodes: &[VerboseRawNode], root: usize, ancestors: bool) -> Vec<usize> {
+    let by_id: HashMap<Txid, usize> = nodes.iter().enumerate().map(|(i, n)| (n.txid, i)).collect();
+    let mut visited = HashSet::new();
+    visited.insert(root);
+    let mut q = VecDeque::from([root]);
+    let mut out = Vec::new();
+    while let Some(cur) = q.pop_front() {
+        let edges = if ancestors {
+            &nodes[cur].parents
+        } else {
+            &nodes[cur].children
+        };
+        for id in edges {
+            if let Some(&ni) = by_id.get(id) {
+                if visited.insert(ni) {
+                    out.push(ni);
+                    q.push_back(ni);
+                }
+            }
+        }
+    }
+    out.sort_by_key(|&i| nodes[i].txid);
+    out
+}
+
+fn sum_relatives(
+    positions: impl Iterator<Item = usize>,
+    member_idxs: &[usize],
+    nodes: &[VerboseRawNode],
+    vsize: &[u64],
+    mod_fee_i128: &[i128],
+) -> (u64, u64, u64, i64, bool) {
+    let (mut count, mut sz, mut fee, mut mod_wide, mut rbf) = (0u64, 0u64, 0u64, 0i128, false);
+    for k in positions {
+        let n = &nodes[member_idxs[k]];
+        count += 1;
+        sz = sz.saturating_add(vsize[k]);
+        fee = fee.saturating_add(n.fee_sat);
+        mod_wide = mod_wide.saturating_add(mod_fee_i128[k]);
+        rbf |= n.own_rbf;
+    }
+    let mod_fee = mod_wide.clamp(i128::from(i64::MIN), i128::from(i64::MAX)) as i64;
+    (count, sz, fee, mod_fee, rbf)
+}
+
+fn singleton_verbose_row(n: &VerboseRawNode, bps: u64) -> MempoolVerboseRow {
+    let adjusted_weight =
+        rbitcoin_mempool::graph::sigops_adjusted_weight(n.weight, n.sigop_cost, bps);
+    let vsize = rbitcoin_consensus::policy::vbytes_ceil(adjusted_weight);
+    let mod_fee = i128::from(n.fee_sat)
+        .saturating_add(i128::from(n.fee_delta))
+        .clamp(i128::from(i64::MIN), i128::from(i64::MAX)) as i64;
+    MempoolVerboseRow {
+        txid: n.txid,
+        wtxid: n.wtxid,
+        fee: n.fee_sat,
+        weight: n.weight,
+        adjusted_weight,
+        fee_delta: n.fee_delta,
+        accept_time: n.accept_time,
+        accept_height: n.accept_height,
+        unbroadcast: n.unbroadcast,
+        signals_bip125: n.own_rbf,
+        depends: Vec::new(),
+        spentby: Vec::new(),
+        ancestorcount: 1,
+        ancestorsize: vsize,
+        ancestorfees: n.fee_sat,
+        ancestor_mod_fee: mod_fee,
+        descendantcount: 1,
+        descendantsize: vsize,
+        descendantfees: n.fee_sat,
+        descendant_mod_fee: mod_fee,
+        chunk_fee: mod_fee,
+        chunk_weight: adjusted_weight,
+    }
+}
+
+fn cluster_verbose_row(n: &VerboseRawNode, s: ClusterNodeStats, bps: u64) -> MempoolVerboseRow {
+    let adjusted_weight =
+        rbitcoin_mempool::graph::sigops_adjusted_weight(n.weight, n.sigop_cost, bps);
+    MempoolVerboseRow {
+        txid: n.txid,
+        wtxid: n.wtxid,
+        fee: n.fee_sat,
+        weight: n.weight,
+        adjusted_weight,
+        fee_delta: n.fee_delta,
+        accept_time: n.accept_time,
+        accept_height: n.accept_height,
+        unbroadcast: n.unbroadcast,
+        signals_bip125: s.signals_bip125,
+        depends: n.parents.clone(),
+        spentby: n.children.clone(),
+        ancestorcount: s.ancestorcount,
+        ancestorsize: s.ancestorsize,
+        ancestorfees: s.ancestorfees,
+        ancestor_mod_fee: s.ancestor_mod_fee,
+        descendantcount: s.descendantcount,
+        descendantsize: s.descendantsize,
+        descendantfees: s.descendantfees,
+        descendant_mod_fee: s.descendant_mod_fee,
+        chunk_fee: s.chunk_fee,
+        chunk_weight: s.chunk_weight,
+    }
+}
+
 /// Cap for Esplora `/mempool/recent` (newest accepts, process-local).
 pub const MEMPOOL_RECENT_CAP: usize = 32;
 
@@ -1749,6 +1920,10 @@ pub struct MempoolHub {
     /// ([`Self::set_after_tip_txid_read`]). Production leaves it empty.
     #[cfg(debug_assertions)]
     after_tip_txid_read: Mutex<Option<crate::chain::TestHook>>,
+    /// Test hook. Runs once after copying raw verbose mempool rows and before
+    /// computing cluster stats ([`Self::set_after_verbose_copy`]).
+    #[cfg(debug_assertions)]
+    after_verbose_copy: Mutex<Option<crate::chain::TestHook>>,
     /// Test hook. Runs once after a `mempool` reply has collected its rows, or
     /// between the two reads of [`Self::serves_unannounced`].
     #[cfg(debug_assertions)]
@@ -1801,6 +1976,11 @@ pub struct MempoolHub {
     pub meter_list_live: AtomicU64,
     /// Full live-set meta scans ([`Self::list_live_meta`]).
     pub meter_list_live_meta: AtomicU64,
+    /// Cluster linearizations performed by [`Self::verbose_mempool_snapshot`] /
+    /// [`Self::verbose_relatives_snapshot`]. Debug builds only.
+    #[cfg(debug_assertions)]
+    #[doc(hidden)]
+    pub verbose_cluster_linearizations: AtomicU64,
     #[cfg(debug_assertions)]
     #[doc(hidden)]
     pub meter_live_txids_collect: AtomicU64,
@@ -2597,6 +2777,8 @@ impl MempoolHub {
             #[cfg(debug_assertions)]
             after_tip_txid_read: Mutex::new(None),
             #[cfg(debug_assertions)]
+            after_verbose_copy: Mutex::new(None),
+            #[cfg(debug_assertions)]
             between_relay_reads: Mutex::new(None),
             #[cfg(debug_assertions)]
             before_scripts: Mutex::new(None),
@@ -2627,6 +2809,8 @@ impl MempoolHub {
             meter_delta_prevouts: AtomicU64::new(0),
             meter_list_live: AtomicU64::new(0),
             meter_list_live_meta: AtomicU64::new(0),
+            #[cfg(debug_assertions)]
+            verbose_cluster_linearizations: AtomicU64::new(0),
             #[cfg(debug_assertions)]
             meter_live_txids_collect: AtomicU64::new(0),
             #[cfg(debug_assertions)]
@@ -4112,6 +4296,29 @@ impl MempoolHub {
             }
         }
         confirmed
+    }
+
+    /// Run `hook` once right after copying raw verbose mempool rows and
+    /// releasing `inner`, before computing cluster stats and row totals.
+    #[cfg(debug_assertions)]
+    #[doc(hidden)]
+    pub fn set_after_verbose_copy(&self, hook: impl FnOnce() + Send + 'static) {
+        *self
+            .after_verbose_copy
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = Some(Box::new(hook));
+    }
+
+    #[cfg(debug_assertions)]
+    fn fire_after_verbose_copy(&self) {
+        let hook = self
+            .after_verbose_copy
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take();
+        if let Some(h) = hook {
+            h();
+        }
     }
 
     /// Run `hook` once, right after the next store read in
@@ -8745,19 +8952,6 @@ impl MempoolHub {
         })
     }
 
-    /// Snapshot the requested live rows under one read lock so a removal
-    /// cannot split a branch while the caller renders it.
-    pub fn live_meta_for(&self, txids: &[Txid]) -> Vec<(Txid, u64, u64)> {
-        let mut rows = Vec::with_capacity(txids.len());
-        let g = self.lock_read();
-        for id in txids {
-            if let Some(e) = g.graph.get(id) {
-                rows.push((*id, e.fee_sat, e.weight));
-            }
-        }
-        rows
-    }
-
     /// Fee/weight for one live mempool txid (no live-set scan).
     pub fn get_live_meta(&self, txid: &Txid) -> Option<(u64, u64)> {
         self.lock_read()
@@ -8933,17 +9127,385 @@ impl MempoolHub {
         self.lock_read().graph.graph_stats(txid)
     }
 
-    /// Graph stats plus modified ancestor/descendant/chunk fees (sat).
-    pub fn graph_fees_modified(
+    /// Conservative pre-build byte estimate for `/rest/mempool/contents.json`
+    /// under a single read lock: `67` B/tx non-verbose, or `768` B/tx plus the
+    /// off-lock `VerboseRawNode` snapshot copy (and `67 + size_of::<Txid>()` B
+    /// per parent/child edge) when verbose.
+    pub fn mempool_contents_size_bound(&self, verbose: bool) -> usize {
+        let g = self.lock_read();
+        Self::mempool_contents_size_bound_in(&g, verbose)
+    }
+
+    fn mempool_contents_size_bound_in(g: &ActiveMempool, verbose: bool) -> usize {
+        if !verbose {
+            return g.graph.len().saturating_mul(67).saturating_add(256);
+        }
+        let per_node = 768usize.saturating_add(std::mem::size_of::<VerboseRawNode>());
+        let per_edge = 67usize.saturating_add(std::mem::size_of::<Txid>());
+        g.graph.iter().fold(256usize, |acc, (_, e)| {
+            acc.saturating_add(per_node).saturating_add(
+                e.parents
+                    .len()
+                    .saturating_add(e.children.len())
+                    .saturating_mul(per_edge),
+            )
+        })
+    }
+
+    /// Live txids and Core's `mempool_sequence` checked against `check_bytes`
+    /// under the same read lock before allocating the txid vector.
+    pub fn live_txids_and_sequence_budgeted<E>(
+        &self,
+        mut check_bytes: impl FnMut(usize) -> Result<(), E>,
+    ) -> Result<(Vec<Txid>, u64), E> {
+        let g = self.lock_read();
+        let need = Self::mempool_contents_size_bound_in(&g, false);
+        check_bytes(need)?;
+        #[cfg(debug_assertions)]
+        self.meter_live_txids_collect
+            .fetch_add(1, Ordering::Relaxed);
+        let txids = g.graph.iter().map(|(txid, _)| *txid).collect();
+        Ok((txids, g.mempool_sequence()))
+    }
+
+    /// Atomic snapshot of verbose mempool rows checked against `check_bytes`
+    /// under the read lock before allocating the raw snapshot copy; releases
+    /// `inner` before linearizing clusters or computing row totals.
+    pub fn verbose_mempool_snapshot_budgeted<E>(
+        &self,
+        mut check_bytes: impl FnMut(usize) -> Result<(), E>,
+    ) -> Result<Vec<MempoolVerboseRow>, E> {
+        let copy = {
+            let g = self.lock_read();
+            let need = Self::mempool_contents_size_bound_in(&g, true);
+            check_bytes(need)?;
+            self.copy_all_verbose_nodes(&g)
+        };
+        Ok(self.compute_verbose_rows(copy))
+    }
+
+    /// Atomic snapshot of verbose mempool rows for `getrawmempool(true)`,
+    /// `/rest/mempool/contents.json`, and `getmempoolentry`.
+    ///
+    /// Copies raw node facts under one `inner` read lock (keeping lock order
+    /// `inner` -> `unbroadcast` / `relay_index`), then releases `inner` before
+    /// linearizing each cluster at most once and computing ancestor/descendant
+    /// totals. Omits any txid not present under the read lock.
+    pub fn verbose_mempool_snapshot(&self, filter: Option<&[Txid]>) -> Vec<MempoolVerboseRow> {
+        let copy = {
+            let g = self.lock_read();
+            match filter {
+                Some(ids) => self.copy_filtered_verbose_nodes(&g, ids),
+                None => self.copy_all_verbose_nodes(&g),
+            }
+        };
+        self.compute_verbose_rows(copy)
+    }
+
+    /// Atomic snapshot of verbose ancestor or descendant rows (excluding
+    /// `txid`) copied under one pool read lock and computed off-lock.
+    pub fn verbose_relatives_snapshot(
         &self,
         txid: &Txid,
-    ) -> Option<(crate::MempoolGraphStats, i64, i64, i64, u64)> {
-        let deltas = self.snapshot_fee_deltas();
-        let d = |id: Txid| deltas.get(&id).copied().unwrap_or(0);
-        let g = self.lock_read();
-        let (stats, a_mod, d_mod) = g.graph.graph_stats_delta(txid, d)?;
-        let (chunk_fee, chunk_w, _) = g.graph.chunk_of(txid, d)?;
-        Some((stats, a_mod, d_mod, chunk_fee, chunk_w))
+        ancestors: bool,
+    ) -> Option<Vec<MempoolVerboseRow>> {
+        let mut copy = {
+            let g = self.lock_read();
+            let e = g.graph.get(txid)?;
+            if e.parents.is_empty() && e.children.is_empty() {
+                return Some(Vec::new());
+            }
+            self.copy_filtered_verbose_nodes(&g, &[*txid])
+        };
+        let root_idx = copy.targets.as_ref()?.first().copied()?;
+        let rel_targets = verbose_relative_targets(&copy.nodes, root_idx, ancestors);
+        if rel_targets.is_empty() {
+            return Some(Vec::new());
+        }
+        copy.targets = Some(rel_targets);
+        Some(self.compute_verbose_rows(copy))
+    }
+
+    fn copy_raw_verbose_node(
+        g: &ActiveMempool,
+        txid: Txid,
+        e: &rbitcoin_mempool::TxEntry,
+    ) -> VerboseRawNode {
+        let parents = if e.parents.is_empty() {
+            Vec::new()
+        } else {
+            e.parents.iter().copied().collect()
+        };
+        let children = if e.children.is_empty() {
+            Vec::new()
+        } else {
+            e.children.iter().copied().collect()
+        };
+        VerboseRawNode {
+            txid,
+            wtxid: e.wtxid,
+            fee_sat: e.fee_sat,
+            weight: e.weight,
+            sigop_cost: e.sigop_cost,
+            fee_delta: g.graph.fee_delta(txid),
+            accept_time: 0,
+            accept_height: e.height,
+            unbroadcast: false,
+            own_rbf: g.get_tx(&txid).is_some_and(Transaction::is_explicitly_rbf),
+            parents,
+            children,
+        }
+    }
+
+    /// Canonical lock order: caller holds `inner.read()`, then we lock
+    /// `unbroadcast` and `relay_index` sequentially (never nested).
+    fn fill_verbose_copy_side_tables(&self, nodes: &mut [VerboseRawNode]) {
+        if nodes.is_empty() {
+            return;
+        }
+        {
+            let u = self.unbroadcast.lock().unwrap();
+            if !u.live.is_empty() {
+                for n in nodes.iter_mut() {
+                    n.unbroadcast = u.live.contains(&n.txid);
+                }
+            }
+        }
+        let ix = self.relay_index.lock().unwrap();
+        for n in nodes.iter_mut() {
+            n.accept_time = ix.accept_at.get(&n.wtxid).copied().unwrap_or(0);
+        }
+    }
+
+    fn copy_all_verbose_nodes(&self, g: &ActiveMempool) -> VerboseCopy {
+        let mut nodes = Vec::with_capacity(g.graph.len());
+        for (&txid, e) in g.graph.iter() {
+            nodes.push(Self::copy_raw_verbose_node(g, txid, e));
+        }
+        self.fill_verbose_copy_side_tables(&mut nodes);
+        VerboseCopy {
+            bytes_per_sigop: g.graph.bytes_per_sigop(),
+            nodes,
+            targets: None,
+        }
+    }
+
+    fn copy_filtered_verbose_nodes(&self, g: &ActiveMempool, filter: &[Txid]) -> VerboseCopy {
+        let bps = g.graph.bytes_per_sigop();
+        if filter.len() == 1 {
+            let id = filter[0];
+            let Some(e) = g.graph.get(&id) else {
+                return VerboseCopy {
+                    bytes_per_sigop: bps,
+                    nodes: Vec::new(),
+                    targets: Some(Vec::new()),
+                };
+            };
+            if e.parents.is_empty() && e.children.is_empty() {
+                let mut nodes = vec![Self::copy_raw_verbose_node(g, id, e)];
+                self.fill_verbose_copy_side_tables(&mut nodes);
+                return VerboseCopy {
+                    bytes_per_sigop: bps,
+                    nodes,
+                    targets: Some(vec![0]),
+                };
+            }
+        }
+        let mut seen: HashMap<Txid, usize> = HashMap::new();
+        let mut nodes: Vec<VerboseRawNode> = Vec::new();
+        let mut targets = Vec::with_capacity(filter.len());
+        let mut q = VecDeque::new();
+        for &id in filter {
+            if let Some(&idx) = seen.get(&id) {
+                targets.push(idx);
+                continue;
+            }
+            if !g.graph.contains(&id) {
+                continue;
+            }
+            let root_idx = nodes.len();
+            seen.insert(id, root_idx);
+            let e = g.graph.get(&id).expect("checked contains");
+            nodes.push(Self::copy_raw_verbose_node(g, id, e));
+            q.push_back(root_idx);
+            while let Some(cur_idx) = q.pop_front() {
+                let neighbors: Vec<Txid> = nodes[cur_idx]
+                    .parents
+                    .iter()
+                    .chain(nodes[cur_idx].children.iter())
+                    .copied()
+                    .collect();
+                for n_id in neighbors {
+                    if seen.contains_key(&n_id) {
+                        continue;
+                    }
+                    let Some(ne) = g.graph.get(&n_id) else {
+                        continue;
+                    };
+                    let ni = nodes.len();
+                    seen.insert(n_id, ni);
+                    nodes.push(Self::copy_raw_verbose_node(g, n_id, ne));
+                    q.push_back(ni);
+                }
+            }
+            targets.push(root_idx);
+        }
+        self.fill_verbose_copy_side_tables(&mut nodes);
+        VerboseCopy {
+            bytes_per_sigop: bps,
+            nodes,
+            targets: Some(targets),
+        }
+    }
+
+    fn compute_verbose_rows(&self, copy: VerboseCopy) -> Vec<MempoolVerboseRow> {
+        #[cfg(debug_assertions)]
+        self.fire_after_verbose_copy();
+        let bps = copy.bytes_per_sigop;
+        let nodes = &copy.nodes;
+        let target_count = copy.targets.as_ref().map_or(nodes.len(), Vec::len);
+        let mut rows = Vec::with_capacity(target_count);
+        if target_count == 0 {
+            return rows;
+        }
+        let mut txid_to_idx: HashMap<Txid, usize> = HashMap::new();
+        for (i, n) in nodes.iter().enumerate() {
+            if !n.parents.is_empty() || !n.children.is_empty() {
+                txid_to_idx.insert(n.txid, i);
+            }
+        }
+        let mut computed: Vec<Option<ClusterNodeStats>> = if txid_to_idx.is_empty() {
+            Vec::new()
+        } else {
+            vec![None; nodes.len()]
+        };
+        let iter_len = target_count;
+        for pos in 0..iter_len {
+            let ti = copy.targets.as_ref().map_or(pos, |ts| ts[pos]);
+            let n = &nodes[ti];
+            if n.parents.is_empty() && n.children.is_empty() {
+                #[cfg(debug_assertions)]
+                self.verbose_cluster_linearizations
+                    .fetch_add(1, Ordering::Relaxed);
+                rows.push(singleton_verbose_row(n, bps));
+                continue;
+            }
+            if computed[ti].is_none() {
+                self.compute_cluster_stats(nodes, bps, ti, &txid_to_idx, &mut computed);
+            }
+            if let Some(stats) = computed[ti] {
+                rows.push(cluster_verbose_row(n, stats, bps));
+            }
+        }
+        rows
+    }
+
+    fn compute_cluster_stats(
+        &self,
+        nodes: &[VerboseRawNode],
+        bps: u64,
+        start: usize,
+        txid_to_idx: &HashMap<Txid, usize>,
+        computed: &mut [Option<ClusterNodeStats>],
+    ) {
+        let mut member_idxs = vec![start];
+        let mut in_cluster: HashSet<usize> = HashSet::new();
+        in_cluster.insert(start);
+        let mut head = 0usize;
+        while head < member_idxs.len() {
+            let cur = member_idxs[head];
+            head += 1;
+            for neighbor in nodes[cur].parents.iter().chain(nodes[cur].children.iter()) {
+                if let Some(&ni) = txid_to_idx.get(neighbor) {
+                    if in_cluster.insert(ni) {
+                        member_idxs.push(ni);
+                    }
+                }
+            }
+        }
+        // Match `TxGraph::cluster_of_delta` (`BTreeSet<Txid>`) tie-breaking order.
+        member_idxs.sort_by_key(|&i| nodes[i].txid);
+        let m = member_idxs.len();
+        let mut adj_w = Vec::with_capacity(m);
+        let mut vsize = Vec::with_capacity(m);
+        let mut mod_fee_i128 = Vec::with_capacity(m);
+        let mut feerates = Vec::with_capacity(m);
+        let mut local_parents = Vec::with_capacity(m);
+        for &ni in &member_idxs {
+            let n = &nodes[ni];
+            let aw = rbitcoin_mempool::graph::sigops_adjusted_weight(n.weight, n.sigop_cost, bps);
+            let vs = rbitcoin_consensus::policy::vbytes_ceil(aw);
+            let mf_wide = i128::from(n.fee_sat).saturating_add(i128::from(n.fee_delta));
+            let mf = (n.fee_sat as i64).saturating_add(n.fee_delta);
+            adj_w.push(aw);
+            vsize.push(vs);
+            mod_fee_i128.push(mf_wide);
+            feerates.push(rbitcoin_mempool::linearize::FeeFrac::new(mf, aw));
+            let ps: Vec<usize> = n
+                .parents
+                .iter()
+                .filter_map(|p| {
+                    member_idxs
+                        .binary_search_by_key(p, |&idx| nodes[idx].txid)
+                        .ok()
+                })
+                .collect();
+            local_parents.push(ps);
+        }
+        let dep = rbitcoin_mempool::linearize::DepGraph::new(feerates.clone(), &local_parents);
+        let lin = dep.linearize();
+        #[cfg(debug_assertions)]
+        self.verbose_cluster_linearizations
+            .fetch_add(1, Ordering::Relaxed);
+        let lin_feerates: Vec<rbitcoin_mempool::linearize::FeeFrac> =
+            lin.iter().map(|&k| feerates[k]).collect();
+        let mut chunk_of = vec![(0i64, 0u64); m];
+        let mut offset = 0usize;
+        for len in rbitcoin_mempool::linearize::chunk_lengths(&lin_feerates) {
+            let slice = &lin[offset..offset + len];
+            offset += len;
+            let (mut cf_wide, mut cw) = (0i128, 0u64);
+            for &k in slice {
+                cf_wide = cf_wide.saturating_add(mod_fee_i128[k]);
+                cw = cw.saturating_add(adj_w[k]);
+            }
+            let cf = cf_wide.clamp(i128::from(i64::MIN), i128::from(i64::MAX)) as i64;
+            for &k in slice {
+                chunk_of[k] = (cf, cw);
+            }
+        }
+        for k in 0..m {
+            let (ancestorcount, ancestorsize, ancestorfees, ancestor_mod_fee, signals_bip125) =
+                sum_relatives(
+                    dep.ancestor_positions(k),
+                    &member_idxs,
+                    nodes,
+                    &vsize,
+                    &mod_fee_i128,
+                );
+            let (descendantcount, descendantsize, descendantfees, descendant_mod_fee, _) =
+                sum_relatives(
+                    dep.descendant_positions(k),
+                    &member_idxs,
+                    nodes,
+                    &vsize,
+                    &mod_fee_i128,
+                );
+            let (chunk_fee, chunk_weight) = chunk_of[k];
+            computed[member_idxs[k]] = Some(ClusterNodeStats {
+                ancestorcount,
+                ancestorsize,
+                ancestorfees,
+                ancestor_mod_fee,
+                descendantcount,
+                descendantsize,
+                descendantfees,
+                descendant_mod_fee,
+                chunk_fee,
+                chunk_weight,
+                signals_bip125,
+            });
+        }
     }
 
     /// Core `-limitclustercount` and `-limitclustersize` (count, vbytes).
@@ -9333,20 +9895,6 @@ impl MempoolHub {
         self.min_relay_sat_kvb.load(Ordering::Acquire)
     }
 
-    /// Core `IsRBFOptIn` for a live tx: it or an in-mempool ancestor has an
-    /// input sequence at or below `0xfffffffd`. Full RBF replaces either way.
-    /// `false` when `txid` is not live.
-    pub fn signals_bip125(&self, txid: &Txid) -> bool {
-        let g = self.lock_read();
-        let signals = |id: &Txid| g.get_tx(id).is_some_and(Transaction::is_explicitly_rbf);
-        if signals(txid) {
-            return true;
-        }
-        g.graph
-            .ancestor_set(txid)
-            .is_some_and(|ancestors| ancestors.iter().any(signals))
-    }
-
     /// In-mempool ancestors of `txid`, **excluding** itself (Core RPC).
     pub fn ancestor_txids(&self, txid: &Txid) -> Option<Vec<Txid>> {
         let g = self.lock_read();
@@ -9435,16 +9983,6 @@ impl MempoolHub {
             })
             .flat_map(|(_, members, _)| members)
             .collect()
-    }
-
-    /// Direct in-mempool parents and children (`depends` / `spentby`).
-    pub fn depends_spentby(&self, txid: &Txid) -> Option<(Vec<Txid>, Vec<Txid>)> {
-        let g = self.lock_read();
-        let e = g.graph.get(txid)?;
-        Some((
-            e.parents.iter().copied().collect(),
-            e.children.iter().copied().collect(),
-        ))
     }
 
     /// Core `getmempoolfeeratediagram`: `(0, 0)`, then the running sum of

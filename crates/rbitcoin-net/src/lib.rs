@@ -167,8 +167,8 @@ pub use tx_relay::{
     arm_template_prev_sample, pool_settle, require_settled, sample_template_prev,
     sample_template_prev_for_build, CoreDatImport, ElectrumMempoolItem, FeeHistoryBackfillStats,
     LocalBroadcast, MempoolAnnounce, MempoolHub, MempoolOutpoint, MempoolPerfSample,
-    MempoolTxSnapEntry, MempoolTxSnapshot, PoolOutpoint, QueryUtxoProvider, SettleWaitMeter,
-    TemplateBuildSample, TxOrigin, SETTLE_WAITS, SETTLE_WAIT_MAX,
+    MempoolTxSnapEntry, MempoolTxSnapshot, MempoolVerboseRow, PoolOutpoint, QueryUtxoProvider,
+    SettleWaitMeter, TemplateBuildSample, TxOrigin, SETTLE_WAITS, SETTLE_WAIT_MAX,
 };
 pub use v2::{encode_v2_contents, parse_v2_regtest, parse_v2_regtest_named};
 pub use versionbits_warn::{trust_warning_line, versionbit_warning_strings};

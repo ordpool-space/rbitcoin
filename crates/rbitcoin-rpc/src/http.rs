@@ -359,3 +359,46 @@ impl ReplyBytes {
         Some(self.share(reply, bytes).into_body())
     }
 }
+
+/// Non-blocking growth handle for a pre-reserved REST reply-byte permit.
+///
+/// Handlers call [`Self::ensure`] before allocating a larger JSON body; if
+/// the extra permits are not immediately free, it returns `Err(want)` so the
+/// async caller can drop the partial permit and reserve `want` before retry.
+pub struct RestBuildBudget<'a> {
+    reply_bytes: &'a ReplyBytes,
+    permit: &'a mut OwnedSemaphorePermit,
+    at_cap: bool,
+}
+
+impl<'a> RestBuildBudget<'a> {
+    pub fn new(reply_bytes: &'a ReplyBytes, permit: &'a mut OwnedSemaphorePermit) -> Self {
+        let at_cap = permit.num_permits() >= reply_bytes.total();
+        Self {
+            reply_bytes,
+            permit,
+            at_cap,
+        }
+    }
+
+    /// Ensure the held permit covers `total_bytes` (clamped to budget total).
+    pub fn ensure(&mut self, total_bytes: usize) -> Result<(), usize> {
+        if self.at_cap || total_bytes <= self.permit.num_permits() {
+            return Ok(());
+        }
+        let want = total_bytes.min(self.reply_bytes.total());
+        let need = want.saturating_sub(self.permit.num_permits());
+        if need == 0 {
+            self.at_cap = true;
+            return Ok(());
+        }
+        if let Some(extra) = self.reply_bytes.try_take(need) {
+            self.permit.merge(extra);
+            if self.permit.num_permits() >= self.reply_bytes.total() {
+                self.at_cap = true;
+            }
+            return Ok(());
+        }
+        Err(want)
+    }
+}

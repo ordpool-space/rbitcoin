@@ -912,6 +912,8 @@ async fn unread_body_is_read_before_the_answer_up_to_the_cap() {
             rest_reply_bytes: ReplyBytes::new(REST_REPLY_BYTES),
             rest: false,
             require_auth: true,
+            #[cfg(debug_assertions)]
+            rest_dispatch_hook: None,
         });
         let (_stop_tx, stop_rx) = tokio::sync::watch::channel(());
         let (server, mut stalled) = tokio::io::duplex(1024);
@@ -3487,6 +3489,8 @@ pub(crate) fn gbt_app(ctx: Arc<rbitcoin_rpc::methods::RpcContext>) -> AppState {
         rest_reply_bytes: ReplyBytes::new(REST_REPLY_BYTES),
         rest: false,
         require_auth: false,
+        #[cfg(debug_assertions)]
+        rest_dispatch_hook: None,
     }
 }
 
@@ -4767,6 +4771,8 @@ async fn earlier_wait_reports_the_tip_from_when_it_finished() {
         rest_reply_bytes: ReplyBytes::new(REST_REPLY_BYTES),
         rest: false,
         require_auth: false,
+        #[cfg(debug_assertions)]
+        rest_dispatch_hook: None,
     };
     // The first wait only has to stay listed long enough to be seen; it runs
     // out in real time on the RPC runtime.
@@ -4809,4 +4815,486 @@ async fn resp_json(response: axum::response::Response, limit: usize) -> serde_js
         .await
         .expect("body");
     serde_json::from_slice(&bytes).expect("json")
+}
+
+#[cfg(debug_assertions)]
+#[tokio::test]
+async fn rest_entry_holds_queue_on_drop_and_reserves_budget_before_build() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::{Arc, Condvar, Mutex};
+
+    struct ReleaseOnDrop(Arc<(Mutex<bool>, Condvar)>);
+    impl Drop for ReleaseOnDrop {
+        fn drop(&mut self) {
+            let mut r = self.0 .0.lock().unwrap();
+            *r = true;
+            self.0 .1.notify_all();
+        }
+    }
+
+    let (ctx, _dir) = http_wait_ctx();
+    let entered = Arc::new((Mutex::new(false), Condvar::new()));
+    let release = Arc::new((Mutex::new(false), Condvar::new()));
+    let calls = Arc::new(AtomicUsize::new(0));
+    let entered_h = Arc::clone(&entered);
+    let release_h = Arc::clone(&release);
+    let calls_h = Arc::clone(&calls);
+    let hook: rbitcoin_rpc::server::RestDispatchHook = Arc::new(move |q| {
+        if q == "p11_1=hold" {
+            {
+                let mut g = entered_h.0.lock().unwrap();
+                *g = true;
+                entered_h.1.notify_all();
+            }
+            let mut r = release_h.0.lock().unwrap();
+            while !*r {
+                r = release_h.1.wait(r).unwrap();
+            }
+        } else if q.contains("p11_1=nobuild") {
+            calls_h.fetch_add(1, Ordering::SeqCst);
+        }
+    });
+    let _release = ReleaseOnDrop(Arc::clone(&release));
+
+    // 1. Aborting an in-flight REST request does not release rest_queue or
+    //    reply_bytes while the blocking task is still running.
+    const BUDGET: usize = 128 * 1024;
+    let mut state = rest_budget_state(Arc::clone(&ctx), BUDGET);
+    state.rest_queue = Arc::new(Semaphore::new(1));
+    state.rest_dispatch_hook = Some(Arc::clone(&hook));
+    let task = tokio::spawn(rest_entry(
+        State(state.clone()),
+        axum::http::Request::get("/rest/chaininfo.json?p11_1=hold")
+            .body(Body::empty())
+            .expect("request"),
+    ));
+    tokio::task::spawn_blocking({
+        let entered = Arc::clone(&entered);
+        move || {
+            let mut g = entered.0.lock().unwrap();
+            while !*g {
+                g = entered.1.wait(g).unwrap();
+            }
+        }
+    })
+    .await
+    .unwrap();
+    task.abort();
+    let _ = task.await;
+    assert_eq!(
+        state.rest_queue.available_permits(),
+        0,
+        "dropped REST request must keep rest_queue permit until blocking build ends"
+    );
+    assert!(
+        state.rest_reply_bytes.available() < BUDGET,
+        "dropped REST request must keep reserved reply_bytes until blocking build ends"
+    );
+    {
+        let mut r = release.0.lock().unwrap();
+        *r = true;
+        release.1.notify_all();
+    }
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    while state.rest_queue.available_permits() != 1 || state.rest_reply_bytes.available() != BUDGET
+    {
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "permits never returned after blocking REST build exited"
+        );
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+
+    // 2. Small/missing requests do NOT reserve 64 MiB and succeed while
+    //    another reply holds part of the budget.
+    let zero = "00".repeat(32);
+    {
+        let conc = rest_budget_state(Arc::clone(&ctx), 1024 * 1024);
+        let hold_part = conc.rest_reply_bytes.try_take(256 * 1024).expect("hold");
+        let tx_miss = rest_entry(
+            State(conc.clone()),
+            axum::http::Request::get(format!("/rest/tx/{zero}.json"))
+                .body(Body::empty())
+                .expect("request"),
+        )
+        .await;
+        assert_eq!(
+            tx_miss.status(),
+            StatusCode::NOT_FOUND,
+            "missing tx.json must not reserve full budget"
+        );
+        let info_ok = rest_entry(
+            State(conc.clone()),
+            axum::http::Request::get("/rest/chaininfo.json")
+                .body(Body::empty())
+                .expect("request"),
+        )
+        .await;
+        assert_eq!(info_ok.status(), StatusCode::OK);
+        let utxo_ok = rest_entry(
+            State(conc.clone()),
+            axum::http::Request::get(format!("/rest/getutxos/checkmempool/{zero}-0.json"))
+                .body(Body::empty())
+                .expect("request"),
+        )
+        .await;
+        assert_eq!(
+            utxo_ok.status(),
+            StatusCode::OK,
+            "1-outpoint getutxos.json must not reserve full budget"
+        );
+        let bad_hdr = rest_entry(
+            State(conc.clone()),
+            axum::http::Request::get(format!("/rest/headers/1/{}.bin", "z".repeat(200)))
+                .body(Body::empty())
+                .expect("request"),
+        )
+        .await;
+        assert_eq!(
+            bad_hdr.status(),
+            StatusCode::BAD_REQUEST,
+            "long malformed header hash must return 400 cleanly without panic"
+        );
+        drop(info_ok);
+        drop(utxo_ok);
+        drop(bad_hdr);
+        drop(tx_miss);
+        drop(hold_part);
+        assert_eq!(conc.rest_reply_bytes.available(), 1024 * 1024);
+    }
+
+    // 3. When a route's metadata/header bound exceeds available budget, it
+    //    refuses with 503 without calling dispatch_rest.
+    let mut tight = rest_budget_state(Arc::clone(&ctx), BUDGET);
+    tight.rest_reply_bytes = ReplyBytes::with_wait(BUDGET, Duration::from_millis(100));
+    tight.rest_dispatch_hook = Some(Arc::clone(&hook));
+    let hold = tight.rest_reply_bytes.try_take(1).expect("hold 1 B");
+    let refused = rest_entry(
+        State(tight.clone()),
+        axum::http::Request::get(format!("/rest/headers/2000/{zero}.json?p11_1=nobuild"))
+            .body(Body::empty())
+            .expect("request"),
+    )
+    .await;
+    assert_eq!(
+        refused.status(),
+        StatusCode::SERVICE_UNAVAILABLE,
+        "headers/2000.json must refuse before build when bound exceeds budget"
+    );
+    assert_eq!(
+        calls.load(Ordering::SeqCst),
+        0,
+        "REST request must refuse before dispatch_rest when bound does not fit"
+    );
+    drop(hold);
+
+    // 4. While the REST store-read budget is held, a queued REST request does
+    //    NOT hold rest_reply_bytes.
+    ctx.query.set_api_read_budget(2);
+    let sb = ctx.query.api_read_budget();
+    let hold_store = sb.acquire(rbitcoin_query::ApiSurface::Rest).await;
+    let st_sb = rest_budget_state(Arc::clone(&ctx), BUDGET);
+    let queued = tokio::spawn(rest_entry(
+        State(st_sb.clone()),
+        axum::http::Request::get("/rest/chaininfo.json")
+            .body(Body::empty())
+            .expect("request"),
+    ));
+    wait_for_store_budget(&ctx).await;
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert_eq!(
+        st_sb.rest_reply_bytes.available(),
+        BUDGET,
+        "REST request waiting on store budget must not hold reply bytes"
+    );
+    drop(hold_store);
+    let ok = queued.await.unwrap();
+    assert_eq!(ok.status(), StatusCode::OK);
+    let held = BUDGET - st_sb.rest_reply_bytes.available();
+    let bytes = axum::body::to_bytes(ok.into_body(), BUDGET).await.unwrap();
+    assert_eq!(
+        held,
+        bytes.len(),
+        "REST reply permit must shrink to exact body.len() after build"
+    );
+    drop(bytes);
+    assert_eq!(st_sb.rest_reply_bytes.available(), BUDGET);
+
+    // 5. Realistic mempool estimate does not over-reserve 4 KiB/tx, and a
+    //    stale empty-pool mempool/contents.json request re-reserves before
+    //    encoding or linearizing (503 when only 512 B is freed after a tx is
+    //    admitted).
+    use crate::Admit as _;
+    use bitcoin::hashes::Hash as _;
+    let (ctx_mp, _dir_mp) = http_wait_ctx();
+    assert!(ctx_mp.mempool.begin_pool_maintenance());
+    // Pre-mine 101 empty blocks before spawning the timed waiter so only the
+    // single mempool admit runs during the waiter's deadline window.
+    let params = rbitcoin_consensus::ChainParams::regtest();
+    let gen_hdr = ctx_mp
+        .query
+        .get_header(ctx_mp.query.tip_header_fk().unwrap().unwrap())
+        .unwrap();
+    let (tip_101, tip_time_101, cbs) = rbitcoin_query::pad_empty_from(
+        &ctx_mp.query,
+        &params,
+        bitcoin::BlockHash::from_byte_array(gen_hdr.hash),
+        gen_hdr.timestamp,
+        1,
+        101,
+        2,
+    );
+    // Empty pool bound is ~256 B; even with 1 tx it stays under 2 KiB.
+    assert!(ctx_mp.mempool.mempool_contents_size_bound(true) <= 256);
+    let mut st_mp = rest_budget_state(Arc::clone(&ctx_mp), 4096);
+    st_mp.rest_reply_bytes = ReplyBytes::with_wait(4096, Duration::from_secs(2));
+    let mut blocker = st_mp
+        .rest_reply_bytes
+        .try_take(4086)
+        .expect("near-full hold");
+    let before_wait = st_mp.rest_reply_bytes.wait_count();
+    let st_req = st_mp.clone();
+    let req_task = tokio::spawn(rest_entry(
+        State(st_req),
+        axum::http::Request::get("/rest/mempool/contents.json?verbose=true")
+            .body(Body::empty())
+            .expect("request"),
+    ));
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    while st_mp.rest_reply_bytes.wait_count() == before_wait {
+        assert!(tokio::time::Instant::now() < deadline, "never queued");
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    // Admit a tx while the empty-pool waiter sleeps.
+    let spend = bitcoin::Transaction {
+        version: bitcoin::transaction::Version::TWO,
+        lock_time: bitcoin::absolute::LockTime::ZERO,
+        input: vec![bitcoin::TxIn {
+            previous_output: bitcoin::OutPoint {
+                txid: cbs[0],
+                vout: 0,
+            },
+            script_sig: bitcoin::ScriptBuf::new(),
+            sequence: bitcoin::Sequence::MAX,
+            witness: bitcoin::Witness::default(),
+        }],
+        output: vec![bitcoin::TxOut {
+            value: bitcoin::Amount::from_sat(50_0000_0000 - 1_000),
+            script_pubkey: bitcoin::ScriptBuf::from_bytes(vec![0x51]),
+        }],
+    };
+    ctx_mp.mempool.admit(&spend).expect("admit");
+    assert!(
+        ctx_mp.mempool.mempool_contents_size_bound(true) < 2048,
+        "1-tx verbose bound must stay realistic (<2 KiB), got {}",
+        ctx_mp.mempool.mempool_contents_size_bound(true)
+    );
+    ctx_mp
+        .mempool
+        .verbose_cluster_linearizations
+        .store(0, Ordering::SeqCst);
+    // Free 502 B more (512 B total > stale 256 B bound, < 1-tx ~1024 B bound).
+    drop(blocker.split(502).expect("502 B split"));
+    let resp = req_task.await.unwrap();
+    assert_eq!(
+        resp.status(),
+        StatusCode::SERVICE_UNAVAILABLE,
+        "stale empty-pool mempool/contents.json must refuse before encoding past reservation"
+    );
+    assert_eq!(
+        ctx_mp
+            .mempool
+            .verbose_cluster_linearizations
+            .load(Ordering::SeqCst),
+        0,
+        "mempool/contents.json must refuse before snapshotting/linearizing"
+    );
+    assert!(
+        st_mp.rest_reply_bytes.wait_count() >= before_wait + 2,
+        "must wait once on stale bound and again on NeedBytes resize (before={before_wait}, after={})",
+        st_mp.rest_reply_bytes.wait_count()
+    );
+    drop(blocker);
+    assert_eq!(st_mp.rest_reply_bytes.available(), 4096);
+
+    // 6. Catch-up pool guard applies on /rest/mempool/contents.json just like
+    //    getrawmempool.
+    let (ctx_cu, _dir_cu) = http_wait_ctx();
+    assert!(!ctx_cu.mempool.pool_maintained());
+    let cu_gen = ctx_cu
+        .query
+        .get_header(ctx_cu.query.tip_header_fk().unwrap().unwrap())
+        .unwrap();
+    let (_, _, cu_cbs) = rbitcoin_query::pad_empty_from(
+        &ctx_cu.query,
+        &params,
+        bitcoin::BlockHash::from_byte_array(cu_gen.hash),
+        cu_gen.timestamp,
+        1,
+        101,
+        1,
+    );
+    let cu_spend = bitcoin::Transaction {
+        version: bitcoin::transaction::Version::TWO,
+        lock_time: bitcoin::absolute::LockTime::ZERO,
+        input: vec![bitcoin::TxIn {
+            previous_output: bitcoin::OutPoint {
+                txid: cu_cbs[0],
+                vout: 0,
+            },
+            script_sig: bitcoin::ScriptBuf::new(),
+            sequence: bitcoin::Sequence::MAX,
+            witness: bitcoin::Witness::default(),
+        }],
+        output: vec![bitcoin::TxOut {
+            value: bitcoin::Amount::from_sat(50_0000_0000 - 1_000),
+            script_pubkey: bitcoin::ScriptBuf::from_bytes(vec![0x51]),
+        }],
+    };
+    ctx_cu.mempool.admit(&cu_spend).expect("admit catch-up");
+    let st_cu = rest_budget_state(Arc::clone(&ctx_cu), BUDGET);
+    let cu_resp = rest_entry(
+        State(st_cu),
+        axum::http::Request::get("/rest/mempool/contents.json")
+            .body(Body::empty())
+            .expect("request"),
+    )
+    .await;
+    assert_eq!(cu_resp.status(), StatusCode::INTERNAL_SERVER_ERROR);
+    let cu_body = axum::body::to_bytes(cu_resp.into_body(), BUDGET)
+        .await
+        .unwrap();
+    assert!(
+        String::from_utf8_lossy(&cu_body).contains("Bitcoin is downloading blocks..."),
+        "expected catch-up refusal, got {}",
+        String::from_utf8_lossy(&cu_body)
+    );
+
+    // 7. Opcode-expanded CSV scriptPubKeys drive NeedBytes before encoding on
+    //    both /rest/getutxos.json and /rest/block/<hash>.json.
+    let csv_script = bitcoin::ScriptBuf::from_bytes(vec![0xb2; 4000]);
+    let csv_tx = bitcoin::Transaction {
+        version: bitcoin::transaction::Version::TWO,
+        lock_time: bitcoin::absolute::LockTime::ZERO,
+        input: vec![bitcoin::TxIn {
+            previous_output: bitcoin::OutPoint {
+                txid: cbs[1],
+                vout: 0,
+            },
+            script_sig: bitcoin::ScriptBuf::new(),
+            sequence: bitcoin::Sequence::MAX,
+            witness: bitcoin::Witness::default(),
+        }],
+        output: (0..10)
+            .map(|_| bitcoin::TxOut {
+                value: bitcoin::Amount::from_sat(10_000),
+                script_pubkey: csv_script.clone(),
+            })
+            .collect(),
+    };
+    let csv_txid = csv_tx.compute_txid();
+    let csv_block = rbitcoin_consensus::mine_regtest_paying(
+        tip_101,
+        tip_time_101 + 10,
+        102,
+        bitcoin::ScriptBuf::from_bytes(vec![0x51]),
+        vec![csv_tx],
+    );
+    let csv_block_hash = csv_block.block_hash();
+    rbitcoin_query::accept_and_connect_block(
+        &ctx_mp.query,
+        &params,
+        rbitcoin_primitives::Height(102),
+        &csv_block,
+        rbitcoin_consensus::Milestone::NONE,
+    )
+    .expect("connect csv block");
+
+    // 7a. getutxos.json: Phase-1 reserves 64 KiB, Phase-3 demands ~130_048 B
+    //     (clamped to 128_000 B). Actual JSON is ~100 KB, so only the pre-build
+    //     budget check refuses with 503 while 1 B is held.
+    const UTXO_BUDGET: usize = 128_000;
+    let mut st_utxo = rest_budget_state(Arc::clone(&ctx_mp), UTXO_BUDGET);
+    st_utxo.rest_reply_bytes = ReplyBytes::with_wait(UTXO_BUDGET, Duration::from_millis(100));
+    let hold_utxo = st_utxo.rest_reply_bytes.try_take(1).expect("hold 1 B");
+    let before_utxo_wait = st_utxo.rest_reply_bytes.wait_count();
+    let utxo_path = format!("/rest/getutxos/{csv_txid}-0.json");
+    let utxo_refused = rest_entry(
+        State(st_utxo.clone()),
+        axum::http::Request::get(&utxo_path)
+            .body(Body::empty())
+            .expect("request"),
+    )
+    .await;
+    assert_eq!(
+        utxo_refused.status(),
+        StatusCode::SERVICE_UNAVAILABLE,
+        "getutxos.json with CSV script must refuse via NeedBytes before encoding"
+    );
+    assert!(
+        st_utxo.rest_reply_bytes.wait_count() > before_utxo_wait,
+        "getutxos.json must retry via NeedBytes wait"
+    );
+    drop(hold_utxo);
+    let utxo_ok = rest_entry(
+        State(st_utxo),
+        axum::http::Request::get(&utxo_path)
+            .body(Body::empty())
+            .expect("request"),
+    )
+    .await;
+    assert_eq!(utxo_ok.status(), StatusCode::OK);
+    let utxo_body = axum::body::to_bytes(utxo_ok.into_body(), UTXO_BUDGET)
+        .await
+        .unwrap();
+    assert!(
+        utxo_body.len() < UTXO_BUDGET - 1,
+        "actual getutxos.json ({}) must fit under UTXO_BUDGET - 1 ({}) so only pre-build ensure refuses",
+        utxo_body.len(),
+        UTXO_BUDGET - 1
+    );
+
+    // 7b. block/<hash>.json: Phase-1 reserves ~489 KiB, Phase-3 demands
+    //     ~1.29 MB (clamped to 1_240_000 B). Actual JSON fits under 1_239_999 B,
+    //     so only the pre-build budget check refuses with 503 while 1 B is held.
+    const BLK_BUDGET: usize = 1_240_000;
+    let mut st_blk = rest_budget_state(Arc::clone(&ctx_mp), BLK_BUDGET);
+    st_blk.rest_reply_bytes = ReplyBytes::with_wait(BLK_BUDGET, Duration::from_millis(100));
+    let hold_blk = st_blk.rest_reply_bytes.try_take(1).expect("hold 1 B");
+    let before_blk_wait = st_blk.rest_reply_bytes.wait_count();
+    let blk_path = format!("/rest/block/{csv_block_hash}.json");
+    let blk_refused = rest_entry(
+        State(st_blk.clone()),
+        axum::http::Request::get(&blk_path)
+            .body(Body::empty())
+            .expect("request"),
+    )
+    .await;
+    assert_eq!(
+        blk_refused.status(),
+        StatusCode::SERVICE_UNAVAILABLE,
+        "block/<hash>.json with CSV outputs must refuse via NeedBytes before encoding"
+    );
+    assert!(
+        st_blk.rest_reply_bytes.wait_count() > before_blk_wait,
+        "block/<hash>.json must retry via NeedBytes wait"
+    );
+    drop(hold_blk);
+    let blk_ok = rest_entry(
+        State(st_blk),
+        axum::http::Request::get(&blk_path)
+            .body(Body::empty())
+            .expect("request"),
+    )
+    .await;
+    assert_eq!(blk_ok.status(), StatusCode::OK);
+    let blk_body = axum::body::to_bytes(blk_ok.into_body(), BLK_BUDGET)
+        .await
+        .unwrap();
+    assert!(
+        blk_body.len() < BLK_BUDGET - 1,
+        "actual block.json ({}) must fit under BLK_BUDGET - 1 ({}) so only pre-build ensure refuses",
+        blk_body.len(),
+        BLK_BUDGET - 1
+    );
 }

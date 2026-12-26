@@ -1081,36 +1081,87 @@ pub fn getblock_tx_json(
 ) -> Result<Vec<Value>, Value> {
     let net = rpc_btc_network(ctx.network);
     let undo = undo.filter(|u| u.fks.len() == block.txdata.len());
-    block
-        .txdata
-        .iter()
-        .enumerate()
-        .map(|(i, tx)| {
-            let read = if verbosity >= 3 {
-                UndoRead::Prevouts
-            } else {
-                UndoRead::Fee
-            };
-            let row = match undo {
-                Some(u) => raw_tx_prevouts(ctx, tx, u.fks[i], Some(u.header_fk), read)?,
-                None => None,
-            };
-            let Some((fee, prevouts)) = row else {
-                return Ok(tx_to_json(tx, None, None, net, TxHex::Print));
-            };
-            let mut obj = tx_to_json(
-                tx,
-                None,
-                Some(json!({ "fee": sat_btc_json(fee) })),
-                net,
-                TxHex::Print,
-            );
-            if verbosity >= 3 {
-                insert_vin_prevouts(&mut obj, &prevouts);
+    let mut out = Vec::with_capacity(block.txdata.len());
+    for (i, tx) in block.txdata.iter().enumerate() {
+        let read = if verbosity >= 3 {
+            UndoRead::Prevouts
+        } else {
+            UndoRead::Fee
+        };
+        let row = match undo {
+            Some(u) => raw_tx_prevouts(ctx, tx, u.fks[i], Some(u.header_fk), read)?,
+            None => None,
+        };
+        let Some((fee, prevouts)) = row else {
+            out.push(tx_to_json(tx, None, None, net, TxHex::Print));
+            continue;
+        };
+        let mut obj = tx_to_json(
+            tx,
+            None,
+            Some(json!({ "fee": sat_btc_json(fee) })),
+            net,
+            TxHex::Print,
+        );
+        if verbosity >= 3 {
+            insert_vin_prevouts(&mut obj, &prevouts);
+        }
+        out.push(obj);
+    }
+    Ok(out)
+}
+
+enum BlockTxErr {
+    Rpc(Value),
+    NeedBytes(usize),
+}
+
+fn estimate_block_tx_json_bytes(
+    ctx: &RpcContext,
+    block: &Block,
+    undo: Option<&BlockUndo>,
+    verbosity: u32,
+) -> usize {
+    let undo = undo.filter(|u| u.fks.len() == block.txdata.len());
+    let mut acc = 4096usize;
+    for (i, tx) in block.txdata.iter().enumerate() {
+        acc = acc
+            .saturating_add(tx.total_size().saturating_mul(4))
+            .saturating_add(512);
+        for vin in &tx.input {
+            acc = acc
+                .saturating_add(vin.script_sig.len().saturating_mul(26))
+                .saturating_add(200);
+        }
+        for vout in &tx.output {
+            acc = acc
+                .saturating_add(vout.script_pubkey.len().saturating_mul(28))
+                .saturating_add(160);
+        }
+        if verbosity >= 3 {
+            if let Some(u) = undo {
+                let prev_bytes = raw_tx_prevout_script_bytes(ctx, tx, u.fks[i]);
+                acc = acc
+                    .saturating_add(prev_bytes.saturating_mul(28))
+                    .saturating_add(tx.input.len().saturating_mul(200));
             }
-            Ok(obj)
-        })
-        .collect()
+        }
+    }
+    acc
+}
+
+fn check_block_json_budget(
+    ctx: &RpcContext,
+    block: &Block,
+    undo: Option<&BlockUndo>,
+    verbosity: u32,
+    budget: Option<&mut crate::http::RestBuildBudget<'_>>,
+) -> Result<(), BlockTxErr> {
+    if let Some(b) = budget {
+        let need = estimate_block_tx_json_bytes(ctx, block, undo, verbosity);
+        b.ensure(need).map_err(BlockTxErr::NeedBytes)?;
+    }
+    Ok(())
 }
 
 pub fn getblock(ctx: &RpcContext, params: &RpcParams) -> Result<Value, Value> {
@@ -1121,21 +1172,46 @@ pub fn getblock(ctx: &RpcContext, params: &RpcParams) -> Result<Value, Value> {
         None => opt_verbosity(params, 1, "verbose")?,
     };
     let hash = parse_hash32_display(hash_hex)?;
+    getblock_parsed(ctx, hash, verbosity, None).map_err(|e| match e {
+        BlockTxErr::Rpc(v) => v,
+        BlockTxErr::NeedBytes(_) => rpc_error(ERR_MISC, "unexpected reply budget retry"),
+    })
+}
+
+pub(crate) fn getblock_for_rest(
+    ctx: &RpcContext,
+    hash: [u8; 32],
+    verbosity: u32,
+    budget: &mut crate::http::RestBuildBudget<'_>,
+) -> Result<Result<Value, Value>, usize> {
+    match getblock_parsed(ctx, hash, verbosity, Some(budget)) {
+        Ok(v) => Ok(Ok(v)),
+        Err(BlockTxErr::Rpc(e)) => Ok(Err(e)),
+        Err(BlockTxErr::NeedBytes(need)) => Err(need),
+    }
+}
+
+fn getblock_parsed(
+    ctx: &RpcContext,
+    hash: [u8; 32],
+    verbosity: u32,
+    budget: Option<&mut crate::http::RestBuildBudget<'_>>,
+) -> Result<Value, BlockTxErr> {
     // Every read below goes through this view's header fk, so a reorg after
     // pinning cannot mix this block with another. The block is reported as
     // active only while `confirmed[height]` still holds it.
     let (view, rec) = match ctx
         .query
         .pin_active_header(&hash)
-        .map_err(|e| rpc_error(ERR_MISC, e.to_string()))?
+        .map_err(|e| BlockTxErr::Rpc(rpc_error(ERR_MISC, e.to_string())))?
     {
         Some(pair) => pair,
-        None => return getblock_unknown_hash(ctx, hash, verbosity),
+        None => return getblock_unknown_hash_with_budget(ctx, hash, verbosity, budget),
     };
     if verbosity == 1 {
-        return getblock_v1(ctx, &view, rec);
+        return getblock_v1(ctx, &view, rec).map_err(BlockTxErr::Rpc);
     }
-    getblock_body(ctx, &view, rec, verbosity)
+    getblock_body(ctx, &view, rec, verbosity, budget)
 }
 
 /// Hook points for the single unified `ChainView` test seam in debug builds.
@@ -1482,13 +1558,14 @@ fn getblock_body(
     view: &rbitcoin_query::ChainView,
     rec: rbitcoin_store::HeaderRecord,
     verbosity: u32,
-) -> Result<Value, Value> {
-    let misc = |e: rbitcoin_query::QueryError| rpc_error(ERR_MISC, e.to_string());
-    let pruned = |e| map_query(e, ERR_MISC, "Block not available (pruned data)");
+    budget: Option<&mut crate::http::RestBuildBudget<'_>>,
+) -> Result<Value, BlockTxErr> {
+    let misc = |e: rbitcoin_query::QueryError| BlockTxErr::Rpc(rpc_error(ERR_MISC, e.to_string()));
+    let pruned = |e| BlockTxErr::Rpc(map_query(e, ERR_MISC, "Block not available (pruned data)"));
     ctx.query
         .require_seqsigwit_at(view.height)
         .map_err(pruned)?;
-    let prev = prev_hash_of(ctx, &rec)?;
+    let prev = prev_hash_of(ctx, &rec).map_err(BlockTxErr::Rpc)?;
     let fks = ctx
         .query
         .header_tx_fks(view.header_fk, Some(&view.hash))
@@ -1511,9 +1588,15 @@ fn getblock_body(
         let mut raw = Vec::new();
         block
             .consensus_encode(&mut raw)
-            .map_err(|_| rpc_error(ERR_MISC, "block encode"))?;
+            .map_err(|_| BlockTxErr::Rpc(rpc_error(ERR_MISC, "block encode")))?;
         return Ok(json!(rbitcoin_primitives::hex_encode(&(raw))));
     }
+    let undo = (verbosity >= 2).then_some(BlockUndo {
+        header_fk: view.header_fk,
+        fks,
+    });
+    let mut budget = budget;
+    check_block_json_budget(ctx, &block, undo.as_ref(), verbosity, budget.as_deref_mut())?;
     let txids: Vec<String> = block
         .txdata
         .iter()
@@ -1547,32 +1630,37 @@ fn getblock_body(
     }
     if verbosity >= 2 {
         insert_block_size_fields(&mut obj, &block);
-        let undo = BlockUndo {
-            header_fk: view.header_fk,
-            fks,
-        };
-        obj["tx"] = json!(getblock_tx_json(ctx, &block, Some(&undo), verbosity)?);
+        obj["tx"] = json!(
+            getblock_tx_json(ctx, &block, undo.as_ref(), verbosity).map_err(BlockTxErr::Rpc)?
+        );
     }
-    if !ctx.finish_active_block_json(view, &mut obj)? {
-        return disconnected_block_value(ctx, &view.hash, &block, verbosity);
+    if !ctx
+        .finish_active_block_json(view, &mut obj)
+        .map_err(BlockTxErr::Rpc)?
+    {
+        return disconnected_block_value(ctx, &view.hash, &block, verbosity, budget);
     }
     Ok(obj)
 }
 
-#[doc(hidden)]
-pub fn disconnected_block_value(
+fn disconnected_block_value(
     ctx: &RpcContext,
     hash: &[u8; 32],
     block: &Block,
     verbosity: u32,
-) -> Result<Value, Value> {
+    budget: Option<&mut crate::http::RestBuildBudget<'_>>,
+) -> Result<Value, BlockTxErr> {
     if verbosity == 0 {
         let mut raw = Vec::new();
         block
             .consensus_encode(&mut raw)
-            .map_err(|_| rpc_error(ERR_MISC, "block encode"))?;
+            .map_err(|_| BlockTxErr::Rpc(rpc_error(ERR_MISC, "block encode")))?;
         return Ok(json!(rbitcoin_primitives::hex_encode(&(raw))));
     }
+    let undo = (verbosity >= 2)
+        .then(|| stored_block_fks(ctx, hash))
+        .flatten();
+    check_block_json_budget(ctx, block, undo.as_ref(), verbosity, budget)?;
     let txids: Vec<String> = block
         .txdata
         .iter()
@@ -1581,14 +1669,14 @@ pub fn disconnected_block_value(
     let bits = block.header.bits.to_consensus();
     let version = block.header.version.to_consensus();
     let prev = block.header.prev_blockhash.to_byte_array();
-    let loc = off_chain_header(ctx, hash)?;
+    let loc = off_chain_header(ctx, hash).map_err(BlockTxErr::Rpc)?;
     let (height, chainwork) = match &loc {
         Some(l) => (Some(l.height), l.chainwork.clone()),
         None => held_height_and_work_hex(ctx, block),
     };
     let mediantime = match &loc {
         Some(loc) => loc.mediantime,
-        None => median_time_from_wire(ctx, block.header.time, prev)?,
+        None => median_time_from_wire(ctx, block.header.time, prev).map_err(BlockTxErr::Rpc)?,
     };
     let mut obj = json!({
         "hash": hash_hex_display(hash),
@@ -1615,8 +1703,8 @@ pub fn disconnected_block_value(
     // Core verbosity 1 and up carry size/strippedsize/weight on a side branch.
     insert_block_size_fields(&mut obj, block);
     if verbosity >= 2 {
-        let undo = stored_block_fks(ctx, hash);
-        obj["tx"] = json!(getblock_tx_json(ctx, block, undo.as_ref(), verbosity)?);
+        obj["tx"] =
+            json!(getblock_tx_json(ctx, block, undo.as_ref(), verbosity).map_err(BlockTxErr::Rpc)?);
     }
     Ok(obj)
 }
@@ -1627,20 +1715,35 @@ pub fn getblock_unknown_hash(
     hash: [u8; 32],
     verbosity: u32,
 ) -> Result<Value, Value> {
+    getblock_unknown_hash_with_budget(ctx, hash, verbosity, None).map_err(|e| match e {
+        BlockTxErr::Rpc(v) => v,
+        BlockTxErr::NeedBytes(_) => rpc_error(ERR_MISC, "unexpected reply budget retry"),
+    })
+}
+
+fn getblock_unknown_hash_with_budget(
+    ctx: &RpcContext,
+    hash: [u8; 32],
+    verbosity: u32,
+    budget: Option<&mut crate::http::RestBuildBudget<'_>>,
+) -> Result<Value, BlockTxErr> {
     if let Ok(Some(block)) = ctx.query.reconstruct_archived_block(&hash) {
-        return disconnected_block_value(ctx, &hash, &block, verbosity);
+        return disconnected_block_value(ctx, &hash, &block, verbosity, budget);
     }
     let typed = BlockHash::from_byte_array(hash);
     if let Some(block) = ctx.chain.held_body(&typed) {
-        return disconnected_block_value(ctx, &hash, &block, verbosity);
+        return disconnected_block_value(ctx, &hash, &block, verbosity, budget);
     }
     if knows_header(ctx, &hash) {
-        return Err(rpc_error(
+        return Err(BlockTxErr::Rpc(rpc_error(
             ERR_MISC,
             "Block not available (not fully downloaded)",
-        ));
+        )));
     }
-    Err(rpc_error(ERR_INVALID_ADDRESS_OR_KEY, "Block not found"))
+    Err(BlockTxErr::Rpc(rpc_error(
+        ERR_INVALID_ADDRESS_OR_KEY,
+        "Block not found",
+    )))
 }
 
 /// `getblock` would serve this body: active chain, archived (once-confirmed

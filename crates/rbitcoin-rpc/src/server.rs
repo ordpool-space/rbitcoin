@@ -204,6 +204,10 @@ pub struct AppState {
     pub rest_reply_bytes: ReplyBytes,
     pub rest: bool,
     pub require_auth: bool,
+    /// Instance-scoped debug hook invoked right before `dispatch_rest_budgeted`.
+    #[cfg(debug_assertions)]
+    #[doc(hidden)]
+    pub rest_dispatch_hook: Option<RestDispatchHook>,
 }
 
 /// Omitted and `0` are [`DEFAULT_RPC_WORK_QUEUE`]. A positive `N` is `N`.
@@ -302,6 +306,8 @@ pub async fn run_rpc(
             rest_reply_bytes: rest_reply_bytes.clone(),
             rest: config.rest,
             require_auth: true,
+            #[cfg(debug_assertions)]
+            rest_dispatch_hook: None,
         };
         let app = rpc_app(state);
         let shutdown_w = Arc::clone(&shutdown);
@@ -358,6 +364,8 @@ pub async fn run_rpc(
             rest_reply_bytes,
             rest: config.rest,
             require_auth: false,
+            #[cfg(debug_assertions)]
+            rest_dispatch_hook: None,
         };
         let app = rpc_app(state);
         let shutdown_w = Arc::clone(&shutdown);
@@ -424,6 +432,226 @@ pub fn rpc_app(state: AppState) -> Router {
         .with_state(state)
 }
 
+/// Route-level byte estimate that needs no store/mempool lookup, or `None`
+/// when Phase-1 metadata sizing should inspect the pool or store first.
+fn rest_reply_estimate_static(path: &str) -> Option<usize> {
+    use crate::methods::rest::{split_format, RestFmt, MAX_GETUTXOS, MAX_REST_HEADERS};
+    const KIB: usize = 1024;
+    let err_floor = path.len().saturating_add(256);
+    let path_no_q = path.split('?').next().unwrap_or(path);
+    let rest = path_no_q
+        .strip_prefix("/rest/")
+        .or_else(|| path_no_q.strip_prefix("/rest"))
+        .unwrap_or(path_no_q)
+        .trim_start_matches('/');
+    let Some((fmt, param)) = split_format(rest) else {
+        return Some((64 * KIB).max(err_floor));
+    };
+    if let Some(hdr_rest) = param.strip_prefix("headers/") {
+        let Some((count_s, _)) = hdr_rest.split_once('/') else {
+            return Some(err_floor);
+        };
+        let Ok(count) = count_s.parse::<usize>() else {
+            return Some(err_floor);
+        };
+        if !(1..=MAX_REST_HEADERS as usize).contains(&count) {
+            return Some(err_floor);
+        }
+        let est = match fmt {
+            RestFmt::Bin => count.saturating_mul(80),
+            RestFmt::Hex => count.saturating_mul(160).saturating_add(1),
+            RestFmt::Json => count.saturating_mul(1024).saturating_add(64),
+        };
+        return Some(est.max(err_floor));
+    }
+    if param == "getutxos" || param.starts_with("getutxos/") {
+        if fmt != RestFmt::Json {
+            return Some((64 * KIB).max(err_floor));
+        }
+        let segs = param
+            .strip_prefix("getutxos/")
+            .unwrap_or("")
+            .split('/')
+            .filter(|s| !s.is_empty() && *s != "checkmempool")
+            .count()
+            .clamp(1, MAX_GETUTXOS);
+        return Some(segs.saturating_mul(64 * KIB).max(err_floor));
+    }
+    if param.starts_with("block/notxdetails/")
+        || param.starts_with("block/")
+        || param.starts_with("tx/")
+        || param.starts_with("blockfilter/")
+        || (param == "mempool/contents" && fmt == RestFmt::Json)
+    {
+        return None;
+    }
+    Some((64 * KIB).max(err_floor))
+}
+
+pub(crate) fn rest_reply_estimate_meta(
+    ctx: &crate::methods::RpcContext,
+    path: &str,
+    query: &str,
+) -> usize {
+    use crate::methods::rest::{query_flag, split_format, RestFmt};
+    let err_floor = path.len().saturating_add(256);
+    let path_no_q = path.split('?').next().unwrap_or(path);
+    let rest = path_no_q
+        .strip_prefix("/rest/")
+        .or_else(|| path_no_q.strip_prefix("/rest"))
+        .unwrap_or(path_no_q)
+        .trim_start_matches('/');
+    let Some((fmt, param)) = split_format(rest) else {
+        return err_floor;
+    };
+    if param == "mempool/contents" && fmt == RestFmt::Json {
+        let verbose = query_flag(query, "verbose", true).unwrap_or(true);
+        return ctx
+            .mempool
+            .mempool_contents_size_bound(verbose)
+            .max(err_floor);
+    }
+    if let Some(hex) = param.strip_prefix("tx/") {
+        return rest_tx_estimate_meta(ctx, fmt, hex, err_floor);
+    }
+    if let Some(hex) = param.strip_prefix("blockfilter/") {
+        return rest_blockfilter_estimate_meta(ctx, fmt, hex, err_floor);
+    }
+    let (notx, hex) = if let Some(h) = param.strip_prefix("block/notxdetails/") {
+        (true, h)
+    } else if let Some(h) = param.strip_prefix("block/") {
+        (false, h)
+    } else {
+        return err_floor;
+    };
+    rest_block_estimate_meta(ctx, fmt, notx, hex, err_floor)
+}
+
+fn rest_tx_estimate_meta(
+    ctx: &crate::methods::RpcContext,
+    fmt: crate::methods::rest::RestFmt,
+    hex: &str,
+    err_floor: usize,
+) -> usize {
+    use crate::methods::parse_hash32_display;
+    use crate::methods::rest::RestFmt;
+    use bitcoin::hashes::Hash as _;
+    const MIB: usize = 1024 * 1024;
+    let Ok(hash) = parse_hash32_display(hex) else {
+        return err_floor;
+    };
+    let tid = bitcoin::Txid::from_byte_array(hash);
+    let raw = if let Some((_, weight)) = ctx.mempool.get_live_meta(&tid) {
+        weight as usize
+    } else if let Ok(Some(fk)) = ctx.query.tx_fk_by_txid(&hash) {
+        ctx.query
+            .txstat_row(fk)
+            .ok()
+            .flatten()
+            .map_or(4 * MIB, |r| r.size() as usize)
+    } else {
+        return err_floor;
+    };
+    let est = match fmt {
+        RestFmt::Bin => raw.saturating_add(64),
+        RestFmt::Hex => raw.saturating_mul(2).saturating_add(64),
+        // 32x covers opcode-expanded scriptPubKey asm + desc + hex.
+        RestFmt::Json => raw.saturating_mul(32).saturating_add(4096),
+    };
+    est.max(err_floor)
+}
+
+fn rest_blockfilter_estimate_meta(
+    ctx: &crate::methods::RpcContext,
+    fmt: crate::methods::rest::RestFmt,
+    hex: &str,
+    err_floor: usize,
+) -> usize {
+    use crate::methods::parse_hash32_display;
+    use crate::methods::rest::RestFmt;
+    const MIB: usize = 1024 * 1024;
+    let hash_s = hex.rsplit('/').next().unwrap_or(hex);
+    let Ok(hash) = parse_hash32_display(hash_s) else {
+        return err_floor;
+    };
+    let Ok(Some((header_fk, _))) = ctx.query.get_header_by_hash(&hash) else {
+        return err_floor;
+    };
+    let blk_bytes = ctx
+        .query
+        .stamped_block_size_weight(header_fk)
+        .ok()
+        .flatten()
+        .map_or(4 * MIB, |(sz, _)| sz as usize);
+    let est = match fmt {
+        RestFmt::Bin => blk_bytes.saturating_add(64),
+        RestFmt::Hex | RestFmt::Json => blk_bytes.saturating_mul(2).saturating_add(64),
+    };
+    est.max(err_floor)
+}
+
+fn rest_block_estimate_meta(
+    ctx: &crate::methods::RpcContext,
+    fmt: crate::methods::rest::RestFmt,
+    notx: bool,
+    hex: &str,
+    err_floor: usize,
+) -> usize {
+    use crate::methods::parse_hash32_display;
+    use crate::methods::rest::RestFmt;
+    use bitcoin::hashes::Hash as _;
+    const MIB: usize = 1024 * 1024;
+    let Ok(hash) = parse_hash32_display(hex) else {
+        return err_floor;
+    };
+    let held_size = || {
+        let typed = bitcoin::BlockHash::from_byte_array(hash);
+        ctx.chain
+            .held_body(&typed)
+            .map(|blk| (blk.total_size(), blk.txdata.len()))
+    };
+    let Some((blk_bytes, n_tx)) = (match ctx.query.get_header_by_hash(&hash) {
+        Ok(Some((header_fk, _))) => {
+            match ctx
+                .query
+                .store()
+                .header_txs
+                .get_range(header_fk)
+                .ok()
+                .flatten()
+            {
+                Some((_, n_tx)) => {
+                    let sz = ctx
+                        .query
+                        .stamped_block_size_weight(header_fk)
+                        .ok()
+                        .flatten()
+                        .map_or(4 * MIB, |(sz, _)| sz as usize);
+                    Some((sz, n_tx as usize))
+                }
+                None => held_size(),
+            }
+        }
+        Ok(None) => held_size(),
+        Err(_) => None,
+    }) else {
+        return err_floor;
+    };
+    let est = match fmt {
+        RestFmt::Bin => blk_bytes.saturating_add(64),
+        RestFmt::Hex => blk_bytes.saturating_mul(2).saturating_add(64),
+        RestFmt::Json if notx => n_tx
+            .saturating_mul(67)
+            .saturating_add(blk_bytes.saturating_mul(2))
+            .saturating_add(4096),
+        RestFmt::Json => blk_bytes.saturating_mul(12).saturating_add(4096),
+    };
+    est.max(err_floor)
+}
+
+#[cfg(debug_assertions)]
+pub type RestDispatchHook = Arc<dyn Fn(&str) + Send + Sync>;
+
 pub async fn rest_entry(State(state): State<AppState>, req: axum::extract::Request) -> Response {
     if !state.rest {
         return StatusCode::NOT_FOUND.into_response();
@@ -441,25 +669,127 @@ pub async fn rest_entry(State(state): State<AppState>, req: axum::extract::Reque
     if state.rest_reply_bytes.available() == 0 {
         return rest_queue_full();
     }
-    let Ok(_permit) = state.rest_queue.try_acquire() else {
+    let Ok(mut rest_permit) = Arc::clone(&state.rest_queue).try_acquire_owned() else {
         return rest_queue_full();
     };
     let ctx = Arc::clone(&state.ctx);
-    let store_permit = acquire_store_budget(&ctx, ApiSurface::Rest).await;
-    let reply = tokio::task::spawn_blocking(move || {
-        let _g = BlockingRegion::enter();
-        let _store = store_permit;
-        crate::methods::dispatch_rest(&ctx, &path, &query, &body)
-    })
-    .await
-    .unwrap_or_else(|_| crate::methods::RestReply {
-        status: StatusCode::INTERNAL_SERVER_ERROR,
-        content_type: "text/plain",
-        body: b"rest failed\n".to_vec(),
-    });
-    let Some(body) = state.rest_reply_bytes.body(reply.body).await else {
+    let mut bound = if let Some(est) = rest_reply_estimate_static(&path) {
+        est
+    } else {
+        let meta_store = acquire_store_budget(&ctx, ApiSurface::Rest).await;
+        let ctx_m = Arc::clone(&ctx);
+        let path_m = path.clone();
+        let query_m = query.clone();
+        let Ok((est, rp)) = tokio::task::spawn_blocking(move || {
+            let _g = BlockingRegion::enter();
+            let _store = meta_store;
+            let est = rest_reply_estimate_meta(&ctx_m, &path_m, &query_m);
+            (est, rest_permit)
+        })
+        .await
+        else {
+            return (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                [(header::CONTENT_TYPE, "text/plain")],
+                b"rest failed\n".to_vec(),
+            )
+                .into_response();
+        };
+        rest_permit = rp;
+        est
+    };
+    const MAX_REST_BUDGET_RETRIES: usize = 4;
+    let deadline = state.rest_reply_bytes.deadline();
+    let mut attempts = 0usize;
+    let (reply, _rest_permit, reply_permit) = loop {
+        let (mut reply_permit, store_permit) = loop {
+            let Some(rp) = state
+                .rest_reply_bytes
+                .take_or_unpin_until(bound, deadline, || {})
+                .await
+            else {
+                return rest_queue_full();
+            };
+            if let Some(sp) = ctx.query.api_read_budget().try_acquire(ApiSurface::Rest) {
+                break (rp, sp);
+            }
+            // Never hold reply_bytes while waiting for the store-read budget.
+            drop(rp);
+            let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+            if remaining.is_zero() {
+                return rest_queue_full();
+            }
+            let Ok(sp) =
+                tokio::time::timeout(remaining, acquire_store_budget(&ctx, ApiSurface::Rest)).await
+            else {
+                return rest_queue_full();
+            };
+            if let Some(rp) = state.rest_reply_bytes.try_take(bound) {
+                break (rp, sp);
+            }
+            drop(sp);
+        };
+        let ctx_b = Arc::clone(&ctx);
+        let path_b = path.clone();
+        let query_b = query.clone();
+        let body_b = body.clone();
+        let rb = state.rest_reply_bytes.clone();
+        #[cfg(debug_assertions)]
+        let hook = state.rest_dispatch_hook.clone();
+        let Ok((res, rp_queue, rp_bytes)) = tokio::task::spawn_blocking(move || {
+            let _g = BlockingRegion::enter();
+            let _store = store_permit;
+            #[cfg(debug_assertions)]
+            if let Some(hook) = hook {
+                hook(&query_b);
+            }
+            let mut build_budget = crate::http::RestBuildBudget::new(&rb, &mut reply_permit);
+            let mut res = crate::methods::rest::dispatch_rest_budgeted(
+                &ctx_b,
+                &path_b,
+                &query_b,
+                &body_b,
+                &mut build_budget,
+            );
+            if let Ok(reply) = &mut res {
+                reply.body.shrink_to_fit();
+            }
+            (res, rest_permit, reply_permit)
+        })
+        .await
+        else {
+            return (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                [(header::CONTENT_TYPE, "text/plain")],
+                b"rest failed\n".to_vec(),
+            )
+                .into_response();
+        };
+        rest_permit = rp_queue;
+        match res {
+            Ok(reply) => break (reply, rest_permit, rp_bytes),
+            Err(need) => {
+                drop(rp_bytes);
+                attempts += 1;
+                if attempts >= MAX_REST_BUDGET_RETRIES || tokio::time::Instant::now() >= deadline {
+                    return rest_queue_full();
+                }
+                bound = need;
+            }
+        }
+    };
+    let adjust_deadline = state.rest_reply_bytes.deadline();
+    let Some(reply_permit) = state
+        .rest_reply_bytes
+        .adjust_until(reply_permit, reply.body.len(), adjust_deadline, || {})
+        .await
+    else {
         return rest_queue_full();
     };
+    let body = state
+        .rest_reply_bytes
+        .share(reply.body, reply_permit)
+        .into_body();
     (
         reply.status,
         [(header::CONTENT_TYPE, reply.content_type)],

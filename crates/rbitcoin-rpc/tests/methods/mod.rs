@@ -1749,6 +1749,194 @@ fn verbose_descendants_keep_both_rows_when_the_branch_expires_during_render() {
 }
 
 #[test]
+fn verbose_mempool_snapshot_parity_single_linearization_and_no_torn_rows() {
+    let (ctx, _dir, _hub) = mature_ctx();
+    let (_, root) = mature_coinbase_spend_hex(&ctx, generated_coinbase_value(&ctx, 1) - 1_000);
+    let child = op_true_child(&root, 0, 1_000, 1);
+    let grandchild = op_true_child(&child, 0, 1_000, 2);
+    let root_id = send_tx(&ctx, &root);
+    let child_id = send_tx(&ctx, &child);
+    let grandchild_id = send_tx(&ctx, &grandchild);
+    let _ = rpc_ok(
+        &ctx,
+        "prioritisetransaction",
+        vec![json!(child_id), json!(0), json!(500)],
+    );
+
+    #[cfg(debug_assertions)]
+    ctx.mempool
+        .verbose_cluster_linearizations
+        .store(0, std::sync::atomic::Ordering::SeqCst);
+    let raw = rpc_ok(&ctx, "getrawmempool", vec![json!(true)]);
+    #[cfg(debug_assertions)]
+    assert_eq!(
+        ctx.mempool
+            .verbose_cluster_linearizations
+            .load(std::sync::atomic::Ordering::SeqCst),
+        1,
+        "3-tx cluster must be linearized exactly once per verbose snapshot"
+    );
+    let rest_val = rbitcoin_rpc::methods::rest::mempool_contents(&ctx, "verbose=true")
+        .ok()
+        .expect("rest mempool/contents");
+    assert_eq!(
+        raw, rest_val,
+        "REST mempool/contents must match getrawmempool"
+    );
+    for id in [&root_id, &child_id, &grandchild_id] {
+        let entry = rpc_ok(&ctx, "getmempoolentry", vec![json!(id)]);
+        assert_eq!(
+            raw[id], entry,
+            "getrawmempool row must match getmempoolentry"
+        );
+    }
+    let anc = rpc_ok(
+        &ctx,
+        "getmempoolancestors",
+        vec![json!(grandchild_id), json!(true)],
+    );
+    assert_eq!(anc[&root_id], raw[&root_id]);
+    assert_eq!(anc[&child_id], raw[&child_id]);
+    let desc = rpc_ok(
+        &ctx,
+        "getmempooldescendants",
+        vec![json!(root_id), json!(true)],
+    );
+    assert_eq!(desc[&child_id], raw[&child_id]);
+    assert_eq!(desc[&grandchild_id], raw[&grandchild_id]);
+
+    // Concurrent admit (unbroadcast) and expiry during snapshot must never
+    // emit a torn row: any snapshot containing a live row must agree on
+    // unbroadcast, depends/spentby membership, ancestor/descendant bounds,
+    // and fee_delta.
+    let mp = Arc::clone(&ctx.mempool);
+    let child_tid = child.compute_txid();
+    let grandchild_tid = grandchild.compute_txid();
+    let (_, late_tx) = spend_generated_coinbase(
+        &ctx,
+        2,
+        generated_coinbase_value(&ctx, 2) - 1_000,
+        op_true_script(),
+    );
+    let late_tid = late_tx.compute_txid();
+    let late_hex = late_tid.to_string();
+    let barrier = Arc::new(std::sync::Barrier::new(2));
+    let snaps = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let stop_r = Arc::clone(&stop);
+    let barrier_r = Arc::clone(&barrier);
+    let snaps_r = Arc::clone(&snaps);
+    let mp_r = Arc::clone(&mp);
+    let reader = std::thread::spawn(move || {
+        barrier_r.wait();
+        while !stop_r.load(std::sync::atomic::Ordering::Relaxed)
+            || snaps_r.load(std::sync::atomic::Ordering::Relaxed) < 50
+        {
+            let rows = mp_r.verbose_mempool_snapshot(None);
+            let present: std::collections::HashSet<_> = rows.iter().map(|r| r.txid).collect();
+            for row in &rows {
+                assert!(row.weight > 0, "torn row: zero weight");
+                assert!(row.accept_height > 0, "torn row: zero height");
+                assert_ne!(
+                    row.wtxid,
+                    bitcoin::Wtxid::from_byte_array([0u8; 32]),
+                    "torn row: empty wtxid"
+                );
+                if row.txid == late_tid {
+                    assert!(
+                        row.unbroadcast,
+                        "atomic snapshot must never show unbroadcast:false for local admit"
+                    );
+                }
+                if row.txid == child_tid {
+                    assert_eq!(row.fee_delta, 500, "fee_delta must match graph state");
+                }
+                for dep in &row.depends {
+                    assert!(present.contains(dep), "torn depends missing from snapshot");
+                }
+                for kid in &row.spentby {
+                    assert!(present.contains(kid), "torn spentby missing from snapshot");
+                }
+                assert!(row.ancestorcount > row.depends.len() as u64);
+                assert!(row.descendantcount > row.spentby.len() as u64);
+            }
+            if present.contains(&child_tid) {
+                assert!(present.contains(&grandchild_tid));
+            }
+            snaps_r.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        }
+    });
+    barrier.wait();
+    assert_eq!(send_tx(&ctx, &late_tx), late_hex);
+    assert_eq!(mp.remove_expired_roots(&[child_tid]), 2);
+    stop.store(true, std::sync::atomic::Ordering::Relaxed);
+    reader.join().unwrap();
+    assert!(snaps.load(std::sync::atomic::Ordering::Relaxed) >= 50);
+}
+
+#[cfg(debug_assertions)]
+#[test]
+fn verbose_mempool_snapshot_releases_lock_before_row_computation() {
+    let (ctx, _dir, _hub) = mature_ctx();
+    let (_, root) = mature_coinbase_spend_hex(&ctx, generated_coinbase_value(&ctx, 1) - 1_000);
+    let child = op_true_child(&root, 0, 1_000, 1);
+    let grandchild = op_true_child(&child, 0, 1_000, 2);
+    let root_tid = root.compute_txid();
+    let child_tid = child.compute_txid();
+    let grandchild_tid = grandchild.compute_txid();
+    send_tx(&ctx, &root);
+    send_tx(&ctx, &child);
+    send_tx(&ctx, &grandchild);
+    let (_, late_tx) = spend_generated_coinbase(
+        &ctx,
+        2,
+        generated_coinbase_value(&ctx, 2) - 1_000,
+        op_true_script(),
+    );
+    let late_tid = late_tx.compute_txid();
+
+    let (entered_tx, entered_rx) = std::sync::mpsc::channel();
+    let (resume_tx, resume_rx) = std::sync::mpsc::channel();
+    ctx.mempool.set_after_verbose_copy(move || {
+        entered_tx.send(()).unwrap();
+        resume_rx
+            .recv_timeout(std::time::Duration::from_secs(3))
+            .expect("writer blocked on inner lock while verbose rows were being computed");
+    });
+
+    let mp_w = Arc::clone(&ctx.mempool);
+    let late_tx_w = late_tx.clone();
+    let writer = std::thread::spawn(move || {
+        entered_rx.recv().unwrap();
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(mp_w.accept_tx_from_async(late_tx_w, rbitcoin_net::TxOrigin::Relay(None)))
+            .expect("admit late_tx");
+        assert_eq!(mp_w.remove_expired_roots(&[child_tid]), 2);
+        resume_tx.send(()).unwrap();
+    });
+
+    let rows = ctx.mempool.verbose_mempool_snapshot(None);
+    writer.join().unwrap();
+
+    let by_id: std::collections::HashMap<_, _> = rows.iter().map(|r| (r.txid, r)).collect();
+    assert_eq!(rows.len(), 3, "snapshot must reflect pre-write 3-tx chain");
+    assert!(by_id.contains_key(&root_tid));
+    assert!(by_id.contains_key(&child_tid));
+    assert!(by_id.contains_key(&grandchild_tid));
+    assert!(
+        !by_id.contains_key(&late_tid),
+        "snapshot must not include tx admitted after copy"
+    );
+    assert_eq!(by_id[&root_tid].descendantcount, 3);
+    assert_eq!(by_id[&child_tid].ancestorcount, 2);
+    assert_eq!(by_id[&child_tid].descendantcount, 2);
+    assert_eq!(by_id[&grandchild_tid].ancestorcount, 3);
+}
+
+#[test]
 fn getmempoolentry_vsize_ceils_weight() {
     use bitcoin::Transaction;
 
@@ -8209,6 +8397,8 @@ fn http_request_task_methods_mine_and_accept_a_package() {
         ),
         rest: false,
         require_auth: false,
+        #[cfg(debug_assertions)]
+        rest_dispatch_hook: None,
     };
     let call = |method: &'static str, params: serde_json::Value| {
         let state = state();
@@ -8368,6 +8558,8 @@ fn http_request_task_methods_mine_and_accept_a_package() {
                 ),
                 rest: false,
                 require_auth: false,
+                #[cfg(debug_assertions)]
+                rest_dispatch_hook: None,
             };
             let response = rbitcoin_rpc::server::rpc_post(
                 axum::extract::State(starved),

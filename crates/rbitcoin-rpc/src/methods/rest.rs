@@ -47,6 +47,35 @@ pub struct RestReply {
 }
 
 pub fn dispatch_rest(ctx: &RpcContext, path: &str, query: &str, _body: &[u8]) -> RestReply {
+    match dispatch_rest_inner(ctx, path, query, None) {
+        Ok(r) => r,
+        Err(_) => err(
+            axum::http::StatusCode::SERVICE_UNAVAILABLE,
+            "Work queue depth exceeded",
+        ),
+    }
+}
+
+/// Run a REST request while checking `budget` before allocating large JSON
+/// bodies (`mempool/contents.json`, `getutxos.json`, `block/<hash>.json`).
+/// Returns `Err(need_bytes)` when the held permit must grow before retrying.
+#[doc(hidden)]
+pub fn dispatch_rest_budgeted(
+    ctx: &RpcContext,
+    path: &str,
+    query: &str,
+    _body: &[u8],
+    budget: &mut crate::http::RestBuildBudget<'_>,
+) -> Result<RestReply, usize> {
+    dispatch_rest_inner(ctx, path, query, Some(budget))
+}
+
+fn dispatch_rest_inner(
+    ctx: &RpcContext,
+    path: &str,
+    query: &str,
+    budget: Option<&mut crate::http::RestBuildBudget<'_>>,
+) -> Result<RestReply, usize> {
     let path = path.split('?').next().unwrap_or(path);
     let rest = path
         .strip_prefix("/rest/")
@@ -54,14 +83,89 @@ pub fn dispatch_rest(ctx: &RpcContext, path: &str, query: &str, _body: &[u8]) ->
         .unwrap_or(path);
     let rest = rest.trim_start_matches('/');
     let Some((fmt, param)) = split_format(rest) else {
-        return err(
+        return Ok(err(
             axum::http::StatusCode::NOT_FOUND,
             "output format not found (available: .bin, .hex, .json)",
-        );
+        ));
     };
-    match route(ctx, fmt, param, query) {
+    if let Some(budget) = budget {
+        if param == "mempool/contents" && fmt == RestFmt::Json {
+            return match mempool_contents_with_budget(ctx, query, Some(budget))? {
+                Ok(v) => Ok(json_body(v)),
+                Err(r) => Ok(r),
+            };
+        }
+        if param == "getutxos" || param.starts_with("getutxos/") {
+            return getutxos_budgeted(ctx, fmt, param, budget);
+        }
+        if let Some(hash) = param
+            .strip_prefix("block/")
+            .filter(|_| fmt == RestFmt::Json && !param.starts_with("block/notxdetails/"))
+        {
+            return block_json_budgeted(ctx, hash, 3, budget);
+        }
+        if param.starts_with("tx/")
+            || param.starts_with("block/")
+            || param.starts_with("blockfilter/")
+        {
+            let fresh = crate::server::rest_reply_estimate_meta(ctx, path, query);
+            budget.ensure(fresh)?;
+        }
+    }
+    Ok(match route(ctx, fmt, param, query) {
         Ok(r) => r,
         Err(r) => r,
+    })
+}
+
+fn mempool_contents_with_budget(
+    ctx: &RpcContext,
+    query: &str,
+    budget: Option<&mut crate::http::RestBuildBudget<'_>>,
+) -> Result<Result<Value, RestReply>, usize> {
+    let verbose = match query_flag(query, "verbose", true) {
+        Ok(v) => v,
+        Err(r) => return Ok(Err(r)),
+    };
+    let seq = match query_flag(query, "mempool_sequence", false) {
+        Ok(v) => v,
+        Err(r) => return Ok(Err(r)),
+    };
+    if verbose && seq {
+        return Ok(Err(err(
+            axum::http::StatusCode::BAD_REQUEST,
+            "Verbose results cannot contain mempool sequence values. (hint: set \"verbose=false\")",
+        )));
+    }
+    Ok(getrawmempool_with_budget(ctx, verbose, seq, budget)?.map_err(rpc_to_rest))
+}
+
+fn block_json_budgeted(
+    ctx: &RpcContext,
+    hash: &str,
+    verbosity: u32,
+    budget: &mut crate::http::RestBuildBudget<'_>,
+) -> Result<RestReply, usize> {
+    let parsed = match parse_hash(hash) {
+        Ok(h) => h,
+        Err(r) => return Ok(r),
+    };
+    match chain::getblock_for_rest(ctx, parsed, verbosity, budget)? {
+        Ok(v) => Ok(json_body(v)),
+        Err(e) => Ok(rpc_to_rest(e)),
+    }
+}
+
+fn getutxos_budgeted(
+    ctx: &RpcContext,
+    fmt: RestFmt,
+    param: &str,
+    budget: &mut crate::http::RestBuildBudget<'_>,
+) -> Result<RestReply, usize> {
+    match getutxos_with_budget(ctx, fmt, param, Some(budget)) {
+        Ok(r) => Ok(r),
+        Err(UtxosBudgetErr::Reply(r)) => Ok(r),
+        Err(UtxosBudgetErr::NeedBytes(n)) => Err(n),
     }
 }
 
@@ -448,21 +552,41 @@ fn parse_utxo_specs(specs: &[&str]) -> Result<Vec<([u8; 32], u32)>, RestReply> {
     Ok(outpoints)
 }
 
+enum UtxosBudgetErr {
+    Reply(RestReply),
+    NeedBytes(usize),
+}
+
 #[doc(hidden)]
 pub fn getutxos(ctx: &RpcContext, fmt: RestFmt, param: &str) -> Result<RestReply, RestReply> {
+    getutxos_with_budget(ctx, fmt, param, None).map_err(|e| match e {
+        UtxosBudgetErr::Reply(r) => r,
+        UtxosBudgetErr::NeedBytes(_) => err(
+            axum::http::StatusCode::SERVICE_UNAVAILABLE,
+            "Work queue depth exceeded",
+        ),
+    })
+}
+
+fn getutxos_with_budget(
+    ctx: &RpcContext,
+    fmt: RestFmt,
+    param: &str,
+    budget: Option<&mut crate::http::RestBuildBudget<'_>>,
+) -> Result<RestReply, UtxosBudgetErr> {
     if fmt != RestFmt::Json {
-        return Err(err(
+        return Err(UtxosBudgetErr::Reply(err(
             axum::http::StatusCode::NOT_FOUND,
             "output format not found (available: json)",
-        ));
+        )));
     }
     let rest = param.strip_prefix("getutxos").unwrap_or("");
     let rest = rest.trim_start_matches('/');
     if rest.is_empty() {
-        return Err(err(
+        return Err(UtxosBudgetErr::Reply(err(
             axum::http::StatusCode::BAD_REQUEST,
             "Error: empty request",
-        ));
+        )));
     }
     let mut parts = rest.split('/').filter(|s| !s.is_empty());
     let mut check_mempool = false;
@@ -476,31 +600,47 @@ pub fn getutxos(ctx: &RpcContext, fmt: RestFmt, param: &str) -> Result<RestReply
     }
     specs.extend(parts);
     if specs.is_empty() {
-        return Err(err(
+        return Err(UtxosBudgetErr::Reply(err(
             axum::http::StatusCode::BAD_REQUEST,
             "Error: empty request",
-        ));
+        )));
     }
     if specs.len() > MAX_GETUTXOS {
-        return Err(err(
+        return Err(UtxosBudgetErr::Reply(err(
             axum::http::StatusCode::BAD_REQUEST,
             &format!(
                 "Error: max outpoints exceeded (max: {MAX_GETUTXOS}, tried: {})",
                 specs.len()
             ),
-        ));
+        )));
     }
-    let outpoints = parse_utxo_specs(&specs)?;
+    let outpoints = parse_utxo_specs(&specs).map_err(UtxosBudgetErr::Reply)?;
     let batch = match chain::lookup_utxos_pinned(ctx, &outpoints, check_mempool) {
         Ok(batch) => batch,
         Err(chain::UtxoLookupError::Empty) => {
-            return Err(err(axum::http::StatusCode::INTERNAL_SERVER_ERROR, "no tip"));
+            return Err(UtxosBudgetErr::Reply(err(
+                axum::http::StatusCode::INTERNAL_SERVER_ERROR,
+                "no tip",
+            )));
         }
         Err(chain::UtxoLookupError::Busy(msg)) => {
-            return Err(err(axum::http::StatusCode::SERVICE_UNAVAILABLE, msg));
+            return Err(UtxosBudgetErr::Reply(err(
+                axum::http::StatusCode::SERVICE_UNAVAILABLE,
+                msg,
+            )));
         }
-        Err(chain::UtxoLookupError::Rpc(e)) => return Err(rpc_to_rest(e)),
+        Err(chain::UtxoLookupError::Rpc(e)) => {
+            return Err(UtxosBudgetErr::Reply(rpc_to_rest(e)));
+        }
     };
+    if let Some(b) = budget {
+        let need = batch.coins.iter().fold(1024usize, |acc, c| {
+            acc.saturating_add(c.as_ref().map_or(0usize, |txo| {
+                txo.script.len().saturating_mul(32).saturating_add(1024)
+            }))
+        });
+        b.ensure(need).map_err(UtxosBudgetErr::NeedBytes)?;
+    }
     let net = rpc_btc_network(ctx.network);
     let mut bitmap = String::with_capacity(batch.coins.len());
     let mut utxos = Vec::new();
@@ -596,18 +736,13 @@ pub fn serialize_rest_filter(hash: &[u8; 32], body: &[u8]) -> Vec<u8> {
 
 #[doc(hidden)]
 pub fn mempool_contents(ctx: &RpcContext, query: &str) -> Result<Value, RestReply> {
-    let verbose = query_flag(query, "verbose", true)?;
-    let seq = query_flag(query, "mempool_sequence", false)?;
-    if verbose && seq {
-        return Err(err(
-            axum::http::StatusCode::BAD_REQUEST,
-            "Verbose results cannot contain mempool sequence values. (hint: set \"verbose=false\")",
-        ));
+    match mempool_contents_with_budget(ctx, query, None) {
+        Ok(res) => res,
+        Err(_) => Err(err(
+            axum::http::StatusCode::SERVICE_UNAVAILABLE,
+            "Work queue depth exceeded",
+        )),
     }
-    let mut named = serde_json::Map::new();
-    named.insert("verbose".into(), json!(verbose));
-    named.insert("mempool_sequence".into(), json!(seq));
-    getrawmempool(ctx, &RpcParams::named(named)).map_err(rpc_to_rest)
 }
 
 #[doc(hidden)]
