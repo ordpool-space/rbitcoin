@@ -745,7 +745,7 @@ paths:
       summary: Compact confirmed history (rbitcoin dialect)
       description: |
         Not in Blockstream Esplora API.md; shaped like mempool.space
-        `/address/:addr/txs/summary`. Confirmed only, 25 per page unless `limit` says otherwise, newest first unless `order=asc`.
+        `/address/:addr/txs/summary`. Confirmed only, 5000 per page unless `limit` says otherwise, newest first unless `order=asc`.
         A page, in either order, of a script with no more creates than the page limit
         and no more than 25 is served above the `--max-sh-creates` create count.
         A longer list, at any cursor and in either order, takes the cap,
