@@ -8249,11 +8249,18 @@ impl MempoolHub {
             .announcer_peers([txid.to_byte_array(), wtxid.to_byte_array()])
     }
 
-    pub fn resolve_tx_request(&self, txid: &Txid, wtxid: &Wtxid, admitted: bool) {
-        self.parent_req
-            .lock()
-            .unwrap()
-            .resolve([txid.to_byte_array(), wtxid.to_byte_array()], admitted);
+    pub fn resolve_tx_request(
+        &self,
+        peer: Option<u64>,
+        txid: &Txid,
+        wtxid: &Wtxid,
+        admitted: bool,
+    ) {
+        self.parent_req.lock().unwrap().resolve(
+            peer,
+            [txid.to_byte_array(), wtxid.to_byte_array()],
+            admitted,
+        );
     }
 
     pub fn take_due_parent_getdata(&self, peer: u64, now: u64) -> Vec<DueParent> {

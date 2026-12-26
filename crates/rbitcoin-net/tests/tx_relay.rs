@@ -4365,7 +4365,7 @@ fn parent_getdata_inbound_delay_and_resolve_tx_request() {
     let one = BTreeSet::from([txid]);
     hub.schedule_orphan_parents(&one, 2, false, t0);
     assert!(hub.take_due_parent_getdata(2, due).is_empty());
-    hub.resolve_tx_request(&txid, &wtxid, false);
+    hub.resolve_tx_request(Some(1), &txid, &wtxid, false);
     hub.schedule_orphan_parents(&one, 2, false, due);
     let got =
         hub.take_due_parent_getdata(2, due + NONPREF_PEER_TX_DELAY_SECS + TXID_RELAY_DELAY_SECS);
@@ -9001,6 +9001,75 @@ fn announce_fires_after_inner_unlock_and_inv_enqueue() {
     );
 }
 
+/// When `peer_a` already has a waiting `orphan_parent` request for a tx and
+/// delivers that tx unsolicited only for it to be rejected, `peer_a`'s waiting
+/// row is marked failed so `peer_b` wins the next `getdata` slot instead of
+/// stalling 1p1c on `peer_a`.
+#[test]
+fn unsolicited_rejected_tx_fails_sender_waiting_orphan_parent_row() {
+    use rbitcoin_net::peer::{on_tx, PeerFollowState};
+
+    let RelayNode {
+        _store,
+        _mp_dir,
+        hub,
+        mp,
+        peer: peer_a,
+        _peers: peers,
+        cbs,
+    } = relay_node_with_peer();
+    let addr_b = {
+        use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+        SocketAddr::new(IpAddr::V4(Ipv4Addr::new(10, 0, 0, 5)), 18444)
+    };
+    let ver = bitcoin::p2p::message_network::VersionMessage {
+        version: 70016,
+        services: bitcoin::p2p::ServiceFlags::NETWORK,
+        timestamp: 0,
+        receiver: bitcoin::p2p::address::Address::new(&addr_b, bitcoin::p2p::ServiceFlags::NONE),
+        sender: bitcoin::p2p::address::Address::new(&addr_b, bitcoin::p2p::ServiceFlags::NONE),
+        nonce: 2,
+        user_agent: "/rbitcoin:test/".into(),
+        start_height: 0,
+        relay: true,
+    };
+    let peer_b = peers.register(
+        addr_b,
+        addr_b,
+        &ver,
+        false,
+        rbitcoin_net::peers::PeerConnType::OutboundFullRelay,
+    );
+    let now = 5_000u64;
+    let (low_parent, _child) = cpfp_pair(cbs[0], 0, 200, false);
+    let pid = low_parent.compute_txid();
+    let one = BTreeSet::from([pid]);
+
+    mp.schedule_orphan_parents(&one, peer_a.id, true, now);
+    mp.schedule_orphan_parents(&one, peer_b.id, true, now);
+    let (out_tx, _out_rx) = peer_out_channel();
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    rt.block_on(async {
+        let mut follow = PeerFollowState::new();
+        on_tx(&hub, &out_tx, &mut follow, Some(&peer_a), &low_parent)
+            .await
+            .unwrap();
+    });
+    assert!(!mp.contains(&pid));
+
+    let due = now + TXID_RELAY_DELAY_SECS;
+    assert!(
+        mp.take_due_parent_getdata(peer_a.id, due).is_empty(),
+        "peer_a already sent the rejected parent unsolicited and must not be asked again"
+    );
+    let got_b = mp.take_due_parent_getdata(peer_b.id, due);
+    assert_eq!(got_b.len(), 1);
+    assert_eq!(got_b[0].hash, pid.to_byte_array());
+}
+
 /// The parent enters while its child's admit stands still, after each of that
 /// admit's steps in turn. No later promotion looks for a child that parks
 /// after its parent's one, so the child has to go in by itself.
@@ -10618,7 +10687,7 @@ fn assert_deferred_reconsiderable_and_isolated_ask_back(
         peer_tx(mp, &p_def, 7),
         Err(AcceptError::Policy("min relay fee"))
     ));
-    mp.resolve_tx_request(&p_def_txid, &p_def.compute_wtxid(), false);
+    mp.resolve_tx_request(Some(7), &p_def_txid, &p_def.compute_wtxid(), false);
     assert!(mp.take_due_parent_getdata(8, 10_000).is_empty());
 
     // 6. Isolated local tx is asked back after an earlier fee reject; its return ends isolated sends.

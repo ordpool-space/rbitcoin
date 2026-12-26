@@ -477,7 +477,7 @@ fn indexes_match_rows_after_every_call() {
                 };
                 asked += t.take_due(peer, now, |_, _, _| have).len();
             }
-            7 => t.resolve([h, hash(next(8))], next(3) == 0),
+            7 => t.resolve(Some(peer), [h, hash(next(8))], next(3) == 0),
             8 if next(4) == 0 => t.forget_peer(peer),
             _ => now += next(25),
         }
@@ -1044,7 +1044,7 @@ fn schedule_cross_kind_notfound_recovers_and_have_drops_all_rows_in_one_pass() {
         t.note_inv(InvSource::new(2, true), h_def, 2_000, false),
         ParentNote::Deferred
     );
-    t.resolve([h_def, h_def], false);
+    t.resolve(Some(1), [h_def, h_def], false);
     assert!(t
         .take_due(2, 10_000, |_, _, _| ParentHave::Reconsiderable)
         .is_empty());
@@ -1067,7 +1067,7 @@ fn schedule_cross_kind_notfound_recovers_and_have_drops_all_rows_in_one_pass() {
         t.take_due(2, 3_002, |_, _, _| ParentHave::Need).is_empty(),
         "upgraded row stays pinned while peer 1's same-kind request is in flight"
     );
-    t.resolve([h_rel, h_rel], false);
+    t.resolve(Some(1), [h_rel, h_rel], false);
     let due = t.take_due(2, 3_002, |_, _, _| ParentHave::Need);
     assert_eq!(
         due.len(),
@@ -1166,7 +1166,7 @@ fn inflight_ordinary_txid_upgraded_to_orphan_parent_rearms_once_on_expiry_and_no
         ParentNote::RequestNow
     );
     t.schedule(hash4, 7, true, 4_001);
-    t.resolve([hash4, hash4], false);
+    t.resolve(Some(7), [hash4, hash4], false);
     assert!(
         t.take_due(7, 4_002, |_, _, _| ParentHave::Need).is_empty(),
         "resolve(false) must not re-request a tx the peer just delivered"

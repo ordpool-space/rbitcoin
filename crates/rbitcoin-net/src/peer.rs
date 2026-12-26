@@ -9631,7 +9631,7 @@ pub async fn on_tx(
                 if mp.try_contains_wtxid(&wtxid) {
                     mp.note_returned(&txid);
                 }
-                mp.resolve_tx_request(&txid, &wtxid, false);
+                mp.resolve_tx_request(from, &txid, &wtxid, false);
                 maybe_force_relay_recent_reject(hub, session, mp, txid, wtxid);
                 return Ok(());
             }
@@ -9678,7 +9678,7 @@ pub async fn on_tx(
             };
             match admitted {
                 Ok(_r) => {
-                    mp.resolve_tx_request(&txid, &wtxid, true);
+                    mp.resolve_tx_request(from, &txid, &wtxid, true);
                     if let Some(s) = session {
                         s.note_last_transaction();
                     }
@@ -9700,7 +9700,7 @@ pub async fn on_tx(
                     )
                     .then(|| mp.announcer_peers_for(&txid, &wtxid))
                     .unwrap_or_default();
-                    mp.resolve_tx_request(&txid, &wtxid, false);
+                    mp.resolve_tx_request(from, &txid, &wtxid, false);
                     match tx_accept_log(&e) {
                         TxAcceptLog::Silent => {
                             if let rbitcoin_mempool::AcceptError::Duplicate(tid) = &e {
