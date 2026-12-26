@@ -19,6 +19,10 @@ pub enum RemovalReason {
     Conflict,
     /// A conflicting admit took its place.
     Replaced { by: Txid },
+    /// The peer the pool follows answered `notfound` for it twice. Core has
+    /// no such reason: it is this node's view of a removal the peer does not
+    /// announce (expiry, size limit, or a dropped parent there).
+    PeerDropped,
 }
 
 impl RemovalReason {
@@ -31,6 +35,7 @@ impl RemovalReason {
             Self::Block => "block",
             Self::Conflict => "conflict",
             Self::Replaced { .. } => "replaced",
+            Self::PeerDropped => "peerdropped",
         }
     }
 }
