@@ -148,6 +148,7 @@ assert_ok "a failing test fails the smoke" fails_with "$json" "a test failed"
 cp "$WORK/query-suite" "$WORK/bin/rbitcoin-query-suite"
 : >"$WORK/rbitcoin-query.list"
 assert_ok "a stale filter fails against a built workspace" fails_with "$json" "stale filter"
+assert_ok "the test list goes through no here-string" test "$(grep -c '<<<' "$RUN" || true)" = "0"
 
 if [[ "$FAIL" -ne 0 ]]; then
   echo "ci-os-smoke.test.sh: $PASS passed, $FAIL failed"

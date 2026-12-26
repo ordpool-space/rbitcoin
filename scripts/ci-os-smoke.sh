@@ -147,11 +147,13 @@ run_filtered_bin() {
     echo "ci-os-smoke: failed to list tests in $pkg --test $bin" >&2
     exit 1
   fi
+  # No here-string on the list: Git Bash on Windows hangs on one a little over
+  # 65535 bytes long.
   local tests_only
-  tests_only="$(grep ': test$' <<<"$listed" || true)"
+  tests_only="$(printf '%s\n' "$listed" | grep ': test$' || true)"
   local f
   for f in "${filters[@]}"; do
-    if ! grep -Fq "$f" <<<"$tests_only"; then
+    if [[ "$tests_only" != *"$f"* ]]; then
       echo "ci-os-smoke: stale filter '$f' matches no test in $pkg --test $bin" >&2
       exit 1
     fi
