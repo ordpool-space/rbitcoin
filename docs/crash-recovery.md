@@ -460,7 +460,7 @@ Open revalidation runs in `Query::open_or_create` **before** P2P can extend tip.
   The marker rescues faults that surface after open succeeded: a torn page, a failed write or unlink, a read of a
   torn key. A published `guard/sh-*` mark left by an earlier development build is removed without being copied
   back and writes `scripthash.dirty`, so a start with the index on refuses and the operator chooses the rebuild. When
-  `scripthash.dirty` is present and the index open fails with `Corrupt` or a bad magic, a crash cut a write and the
+  `scripthash.dirty` is present and the index open fails with `Corrupt`, a bad magic or a missing file, a crash cut a write and the
   index is untrusted anyway: open writes `scripthash.rebuild`, and the index open then discards the SH files before
   it decodes them, so that start rebuilds from Class A. `RBITCOIN_SH_FORCE_REBUILD` is such a request:
   the node writes `scripthash.rebuild` before the store opens, with or without `--sh-index`. Without
