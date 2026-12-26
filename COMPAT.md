@@ -98,8 +98,8 @@ An answer the spend index serves decodes the transactions that pay the script, a
 
 | Body | Cause |
 |---|---|
-| `scripthash join exceeds --max-sh-creates (a transaction paying the script has <outputs> outputs, cap <N>)` | a transaction the answer has to decode has more than N outputs in total. It pays the script, or it pays another script with the same create list and is no row of the answer |
-| `scripthash join exceeds --max-sh-creates (at least <outputs> outputs, cap <N>)` | the transactions of a page pay the script more than N times beyond once each |
+| `scripthash join exceeds --max-sh-creates (a transaction paying the script has <outputs> outputs, cap <N>)` | a transaction the answer has to decode has more than `N × 3 × 10 / 13` outputs in total. It pays the script, or it pays another script with the same create list and is no row of the answer |
+| `scripthash join exceeds --max-sh-creates (at least <outputs> outputs, cap <N>)` | the transactions of a page pay the script more than `N × 3 × 10 / 13` times beyond once each |
 
 A page above a transaction of the first kind that pays the script ends before it with a small enough `limit`, and the rows below it are read with it as the cursor or in the other order. One that pays only another script is no cursor, and a smaller `limit` can still meet it: the rows below it are read in the other order. A transaction that only spends from the script is listed whatever its output count.
 
@@ -132,8 +132,10 @@ address/**exact** scripthash history exist so wallets, APIs, and (after 0.8)
 electrs-shaped explorers can verify and sync.
 
 `--max-sh-creates N` (default **10000**; **0** = unlimited) refuses unpaged Electrum/Esplora SH
-joins with more than N creates (transactions paying the script), more than N outputs paying
-the script, or one transaction paying the script with more than N outputs in total. Esplora answers HTTP **503**. Electrum answers the JSON-RPC error
+joins with more than N creates (transactions paying the script). Outputs have their own bound,
+`N × 3 × 10 / 13`: a create can pay the script more than once and can carry more outputs than N, so
+a join the create count admits is refused only past that many outputs paying the script, or for one
+transaction paying the script with more outputs than that in total. Esplora answers HTTP **503**. Electrum answers the JSON-RPC error
 `scripthash join exceeds --max-sh-creates`. Stats stay full when under the cap.
 
 `--heavy-sh-creates N` (default **10000**; **0** = off) runs SH joins, paged
