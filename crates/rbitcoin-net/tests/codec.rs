@@ -835,3 +835,63 @@ fn version_user_agent_rejects_oversize_before_allocating() {
         assert!(largest < 1024);
     }
 }
+
+#[test]
+fn cmpctblock_null_prefill_keeps_bounds_check_for_following_tx() {
+    let mut payload = vec![0u8; 88];
+    // 0 short ids, 2 prefilled txs
+    payload.extend_from_slice(&[0, 2]);
+    // Prefill 0: idx=0, 10-byte null tx (version=1, marker=0, flag=0, locktime=0)
+    payload.push(0);
+    payload.extend_from_slice(&1i32.to_le_bytes());
+    payload.extend_from_slice(&[0, 0]);
+    payload.extend_from_slice(&0u32.to_le_bytes());
+    // Prefill 1: idx=0, segwit tx with 1 input and huge witness count (2_000_000)
+    payload.push(0);
+    payload.extend_from_slice(&1i32.to_le_bytes());
+    payload.extend_from_slice(&[0, 1]); // segwit marker + flag
+    payload.push(1); // vin = 1
+    payload.extend_from_slice(&[0u8; 36]); // outpoint
+    payload.push(0); // script_sig len = 0
+    payload.extend_from_slice(&u32::MAX.to_le_bytes()); // sequence
+    payload.push(0); // vout = 0
+    payload.push(0xfe); // witness stack count = 2_000_000
+    payload.extend_from_slice(&2_000_000u32.to_le_bytes());
+
+    let _ = crate::alloc_count::take_largest();
+    let res = frame(*b"cmpctblock\0\0", payload).try_decode();
+    let largest = crate::alloc_count::take_largest();
+    assert!(
+        matches!(res, Err(rbitcoin_net::error::NetError::MessageTooLarge(_))),
+        "null prefill must not disable bounds check for later prefill, got {res:?}"
+    );
+    assert!(
+        largest < 4096,
+        "truncated witness after null prefill allocated {largest} bytes"
+    );
+}
+
+#[test]
+fn decode_is_cpu_heavy_covers_compact_and_large_tx_or_addr() {
+    for cmd in [*b"cmpctblock\0\0", *b"blocktxn\0\0\0\0"] {
+        assert!(
+            frame(cmd, vec![]).decode_is_cpu_heavy(),
+            "{cmd:?} must always offload decode"
+        );
+    }
+    let threshold = 1 + 64 * 36;
+    for cmd in [
+        *b"tx\0\0\0\0\0\0\0\0\0\0",
+        *b"addr\0\0\0\0\0\0\0\0",
+        *b"addrv2\0\0\0\0\0\0",
+    ] {
+        assert!(
+            !frame(cmd, vec![0u8; threshold]).decode_is_cpu_heavy(),
+            "{cmd:?} at threshold stays inline"
+        );
+        assert!(
+            frame(cmd, vec![0u8; threshold + 1]).decode_is_cpu_heavy(),
+            "{cmd:?} above threshold must offload decode"
+        );
+    }
+}

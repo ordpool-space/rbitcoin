@@ -1733,6 +1733,74 @@ async fn blocktxn_extra_compact_requires_pending_request() {
     );
 }
 
+/// Cheap (`heavy = false`) queued frames count against per-peer and global byte caps.
+/// Runs in its own process because `DECODE_Q_QUEUED_BYTES` is process-global.
+#[test]
+fn decode_queue_charges_cheap_frames_against_byte_caps() {
+    const CHILD: &str = "RBTC_DECODE_Q_GLOBAL_CHILD";
+    if std::env::var_os(CHILD).is_none() {
+        let out = std::process::Command::new(std::env::current_exe().expect("test exe"))
+            .args([
+                "--exact",
+                "peer::decode_queue_charges_cheap_frames_against_byte_caps",
+                "--test-threads=1",
+            ])
+            .env(CHILD, "1")
+            .output()
+            .expect("spawn");
+        assert!(
+            out.status.success(),
+            "{}{}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        return;
+    }
+
+    let pool = rbitcoin_net::msg_decode::blocking_pool_size();
+    let rx = || tokio::sync::oneshot::channel().1;
+    let mut q = rbitcoin_net::peer::DecodeQueue::new();
+    assert!(
+        !q.push(rx(), DECODE_Q_MAX_BYTES, false, None),
+        "exact cap must still fit"
+    );
+    assert!(
+        q.push(rx(), 1, false, None),
+        "one cheap byte past DECODE_Q_MAX_BYTES must trip the cap"
+    );
+    let _ = q.pop_front();
+    let _ = q.pop_front();
+    assert!(
+        !q.push(rx(), DECODE_Q_MAX_BYTES, false, None),
+        "pop_front must release cheap frame bytes"
+    );
+    drop(q);
+
+    // Holding `pool` queues at the per-peer cap fills the global counter;
+    // one more cheap byte from another queue must trip it, and dropping frees it.
+    let mut held = Vec::with_capacity(pool);
+    for i in 0..pool {
+        let mut q = rbitcoin_net::peer::DecodeQueue::new();
+        assert!(
+            !q.push(rx(), DECODE_Q_MAX_BYTES, false, None),
+            "queue {i} should fit at exact per-peer cap"
+        );
+        held.push(q);
+    }
+    let mut extra = rbitcoin_net::peer::DecodeQueue::new();
+    assert!(
+        extra.push(rx(), 1, false, None),
+        "one cheap byte past the global cap must trip"
+    );
+    drop(extra);
+    drop(held);
+    let mut after = rbitcoin_net::peer::DecodeQueue::new();
+    assert!(
+        !after.push(rx(), 1, false, None),
+        "Drop must release global cheap frame bytes"
+    );
+}
+
 /// One peer, then the next, on a chain that is still at genesis. A block
 /// sitting in `decode_q` holds the ping behind it, still applies when
 /// disconnect wakes the session, does not take headers sync on the way out,

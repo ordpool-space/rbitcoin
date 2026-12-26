@@ -1,0 +1,3 @@
+Security
+
+- **Close `cmpctblock` null-tx precheck bypass, bound IBD heavy decodes, and charge all decode queue bytes.** `walk_cmpctblock` now handles 10-byte null prefilled transactions so subsequent prefilled transactions keep witness/count bounds checking. `decode_is_cpu_heavy` now includes `cmpctblock`, `blocktxn`, and oversized `tx`/`addr`/`addrv2` payloads; `IbdReadCtx` drops ignored `cmpctblock`/`blocktxn`/`tx` frames after charging the rate window and gates non-solicited heavy decodes behind the reader's decode semaphore (dropping over-budget frames on the first strike). `DecodeQueue` now charges bytes for both heavy and cheap queued frames against per-peer and global caps.

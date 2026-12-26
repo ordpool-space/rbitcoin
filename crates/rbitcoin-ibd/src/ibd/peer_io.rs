@@ -399,7 +399,7 @@ pub fn getdata_on_wire_quiet(slot: &PeerSlot, now_ms: u64, stall_ms: u64) -> boo
     rate_in_window(slot, open, false).quiet(now_ms, stall_ms)
 }
 
-/// In-flight light decodes (inv, addr, tx, cmpct) per IBD peer. Not a knob.
+/// In-flight light and non-solicited heavy decodes per IBD peer. Not a knob.
 #[doc(hidden)]
 pub const LIGHT_DECODE_PERMITS: usize = 32;
 
@@ -563,7 +563,7 @@ pub fn note_solicited_block(
     true
 }
 
-/// One light-decode slot, or `None` without waiting.
+/// One decode slot (light or non-solicited heavy), or `None` without waiting.
 pub fn try_light_decode_permit(sem: &Arc<Semaphore>) -> Option<OwnedSemaphorePermit> {
     Arc::clone(sem).try_acquire_owned().ok()
 }
@@ -727,7 +727,8 @@ pub fn note_block_rx(slots: &mut [PeerSlot], peer: usize, wire_bytes: usize) {
     }
 }
 
-/// Light-decode tasks die with the reader. A dropped `JoinHandle` would detach.
+/// Light-decode and non-solicited heavy-decode tasks die with the reader.
+/// A dropped `JoinHandle` would detach.
 #[doc(hidden)]
 pub struct LightDecodes {
     pub tasks: Vec<JoinHandle<()>>,
@@ -913,8 +914,17 @@ impl IbdReadCtx {
         if frame.is_block() {
             return self.on_block(frame);
         }
-        // Headers and notfound stay on the heavy decode pool.
-        // A light frame that fits takes a permit without waiting.
+        if matches!(
+            &frame.command,
+            b"cmpctblock\0\0" | b"blocktxn\0\0\0\0" | b"tx\0\0\0\0\0\0\0\0\0\0"
+        ) {
+            return matches!(
+                self.charge_frame(frame.payload.len()),
+                RateCharge::Disconnect
+            );
+        }
+        // Heavy frames (`headers`, `notfound`, oversized `inv`/`addr`/`addrv2`)
+        // stay on the heavy decode pool. A light frame takes a permit without waiting.
         if !frame.decode_is_cpu_heavy() {
             return self.on_light(frame);
         }
@@ -990,23 +1000,47 @@ impl IbdReadCtx {
     }
 
     /// Never await a decode permit on the reader (stalls TCP). A heavy frame
-    /// takes the session window before its decode is spawned; one `headers`
-    /// reply per outstanding ask is exempt.
+    /// takes the session window and a decode permit before its decode is
+    /// spawned; an over-budget or permit-less frame is dropped instead of
+    /// decoded. One `headers` reply per outstanding ask is exempt.
     #[doc(hidden)]
     pub fn on_heavy(&mut self, frame: FramedMessage) -> bool {
         let solicited_headers = frame.is_headers() && self.headers_asks.take_reply(ibd_mono_ms());
-        if !solicited_headers && self.score_overflow(frame.payload.len()) {
-            return true;
+        if !solicited_headers {
+            match self.charge_frame(frame.payload.len()) {
+                RateCharge::Disconnect => return true,
+                RateCharge::Over => return false,
+                RateCharge::Fits => {}
+            }
         }
+        let permit = if solicited_headers {
+            None
+        } else {
+            let Some(p) = try_light_decode_permit(&self.light_decode) else {
+                return false;
+            };
+            Some(p)
+        };
         let id = self.id;
         let net = self.net;
         let sinks_ok = self.sinks.clone();
         let sinks_err = self.sinks.clone();
-        spawn_decode_then_with_err(
-            frame,
-            move |msg| on_heavy_decoded(id, net, &sinks_ok, solicited_headers, msg),
-            move |err| on_heavy_err(id, &sinks_err, err),
-        );
+        if let Some(permit) = permit {
+            let task = tokio::spawn(async move {
+                let _permit = permit;
+                match rbitcoin_net::msg_decode::decode_framed_offload(frame).await {
+                    Ok(msg) => on_heavy_decoded(id, net, &sinks_ok, solicited_headers, msg),
+                    Err(err) => on_heavy_err(id, &sinks_err, err),
+                }
+            });
+            self.light.push(task);
+        } else {
+            spawn_decode_then_with_err(
+                frame,
+                move |msg| on_heavy_decoded(id, net, &sinks_ok, solicited_headers, msg),
+                move |err| on_heavy_err(id, &sinks_err, err),
+            );
+        }
         false
     }
 
