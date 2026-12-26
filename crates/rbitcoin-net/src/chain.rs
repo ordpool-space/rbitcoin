@@ -1963,7 +1963,8 @@ impl ChainHub {
     /// at the active chain, falls through to the stored-header walk to resolve
     /// the new ancestor's work. Returns `None` on missing parents, invalid
     /// claimed PoW, store faults, or corrupt cycles.
-    pub(crate) fn exact_stored_header_work(&self, hash: &BlockHash) -> Option<Work> {
+    #[doc(hidden)]
+    pub fn exact_stored_header_work(&self, hash: &BlockHash) -> Option<Work> {
         const SIDE_WORK_CACHE_CAP: usize = 65_536;
         const SIDE_WORK_CACHE_STRIDE: usize = 64;
         let max_steps = (self.query.store().header_count() as usize)

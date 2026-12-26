@@ -2937,7 +2937,11 @@ pub fn short_below_floor(st: &IbdWorkState, hub: &ChainHub, headers: &[Header]) 
     {
         return false;
     }
-    let after = work_at(st, hub, headers[0].prev_blockhash)
+    let prev = headers[0].prev_blockhash;
+    // A stored side header is off the walk, but its own work is exact. The
+    // walk tip stands in only for a parent this node has never stored.
+    let after = work_at(st, hub, prev)
+        .or_else(|| hub.exact_stored_header_work(&prev))
         .map(|parent| chain_work_after(parent, headers))
         .unwrap_or_else(|| Work::from_be_bytes(st.header_walk.tip_work()));
     below_floor(hub, &after.to_be_bytes())
