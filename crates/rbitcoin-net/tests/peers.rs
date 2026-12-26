@@ -748,6 +748,31 @@ fn session_heartbeat_replaces_stalled_headers_sync_peer_only_with_another_prefer
     );
 }
 
+/// A heartbeat that began before `setmocktime` moved the clock back judges
+/// a connecting peer by the clock it has now, not by the later time it
+/// started with.
+#[test]
+fn a_heartbeat_across_a_clock_set_back_keeps_a_connecting_peer() {
+    let hub = PeerHub::new();
+    let a = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 1);
+    hub.set_mock_now(1_700_000_000);
+    let p = hub.register_connecting(a, a, true, PeerConnType::Inbound);
+    let table = hub.live.write().unwrap();
+    hub.mock_now.store(1_700_001_000, Ordering::Release);
+    std::thread::scope(|s| {
+        let beat = s.spawn(|| hub.on_session_heartbeat());
+        // The beat waits for the peer table held above.
+        std::thread::sleep(std::time::Duration::from_millis(50));
+        assert!(!beat.is_finished());
+        hub.mock_now.store(1_700_000_000, Ordering::Release);
+        drop(table);
+    });
+    assert!(!p.stop.load(Ordering::SeqCst));
+    assert!(hub.get(p.id).is_some());
+    hub.set_mock_now(1_700_001_000);
+    assert!(p.stop.load(Ordering::SeqCst), "the timeout still applies");
+}
+
 #[test]
 fn noban_headers_timeout_clears_awaiting_so_a_new_getheaders_can_send() {
     pin_noban_headers_timeout_keep(true);

@@ -4419,7 +4419,7 @@ impl PeerHub {
     pub fn on_session_heartbeat(&self) {
         let now = self.now_secs();
         self.check_headers_sync_timeouts(now);
-        self.check_handshake_timeouts(now);
+        self.check_handshake_timeouts();
     }
 
     pub fn handshake_timed_out(&self, peer: &LivePeer, now: u64) -> bool {
@@ -4429,9 +4429,13 @@ impl PeerHub {
         now.saturating_sub(peer.connected_at_secs()) >= self.peer_timeout_secs()
     }
 
-    pub fn check_handshake_timeouts(&self, now: u64) {
-        let mut timed_out: Vec<Arc<LivePeer>> = self
-            .live_peers()
+    /// The clock is read after the peers are listed. A peer that registers
+    /// after `setmocktime` moved the clock back would look timed out against
+    /// a reading from before the move.
+    pub fn check_handshake_timeouts(&self) {
+        let live = self.live_peers();
+        let now = self.now_secs();
+        let mut timed_out: Vec<Arc<LivePeer>> = live
             .into_iter()
             .filter(|p| self.handshake_timed_out(p, now))
             .collect();
