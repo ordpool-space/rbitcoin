@@ -858,7 +858,7 @@ where
                             "{peer} mempool announce lagged ({skipped})"
                         );
                         if let Some(mp) = &mempool {
-                            // Resubscribe before reading the pool: `publish_announce`
+                            // Resubscribe before reading the pool: `emit_announce`
                             // sends after the pool updates, so earlier accepts are
                             // already visible and dropping the stale tail prevents a
                             // single concurrent accept from triggering `Lagged(1)`.

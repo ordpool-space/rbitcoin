@@ -8873,6 +8873,134 @@ fn a_parked_tree_does_not_hold_the_peer_that_delivers_its_parent() {
     assert_eq!((stuck, mp.orphan_count()), (0, 0));
 }
 
+/// A subscriber woken by `MempoolAnnounce` must already see `inner` unlocked
+/// and the tx enqueued in `inv_buckets`, so `queue_due_tx_invs` counts it in
+/// `inv_to_send` on the first wake without waiting for a heartbeat.
+#[test]
+fn announce_fires_after_inner_unlock_and_inv_enqueue() {
+    use bitcoin::p2p::address::Address;
+    use bitcoin::p2p::message_network::VersionMessage;
+    use bitcoin::p2p::ServiceFlags;
+    use rbitcoin_net::peer::queue_due_tx_invs;
+    use rbitcoin_net::peers::{CappedSet, PeerConnType, PeerHub};
+    use std::future::Future;
+    use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+    use std::sync::Mutex;
+    use std::task::{Context, Poll, Wake, Waker};
+
+    struct Probe {
+        hub: Arc<rbitcoin_net::chain::ChainHub>,
+        mp: Arc<MempoolHub>,
+        inbound: Arc<rbitcoin_net::peers::LivePeer>,
+        out_tx: rbitcoin_net::send_queue::PeerOutTx,
+        target: Mutex<Option<Txid>>,
+        seen: Mutex<Vec<(Txid, bool, usize)>>,
+    }
+    impl Wake for Probe {
+        fn wake(self: Arc<Self>) {
+            let Some(txid) = *self.target.lock().unwrap() else {
+                return;
+            };
+            let unlocked = self.mp.try_get_tx(&txid).is_some();
+            queue_due_tx_invs(
+                &self.hub,
+                self.inbound.as_ref(),
+                &CappedSet::new(),
+                &self.out_tx,
+            );
+            let queued = self.inbound.snapshot(0).inv_to_send as usize;
+            self.seen.lock().unwrap().push((txid, unlocked, queued));
+        }
+    }
+
+    let (_store, q, cbs) = copy_maturity_pad(3);
+    let q = match Arc::try_unwrap(q) {
+        Ok(q) => q,
+        Err(_) => panic!("pad query is not shared"),
+    };
+    let hub = rbitcoin_net::testutil::regtest_hub(q);
+    hub.finished_ibd.store(true, Ordering::Release);
+    let (_dir, mp) = open_relay_hub(Arc::clone(&hub.query));
+    if hub.attach_mempool(Arc::clone(&mp)).is_err() {
+        panic!("mempool already attached");
+    }
+    let peers = PeerHub::new();
+    let addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(10, 0, 0, 9)), 18444);
+    let ver = VersionMessage {
+        version: 70016,
+        services: ServiceFlags::NETWORK,
+        timestamp: 0,
+        receiver: Address::new(&addr, ServiceFlags::NONE),
+        sender: Address::new(&addr, ServiceFlags::NONE),
+        nonce: 1,
+        user_agent: "/rbitcoin:test/".into(),
+        start_height: 0,
+        relay: true,
+    };
+    let now = mp.relay_now_secs();
+    let single = spend_true(cbs[0], 1_000, op_true_script());
+    let pkg_parent = spend_true(cbs[1], 1_000, op_true_script());
+    let pkg_child = spend_vout(
+        OutPoint::new(pkg_parent.compute_txid(), 0),
+        pkg_parent.output[0].value.to_sat() - 1_000,
+    );
+    let inbound = peers.register(addr, addr, &ver, true, PeerConnType::Inbound);
+    inbound.set_inv_gen_floor(mp.next_accept_gen());
+    let (out_tx, _out_rx) = peer_out_channel();
+    mp.note_mock_now(now + 60);
+
+    let probe = Arc::new(Probe {
+        hub: Arc::new(hub),
+        mp: Arc::clone(&mp),
+        inbound: Arc::clone(&inbound),
+        out_tx,
+        target: Mutex::new(None),
+        seen: Mutex::new(Vec::new()),
+    });
+    let waker = Waker::from(Arc::clone(&probe));
+    let mut cx = Context::from_waker(&waker);
+    let mut ann_rx = mp.subscribe_announces();
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+
+    // 1. Single-tx commit (`commit_sampled_inner`).
+    *probe.target.lock().unwrap() = Some(single.compute_txid());
+    {
+        let mut fut = std::pin::pin!(ann_rx.recv());
+        assert!(matches!(fut.as_mut().poll(&mut cx), Poll::Pending));
+        rt.block_on(async {
+            mp.broadcast_local_unbroadcast_async(single.clone(), None)
+                .await
+                .expect("single admit");
+        });
+        assert!(matches!(fut.as_mut().poll(&mut cx), Poll::Ready(Ok(_))));
+    }
+    // 2. Package submit (`submit_package_rpc_eval_work`).
+    let mut pkg_rx = mp.subscribe_announces();
+    *probe.target.lock().unwrap() = Some(pkg_parent.compute_txid());
+    {
+        let mut fut = std::pin::pin!(pkg_rx.recv());
+        assert!(matches!(fut.as_mut().poll(&mut cx), Poll::Pending));
+        rt.block_on(async {
+            let res = mp
+                .submit_package_rpc_eval_async(vec![pkg_parent.clone(), pkg_child.clone()], true)
+                .await;
+            assert!(res.rows.iter().all(|r| r.result.is_ok()));
+        });
+        assert!(matches!(fut.as_mut().poll(&mut cx), Poll::Ready(Ok(_))));
+    }
+    let seen = probe.seen.lock().unwrap().clone();
+    assert_eq!(
+        seen,
+        vec![
+            (single.compute_txid(), true, 1),
+            (pkg_parent.compute_txid(), true, 3),
+        ]
+    );
+}
+
 /// The parent enters while its child's admit stands still, after each of that
 /// admit's steps in turn. No later promotion looks for a child that parks
 /// after its parent's one, so the child has to go in by itself.
