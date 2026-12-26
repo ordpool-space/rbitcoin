@@ -144,6 +144,12 @@ async fn wallet_pages_after_txid(addr: SocketAddr, sh1: &str) {
     }
     let (st, body) = http_get(addr, &format!("/scripthash/{sh1}/txs?after_txid=zz")).await;
     assert_eq!(st, 422, "{body}");
+    // `/txs/chain` takes its cursor in the path. Ignored, the parameter would
+    // make every page of a walk the first one.
+    let (st, body) =
+        http_get(addr, &format!("/scripthash/{sh1}/txs/chain?after_txid={t3}")).await;
+    assert_eq!(st, 400, "{body}");
+    assert!(body.contains("use /txs/chain/:last_seen_txid"), "{body}");
     let (st, body) = http_get(addr, &format!("/scripthash/{sh1}/txs/chain/{t3}")).await;
     assert_eq!(st, 200, "{body}");
     let page: Vec<Value> = serde_json::from_str(&body).unwrap();
