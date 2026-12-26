@@ -1,0 +1,3 @@
+Changed
+
+- **Outputs paying a script have their own bound, `--max-sh-creates × 3 × 10 / 13`, instead of the create cap itself.** A scripthash read is admitted on its transaction count, but a transaction can pay the script more than once and can carry more outputs than the cap, so checking outputs against the cap refused scripts that the create cap admits: an address paid by batched payouts, or an address paid once by one large transaction. The outputs paying the script, those beyond the first of each transaction on a short page, and the outputs of one transaction are now held to the entry bound the spend index already puts on its unpaged answers. The texts are the same and still name the flag's value as `cap`.

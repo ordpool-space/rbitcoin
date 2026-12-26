@@ -355,17 +355,18 @@ fn a_page_on_a_shared_list_adds_its_rows_to_the_decoded_outputs() {
     }
 }
 
-/// A create on a shared list with more outputs than the cap is refused from
-/// its `create.loc` row, before its body is decoded.
+/// A create on a shared list with more outputs than the outputs bound is
+/// refused from its `create.loc` row, before its body is decoded.
 #[test]
 fn a_page_on_a_shared_list_refuses_a_transaction_past_the_cap() {
-    let (_dir, q) = shared_with_wide("shsb-wide", 1, T);
+    let bound = u32::try_from(rbitcoin_query::scripthash::sh_outputs_bound(T)).unwrap();
+    let (_dir, q) = shared_with_wide("shsb-wide", 1, bound);
     let _ = q.sample_reset_sh_decode_wave_peak();
     let r = reader_page_of_p(&q, 2);
     assert!(
         matches!(
             r,
-            Err(QueryError::ShTxOutputsCap { outputs, cap }) if outputs == T + 1 && cap == T
+            Err(QueryError::ShTxOutputsCap { outputs, cap }) if outputs == bound + 1 && cap == T
         ),
         "{r:?}"
     );
