@@ -3278,6 +3278,8 @@ pub struct PageParams {
     pub limit: Option<String>,
     pub order: Option<String>,
     pub offset: Option<String>,
+    /// Only for `/txs/chain` to refuse it ([`parse_chain_params`]).
+    pub after_txid: Option<String>,
 }
 
 /// Largest `limit` of the full-transaction pages (`/txs`, `/txs/chain`):
@@ -3371,7 +3373,9 @@ fn parse_limit_order(q: &PageParams, max: usize) -> Result<PageSpec, Response> {
 }
 
 /// [`parse_page_params`] of `/txs/chain`, the one route with an `offset`
-/// ([`parse_chain_offset`]).
+/// ([`parse_chain_offset`]). Its cursor is in the path: `after_txid`, the
+/// cursor of `/txs` and `/txs/summary`, is a 400 here, as every page of a
+/// walk that sends it would otherwise be the first one.
 #[allow(clippy::result_large_err)] // axum Response
 #[doc(hidden)]
 pub fn parse_chain_params(
@@ -3379,6 +3383,11 @@ pub fn parse_chain_params(
     q: &PageParams,
     cursor: bool,
 ) -> Result<PageSpec, Response> {
+    if q.after_txid.is_some() {
+        return Err(bad_request(
+            "after_txid is not a parameter of /txs/chain; use /txs/chain/:last_seen_txid",
+        ));
+    }
     let mut spec = parse_limit_order(q, HISTORY_TXS_MAX_LIMIT)?;
     spec.offset = parse_chain_offset(st, q.offset.as_deref(), cursor)?;
     Ok(spec)

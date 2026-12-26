@@ -907,6 +907,7 @@ This row covers stats + `/utxo` + `/txs` + `/txs/mempool` + `/txs/chain[/:last_s
 `/utxo` matches Electrum listunspent (mempool funding + drop mempool-spent confirmed).
 `/txs` and `/txs/mempool` use full Esplora tx JSON for mempool-only rows (wire from the hub).
 `?after_txid=` on `/txs` and `/txs/summary` skips through that tx (mempool then chain).
+On `/txs/chain`, whose cursor is in the path, it is **400** `after_txid is not a parameter of /txs/chain; use /txs/chain/:last_seen_txid`.
 Without `limit`, `/txs` answers at most 50 rows in all, its mempool rows first and confirmed rows after them up to that total, as mempool/electrs `e55bd2a` answers its `max_txs` default (`--rest-default-max-mempool-txs` 50, `src/config.rs:253-257`, `src/rest.rs:1011-1020`): 50 mempool rows leave no confirmed row, and a confirmed cursor gives 50 confirmed rows. Blockstream/electrs `a5e1bd6` answers up to 50 mempool rows plus 25 confirmed rows (`src/rest.rs:1428-1436`). `/txs/chain` stays 25 rows.
 Unknown or unparseable → **422** `after_txid not found`.
 A mempool-only cursor past the first 50 mempool rows returns the confirmed page.
