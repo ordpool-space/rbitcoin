@@ -1680,10 +1680,12 @@ fn restart_restores_the_checkpoint_skip_and_garbage_does_not() {
     floor[31] = 1;
     hub.milestone = milestone(2, h2.block_hash(), floor);
     let (mut st, _rx0) = single_slot_state(gen);
+    assert!(send_getheaders(&mut st, &hub).unwrap());
     apply(&mut st, &hub, 0, vec![h1]);
     fill_to_cap(&mut st);
     assert!(send_getheaders(&mut st, &hub).unwrap());
     apply(&mut st, &hub, 0, vec![h2, h3]);
+    save_adopt(&mut st, &hub);
     assert!(skips(&hub, 1, h1.block_hash().as_byte_array()));
     assert!(
         hub.query
@@ -1820,10 +1822,7 @@ fn adopt_resume_failure_below_base_and_failed_adopt_renote() {
     st2.height_to_hash
         .insert(2, BlockHash::from_byte_array([0x22; 32]));
     assert!(!restore_adopt(&mut st2, &hub2));
-    assert_eq!(
-        hub2.query.milestone_header_at(1),
-        Some(h1.block_hash().to_byte_array())
-    );
+    assert_eq!(hub2.query.milestone_header_at(1), None);
     assert_eq!(hub2.query.milestone_header_at(2), None);
     assert!(!skips(&hub2, 1, h1.block_hash().as_byte_array()));
 }
@@ -8573,6 +8572,15 @@ fn check_hw_unproven_bounds_and_sibling_walk_past() {
     renote_stored_path(&st_u, &hub);
     assert_eq!(
         hub.query.milestone_header_at(1),
+        None,
+        "unrelated checkpoint must not prove stored child"
+    );
+    st_u.header_walk
+        .checkpoints
+        .push(mark_checkpoint(child.block_hash(), 1));
+    renote_stored_path(&st_u, &hub);
+    assert_eq!(
+        hub.query.milestone_header_at(1),
         Some(child.block_hash().to_byte_array())
     );
 }
@@ -9068,4 +9076,258 @@ fn catch_up_ends_on_a_heavier_chain_that_ends_below_the_ready_bodies() {
         st.max_ordered_height
     );
     assert_eq!(st.max_ordered_height, 3, "the new path ends at 3");
+}
+
+#[test]
+fn unlinked_and_unproved_refills_do_not_store_or_note_milestone() {
+    let (_dir, mut hub, gen) = hw_hub("sec-p01-milestone-unlinked");
+    let a1 = mine(gen, 1);
+    let a2 = mine(a1.block_hash(), 2);
+    let a3 = mine(a2.block_hash(), 3);
+    let a4 = mine(a3.block_hash(), 4);
+    let evil_h2 = mine(a1.block_hash(), 91);
+    let evil_h3 = mine(evil_h2.block_hash(), 92);
+    let unlinked = mine(gen, 99);
+    let mut floor = [0u8; 32];
+    floor[31] = 1;
+    hub.milestone = milestone(4, a4.block_hash(), floor);
+    let (mut st, _rx0) = single_slot_state(gen);
+    hub.ensure_headers_batch(&[a1]).unwrap();
+    st.header_walk.origin = true;
+    st.header_walk.base_hash = Some(gen);
+    st.header_walk.base_height = 0;
+    st.header_walk.base_work = hub.chain_work().unwrap().to_be_bytes();
+    st.header_walk.tip.hash = Some(a4.block_hash());
+    st.header_walk.tip.height = 4;
+    st.header_walk.tip.height_wide = 4;
+    st.header_walk.tip.work = [a1, a2, a3, a4]
+        .iter()
+        .fold(hub.chain_work().unwrap(), |w, h| w + h.work());
+    st.header_walk.proven = true;
+    st.header_walk
+        .checkpoints
+        .push(mark_checkpoint(a4.block_hash(), 4));
+    st.header_walk.tip.milestone_hash = Some(a4.block_hash());
+    hub.query
+        .note_milestone_header(4, a4.block_hash().to_byte_array());
+    st.record_height(a1.block_hash(), 1);
+    st.height_to_hash.insert(1, a1.block_hash());
+    st.ordered.push_back(a1.block_hash());
+    st.ordered_set.insert(a1.block_hash());
+
+    let before = hub.query.store().header_count();
+    apply(&mut st, &hub, 0, vec![evil_h2, unlinked]);
+    assert_eq!(
+        hub.query.store().header_count(),
+        before,
+        "unlinked batch extending stored top must not be stored"
+    );
+    assert_eq!(
+        hub.query.milestone_header_at(2),
+        None,
+        "unlinked batch must not populate milestone path"
+    );
+    assert!(!skips(&hub, 2, evil_h2.block_hash().as_byte_array()));
+
+    let before_fork = hub.query.store().header_count();
+    apply(&mut st, &hub, 0, vec![evil_h2, evil_h3, unlinked]);
+    assert_eq!(
+        hub.query.store().header_count(),
+        before_fork,
+        "unlinked fork batch must be dropped without storing prefix"
+    );
+
+    apply(&mut st, &hub, 0, vec![evil_h2]);
+    assert_eq!(
+        hub.query.milestone_header_at(2),
+        None,
+        "unproved short refill must not populate milestone path"
+    );
+    assert!(!skips(&hub, 2, evil_h2.block_hash().as_byte_array()));
+
+    let (_dir2, mut hub2, gen2) = hw_hub("sec-p01-checkpoint-proves");
+    let g1 = mine(gen2, 11);
+    let g2 = mine(g1.block_hash(), 12);
+    let g3 = mine(g2.block_hash(), 13);
+    hub2.milestone = milestone(3, g3.block_hash(), floor);
+    let (mut st2, _rx2) = single_slot_state(gen2);
+    hub2.ensure_headers_batch(&[g1]).unwrap();
+    st2.header_walk.origin = true;
+    st2.header_walk.base_hash = Some(gen2);
+    st2.header_walk.base_height = 0;
+    st2.header_walk.base_work = hub2.chain_work().unwrap().to_be_bytes();
+    st2.header_walk.tip.hash = Some(g3.block_hash());
+    st2.header_walk.tip.height = 3;
+    st2.header_walk.tip.height_wide = 3;
+    st2.header_walk.tip.work = [g1, g2, g3]
+        .iter()
+        .fold(hub2.chain_work().unwrap(), |w, h| w + h.work());
+    st2.header_walk.proven = true;
+    st2.header_walk
+        .checkpoints
+        .push(mark_checkpoint(g3.block_hash(), 3));
+    st2.header_walk.tip.milestone_hash = Some(g3.block_hash());
+    hub2.query
+        .note_milestone_header(3, g3.block_hash().to_byte_array());
+    st2.record_height(g1.block_hash(), 1);
+    st2.height_to_hash.insert(1, g1.block_hash());
+    st2.ordered.push_back(g1.block_hash());
+    st2.ordered_set.insert(g1.block_hash());
+
+    apply(&mut st2, &hub2, 0, vec![g2, g3]);
+    assert_eq!(
+        hub2.query.milestone_header_at(2),
+        Some(g2.block_hash().to_byte_array()),
+        "checkpoint-proven refill must note milestone path"
+    );
+    assert!(skips(&hub2, 2, g2.block_hash().as_byte_array()));
+}
+
+#[test]
+fn pre_proven_refill_restart_and_solicited_unlinked_stay_unproved() {
+    let mut high_floor = [0u8; 32];
+    high_floor[31] = 1;
+    // Pre-proven short refill must not poison milestone path once the walk hits anchor.
+    let (_dir3, mut hub3, gen3) = hw_hub("sec-p01-pre-proven-refill");
+    let p1 = mine(gen3, 21);
+    let p2 = mine(p1.block_hash(), 22);
+    let p3 = mine(p2.block_hash(), 23);
+    let p4 = mine(p3.block_hash(), 24);
+    let p5 = mine(p4.block_hash(), 25);
+    let evil2 = mine(p1.block_hash(), 97);
+    hub3.milestone = milestone(5, p5.block_hash(), high_floor);
+    let (mut st3, _rx3) = single_slot_state(gen3);
+    apply(&mut st3, &hub3, 0, vec![p1]);
+    fill_to_cap(&mut st3);
+    assert!(send_getheaders(&mut st3, &hub3).unwrap());
+    apply(&mut st3, &hub3, 0, vec![p2, p3]);
+    st3.ordered.clear();
+    st3.ordered_set.clear();
+    st3.ordered.push_back(p1.block_hash());
+    st3.ordered_set.insert(p1.block_hash());
+    apply(&mut st3, &hub3, 0, vec![evil2]);
+    assert_eq!(
+        hub3.query.milestone_header_at(2),
+        None,
+        "pre-proven short refill must not note milestone path"
+    );
+    fill_to_cap(&mut st3);
+    assert!(send_getheaders(&mut st3, &hub3).unwrap());
+    apply(&mut st3, &hub3, 0, vec![p4, p5]);
+    assert_eq!(
+        hub3.query.milestone_header_at(2),
+        None,
+        "reaching anchor later must not validate an unproven short refill"
+    );
+    assert!(!skips(&hub3, 2, evil2.block_hash().as_byte_array()));
+    assert!(
+        skips(&hub3, 1, p1.block_hash().as_byte_array()),
+        "proved ancestor below the lookahead must skip scripts"
+    );
+
+    // Restart / reseed with evil2 stored must not poison milestone path (both
+    // when header.adopt already latched anchor and when saved before anchor).
+    save_adopt(&mut st3, &hub3);
+    let mut st3_re = IbdWorkState::new(Vec::new(), hub3.tip_hash(), hub3.tip_height());
+    hub3.query.clear_milestone_path_above(0);
+    assert!(restore_adopt(&mut st3_re, &hub3));
+    rbitcoin_ibd::ibd::path::seed_work_path_from_store(&mut st3_re, &hub3);
+    assert_eq!(
+        hub3.query.milestone_header_at(2),
+        None,
+        "restart/reseed with latched anchor must not note unproven evil2"
+    );
+    assert!(!skips(&hub3, 2, evil2.block_hash().as_byte_array()));
+
+    // Pre-anchor save: renote_stored_path with milestone_hash == None, then anchor reached.
+    let (_dir4, mut hub4, gen4) = hw_hub("sec-p01-pre-anchor-restart");
+    let q1 = mine(gen4, 31);
+    let q2 = mine(q1.block_hash(), 32);
+    let q3 = mine(q2.block_hash(), 33);
+    let q4 = mine(q3.block_hash(), 34);
+    let q_evil2 = mine(q1.block_hash(), 98);
+    hub4.milestone = milestone(4, q4.block_hash(), high_floor);
+    let (mut st4, _rx4) = single_slot_state(gen4);
+    assert!(send_getheaders(&mut st4, &hub4).unwrap());
+    apply(&mut st4, &hub4, 0, vec![q1]);
+    fill_to_cap(&mut st4);
+    assert!(send_getheaders(&mut st4, &hub4).unwrap());
+    apply(&mut st4, &hub4, 0, vec![q2, q3]);
+    st4.ordered.clear();
+    st4.ordered_set.clear();
+    st4.ordered.push_back(q1.block_hash());
+    st4.ordered_set.insert(q1.block_hash());
+    apply(&mut st4, &hub4, 0, vec![q_evil2]);
+    save_adopt(&mut st4, &hub4);
+    let mut st4_re = IbdWorkState::new(Vec::new(), hub4.tip_hash(), hub4.tip_height());
+    hub4.query.clear_milestone_path_above(0);
+    assert!(restore_adopt(&mut st4_re, &hub4));
+    assert!(st4_re.header_walk.milestone_hash().is_none());
+    rbitcoin_ibd::ibd::path::seed_work_path_from_store(&mut st4_re, &hub4);
+    let (slot4, _rx4_re) = slot(0);
+    st4_re.slots.push(slot4);
+    fill_to_cap(&mut st4_re);
+    assert!(send_getheaders(&mut st4_re, &hub4).unwrap());
+    apply(&mut st4_re, &hub4, 0, vec![q4]);
+    assert_eq!(
+        hub4.query.milestone_header_at(2),
+        None,
+        "pre-anchor restart/reseed followed by anchor must not validate q_evil2"
+    );
+    assert!(!skips(&hub4, 2, q_evil2.block_hash().as_byte_array()));
+
+    // Solicited unlinked reply retires the peer from the walk and clears reserved.
+    let (_dir5, mut hub5, gen5) = hw_hub("sec-p01-solicited-unlinked");
+    hub5.milestone = milestone(4, q4.block_hash(), high_floor);
+    let (mut st5, _rx5) = single_slot_state(gen5);
+    assert!(send_getheaders(&mut st5, &hub5).unwrap());
+    st5.header_walk.reserved = Some(0);
+    apply(&mut st5, &hub5, 0, vec![q1, q4]);
+    assert!(
+        st5.header_walk.walk_quiet.contains(&0),
+        "solicited unlinked reply must quiet the peer"
+    );
+    assert_eq!(
+        st5.header_walk.reserved, None,
+        "solicited unlinked reply must clear reservation"
+    );
+}
+
+#[test]
+fn renote_far_anchor_notes_stored_chain_ascending() {
+    let (_dir, mut hub, gen) = hw_hub("sec-p01-far-anchor-renote");
+    let anchor_h = 300_000u32;
+    let anchor = BlockHash::from_byte_array([0xab; 32]);
+    let mut floor = [0u8; 32];
+    floor[31] = 1;
+    hub.milestone = milestone(anchor_h, anchor, floor);
+    hub.query
+        .note_milestone_header(anchor_h, anchor.to_byte_array());
+
+    let (mut st, _rx) = single_slot_state(gen);
+    let mut prev = gen;
+    let mut headers = Vec::with_capacity(200);
+    for h in 1u32..=200 {
+        let hdr = mine(prev, h);
+        prev = hdr.block_hash();
+        st.record_height(prev, h);
+        st.note_path_prev(prev, hdr.prev_blockhash);
+        headers.push(hdr);
+    }
+    hub.ensure_headers_batch(&headers).unwrap();
+    st.header_walk.checkpoints.push(mark_checkpoint(prev, 200));
+
+    renote_stored_path(&st, &hub);
+    assert_eq!(
+        hub.query.milestone_header_at(1),
+        Some(headers[0].block_hash().to_byte_array())
+    );
+    assert_eq!(
+        hub.query.milestone_header_at(200),
+        Some(prev.to_byte_array())
+    );
+    assert_eq!(
+        hub.query.milestone_header_at(anchor_h),
+        Some(anchor.to_byte_array())
+    );
 }

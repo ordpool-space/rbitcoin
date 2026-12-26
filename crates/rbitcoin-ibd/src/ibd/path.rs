@@ -174,8 +174,8 @@ pub fn install_resume(
         t0.elapsed()
     );
     plant_valid_tip_child(st, hub);
-    // The anchor was restored before these rows were queued. Note the linked
-    // prefix so script checks turn back off.
+    // Note stored headers only when they link backward from a walk checkpoint
+    // or the milestone anchor.
     super::header_walk::renote_stored_path(st, hub);
 }
 
