@@ -4365,7 +4365,7 @@ fn parent_getdata_inbound_delay_and_resolve_tx_request() {
     let one = BTreeSet::from([txid]);
     hub.schedule_orphan_parents(&one, 2, false, t0);
     assert!(hub.take_due_parent_getdata(2, due).is_empty());
-    hub.resolve_tx_request(&txid, &wtxid, false);
+    hub.resolve_tx_request(Some(1), &txid, &wtxid, false);
     hub.schedule_orphan_parents(&one, 2, false, due);
     let got =
         hub.take_due_parent_getdata(2, due + NONPREF_PEER_TX_DELAY_SECS + TXID_RELAY_DELAY_SECS);
@@ -8851,12 +8851,19 @@ fn a_parked_tree_does_not_hold_the_peer_that_delivers_its_parent() {
         .unwrap();
     rt.block_on(async {
         let mut follow = PeerFollowState::new();
-        for tx in [&parent, &next] {
+        for (i, tx) in [&parent, &next].into_iter().enumerate() {
             on_tx(&hub, &out_tx, &mut follow, Some(&peer), tx)
                 .await
                 .unwrap();
             assert!(mp.contains(&tx.compute_txid()));
             assert_ne!(mp.orphan_count(), 0, "it waited for the parked tree");
+            if i == 0 {
+                let inline_other = tree
+                    .iter()
+                    .filter(|t| mp.contains(&t.compute_txid()))
+                    .count();
+                assert_eq!(inline_other, 0, "other peer's orphans ran inline");
+            }
         }
         for tx in &late {
             on_tx(&hub, &out_tx, &mut follow, Some(&peer), tx)
@@ -8871,6 +8878,366 @@ fn a_parked_tree_does_not_hold_the_peer_that_delivers_its_parent() {
     let stuck = tree.iter().chain(&late);
     let stuck = stuck.filter(|tx| !mp.contains(&tx.compute_txid())).count();
     assert_eq!((stuck, mp.orphan_count()), (0, 0));
+}
+
+/// Orphans announced by the same peer that delivers the parent promote inline
+/// (across levels, up to the cap) before `on_tx` returns so `send_and_ping` sees
+/// them admitted. Excess own orphans, co-announced fee-failed orphans paired by
+/// another peer, and other peers' orphans stay deferred to `OrphanTurn::Shared`.
+#[test]
+fn own_orphans_promote_inline_up_to_cap() {
+    use rbitcoin_net::peer::{on_tx, PeerFollowState};
+    const CAP_BRANCHES: u32 = 14;
+    let RelayNode {
+        _store,
+        _mp_dir,
+        hub,
+        mp,
+        peer,
+        _peers,
+        cbs,
+    } = relay_node_with_peer();
+    let other = peer.id + 1;
+
+    // 1. Mixed parent: `peer` + `other` co-announce low-fee `low_x` while
+    //    `other` also parks paying sibling `pay_y` spending both `mixed_parent`
+    //    and `low_x`. Inline pass must not drop `low_x` or run `pay_y`.
+    let mixed_parent = v2_spend(
+        &[OutPoint::new(cbs[0], 0)],
+        vec![
+            pay_true(COINBASE_SAT / 2),
+            pay_true(COINBASE_SAT / 2 - 1_000),
+        ],
+    );
+    let low_x = spend_vout(
+        OutPoint::new(mixed_parent.compute_txid(), 0),
+        COINBASE_SAT / 2 - 1,
+    );
+    let pay_y = v2_spend(
+        &[
+            OutPoint::new(mixed_parent.compute_txid(), 1),
+            OutPoint::new(low_x.compute_txid(), 0),
+        ],
+        vec![pay_true(COINBASE_SAT - 10_000)],
+    );
+    for (who, orphan) in [(peer.id, &low_x), (other, &low_x), (other, &pay_y)] {
+        let _ = mp.admit_from(orphan, TxOrigin::Relay(Some(who)));
+    }
+
+    // 2. Two-level own tree: 14 children + 14 grandchildren = 28 own orphans.
+    //    Exactly `MAX_PACKAGE_COUNT` (25: 14 children + 11 grandchildren) promote
+    //    inline, leaving 3 parent txids pushed back for the background `Shared` pass.
+    let each = COINBASE_SAT / u64::from(CAP_BRANCHES) - 1_000;
+    let cap_parent = v2_spend(
+        &[OutPoint::new(cbs[1], 0)],
+        (0..CAP_BRANCHES).map(|_| pay_true(each)).collect(),
+    );
+    let cap_children: Vec<Transaction> = (0..CAP_BRANCHES)
+        .map(|vout| spend_vout(OutPoint::new(cap_parent.compute_txid(), vout), each - 1_000))
+        .collect();
+    let cap_grandchildren: Vec<Transaction> = cap_children
+        .iter()
+        .map(|c| spend_vout(OutPoint::new(c.compute_txid(), 0), each - 2_000))
+        .collect();
+    for orphan in cap_children.iter().chain(&cap_grandchildren) {
+        let parked = mp.admit_from(orphan, TxOrigin::Relay(Some(peer.id)));
+        assert!(
+            matches!(parked, Err(AcceptError::Orphaned { .. })),
+            "{parked:?}"
+        );
+    }
+
+    // 3. Trusted co-announcer: `trusted` and untrusted `peer` both park a
+    //    BIP68-locked child. When `peer` delivers the parent, the inline pass
+    //    must defer the child to `Shared` rather than failing it permanently
+    //    under `peer`'s untrusted origin.
+    hub.query.set_trust_peer(true);
+    let trusted = other + 1;
+    mp.set_trusted_session(Some(trusted));
+    let t_parent = v2_spend(
+        &[OutPoint::new(cbs[2], 0)],
+        vec![pay_true(COINBASE_SAT - 1_000)],
+    );
+    let mut t_child = spend_vout(
+        OutPoint::new(t_parent.compute_txid(), 0),
+        COINBASE_SAT - 2_000,
+    );
+    t_child.version = bitcoin::transaction::Version::TWO;
+    t_child.input[0].sequence = bitcoin::Sequence::from_consensus(5);
+    for who in [trusted, peer.id] {
+        let parked = mp.admit_from(&t_child, TxOrigin::Relay(Some(who)));
+        assert!(
+            matches!(parked, Err(AcceptError::Orphaned { .. })),
+            "{parked:?}"
+        );
+    }
+
+    let (out_tx, _out_rx) = peer_out_channel();
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    rt.block_on(async {
+        let mut follow = PeerFollowState::new();
+        on_tx(&hub, &out_tx, &mut follow, Some(&peer), &mixed_parent)
+            .await
+            .unwrap();
+        assert!(mp.contains(&mixed_parent.compute_txid()));
+        assert!(
+            !mp.contains(&pay_y.compute_txid()),
+            "other peer's paying sibling must not run inline"
+        );
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+        while !mp.contains(&pay_y.compute_txid()) && std::time::Instant::now() < deadline {
+            tokio::time::sleep(std::time::Duration::from_millis(1)).await;
+        }
+        assert!(
+            mp.contains(&low_x.compute_txid()) && mp.contains(&pay_y.compute_txid()),
+            "deferred low-fee co-announced orphan and its paying sibling must both enter"
+        );
+
+        on_tx(&hub, &out_tx, &mut follow, Some(&peer), &t_parent)
+            .await
+            .unwrap();
+        assert!(mp.contains(&t_parent.compute_txid()));
+        assert!(
+            !mp.contains(&t_child.compute_txid()),
+            "untrusted peer must not promote a trusted co-announced orphan inline"
+        );
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+        while !mp.contains(&t_child.compute_txid()) && std::time::Instant::now() < deadline {
+            tokio::time::sleep(std::time::Duration::from_millis(1)).await;
+        }
+        assert!(
+            mp.contains(&t_child.compute_txid()),
+            "trusted co-announced BIP68-locked orphan must enter via Shared pass"
+        );
+        mp.set_trusted_session(None);
+        hub.query.set_trust_peer(false);
+
+        on_tx(&hub, &out_tx, &mut follow, Some(&peer), &cap_parent)
+            .await
+            .unwrap();
+        assert!(mp.contains(&cap_parent.compute_txid()));
+        let promoted_inline = cap_children
+            .iter()
+            .chain(&cap_grandchildren)
+            .filter(|tx| mp.contains(&tx.compute_txid()))
+            .count();
+        assert_eq!(
+            promoted_inline,
+            rbitcoin_mempool::MAX_PACKAGE_COUNT,
+            "expected exactly MAX_PACKAGE_COUNT (14 children + 11 grandchildren) inline promotions"
+        );
+        assert!(mp.orphan_count() > 0, "overflow must stay deferred");
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+        while mp.orphan_count() > 0 && std::time::Instant::now() < deadline {
+            tokio::time::sleep(std::time::Duration::from_millis(1)).await;
+        }
+    });
+    let stuck = cap_children
+        .iter()
+        .chain(&cap_grandchildren)
+        .filter(|tx| !mp.contains(&tx.compute_txid()))
+        .count();
+    assert_eq!((stuck, mp.orphan_count()), (0, 0));
+}
+
+/// A subscriber woken by `MempoolAnnounce` must already see `inner` unlocked
+/// and the tx enqueued in `inv_buckets`, so `queue_due_tx_invs` counts it in
+/// `inv_to_send` on the first wake without waiting for a heartbeat.
+#[test]
+fn announce_fires_after_inner_unlock_and_inv_enqueue() {
+    use bitcoin::p2p::address::Address;
+    use bitcoin::p2p::message_network::VersionMessage;
+    use bitcoin::p2p::ServiceFlags;
+    use rbitcoin_net::peer::queue_due_tx_invs;
+    use rbitcoin_net::peers::{CappedSet, PeerConnType, PeerHub};
+    use std::future::Future;
+    use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+    use std::sync::Mutex;
+    use std::task::{Context, Poll, Wake, Waker};
+
+    struct Probe {
+        hub: Arc<rbitcoin_net::chain::ChainHub>,
+        mp: Arc<MempoolHub>,
+        inbound: Arc<rbitcoin_net::peers::LivePeer>,
+        out_tx: rbitcoin_net::send_queue::PeerOutTx,
+        target: Mutex<Option<Txid>>,
+        seen: Mutex<Vec<(Txid, bool, usize)>>,
+    }
+    impl Wake for Probe {
+        fn wake(self: Arc<Self>) {
+            let Some(txid) = *self.target.lock().unwrap() else {
+                return;
+            };
+            let unlocked = self.mp.try_get_tx(&txid).is_some();
+            queue_due_tx_invs(
+                &self.hub,
+                self.inbound.as_ref(),
+                &CappedSet::new(),
+                &self.out_tx,
+            );
+            let queued = self.inbound.snapshot(0).inv_to_send as usize;
+            self.seen.lock().unwrap().push((txid, unlocked, queued));
+        }
+    }
+
+    let (_store, q, cbs) = copy_maturity_pad(3);
+    let q = match Arc::try_unwrap(q) {
+        Ok(q) => q,
+        Err(_) => panic!("pad query is not shared"),
+    };
+    let hub = rbitcoin_net::testutil::regtest_hub(q);
+    hub.finished_ibd.store(true, Ordering::Release);
+    let (_dir, mp) = open_relay_hub(Arc::clone(&hub.query));
+    if hub.attach_mempool(Arc::clone(&mp)).is_err() {
+        panic!("mempool already attached");
+    }
+    let peers = PeerHub::new();
+    let addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(10, 0, 0, 9)), 18444);
+    let ver = VersionMessage {
+        version: 70016,
+        services: ServiceFlags::NETWORK,
+        timestamp: 0,
+        receiver: Address::new(&addr, ServiceFlags::NONE),
+        sender: Address::new(&addr, ServiceFlags::NONE),
+        nonce: 1,
+        user_agent: "/rbitcoin:test/".into(),
+        start_height: 0,
+        relay: true,
+    };
+    let now = mp.relay_now_secs();
+    let single = spend_true(cbs[0], 1_000, op_true_script());
+    let pkg_parent = spend_true(cbs[1], 1_000, op_true_script());
+    let pkg_child = spend_vout(
+        OutPoint::new(pkg_parent.compute_txid(), 0),
+        pkg_parent.output[0].value.to_sat() - 1_000,
+    );
+    let inbound = peers.register(addr, addr, &ver, true, PeerConnType::Inbound);
+    inbound.set_inv_gen_floor(mp.next_accept_gen());
+    let (out_tx, _out_rx) = peer_out_channel();
+    mp.note_mock_now(now + 60);
+
+    let probe = Arc::new(Probe {
+        hub: Arc::new(hub),
+        mp: Arc::clone(&mp),
+        inbound: Arc::clone(&inbound),
+        out_tx,
+        target: Mutex::new(None),
+        seen: Mutex::new(Vec::new()),
+    });
+    let waker = Waker::from(Arc::clone(&probe));
+    let mut cx = Context::from_waker(&waker);
+    let mut ann_rx = mp.subscribe_announces();
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+
+    // 1. Single-tx commit (`commit_sampled_inner`).
+    *probe.target.lock().unwrap() = Some(single.compute_txid());
+    {
+        let mut fut = std::pin::pin!(ann_rx.recv());
+        assert!(matches!(fut.as_mut().poll(&mut cx), Poll::Pending));
+        rt.block_on(async {
+            mp.broadcast_local_unbroadcast_async(single.clone(), None)
+                .await
+                .expect("single admit");
+        });
+        assert!(matches!(fut.as_mut().poll(&mut cx), Poll::Ready(Ok(_))));
+    }
+    // 2. Package submit (`submit_package_rpc_eval_work`).
+    let mut pkg_rx = mp.subscribe_announces();
+    *probe.target.lock().unwrap() = Some(pkg_parent.compute_txid());
+    {
+        let mut fut = std::pin::pin!(pkg_rx.recv());
+        assert!(matches!(fut.as_mut().poll(&mut cx), Poll::Pending));
+        rt.block_on(async {
+            let res = mp
+                .submit_package_rpc_eval_async(vec![pkg_parent.clone(), pkg_child.clone()], true)
+                .await;
+            assert!(res.rows.iter().all(|r| r.result.is_ok()));
+        });
+        assert!(matches!(fut.as_mut().poll(&mut cx), Poll::Ready(Ok(_))));
+    }
+    let seen = probe.seen.lock().unwrap().clone();
+    assert_eq!(
+        seen,
+        vec![
+            (single.compute_txid(), true, 1),
+            (pkg_parent.compute_txid(), true, 3),
+        ]
+    );
+}
+
+/// When `peer_a` already has a waiting `orphan_parent` request for a tx and
+/// delivers that tx unsolicited only for it to be rejected, `peer_a`'s waiting
+/// row is marked failed so `peer_b` wins the next `getdata` slot instead of
+/// stalling 1p1c on `peer_a`.
+#[test]
+fn unsolicited_rejected_tx_fails_sender_waiting_orphan_parent_row() {
+    use rbitcoin_net::peer::{on_tx, PeerFollowState};
+
+    let RelayNode {
+        _store,
+        _mp_dir,
+        hub,
+        mp,
+        peer: peer_a,
+        _peers: peers,
+        cbs,
+    } = relay_node_with_peer();
+    let addr_b = {
+        use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+        SocketAddr::new(IpAddr::V4(Ipv4Addr::new(10, 0, 0, 5)), 18444)
+    };
+    let ver = bitcoin::p2p::message_network::VersionMessage {
+        version: 70016,
+        services: bitcoin::p2p::ServiceFlags::NETWORK,
+        timestamp: 0,
+        receiver: bitcoin::p2p::address::Address::new(&addr_b, bitcoin::p2p::ServiceFlags::NONE),
+        sender: bitcoin::p2p::address::Address::new(&addr_b, bitcoin::p2p::ServiceFlags::NONE),
+        nonce: 2,
+        user_agent: "/rbitcoin:test/".into(),
+        start_height: 0,
+        relay: true,
+    };
+    let peer_b = peers.register(
+        addr_b,
+        addr_b,
+        &ver,
+        false,
+        rbitcoin_net::peers::PeerConnType::OutboundFullRelay,
+    );
+    let now = 5_000u64;
+    let (low_parent, _child) = cpfp_pair(cbs[0], 0, 200, false);
+    let pid = low_parent.compute_txid();
+    let one = BTreeSet::from([pid]);
+
+    mp.schedule_orphan_parents(&one, peer_a.id, true, now);
+    mp.schedule_orphan_parents(&one, peer_b.id, true, now);
+    let (out_tx, _out_rx) = peer_out_channel();
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    rt.block_on(async {
+        let mut follow = PeerFollowState::new();
+        on_tx(&hub, &out_tx, &mut follow, Some(&peer_a), &low_parent)
+            .await
+            .unwrap();
+    });
+    assert!(!mp.contains(&pid));
+
+    let due = now + TXID_RELAY_DELAY_SECS;
+    assert!(
+        mp.take_due_parent_getdata(peer_a.id, due).is_empty(),
+        "peer_a already sent the rejected parent unsolicited and must not be asked again"
+    );
+    let got_b = mp.take_due_parent_getdata(peer_b.id, due);
+    assert_eq!(got_b.len(), 1);
+    assert_eq!(got_b[0].hash, pid.to_byte_array());
 }
 
 /// The parent enters while its child's admit stands still, after each of that
@@ -10490,7 +10857,7 @@ fn assert_deferred_reconsiderable_and_isolated_ask_back(
         peer_tx(mp, &p_def, 7),
         Err(AcceptError::Policy("min relay fee"))
     ));
-    mp.resolve_tx_request(&p_def_txid, &p_def.compute_wtxid(), false);
+    mp.resolve_tx_request(Some(7), &p_def_txid, &p_def.compute_wtxid(), false);
     assert!(mp.take_due_parent_getdata(8, 10_000).is_empty());
 
     // 6. Isolated local tx is asked back after an earlier fee reject; its return ends isolated sends.
@@ -11783,6 +12150,113 @@ fn submitpackage_pass2_trim_rollback_re_trims_to_budget() {
         hub.contains(&v2_id)
     );
     assert!(!hub.contains(&v2_id));
+}
+
+#[test]
+fn pair_child_spending_replaced_parent_is_recorded_and_falls_back() {
+    let (_store, q, cbs) = pad_cbs(6);
+    let dir = tmp();
+    let hub = MempoolHub::open_with_weight(&dir, Arc::clone(&q), 50_000).unwrap();
+    hub.set_relay_enabled(true);
+    let spk = op_true_script();
+    let heavy = ScriptBuf::from_bytes(vec![0x51; 9_000]);
+    let filler = spend_true(cbs[0], 200_000, heavy.clone());
+    let bumper = spend_true(cbs[1], 400_000, heavy);
+    let bumper_id = bumper.compute_txid();
+    let tx_old_a = spend_true(cbs[2], 3_000, spk.clone());
+    let tx_old_a_id = tx_old_a.compute_txid();
+    let tx_old_b = spend_true(cbs[3], 3_000, spk.clone());
+    let tx_old_b_id = tx_old_b.compute_txid();
+    hub.admit(&filler).expect("filler");
+    hub.admit(&tx_old_a).expect("tx_old_a");
+    hub.admit(&tx_old_b).expect("tx_old_b");
+    hub.admit(&bumper).expect("bumper");
+    assert!(!hub.contains(&filler.compute_txid()));
+    assert!(hub.contains(&tx_old_a_id) && hub.contains(&tx_old_b_id) && hub.contains(&bumper_id));
+    hub.prioritise_tx(tx_old_a_id, -3_000);
+    hub.prioritise_tx(tx_old_b_id, -3_000);
+
+    let peer = 42u64;
+    let origin = TxOrigin::Relay(Some(peer));
+
+    // Sub-case A: newest orphan `bad_a` spends both `parent_a` and `tx_old_a`
+    // (replaced by `parent_a`). It must fail as a conflict, leave the
+    // orphanage, and let 1p1c fall back to older valid `good_a`.
+    let parent_a = spend_true(cbs[2], 1_000, spk.clone());
+    let parent_a_id = parent_a.compute_txid();
+    let good_a = spend_vout(
+        OutPoint::new(parent_a_id, 0),
+        parent_a.output[0].value.to_sat() - 10_000,
+    );
+    let good_a_id = good_a.compute_txid();
+    let bad_a = tx_v2(
+        vec![
+            tx_in_out_rbf(OutPoint::new(parent_a_id, 0)),
+            tx_in_out_rbf(OutPoint::new(tx_old_a_id, 0)),
+        ],
+        vec![tx_out(
+            parent_a.output[0].value.to_sat() + tx_old_a.output[0].value.to_sat() - 10_000,
+            spk.clone(),
+        )],
+    );
+    let bad_a_id = bad_a.compute_txid();
+    assert!(matches!(
+        hub.admit_from(&good_a, origin),
+        Err(AcceptError::Orphaned { .. })
+    ));
+    assert!(matches!(
+        hub.admit_from(&bad_a, origin),
+        Err(AcceptError::Orphaned { .. })
+    ));
+    hub.admit_from(&parent_a, origin)
+        .expect("bad_a must be recorded and dropped so good_a admits parent_a");
+    assert!(hub.contains(&parent_a_id));
+    assert!(hub.contains(&good_a_id));
+    assert!(!hub.contains(&tx_old_a_id));
+    assert!(!hub.contains(&bad_a_id));
+    assert_eq!(hub.orphan_count(), 0);
+
+    // Sub-case B: failed pair `(parent_b, bad_b)` is cached so resending
+    // `parent_b` does not re-stage and drop a re-parked `bad_b`.
+    let parent_b = spend_true(cbs[3], 1_000, spk.clone());
+    let parent_b_id = parent_b.compute_txid();
+    let bad_b = tx_v2(
+        vec![
+            tx_in_out_rbf(OutPoint::new(parent_b_id, 0)),
+            tx_in_out_rbf(OutPoint::new(tx_old_b_id, 0)),
+        ],
+        vec![tx_out(
+            parent_b.output[0].value.to_sat() + tx_old_b.output[0].value.to_sat() - 10_000,
+            spk,
+        )],
+    );
+    assert!(matches!(
+        hub.admit_from(&bad_b, origin),
+        Err(AcceptError::Orphaned { .. })
+    ));
+    assert_eq!(hub.orphan_count(), 1);
+    let err = hub.admit_from(&parent_b, origin).unwrap_err();
+    assert!(
+        matches!(err, AcceptError::Policy("mempool min fee")),
+        "expected mempool min fee, got {err:?}"
+    );
+    assert_eq!(hub.orphan_count(), 0);
+
+    assert!(matches!(
+        hub.admit_from(&bad_b, origin),
+        Err(AcceptError::Orphaned { .. })
+    ));
+    assert_eq!(hub.orphan_count(), 1);
+    let err = hub.admit_from(&parent_b, origin).unwrap_err();
+    assert!(
+        matches!(err, AcceptError::Policy("mempool min fee")),
+        "expected mempool min fee, got {err:?}"
+    );
+    assert_eq!(
+        hub.orphan_count(),
+        1,
+        "cached failed pair must be skipped on parent resend"
+    );
 }
 
 #[test]

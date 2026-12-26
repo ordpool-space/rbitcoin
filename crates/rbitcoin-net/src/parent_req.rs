@@ -664,7 +664,7 @@ impl ParentTracker {
         peers
     }
 
-    pub fn resolve(&mut self, hashes: [[u8; 32]; 2], admitted: bool) {
+    pub fn resolve(&mut self, from: Option<u64>, hashes: [[u8; 32]; 2], admitted: bool) {
         for hash in hashes {
             if admitted {
                 self.remove_hash(&hash);
@@ -675,9 +675,31 @@ impl ParentTracker {
                 self.fail_inflight_inner(&hash, peer, exp, wtxid, false);
                 self.release_waiters(&hash, wtxid);
             }
+            if let Some(sender) = from {
+                self.fail_waiting(&hash, sender);
+            }
             if self.slot_all_failed(&hash) {
                 self.remove_hash(&hash);
             }
+        }
+    }
+
+    fn fail_waiting(&mut self, hash: &[u8; 32], peer: u64) {
+        let Some(slot) = self.by_hash.get_mut(hash) else {
+            return;
+        };
+        let mut to_unindex = Vec::new();
+        for ann in &mut slot.anns {
+            if ann.peer != peer || ann.requested_until.is_some() || ann.failed {
+                continue;
+            }
+            ann.failed = true;
+            if let Some(old_due) = ann.due_at.take() {
+                to_unindex.push((old_due, ann.seq, ann.wtxid));
+            }
+        }
+        for (old_due, seq, wtxid) in to_unindex {
+            unindex_due(&mut self.due_by_peer, peer, old_due, seq, hash, wtxid);
         }
     }
 

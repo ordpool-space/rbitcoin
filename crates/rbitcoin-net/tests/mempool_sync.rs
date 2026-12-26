@@ -470,6 +470,7 @@ async fn mempool_reply_over_the_cap_is_asked_in_announcement_order() {
         let got = asked(&drain(&mut rx));
         for h in &got {
             mp.resolve_tx_request(
+                Some(p.id),
                 &bitcoin::Txid::from_byte_array(*h),
                 &bitcoin::Wtxid::from_byte_array(*h),
                 true,
@@ -736,6 +737,7 @@ async fn txid_reply_over_the_cap_waits_and_is_asked() {
         let got = asked_txids(&msgs);
         for h in &got {
             mp.resolve_tx_request(
+                Some(p.id),
                 &bitcoin::Txid::from_byte_array(*h),
                 &bitcoin::Wtxid::from_byte_array(*h),
                 true,
@@ -784,6 +786,7 @@ async fn txid_inv_behind_a_waiting_backlog_is_asked_in_announcement_order() {
         let got = asked_txids(&drain(&mut rx));
         for h in &got {
             mp.resolve_tx_request(
+                Some(p.id),
                 &bitcoin::Txid::from_byte_array(*h),
                 &bitcoin::Wtxid::from_byte_array(*h),
                 true,

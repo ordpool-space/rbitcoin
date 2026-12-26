@@ -4588,6 +4588,43 @@ fn submitpackage_maxfeerate_skips_package_eval_and_reports_replacements() {
     assert!(!mp.contains(&low.compute_txid()));
 }
 
+#[test]
+fn submitpackage_child_spending_replaced_parent_reports_missing_inputs() {
+    let (ctx, _dir, _hub) = mature_ctx();
+    let (tx1_hex, tx1) = spend_generated_coinbase(&ctx, 1, 50_0000_0000 - 1_000, op_true_script());
+    rpc_ok(&ctx, "sendrawtransaction", vec![json!(tx1_hex), json!(0)]);
+    let tx2 = tx_v2(
+        vec![tx_in_rbf(tx1.input[0].previous_output.txid, 0)],
+        vec![op_true_out(50_0000_0000 - 5_000)],
+    );
+    let child = tx_v2(
+        vec![
+            tx_in_rbf(tx1.compute_txid(), 0),
+            tx_in_rbf(tx2.compute_txid(), 0),
+        ],
+        vec![op_true_out(
+            tx1.output[0].value.to_sat() + tx2.output[0].value.to_sat() - 5_000,
+        )],
+    );
+    let hex = |tx: &Transaction| rbitcoin_primitives::hex_encode(serialize(tx));
+    let pkg = dispatch(&ctx, "submitpackage", vec![json!([hex(&tx2), hex(&child)])]).unwrap();
+    assert_eq!(pkg["package_msg"], "transaction failed", "{pkg}");
+    let tx1_id = hash_hex_display(&tx1.compute_txid().to_byte_array());
+    let tx2_id = hash_hex_display(&tx2.compute_txid().to_byte_array());
+    let tx2_w = hash_hex_display(&tx2.compute_wtxid().to_byte_array());
+    let child_w = hash_hex_display(&child.compute_wtxid().to_byte_array());
+    assert_eq!(pkg["replaced-transactions"], json!([tx1_id]), "{pkg}");
+    assert_eq!(pkg["tx-results"][&tx2_w]["txid"], json!(tx2_id), "{pkg}");
+    assert_eq!(
+        pkg["tx-results"][&child_w]["error"],
+        json!("bad-txns-inputs-missingorspent"),
+        "{pkg}"
+    );
+    assert!(ctx.mempool.contains(&tx2.compute_txid()));
+    assert!(!ctx.mempool.contains(&tx1.compute_txid()));
+    assert!(!ctx.mempool.contains(&child.compute_txid()));
+}
+
 /// A 0-fee parent's anchor stays in only while a child spends it, so
 /// `prioritisetransaction` refuses it, as Core does.
 #[test]

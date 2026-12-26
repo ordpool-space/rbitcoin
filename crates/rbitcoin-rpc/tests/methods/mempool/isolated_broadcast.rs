@@ -77,8 +77,8 @@ fn drain_isolated(mp: &MempoolHub) -> Vec<Txid> {
 /// announce arm, the other a forced heartbeat walk.
 ///
 /// Local origin and in-memory unbroadcast marking happen inside the commit
-/// write lock before `publish_announce`, so each announce is checked as soon
-/// as it arrives without parking the submitter on `unbroadcast`.
+/// write lock before `emit_announce` fires after release, so each announce is
+/// checked as soon as it arrives without parking the submitter on `unbroadcast`.
 fn isolated_submit_reaches_no_standing_peer(
     mut ctx: RpcContext,
     method: &str,
