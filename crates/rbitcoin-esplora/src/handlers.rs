@@ -2283,7 +2283,10 @@ pub fn summary_page_sh(
             Err(e) => return store_err(e),
         }
     }
-    let filter = spec.filter(after);
+    let mut filter = spec.filter(after);
+    if spec.limit.is_none() {
+        filter.limit = Some(HISTORY_SUMMARY_MAX_LIMIT);
+    }
     let (page, view) = match sh_at_view(
         st,
         sh,
@@ -2928,7 +2931,8 @@ pub fn multi_summary(
             Err(e) => return store_err(e),
         }
     }
-    let filter = multi_page_filter(after, scripts.len());
+    let mut filter = multi_page_filter(after, scripts.len());
+    filter.limit = Some(HISTORY_SUMMARY_MAX_LIMIT);
     sh_bulk_at_view(
         st,
         client,
@@ -3620,16 +3624,20 @@ fn page_too_large() -> Response {
         .into_response()
 }
 
-/// Largest `limit` of `/txs/summary`: mempool/electrs' summary length,
-/// `--rest-default-max-address-summary-txs` (default 5000).
+/// Rows of one `/txs/summary` page without `limit`, single-script and
+/// merged, and the largest `limit`: mempool/electrs `e55bd2a`
+/// `--rest-default-max-address-summary-txs`, default 5000
+/// (`src/config.rs:259-263`, read at `src/rest.rs:1205-1206` and
+/// `:1281-1282`).
 pub const HISTORY_SUMMARY_MAX_LIMIT: usize = 5000;
 
 /// Rows (`limit`) and direction of one history page. A cursor is keyset:
 /// the page holds the rows after that txid in the page's order.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
 pub struct PageSpec {
-    /// `None` is Esplora's 25, and on `/txs` what [`TXS_PAGE`] leaves after
-    /// the mempool rows.
+    /// `None` is Esplora's 25, on `/txs` what [`TXS_PAGE`] leaves after
+    /// the mempool rows, and on `/txs/summary`
+    /// [`HISTORY_SUMMARY_MAX_LIMIT`].
     pub limit: Option<usize>,
     /// Oldest first (height, then position in the block): the exact reverse of
     /// the default newest first.
