@@ -4,6 +4,7 @@ use rbitcoin_store::hashhead::HeadScale;
 use rbitcoin_store::head_resolve_pick::LeftoverMissOn;
 use rbitcoin_store::header_table::HeaderRecord;
 use rbitcoin_store::point_table::{self};
+use rbitcoin_store::scripthash::ScriptHashRecord;
 use rbitcoin_store::store::*;
 use rbitcoin_store::tx_table::{InputRecord, OutputRecord, TxRecord};
 use std::path::Path;
@@ -798,8 +799,8 @@ fn assert_first_header_row_indexed(s: &Store, first: &HeaderRecord) {
 }
 
 /// Corrupt `guard/sh-*` marks set `scripthash.dirty` (and rebuild if the body
-/// is also torn), and dirty scripthash indexes with torn body or torn magic
-/// request a rebuild instead of failing open.
+/// is also torn), and dirty scripthash indexes with torn body, torn magic or a
+/// missing file request a rebuild instead of failing open.
 #[test]
 fn open_scripthash_corrupt_mark_and_dirty_torn_index_rebuilds() {
     use rbitcoin_store::scripthash::{
@@ -841,6 +842,29 @@ fn open_scripthash_corrupt_mark_and_dirty_torn_index_rebuilds() {
         drop(f);
         drop(Store::open_tiny(&dir).expect("torn scripthash must rebuild"));
         assert!(dir.join(SH_REBUILD_NAME).is_file());
+    }
+
+    // 3. A sealed overflow file without one of its side files is a seal a
+    // crash cut. Dirty, it rebuilds; clean, the missing file stops open.
+    for side in ["000000.idx", "000000.fuse8"] {
+        for dirty in [true, false] {
+            let dir = tmp();
+            let s = Store::create_tiny(&dir).unwrap();
+            s.scripthash
+                .put_create_batch_append(&[ScriptHashRecord::from_fk([7; 32], Fk(1))])
+                .unwrap();
+            s.scripthash.seal_ingest().unwrap();
+            s.flush().unwrap();
+            drop(s);
+            std::fs::remove_file(dir.join("scripthash.ovf").join(side)).unwrap();
+            if dirty {
+                std::fs::write(dir.join(SH_DIRTY_NAME), [1u8]).unwrap();
+                drop(Store::open_tiny(&dir).expect("a cut seal must rebuild"));
+            } else {
+                assert!(Store::open_tiny(&dir).is_err(), "{side} is missing");
+            }
+            assert_eq!(dir.join(SH_REBUILD_NAME).is_file(), dirty, "{side}");
+        }
     }
 }
 
