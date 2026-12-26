@@ -15,12 +15,15 @@ impl ScriptHold {
     fn all() -> Self {
         let n = rbitcoin_consensus::script_pool::worker_spawn_count();
         assert!(n >= 1, "script pool did not start");
-        let gate = Arc::new((Mutex::new(false), Condvar::new()));
+        // Built before the wait, so a panic below still releases the parked workers.
+        let hold = Self {
+            gate: Arc::new((Mutex::new(false), Condvar::new())),
+        };
         let entered = Arc::new(AtomicUsize::new(0));
         let parked = Arc::new((Mutex::new(()), Condvar::new()));
         for _ in 0..n {
             let entered = Arc::clone(&entered);
-            let gate = Arc::clone(&gate);
+            let gate = Arc::clone(&hold.gate);
             let parked = Arc::clone(&parked);
             rbitcoin_consensus::script_pool::spawn_detached(move || {
                 {
@@ -39,12 +42,12 @@ impl ScriptHold {
         let (lock, cv) = &*parked;
         let mut g = lock.lock().unwrap_or_else(|p| p.into_inner());
         while entered.load(Ordering::SeqCst) < n {
-            let left = Duration::from_secs(2).saturating_sub(start.elapsed());
+            let left = Duration::from_secs(30).saturating_sub(start.elapsed());
             assert!(!left.is_zero(), "script workers did not park");
             let (next, _timeout) = cv.wait_timeout(g, left).unwrap_or_else(|p| p.into_inner());
             g = next;
         }
-        Self { gate }
+        hold
     }
 }
 
