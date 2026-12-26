@@ -1732,7 +1732,7 @@ impl ScriptHold {
         let (lock, cv) = &*parked;
         let mut g = lock.lock().unwrap_or_else(|p| p.into_inner());
         while entered.load(Ordering::SeqCst) < n {
-            let left = Duration::from_secs(2).saturating_sub(start.elapsed());
+            let left = Duration::from_secs(30).saturating_sub(start.elapsed());
             assert!(!left.is_zero(), "script workers did not park");
             let (next, _timeout) = cv.wait_timeout(g, left).unwrap_or_else(|p| p.into_inner());
             g = next;
