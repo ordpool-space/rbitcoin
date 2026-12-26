@@ -24,10 +24,12 @@ use crate::error::NetError;
 use crate::peers::LivePeer;
 use crate::send_queue::PeerOutTx;
 use crate::tx_relay::parent_req::MAX_PARENT_ANN_PER_PEER;
+use crate::tx_relay::MempoolHub;
 use bitcoin::hashes::Hash;
 use bitcoin::p2p::message::NetworkMessage;
 use bitcoin::p2p::message_blockdata::Inventory;
-use std::collections::VecDeque;
+use bitcoin::{Txid, Wtxid};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Mutex;
 
@@ -80,6 +82,72 @@ pub struct PeerMempoolSync {
     /// Tx relay paused for this session after `sent`: ask again once it is back.
     resend: AtomicBool,
     backlog: Mutex<Backlog>,
+    liveness: Mutex<Liveness>,
+}
+
+/// Wait after a `mempool` request before its reply is compared with the
+/// pool. Core queues the whole reply in one send pass
+/// (`src/net_processing.cpp:5727-5753`, v30.2) but sends no end marker, so a
+/// reply still arriving only adds candidates, each of which is asked before
+/// anything is removed.
+pub const LIVENESS_REPLY_WAIT_SECS: u64 = 60;
+/// Gap between the first `notfound` for a candidate and the second ask.
+/// Core serves `getdata` for a mempool tx only when it entered the pool
+/// before the last `inv` round to this peer (`FindTxForGetData`,
+/// `src/net_processing.cpp:2361-2382`; `info_for_relay`,
+/// `src/txmempool.h:654-661`; the round sets `m_last_inv_sequence`,
+/// `src/net_processing.cpp:5816-5817`). A round to an inbound peer comes
+/// every 5 s on average (`INBOUND_INVENTORY_BROADCAST_INTERVAL`, line 163),
+/// so a tx the peer took after its last round is `notfound` although it is
+/// there. Only a second `notfound`, this much later, removes the tx.
+pub const LIVENESS_RECHECK_SECS: u64 = 120;
+/// Candidates asked per `getdata`. One is in flight at a time.
+pub const LIVENESS_BATCH: usize = 500;
+/// Least gap between two batches.
+pub const LIVENESS_BATCH_GAP_SECS: u64 = 1;
+/// A new `mempool` request goes out at most this often. The first one is
+/// the request sent after connect.
+pub const LIVENESS_SWEEP_SECS: u64 = 600;
+/// A batch with no answer by then is dropped without a strike.
+pub const LIVENESS_REPLY_TIMEOUT_SECS: u64 = 60;
+
+/// Per-session check of the pool against the peer it follows: the reply to
+/// each `mempool` request lists the peer's pool; a pooled tx older than the
+/// request that the reply left out is asked for with `getdata`, and leaves
+/// the pool after two `notfound` answers [`LIVENESS_RECHECK_SECS`] apart.
+#[doc(hidden)]
+#[derive(Default)]
+pub struct Liveness {
+    /// The open listing: request second and the hashes announced since.
+    listing: Option<(u64, HashSet<[u8; 32]>)>,
+    /// Node seconds the next `mempool` request may go out at.
+    next_sweep_at: u64,
+    /// Node seconds the next batch may go out at.
+    next_batch_at: u64,
+    /// Latest accept second the last comparison covered: a pool entry
+    /// accepted after it is not one the peer was compared with.
+    compared_to: u64,
+    /// Left out of the last reply and not asked yet.
+    candidates: VecDeque<(Txid, Wtxid)>,
+    /// Asked hash (wtxid or txid, as asked) to the tx.
+    outstanding: HashMap<[u8; 32], Txid>,
+    sent_at: u64,
+    /// First `notfound` of a tx still in the pool.
+    strikes: HashMap<Txid, u64>,
+    /// A compared reply still has candidates, asks or strikes open.
+    settling: bool,
+    asked: u64,
+    removed: u64,
+}
+
+impl Liveness {
+    pub fn outstanding(&self) -> usize {
+        self.outstanding.len()
+    }
+
+    pub fn strikes(&self) -> usize {
+        self.strikes.len()
+    }
 }
 
 #[doc(hidden)]
@@ -136,6 +204,12 @@ impl PeerMempoolSync {
     pub(crate) fn try_backlog(&self) -> Option<std::sync::MutexGuard<'_, Backlog>> {
         crate::tx_relay::lock_or_contended(&self.backlog)
     }
+
+    /// Only the session task and the jobs it awaits take this lock, so the
+    /// session never waits for it.
+    pub fn liveness(&self) -> std::sync::MutexGuard<'_, Liveness> {
+        self.liveness.lock().unwrap_or_else(|e| e.into_inner())
+    }
 }
 
 /// A `--connect` or `--trust-peer` peer that relays transactions to us, while
@@ -144,20 +218,22 @@ impl PeerMempoolSync {
 /// disconnects a requester without `noban` (`src/net_processing.cpp:4704-4715`,
 /// v30.2). Only a peer the operator named can be expected to grant that, so
 /// addrman, `addnode`-only, block-relay-only, feeler and inbound peers are not
-/// asked.
-fn wants_peer_mempool(hub: &ChainHub, s: &LivePeer) -> bool {
+/// asked. `None` while a table of the `--connect` peers is busy: the caller
+/// asks again later.
+fn wants_peer_mempool(hub: &ChainHub, s: &LivePeer) -> Option<bool> {
     if !hub.peer_mempool_sync() {
-        return false;
+        return Some(false);
     }
     if !hub.mempool().is_some_and(|m| m.relay_enabled()) {
-        return false;
+        return Some(false);
     }
     if !s.relay {
-        return false;
+        return Some(false);
     }
-    s.peer_hub()
-        .and_then(|peers| peers.try_session_is_connect_peer(s))
-        .unwrap_or(false)
+    let Some(peers) = s.peer_hub() else {
+        return Some(false);
+    };
+    peers.try_session_is_connect_peer(s)
 }
 
 /// Whether this session's tx announcements are classified now: our tx relay
@@ -183,7 +259,7 @@ pub(crate) fn maybe_queue_mempool_request(hub: &ChainHub, out_tx: &PeerOutTx, s:
             return;
         }
     }
-    if !wants_peer_mempool(hub, s) {
+    if wants_peer_mempool(hub, s) != Some(true) {
         return;
     }
     if sync.sent.swap(true, Ordering::AcqRel) && !sync.resend.swap(false, Ordering::AcqRel) {
@@ -254,25 +330,26 @@ pub(crate) async fn admit_inv_anns(
     off_reactor(hub, s, move |hub, s| admit_anns(hub, s, &anns)).await
 }
 
-/// Run `job` on the blocking pool when the hub and the session are shared
-/// (a live node), else on the caller.
+/// Run `job` on the blocking pool when the hub is shared (a live node), else
+/// on the caller (a stack hub in unit tests). A live session that has left
+/// its peer table is closing: its job is not run and the answer is empty.
 pub(crate) async fn off_reactor<T, F>(hub: &ChainHub, s: &LivePeer, job: F) -> Result<T, NetError>
 where
-    T: Send + 'static,
+    T: Default + Send + 'static,
     F: FnOnce(&ChainHub, &LivePeer) -> T + Send + 'static,
 {
-    let owned = hub
-        .shared_arc()
-        .zip(s.peer_hub().and_then(|peers| peers.get(s.id)));
-    match owned {
-        Some((hub, s)) => tokio::task::spawn_blocking(move || {
-            let _region = crate::reactor::BlockingRegion::enter();
-            job(&hub, &s)
-        })
-        .await
-        .map_err(|_| NetError::Protocol("mempool backlog job join failed")),
-        None => Ok(job(hub, s)),
-    }
+    let Some(hub) = hub.shared_arc() else {
+        return Ok(job(hub, s));
+    };
+    let Some(s) = s.peer_hub().and_then(|peers| peers.get(s.id)) else {
+        return Ok(T::default());
+    };
+    tokio::task::spawn_blocking(move || {
+        let _region = crate::reactor::BlockingRegion::enter();
+        job(&hub, &s)
+    })
+    .await
+    .map_err(|_| NetError::Protocol("mempool backlog job join failed"))
 }
 
 fn move_backlog(hub: &ChainHub, s: &LivePeer) -> Vec<Inventory> {
@@ -351,4 +428,401 @@ fn classify(
             wtxid_peer_scan,
         )
     }
+}
+
+/// This session is the node's only tx source: the one live peer past its
+/// handshake whose txs are accepted ([`crate::peer::reject_unsolicited_tx`]).
+/// A peer that asked for no tx relay (`relay` false) can still send txs, so it
+/// counts. A `notfound` from one of several sources says nothing about the
+/// others.
+fn sole_tx_source(hub: &ChainHub, s: &LivePeer) -> bool {
+    let Some(peers) = s.peer_hub() else {
+        return false;
+    };
+    let mut sources = peers
+        .live_peers()
+        .into_iter()
+        .filter(|p| p.handshake_complete() && !crate::peer::reject_unsolicited_tx(hub, Some(p)));
+    match (sources.next(), sources.next()) {
+        (Some(p), None) => p.id == s.id,
+        _ => false,
+    }
+}
+
+/// The pool may follow this session: the flag is on, the node sent it
+/// `mempool`, it is a `--connect` or `--trust-peer` peer that relays
+/// transactions ([`wants_peer_mempool`]), and it is the only tx source
+/// ([`sole_tx_source`]). Only such a peer is trusted to say a tx is gone: a
+/// `notfound` from any other peer could evict honest transactions. Checked
+/// before each ask and again on each `notfound`, because a second source can
+/// connect, or the flag can turn off, while asks are open. `None` while a
+/// table is busy: nothing is known then, so the open check neither goes on
+/// nor ends.
+fn follows_peer(hub: &ChainHub, s: &LivePeer) -> Option<bool> {
+    if !s.mempool_sync.sent() {
+        return Some(false);
+    }
+    Some(wants_peer_mempool(hub, s)? && sole_tx_source(hub, s))
+}
+
+/// The peer's best known header is not on this node's active chain, so the
+/// peer may hold a block this node has not connected yet. Core drops the
+/// txs such a block confirms or conflicts, and answers `notfound` for them,
+/// while this node still holds them with their valid descendants;
+/// connecting the block settles those txs here. A header on a side branch
+/// counts as ahead too: removing nothing is the safe answer. A peer without
+/// a known best header is not ahead.
+fn peer_ahead_of_tip(hub: &ChainHub, s: &LivePeer) -> bool {
+    s.best_known().is_some_and(|best| !hub.is_connected(&best))
+}
+
+/// Note the tx hashes an `inv` from this session lists while a `mempool`
+/// listing is open. A listing past `cap` entries ([`backlog_cap`]) is more
+/// than the peer's pool can hold: it is dropped without a comparison, and the
+/// next request decides again.
+pub(crate) fn note_listed(s: &LivePeer, items: &[Inventory], cap: usize) {
+    let mut l = s.mempool_sync.liveness();
+    let Some((_, seen)) = l.listing.as_mut() else {
+        return;
+    };
+    for item in items {
+        match item {
+            Inventory::WTx(w) => {
+                seen.insert(w.to_byte_array());
+            }
+            Inventory::Transaction(t) | Inventory::WitnessTransaction(t) => {
+                seen.insert(t.to_byte_array());
+            }
+            _ => {}
+        }
+        if seen.len() > cap {
+            rbitcoin_log::info!(
+                "p2p: mempool reply of peer={} lists more than {cap} txs: not compared",
+                s.id
+            );
+            l.listing = None;
+            return;
+        }
+    }
+}
+
+/// The reply leaves out more than half of the `comparable` pooled txs, and
+/// more than one `getdata` asks for. That is a peer still loading its own
+/// pool after a restart, or one that lost it, not single removals: Core
+/// answers `mempool` and `getdata` from what it has loaded so far. Nothing
+/// is asked then, and the next request decides again.
+fn reply_is_partial(comparable: usize, missing: usize) -> bool {
+    missing > LIVENESS_BATCH && missing.saturating_mul(2) > comparable
+}
+
+/// Drive the pool check for a session the pool follows ([`follows_peer`]):
+/// open a listing with the request, compare the pool with it once the reply
+/// is in, ask the candidates and the struck txs due for their second ask,
+/// and send the next request. For any other session the open check is
+/// dropped, and a heartbeat that cannot tell leaves it as it is. The
+/// comparison and the asks read the pool, so a live node runs them on the
+/// blocking pool.
+pub(crate) async fn queue_liveness_getdata(
+    hub: &ChainHub,
+    s: &LivePeer,
+    out_tx: &PeerOutTx,
+) -> Result<(), NetError> {
+    if hub.mempool().is_none() || !s.mempool_sync.sent() {
+        return Ok(());
+    }
+    match follows_peer(hub, s) {
+        Some(true) => {}
+        Some(false) => {
+            s.mempool_sync.liveness().drop_checks();
+            return Ok(());
+        }
+        None => return Ok(()),
+    }
+    if let Some(msg) = off_reactor(hub, s, liveness_step).await? {
+        let _ = out_tx.send(msg);
+    }
+    Ok(())
+}
+
+/// One heartbeat of the pool check of a followed session: the message to
+/// send, if any.
+fn liveness_step(hub: &ChainHub, s: &LivePeer) -> Option<NetworkMessage> {
+    crate::reactor::assert_not_reactor("mempool pool check");
+    let mp = hub.mempool()?;
+    let now = mp.relay_now_secs();
+    let by_wtxid = s.wtxid_relay();
+    let mut l = s.mempool_sync.liveness();
+    if l.listing.is_none() && l.next_sweep_at == 0 {
+        // The request `maybe_queue_mempool_request` just sent.
+        l.open_listing(now);
+    }
+    if l.awaiting_reply(now) {
+        return None;
+    }
+    if s.mempool_sync.backlog().is_empty() {
+        l.compare_reply(mp, s, now, by_wtxid);
+    }
+    l.settle_if_done(mp, s);
+    if now < l.next_batch_at {
+        return None;
+    }
+    let want = l.next_batch(mp, now);
+    if want.is_empty() {
+        if l.listing.is_none() && !l.settling && now >= l.next_sweep_at {
+            l.open_listing(now);
+            return Some(NetworkMessage::MemPool);
+        }
+        return None;
+    }
+    Some(NetworkMessage::GetData(l.record_asks(want, now, by_wtxid)))
+}
+
+impl Liveness {
+    /// Forget the open listing, asks and strikes: a `notfound` that answers
+    /// one of them no longer counts, and hashes this peer announces while
+    /// the pool does not follow it are not collected. The check stays open:
+    /// the next one starts with a request of its own, because the reply to
+    /// the session's first request was not collected in full.
+    fn drop_checks(&mut self) {
+        self.listing = None;
+        self.next_sweep_at = self.next_sweep_at.max(1);
+        self.candidates.clear();
+        self.outstanding.clear();
+        self.strikes.clear();
+        self.settling = false;
+    }
+
+    /// Start collecting the reply to a `mempool` request sent at `now`.
+    fn open_listing(&mut self, now: u64) {
+        self.listing = Some((now, HashSet::new()));
+        self.next_sweep_at = now.saturating_add(LIVENESS_SWEEP_SECS);
+    }
+
+    /// A batch is still unanswered and has not timed out. A timed-out
+    /// batch is forgotten with the strikes of its txs, so a peer that stops
+    /// answering does not hold the check open. The next comparison decides
+    /// again.
+    fn awaiting_reply(&mut self, now: u64) -> bool {
+        if self.outstanding.is_empty() {
+            return false;
+        }
+        if now.saturating_sub(self.sent_at) < LIVENESS_REPLY_TIMEOUT_SECS {
+            return true;
+        }
+        for (_, txid) in self.outstanding.drain() {
+            self.strikes.remove(&txid);
+        }
+        false
+    }
+
+    /// Once [`LIVENESS_REPLY_WAIT_SECS`] have passed since the request,
+    /// turn the pooled txs the reply did not list into candidates, unless
+    /// the reply is partial ([`reply_is_partial`]).
+    fn compare_reply(&mut self, mp: &MempoolHub, s: &LivePeer, now: u64, by_wtxid: bool) {
+        let reply_in = self
+            .listing
+            .as_ref()
+            .is_some_and(|(at, _)| now.saturating_sub(*at) >= LIVENESS_REPLY_WAIT_SECS);
+        if !reply_in {
+            return;
+        }
+        let Some((at, seen)) = self.listing.take() else {
+            return;
+        };
+        self.compared_to = at.saturating_sub(1);
+        let (comparable, found) = mp.liveness_candidates(
+            self.compared_to,
+            &seen,
+            by_wtxid,
+            s.sent_feefilter_sat_kvb(),
+        );
+        if reply_is_partial(comparable, found.len()) {
+            rbitcoin_log::info!(
+                "p2p: mempool reply of peer={} listed {} txs and leaves out {} of {comparable} pooled ones: taken as partial, nothing asked",
+                s.id,
+                seen.len(),
+                found.len()
+            );
+            return;
+        }
+        rbitcoin_log::info!(
+            "p2p: mempool reply of peer={} listed {} txs; {} pooled txs not listed",
+            s.id,
+            seen.len(),
+            found.len()
+        );
+        self.candidates = found.into();
+        self.settling = true;
+        self.asked = 0;
+        self.removed = 0;
+    }
+
+    /// A comparison with nothing left to ask or answer is done.
+    fn settle_if_done(&mut self, mp: &MempoolHub, s: &LivePeer) {
+        if !self.settling
+            || !self.candidates.is_empty()
+            || !self.outstanding.is_empty()
+            || !self.strikes.is_empty()
+        {
+            return;
+        }
+        self.settling = false;
+        rbitcoin_log::info!(
+            "p2p: mempool check against peer={} done: asked {} removed {}",
+            s.id,
+            self.asked,
+            self.removed
+        );
+        mp.note_peer_check_done();
+    }
+
+    /// Up to [`LIVENESS_BATCH`] txs to ask: struck txs due for their second
+    /// ask first, then candidates not struck. A tx that left the pool, or
+    /// came back as a new entry, since the comparison is not asked
+    /// ([`MempoolHub::peer_may_drop`]).
+    fn next_batch(&mut self, mp: &MempoolHub, now: u64) -> Vec<(Txid, Wtxid)> {
+        let mut want = Vec::new();
+        let due: Vec<Txid> = self
+            .strikes
+            .iter()
+            .filter(|(_, at)| now.saturating_sub(**at) >= LIVENESS_RECHECK_SECS)
+            .map(|(t, _)| *t)
+            .take(LIVENESS_BATCH)
+            .collect();
+        for txid in due {
+            match mp.wtxid_of(&txid) {
+                Some(w) if mp.peer_may_drop(&txid, self.compared_to) => want.push((txid, w)),
+                _ => {
+                    self.strikes.remove(&txid);
+                }
+            }
+        }
+        while want.len() < LIVENESS_BATCH {
+            let Some((txid, wtxid)) = self.candidates.pop_front() else {
+                break;
+            };
+            if self.strikes.contains_key(&txid)
+                || !mp.contains(&txid)
+                || !mp.peer_may_drop(&txid, self.compared_to)
+            {
+                continue;
+            }
+            want.push((txid, wtxid));
+        }
+        want
+    }
+
+    /// Mark `want` outstanding and build its `getdata`, by wtxid when the
+    /// peer relays by wtxid.
+    fn record_asks(
+        &mut self,
+        want: Vec<(Txid, Wtxid)>,
+        now: u64,
+        by_wtxid: bool,
+    ) -> Vec<Inventory> {
+        self.asked = self.asked.saturating_add(want.len() as u64);
+        let mut inv = Vec::with_capacity(want.len());
+        for (txid, wtxid) in want {
+            if by_wtxid {
+                self.outstanding.insert(wtxid.to_byte_array(), txid);
+                inv.push(Inventory::WTx(wtxid));
+            } else {
+                self.outstanding.insert(txid.to_byte_array(), txid);
+                inv.push(Inventory::WitnessTransaction(txid));
+            }
+        }
+        self.sent_at = now;
+        self.next_batch_at = now.saturating_add(LIVENESS_BATCH_GAP_SECS);
+        inv
+    }
+}
+
+/// `notfound` items that answer a liveness batch. A first one strikes the
+/// tx; a second one, asked after [`LIVENESS_RECHECK_SECS`], removes it and
+/// its descendants. When the pool no longer follows this session
+/// ([`follows_peer`]), the answers count for nothing, its asks and strikes
+/// are dropped and nothing is removed. When that cannot be told, the answers
+/// count for nothing either and the asks time out. While the peer's best
+/// header is ahead of this node's tip ([`peer_ahead_of_tip`]), a second
+/// `notfound` removes nothing and drops the tx's strike, so the next sweep
+/// decides again. Returns the hashes that were not liveness asks.
+pub(crate) fn on_liveness_notfound(
+    hub: &ChainHub,
+    s: &LivePeer,
+    hashes: Vec<[u8; 32]>,
+) -> Vec<[u8; 32]> {
+    let Some(mp) = hub.mempool() else {
+        return hashes;
+    };
+    if s.mempool_sync.liveness().outstanding.is_empty() {
+        return hashes;
+    }
+    let follows = follows_peer(hub, s);
+    if follows != Some(true) {
+        let mut l = s.mempool_sync.liveness();
+        let rest = hashes
+            .into_iter()
+            .filter(|h| !l.outstanding.contains_key(h))
+            .collect();
+        if follows == Some(false) {
+            l.drop_checks();
+        }
+        return rest;
+    }
+    let now = mp.relay_now_secs();
+    let ahead = peer_ahead_of_tip(hub, s);
+    let mut drop_now = Vec::new();
+    let mut rest = Vec::new();
+    let compared_to;
+    {
+        let mut l = s.mempool_sync.liveness();
+        if l.outstanding.is_empty() {
+            return hashes;
+        }
+        for h in hashes {
+            let Some(txid) = l.outstanding.remove(&h) else {
+                rest.push(h);
+                continue;
+            };
+            // A struck tx is outstanding again only after the recheck gap
+            // (`next_batch`), so this is its second answer.
+            if l.strikes.remove(&txid).is_none() {
+                l.strikes.insert(txid, now);
+            } else if !ahead {
+                drop_now.push(txid);
+            }
+        }
+        compared_to = l.compared_to;
+    }
+    if !drop_now.is_empty() {
+        let n = mp.remove_peer_dropped(&drop_now, compared_to);
+        let mut l = s.mempool_sync.liveness();
+        l.removed = l.removed.saturating_add(n as u64);
+        rbitcoin_log::info!(
+            "p2p: peer={} no longer has {} pooled txs, removed {n} with descendants",
+            s.id,
+            drop_now.len()
+        );
+    }
+    rest
+}
+
+/// A `tx` answering a liveness ask clears its strike. Returns whether it was
+/// asked. The tx then goes the way of every other delivered tx: one still
+/// pooled is a duplicate there.
+pub(crate) fn on_liveness_tx(s: &LivePeer, tx: &bitcoin::Transaction) -> bool {
+    let mut l = s.mempool_sync.liveness();
+    if l.outstanding.is_empty() {
+        return false;
+    }
+    let txid = tx.compute_txid();
+    let asked = l
+        .outstanding
+        .remove(&tx.compute_wtxid().to_byte_array())
+        .or_else(|| l.outstanding.remove(&txid.to_byte_array()))
+        .is_some();
+    if asked {
+        l.strikes.remove(&txid);
+    }
+    asked
 }
