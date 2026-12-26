@@ -108,3 +108,58 @@ fn witness_element_at_the_520_byte_cap_is_not_push_size() {
     let pk_over = check_element_sizes(&[0x30, 0x01], &over).unwrap_err();
     assert!(format!("{pk_over}").contains("PUSH_SIZE"), "{pk_over}");
 }
+
+/// The stack-built scriptCode hashes the same as rust-bitcoin's
+/// `p2wpkh_script_code()`, for standard and non-standard raw hashtypes.
+#[test]
+fn bip143_p2wpkh_hash_matches_rust_bitcoin_script_code() {
+    use rbitcoin_consensus::script::crypto::{bip143_p2wpkh_signature_hash, bip143_signature_hash};
+    let job = job_with_witness(&[]);
+    let pre = rbitcoin_consensus::TxScriptPrecompute::from_tx(&job.tx);
+    let i = job.inputs().next().unwrap();
+    let amount = bitcoin::Amount::from_sat(10);
+    let mut spk = vec![0x00, 0x14];
+    spk.extend(0x01..=0x14u8);
+    let spk = bitcoin::Script::from_bytes(&spk);
+    let script_code = spk.p2wpkh_script_code().expect("p2wpkh");
+    for raw_ty in [0x01, 0x02, 0x03, 0x81, 0x82, 0x83, 0x00, 0x65] {
+        assert_eq!(
+            bip143_p2wpkh_signature_hash(&job.tx, i, spk, amount, raw_ty, &pre).unwrap(),
+            bip143_signature_hash(&job.tx, i, &script_code, amount, raw_ty, &pre).unwrap(),
+            "raw_ty {raw_ty:#04x}"
+        );
+    }
+}
+
+#[test]
+fn bip143_p2wpkh_hash_refuses_other_scripts() {
+    use rbitcoin_consensus::script::crypto::bip143_p2wpkh_signature_hash;
+    let job = job_with_witness(&[]);
+    let pre = rbitcoin_consensus::TxScriptPrecompute::from_tx(&job.tx);
+    let i = job.inputs().next().unwrap();
+    let amount = bitcoin::Amount::from_sat(10);
+    let with = |head: &[u8], len: usize| {
+        let mut s = head.to_vec();
+        s.extend(std::iter::repeat_n(0x11, len));
+        s
+    };
+    for spk in [
+        with(&[0x00, 0x14], 19),       // short program
+        with(&[0x00, 0x14], 21),       // long program
+        with(&[0x00, 0x20], 32),       // P2WSH
+        with(&[0x51, 0x14], 20),       // witness v1
+        with(&[0x00, 0x15], 20),       // wrong push opcode
+        with(&[0x76, 0xa9, 0x14], 20), // P2PKH prefix, no suffix
+        Vec::new(),
+    ] {
+        let r = bip143_p2wpkh_signature_hash(
+            &job.tx,
+            i,
+            bitcoin::Script::from_bytes(&spk),
+            amount,
+            1,
+            &pre,
+        );
+        assert!(r.is_err(), "{spk:02x?}");
+    }
+}

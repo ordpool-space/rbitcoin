@@ -613,10 +613,8 @@ pub mod crypto {
 
     /// P2WPKH BIP143 hash: `script_pubkey` is native spk **or** nested redeem (`00 14 <20>`).
     ///
-    /// Fast path: when `raw_ty` round-trips through `EcdsaSighashType` (standard
-    /// 0x01/02/03/81/82/83), use rust-bitcoin's `SighashCache` midstate
-    /// (hashPrevouts/hashSequence/hashOutputs once per tx). Slow path: non-standard
-    /// raw types (e.g. mainnet `0x65`) need our raw-uint32 encoder.
+    /// The scriptCode `OP_DUP OP_HASH160 <keyhash> OP_EQUALVERIFY OP_CHECKSIG`
+    /// is built on the stack and hashed by [`bip143_signature_hash`].
     pub fn bip143_p2wpkh_signature_hash(
         tx: &bitcoin::Transaction,
         input_index: crate::block::InputIndex,
@@ -625,13 +623,18 @@ pub mod crypto {
         raw_ty: u32,
         pre: &crate::TxScriptPrecompute,
     ) -> Result<[u8; 32], ConsensusError> {
-        let script_code = script_pubkey
-            .p2wpkh_script_code()
-            .ok_or_else(|| ConsensusError::Script("bip143 not p2wpkh".into()))?;
+        use rbitcoin_primitives::{P2PKH_PREFIX, P2PKH_SUFFIX};
+        if !script_pubkey.is_p2wpkh() {
+            return Err(ConsensusError::Script("bip143 not p2wpkh".into()));
+        }
+        let mut script_code = [0u8; 25];
+        script_code[..3].copy_from_slice(&P2PKH_PREFIX);
+        script_code[3..23].copy_from_slice(&script_pubkey.as_bytes()[2..]);
+        script_code[23..].copy_from_slice(&P2PKH_SUFFIX);
         bip143_signature_hash(
             tx,
             input_index,
-            script_code.as_script(),
+            bitcoin::Script::from_bytes(&script_code),
             amount,
             raw_ty,
             pre,

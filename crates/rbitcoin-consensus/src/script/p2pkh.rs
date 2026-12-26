@@ -24,15 +24,15 @@ pub fn verify(
     let input = &tx.input[input_index.get()];
     let (sig_raw, pubkey_raw) = parse_two_pushes(input.script_sig.as_script())?;
 
-    let pk_hash = crypto::hash160(&pubkey_raw);
+    let pk_hash = crypto::hash160(pubkey_raw);
     if pk_hash.as_slice() != keyhash {
         return Err(ConsensusError::Script("p2pkh pubkey hash".into()));
     }
 
-    let (sig, sighash_ty) = crypto::parse_der_sig(&sig_raw, job.bip66_active)?;
-    let pubkey = crypto::parse_pubkey(&pubkey_raw)?;
+    let (sig, sighash_ty) = crypto::parse_der_sig(sig_raw, job.bip66_active)?;
+    let pubkey = crypto::parse_pubkey(pubkey_raw)?;
 
-    let script_code_bytes = sighash_script_code(spk, &sig_raw);
+    let script_code_bytes = sighash_script_code(spk, sig_raw);
     let script_code = Script::from_bytes(&script_code_bytes);
     // An unconfirmed check charges this hash to the transaction's budget.
     if job.const_scriptcode {
@@ -55,7 +55,7 @@ pub fn verify(
 }
 
 #[doc(hidden)]
-pub fn parse_two_pushes(script: &Script) -> Result<(Vec<u8>, Vec<u8>), ConsensusError> {
+pub fn parse_two_pushes(script: &Script) -> Result<(&[u8], &[u8]), ConsensusError> {
     let mut sig = None;
     let mut pubkey = None;
     for ins in script.instructions() {
@@ -66,8 +66,8 @@ pub fn parse_two_pushes(script: &Script) -> Result<(Vec<u8>, Vec<u8>), Consensus
             Instruction::PushBytes(b) if b.len() > interpreter::MAX_SCRIPT_ELEMENT_SIZE => {
                 return Err(ConsensusError::Script("p2pkh scriptSig".into()));
             }
-            Instruction::PushBytes(b) if sig.is_none() => sig = Some(b.as_bytes().to_vec()),
-            Instruction::PushBytes(b) if pubkey.is_none() => pubkey = Some(b.as_bytes().to_vec()),
+            Instruction::PushBytes(b) if sig.is_none() => sig = Some(b.as_bytes()),
+            Instruction::PushBytes(b) if pubkey.is_none() => pubkey = Some(b.as_bytes()),
             Instruction::PushBytes(_) => {
                 return Err(ConsensusError::Script("p2pkh scriptSig len".into()));
             }
