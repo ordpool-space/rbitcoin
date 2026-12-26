@@ -548,12 +548,19 @@ pub fn ensure_origin(st: &mut IbdWorkState, hub: &ChainHub) {
     install_origin(st, hub, loaded);
 }
 
+pub(crate) fn work_floor(hub: &ChainHub) -> Option<[u8; 32]> {
+    match (
+        hub.milestone.anchor.map(|anchor| anchor.min_work_be),
+        hub.min_chain_work_floor(),
+    ) {
+        (Some(a), Some(b)) => Some(a.max(b)),
+        (a, b) => a.or(b),
+    }
+}
+
 #[doc(hidden)]
 pub fn below_floor(hub: &ChainHub, work: &[u8; 32]) -> bool {
-    match hub.milestone.anchor {
-        Some(anchor) => work < &anchor.min_work_be,
-        None => false,
-    }
+    work_floor(hub).is_some_and(|floor| *work < floor)
 }
 
 /// Header fields for the status thread. No store read.
@@ -3090,7 +3097,6 @@ pub fn remember_milestone(tip: &mut WalkTip, hub: &ChainHub) {
 
 #[doc(hidden)]
 pub fn publish_work(st: &mut IbdWorkState, hub: &ChainHub) {
-    st.min_chain_work = hub.min_chain_work_floor();
     publish_header_tip(st, hub);
     if below_floor(hub, &st.header_walk.tip_work()) {
         st.header_walk.proven = false;
@@ -5144,7 +5150,7 @@ pub fn read_times(bytes: &[u8]) -> Option<Vec<u32>> {
     Some(times)
 }
 
-/// Below the milestone work floor, more than this many stored headers that are
+/// Below the work floor, more than this many stored headers that are
 /// not on the download path disconnects the peer.
 #[doc(hidden)]
 pub const OFF_PATH_HEADER_BUDGET: u32 = 4_000;
@@ -5152,7 +5158,7 @@ pub const OFF_PATH_HEADER_BUDGET: u32 = 4_000;
 /// Count one stored header that is not on the download path. True when the
 /// peer is over the budget and still below the work floor.
 pub fn note_off_path(st: &mut IbdWorkState, hub: &ChainHub, peer: usize, hash: BlockHash) -> bool {
-    if hub.milestone.anchor.is_none() {
+    if work_floor(hub).is_none() {
         return false;
     }
     if st.header_walk.proven && !below_floor(hub, &st.header_walk.tip_work()) {

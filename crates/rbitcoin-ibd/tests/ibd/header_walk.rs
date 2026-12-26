@@ -1416,7 +1416,7 @@ fn heavier_chain_replaces_checkpoints_and_a_cheap_fork_is_not_stored() {
     let light = mine(gen, 31);
     let less = mine(a1.block_hash(), 41);
     let mut floor = [0u8; 32];
-    floor[31] = 1;
+    floor[31] = 6;
     hub.milestone = milestone(2, a2.block_hash(), floor);
     let (mut st, _rx0) = single_slot_state(gen);
     apply(&mut st, &hub, 0, vec![a1]);
@@ -1425,7 +1425,7 @@ fn heavier_chain_replaces_checkpoints_and_a_cheap_fork_is_not_stored() {
     apply(&mut st, &hub, 0, vec![a2]);
     plant_on_queue(&mut st, a2.block_hash(), 2);
     let before = hub.query.store().header_count();
-    hub.set_minimum_chain_work(Some([0xff; 32]));
+    hub.set_minimum_chain_work(Some(floor));
 
     apply(&mut st, &hub, 0, vec![c2, c3, c4, c5]);
     assert_eq!(st.header_walk.tip_hash(), Some(c5.block_hash()));
@@ -2894,11 +2894,11 @@ fn a_heavier_header_chain_keeps_its_context() {
             let stale_hash = stale.block_hash();
             let stale_next = mine(stale_hash, 2);
             let mut floor = [0u8; 32];
-            floor[31] = 1;
+            floor[31] = 6;
             hub.milestone = milestone(2, stale_next.block_hash(), floor);
             // Mainnet sets this above the confirmed tip for most of IBD. One
             // header on that tip is below the threshold; the chain is not.
-            hub.set_minimum_chain_work(Some([0xff; 32]));
+            hub.set_minimum_chain_work(Some(floor));
             let (s0, _rx0) = slot(0);
             let mut st = IbdWorkState::new(vec![s0], hub.tip_hash(), hub.tip_height());
             fill_queue(&mut st);

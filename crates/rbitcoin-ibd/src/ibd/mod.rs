@@ -655,11 +655,7 @@ pub fn publish_status_snap(
     let peers = st.slots.iter().filter(|s| s.alive).count();
     let height_limit = header_walk::unproven_confirm_limit(st);
     let matched = header_walk::unproven_matched(st).unwrap_or(0);
-    let minimum_work = hub
-        .milestone
-        .anchor
-        .map(|anchor| anchor.min_work_be)
-        .unwrap_or([0; 32]);
+    let minimum_work = header_walk::work_floor(hub).unwrap_or([0; 32]);
     board.publish(StatusSnap {
         peers,
         horizon: headers.horizon,

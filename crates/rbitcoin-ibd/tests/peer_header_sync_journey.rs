@@ -1225,8 +1225,8 @@ fn three_quiet_peers_relatch_headers_done_after_reset() {
 }
 
 /// One live peer whose chain is genesis alone, and the walk installed at
-/// genesis. With no milestone anchor the walk is proven there on every
-/// network; IBD ends only when genesis meets the `-minimumchainwork` floor.
+/// genesis. The walk is proven only when genesis meets the `--min-chain-work`
+/// floor.
 struct GenesisWalk {
     _dir: rbitcoin_query::testutil::TempDir,
     hub: rbitcoin_net::chain::ChainHub,
@@ -1251,7 +1251,8 @@ fn genesis_walk(
     slots.extend(others);
     let mut st = IbdWorkState::new(slots, hub.tip_hash(), hub.tip_height());
     plant_origin(&mut st, &hub);
-    assert!(st.header_walk.origin && st.header_walk.proven);
+    assert!(st.header_walk.origin);
+    assert_eq!(st.header_walk.proven, floor.is_none());
     assert_eq!(st.header_walk.tip_height(), 0);
     GenesisWalk {
         _dir: dir,
@@ -1319,7 +1320,8 @@ fn genesis_peer_exit_waits_for_answers_and_work_floor() {
     genesis_peer_answers_empty(&mut w);
     assert!(ibd_caught_up(&w.st, 0));
 
-    // Testnet4 has a non-zero work floor, so genesis holds IBD after empty.
+    // Testnet4 has a non-zero work floor, so genesis stays unproven and holds
+    // IBD after empty replies (which rewind and re-ask instead of latching).
     let floor = rbitcoin_consensus::params::default_min_chain_work_be(
         rbitcoin_primitives::Network::Testnet4,
     );
@@ -1330,8 +1332,11 @@ fn genesis_peer_exit_waits_for_answers_and_work_floor() {
         floor,
         Vec::new(),
     );
-    genesis_peer_answers_empty(&mut w);
-    assert_eq!(w.st.min_chain_work, floor);
+    genesis_poll(&mut w);
+    assert!(took_getheaders(&mut w.rx0));
+    apply_headers_event(&mut w.st, &w.hub, 0, vec![]);
+    assert!(!w.st.header_walk.proven);
+    assert!(!w.st.headers_done);
     assert!(!ibd_caught_up(&w.st, 0));
 
     // A departed taller peer leaves max_peer_height=1, yet the live genesis peer ends IBD.
@@ -1368,4 +1373,128 @@ fn genesis_peer_exit_waits_for_answers_and_work_floor() {
     genesis_poll(&mut w);
     assert!(w.st.headers_done);
     assert!(ibd_caught_up(&w.st, 0));
+}
+
+fn assert_unanchored_off_path_and_hold(st: &mut IbdWorkState, hub: &rbitcoin_net::chain::ChainHub) {
+    use rbitcoin_ibd::ibd::header_walk::{note_off_path, OFF_PATH_HEADER_BUDGET};
+    use rbitcoin_ibd::ibd::progress::{StatusBoard, UnprovenHoldWhy};
+    use rbitcoin_ibd::ibd::publish_status_snap;
+
+    for n in 0..OFF_PATH_HEADER_BUDGET {
+        let mut raw = [0u8; 32];
+        raw[..4].copy_from_slice(&n.to_le_bytes());
+        assert!(!note_off_path(st, hub, 0, BlockHash::from_byte_array(raw)));
+    }
+    let mut over = [0u8; 32];
+    over[4] = 1;
+    assert!(note_off_path(st, hub, 0, BlockHash::from_byte_array(over)));
+    let board = StatusBoard::new();
+    st.header_walk.tip.height = 10;
+    publish_status_snap(st, hub, &board, true);
+    let hold = board
+        .snap
+        .lock()
+        .unwrap()
+        .confirm_hold
+        .expect("hold below --min-chain-work");
+    assert!(matches!(hold.why, UnprovenHoldWhy::Work(pct) if pct < 100));
+}
+
+#[test]
+fn min_chain_work_floor_governs_walk_without_milestone_anchor() {
+    use crate::Mine;
+    use rbitcoin_ibd::ibd::exit::ibd_caught_up;
+    use rbitcoin_ibd::ibd::header_walk::{below_floor, header_status_view, headers_complete};
+
+    // 1. Unanchored hub (`--milestone 0`, explicit `--milestone`, or Testnet4)
+    // with a min-chain-work floor above the confirmed tip must stay unproven
+    // and must not exit IBD early when taller peers go quiet or disconnect.
+    let (_dir, hub) = hub_pair("min-work-without-anchor");
+    let hub = Arc::new(hub);
+    let op_true = bitcoin::ScriptBuf::from_bytes(vec![0x51]);
+    hub.mine(2, op_true.clone(), vec![]).unwrap();
+    let tip = hub.tip_height().unwrap();
+    let tip_hash = hub.tip_hash().unwrap();
+    let tip_work = hub.chain_work().unwrap().to_be_bytes();
+    let mut floor = tip_work;
+    floor[31] = floor[31].saturating_add(6);
+    hub.set_minimum_chain_work(Some(floor));
+    assert!(hub.milestone.anchor.is_none());
+
+    // Above genesis, zero lag permits tip-follow even while the walk is unproven.
+    let (peer, _rx) = slot(0, tip);
+    let mut equal = IbdWorkState::new(vec![peer], Some(tip_hash), Some(tip));
+    plant_origin(&mut equal, &hub);
+    assert!(!equal.header_walk.proven);
+    assert!(!headers_complete(&equal, tip));
+    assert!(ibd_caught_up(&equal, tip));
+
+    let (p0, mut rx0) = slot(0, 500);
+    let (p1, mut rx1) = slot(1, 500);
+    let mut st = IbdWorkState::new(vec![p0, p1], Some(tip_hash), Some(tip));
+    plant_origin(&mut st, &hub);
+
+    assert!(below_floor(&hub, &st.header_walk.tip_work()));
+    assert!(!st.header_walk.proven);
+    assert!(!header_status_view(&st, &hub).quiet);
+
+    // Short replies below --min-chain-work retire both taller peers into
+    // walk_quiet via the shipped batch path, and losing all peers also clears
+    // wants_lookahead. Neither may satisfy headers_complete or ibd_caught_up.
+    let short_next = mine(tip_hash, 1);
+    apply_headers_event(&mut st, &hub, 0, vec![short_next]);
+    apply_headers_event(&mut st, &hub, 1, vec![short_next]);
+    assert!(st.header_walk.walk_quiet.contains(&0) && st.header_walk.walk_quiet.contains(&1));
+    assert!(!headers_complete(&st, tip) && !ibd_caught_up(&st, tip));
+    assert!(!header_status_view(&st, &hub).quiet);
+    st.slots[0].alive = false;
+    st.slots[1].alive = false;
+    assert!(!headers_complete(&st, tip) && !ibd_caught_up(&st, tip));
+
+    // Empty replies stay on the below-floor rewind path instead of latching headers_done.
+    st.slots[0].alive = true;
+    st.slots[1].alive = true;
+    st.header_walk.walk_quiet.clear();
+    assert!(send_getheaders(&mut st, &hub).unwrap());
+    let first = st.header_walk.walk.peer.expect("first walk ask");
+    let asked_rx = if first == 0 { &mut rx0 } else { &mut rx1 };
+    assert!(took_getheaders(asked_rx));
+    apply_headers_event(&mut st, &hub, first, vec![]);
+    assert!(!st.headers_done && !ibd_caught_up(&st, tip));
+
+    // Mine one block above the walk base (still below floor) so a spent byte
+    // lead publishes a Work hold instead of NoAnchor, and check off-path cap.
+    hub.mine(1, op_true.clone(), vec![]).unwrap();
+    assert_unanchored_off_path_and_hold(&mut st, &hub);
+
+    // Once chain work reaches --min-chain-work, the walk proves and can exit
+    // once no taller peer extends it.
+    hub.mine(2, op_true, vec![]).unwrap();
+    let tip2 = hub.tip_height().unwrap();
+    let tip2_hash = hub.tip_hash().unwrap();
+    let (p2, _rx2) = slot(0, 500);
+    let mut st2 = IbdWorkState::new(vec![p2], Some(tip2_hash), Some(tip2));
+    plant_origin(&mut st2, &hub);
+    assert!(!below_floor(&hub, &st2.header_walk.tip_work()) && st2.header_walk.proven);
+    st2.header_walk.walk_quiet.insert(0);
+    assert!(headers_complete(&st2, tip2) && ibd_caught_up(&st2, tip2));
+
+    // 2. When both milestone.anchor and --min-chain-work are set, below_floor
+    // enforces the higher of the two in either direction.
+    let (_dir2, mut hub_both) = hub_pair("min-work-above-anchor");
+    let low_work = hub_both.chain_work().unwrap().to_be_bytes();
+    let mut higher = low_work;
+    higher[31] = higher[31].saturating_add(4);
+    hub_both.milestone = rbitcoin_consensus::Milestone {
+        height: 0,
+        anchor: Some(rbitcoin_consensus::MilestoneAnchor {
+            hash: hub_both.tip_hash().unwrap(),
+            min_work_be: low_work,
+        }),
+    };
+    hub_both.set_minimum_chain_work(Some(higher));
+    assert!(below_floor(&hub_both, &low_work) && !below_floor(&hub_both, &higher));
+    hub_both.milestone.anchor.as_mut().unwrap().min_work_be = higher;
+    hub_both.set_minimum_chain_work(Some(low_work));
+    assert!(below_floor(&hub_both, &low_work) && !below_floor(&hub_both, &higher));
 }
