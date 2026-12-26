@@ -535,3 +535,226 @@ fn pruned_tweak_repair_reads_each_spill_once() {
     assert_eq!(rbitcoin_query::take_spill_reads(), 1);
     assert!(window.blocks[0].txs.iter().all(|t| t.inputs.is_some()));
 }
+
+/// Sparse eligible transactions separated by a >64 KiB ineligible gap in
+/// `txout.body` must be read in separate bounded spans instead of pulling the
+/// dead bytes across the gap, while preserving exact row order and cut-through.
+#[cfg(debug_assertions)]
+#[test]
+fn thin_tweak_range_splits_sparse_body_spans() {
+    let (_dir, q) = tmp_q();
+    q.set_sptweaks_enabled(true, Height(0)).unwrap();
+
+    let p2tr = |b: u8| {
+        let mut s = rbitcoin_primitives::P2TR_PREFIX.to_vec();
+        s.extend_from_slice(&[b; 32]);
+        s
+    };
+
+    // Block 0: eligible tx A (tweak 0xaa).
+    let h0 = header(0, Fk::NULL, None);
+    let txid_a = [0xa1u8; 32];
+    let tweak_a = [0xaau8; 33];
+    let fk0 = q
+        .connect_block(
+            Height(0),
+            &h0,
+            &[TxApply {
+                tx: TxRecord {
+                    txid: txid_a,
+                    version: 1,
+                    locktime: 0,
+                    input_count: 1,
+                    output_count: 1,
+                },
+                inputs: vec![InputRecord::coinbase(u32::MAX, vec![0x00], vec![])],
+                outputs: vec![OutputRecord::unspent(50_0000_0000, p2tr(0x11))],
+            }],
+        )
+        .unwrap();
+    q.put_sp_tweaks_block(Height(0), fk0, &[Some(tweak_a)])
+        .unwrap();
+    let (tx_a_fk, _) = q.store().header_txs.get_range(fk0).unwrap().unwrap();
+
+    // Block 1: ineligible filler pushing txout.body well past the 64 KiB gap threshold.
+    let gap_bytes = 256 * 1024usize;
+    let h1 = header(1, fk0, Some(h0.hash));
+    let fk1 = q
+        .connect_block(
+            Height(1),
+            &h1,
+            &[TxApply {
+                tx: TxRecord {
+                    txid: [0xb1u8; 32],
+                    version: 1,
+                    locktime: 0,
+                    input_count: 1,
+                    output_count: 1,
+                },
+                inputs: vec![InputRecord::coinbase(u32::MAX, vec![0x01], vec![])],
+                outputs: vec![OutputRecord::unspent(50_0000_0000, vec![0x51; gap_bytes])],
+            }],
+        )
+        .unwrap();
+    q.put_sp_tweaks_block(Height(1), fk1, &[None]).unwrap();
+
+    // Block 2: eligible tx B (tweak 0xbb) and eligible tx C (tweak 0xcc).
+    let h2 = header(2, fk1, Some(h1.hash));
+    let txid_b = [0xc1u8; 32];
+    let txid_c = [0xc2u8; 32];
+    let tweak_b = [0xbbu8; 33];
+    let tweak_c = [0xccu8; 33];
+    let fk2 = q
+        .connect_block(
+            Height(2),
+            &h2,
+            &[
+                TxApply {
+                    tx: TxRecord {
+                        txid: txid_b,
+                        version: 1,
+                        locktime: 0,
+                        input_count: 1,
+                        output_count: 1,
+                    },
+                    inputs: vec![InputRecord::coinbase(u32::MAX, vec![0x02], vec![])],
+                    outputs: vec![OutputRecord::unspent(50_0000_0000, p2tr(0x22))],
+                },
+                TxApply {
+                    tx: TxRecord {
+                        txid: txid_c,
+                        version: 1,
+                        locktime: 0,
+                        input_count: 1,
+                        output_count: 1,
+                    },
+                    inputs: vec![InputRecord::prevout(
+                        txid_a,
+                        tx_a_fk,
+                        0,
+                        0xffff_ffff,
+                        Vec::new(),
+                        Vec::new(),
+                    )],
+                    outputs: vec![OutputRecord::unspent(49_0000_0000, p2tr(0x33))],
+                },
+            ],
+        )
+        .unwrap();
+    q.put_sp_tweaks_block(Height(2), fk2, &[Some(tweak_b), Some(tweak_c)])
+        .unwrap();
+
+    let _ = q.sample_reset_thin_tweak_body_bytes();
+    let got = q
+        .load_thin_tweaks_range(Height(0), ThinTweakRangeLimits::default())
+        .unwrap();
+    let read = q.sample_reset_thin_tweak_body_bytes();
+
+    assert_eq!(got.len(), 3);
+    assert_eq!(got[0].0, Height(0));
+    assert_eq!(got[0].1.len(), 1);
+    assert_eq!(got[0].1[0].txid, txid_a);
+    assert_eq!(got[0].1[0].tweak, tweak_a);
+    assert!(got[1].1.is_empty());
+    assert_eq!(got[2].1.len(), 2);
+    assert_eq!(
+        got[2]
+            .1
+            .iter()
+            .map(|r| (r.txid, r.tweak))
+            .collect::<Vec<_>>(),
+        vec![(txid_b, tweak_b), (txid_c, tweak_c)]
+    );
+    assert!(
+        read < 16 * 1024,
+        "expected sparse thin-tweak read to skip the {gap_bytes}-byte ineligible gap, read={read}"
+    );
+
+    // cut_through must still match row order against elig_fks/loc_pairs.
+    let cut = q
+        .load_thin_tweaks_range(
+            Height(0),
+            ThinTweakRangeLimits {
+                cut_through: true,
+                ..ThinTweakRangeLimits::default()
+            },
+        )
+        .unwrap();
+    assert!(cut[0].1.is_empty(), "spent tx A must be dropped");
+    assert_eq!(
+        cut[2].1.iter().map(|r| r.txid).collect::<Vec<_>>(),
+        vec![txid_b, txid_c]
+    );
+}
+
+#[test]
+fn partition_thin_tweak_spans_bounds_gaps_and_size() {
+    let mib = 1024 * 1024u64;
+    let gap = THIN_TWEAK_SPAN_GAP;
+
+    // Empty input.
+    let (order, spans) = partition_thin_tweak_spans(&[]);
+    assert!(order.is_empty());
+    assert!(spans.is_empty());
+
+    // Exact gap boundary coalesces; gap + 1 splits; unsorted input is sorted.
+    let ranges = [(100 + gap + 100 + gap + 1, 50), (0, 100), (100 + gap, 100)];
+    let (order, spans) = partition_thin_tweak_spans(&ranges);
+    assert_eq!(order, vec![1, 2, 0]);
+    assert_eq!(
+        spans,
+        vec![
+            ThinTweakSpan {
+                offset: 0,
+                len: 200 + gap,
+                order_range: 0..2,
+            },
+            ThinTweakSpan {
+                offset: 200 + 2 * gap + 1,
+                len: 50,
+                order_range: 2..3,
+            },
+        ]
+    );
+
+    // Total span cap splits 2 MiB + 3 MiB into separate spans.
+    let (order, spans) = partition_thin_tweak_spans(&[(0, 2 * mib), (2 * mib, 3 * mib)]);
+    assert_eq!(order, vec![0, 1]);
+    assert_eq!(
+        spans,
+        vec![
+            ThinTweakSpan {
+                offset: 0,
+                len: 2 * mib,
+                order_range: 0..1,
+            },
+            ThinTweakSpan {
+                offset: 2 * mib,
+                len: 3 * mib,
+                order_range: 1..2,
+            },
+        ]
+    );
+
+    // A single entry exceeding MAX_THIN_TWEAK_SPAN runs alone without dropping.
+    let (_, spans) = partition_thin_tweak_spans(&[
+        (0, 16),
+        (32, MAX_THIN_TWEAK_SPAN + 10),
+        (MAX_THIN_TWEAK_SPAN + 64, 16),
+    ]);
+    assert_eq!(spans.len(), 3);
+    assert_eq!(spans[1].len, MAX_THIN_TWEAK_SPAN + 10);
+    assert_eq!(spans[1].order_range, 1..2);
+
+    // Sparse wave spanning well past 64 MiB (VarTable::BODY_READ_MAX) splits cleanly.
+    let far = 80 * mib;
+    let (_, spans) = partition_thin_tweak_spans(&[(0, 128), (far, 128)]);
+    assert_eq!(spans.len(), 2);
+    assert_eq!((spans[0].offset, spans[0].len), (0, 128));
+    assert_eq!((spans[1].offset, spans[1].len), (far, 128));
+
+    // Overlapping ranges coalesce without shrinking span_end.
+    let (_, spans) = partition_thin_tweak_spans(&[(100, 500), (200, 50), (250, 400)]);
+    assert_eq!(spans.len(), 1);
+    assert_eq!((spans[0].offset, spans[0].len), (100, 550));
+}
