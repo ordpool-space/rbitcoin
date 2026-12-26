@@ -8851,12 +8851,19 @@ fn a_parked_tree_does_not_hold_the_peer_that_delivers_its_parent() {
         .unwrap();
     rt.block_on(async {
         let mut follow = PeerFollowState::new();
-        for tx in [&parent, &next] {
+        for (i, tx) in [&parent, &next].into_iter().enumerate() {
             on_tx(&hub, &out_tx, &mut follow, Some(&peer), tx)
                 .await
                 .unwrap();
             assert!(mp.contains(&tx.compute_txid()));
             assert_ne!(mp.orphan_count(), 0, "it waited for the parked tree");
+            if i == 0 {
+                let inline_other = tree
+                    .iter()
+                    .filter(|t| mp.contains(&t.compute_txid()))
+                    .count();
+                assert_eq!(inline_other, 0, "other peer's orphans ran inline");
+            }
         }
         for tx in &late {
             on_tx(&hub, &out_tx, &mut follow, Some(&peer), tx)
@@ -8870,6 +8877,169 @@ fn a_parked_tree_does_not_hold_the_peer_that_delivers_its_parent() {
     });
     let stuck = tree.iter().chain(&late);
     let stuck = stuck.filter(|tx| !mp.contains(&tx.compute_txid())).count();
+    assert_eq!((stuck, mp.orphan_count()), (0, 0));
+}
+
+/// Orphans announced by the same peer that delivers the parent promote inline
+/// (across levels, up to the cap) before `on_tx` returns so `send_and_ping` sees
+/// them admitted. Excess own orphans, co-announced fee-failed orphans paired by
+/// another peer, and other peers' orphans stay deferred to `OrphanTurn::Shared`.
+#[test]
+fn own_orphans_promote_inline_up_to_cap() {
+    use rbitcoin_net::peer::{on_tx, PeerFollowState};
+    const CAP_BRANCHES: u32 = 14;
+    let RelayNode {
+        _store,
+        _mp_dir,
+        hub,
+        mp,
+        peer,
+        _peers,
+        cbs,
+    } = relay_node_with_peer();
+    let other = peer.id + 1;
+
+    // 1. Mixed parent: `peer` + `other` co-announce low-fee `low_x` while
+    //    `other` also parks paying sibling `pay_y` spending both `mixed_parent`
+    //    and `low_x`. Inline pass must not drop `low_x` or run `pay_y`.
+    let mixed_parent = v2_spend(
+        &[OutPoint::new(cbs[0], 0)],
+        vec![
+            pay_true(COINBASE_SAT / 2),
+            pay_true(COINBASE_SAT / 2 - 1_000),
+        ],
+    );
+    let low_x = spend_vout(
+        OutPoint::new(mixed_parent.compute_txid(), 0),
+        COINBASE_SAT / 2 - 1,
+    );
+    let pay_y = v2_spend(
+        &[
+            OutPoint::new(mixed_parent.compute_txid(), 1),
+            OutPoint::new(low_x.compute_txid(), 0),
+        ],
+        vec![pay_true(COINBASE_SAT - 10_000)],
+    );
+    for (who, orphan) in [(peer.id, &low_x), (other, &low_x), (other, &pay_y)] {
+        let _ = mp.admit_from(orphan, TxOrigin::Relay(Some(who)));
+    }
+
+    // 2. Two-level own tree: 14 children + 14 grandchildren = 28 own orphans.
+    //    Exactly `MAX_PACKAGE_COUNT` (25: 14 children + 11 grandchildren) promote
+    //    inline, leaving 3 parent txids pushed back for the background `Shared` pass.
+    let each = COINBASE_SAT / u64::from(CAP_BRANCHES) - 1_000;
+    let cap_parent = v2_spend(
+        &[OutPoint::new(cbs[1], 0)],
+        (0..CAP_BRANCHES).map(|_| pay_true(each)).collect(),
+    );
+    let cap_children: Vec<Transaction> = (0..CAP_BRANCHES)
+        .map(|vout| spend_vout(OutPoint::new(cap_parent.compute_txid(), vout), each - 1_000))
+        .collect();
+    let cap_grandchildren: Vec<Transaction> = cap_children
+        .iter()
+        .map(|c| spend_vout(OutPoint::new(c.compute_txid(), 0), each - 2_000))
+        .collect();
+    for orphan in cap_children.iter().chain(&cap_grandchildren) {
+        let parked = mp.admit_from(orphan, TxOrigin::Relay(Some(peer.id)));
+        assert!(
+            matches!(parked, Err(AcceptError::Orphaned { .. })),
+            "{parked:?}"
+        );
+    }
+
+    // 3. Trusted co-announcer: `trusted` and untrusted `peer` both park a
+    //    BIP68-locked child. When `peer` delivers the parent, the inline pass
+    //    must defer the child to `Shared` rather than failing it permanently
+    //    under `peer`'s untrusted origin.
+    hub.query.set_trust_peer(true);
+    let trusted = other + 1;
+    mp.set_trusted_session(Some(trusted));
+    let t_parent = v2_spend(
+        &[OutPoint::new(cbs[2], 0)],
+        vec![pay_true(COINBASE_SAT - 1_000)],
+    );
+    let mut t_child = spend_vout(
+        OutPoint::new(t_parent.compute_txid(), 0),
+        COINBASE_SAT - 2_000,
+    );
+    t_child.version = bitcoin::transaction::Version::TWO;
+    t_child.input[0].sequence = bitcoin::Sequence::from_consensus(5);
+    for who in [trusted, peer.id] {
+        let parked = mp.admit_from(&t_child, TxOrigin::Relay(Some(who)));
+        assert!(
+            matches!(parked, Err(AcceptError::Orphaned { .. })),
+            "{parked:?}"
+        );
+    }
+
+    let (out_tx, _out_rx) = peer_out_channel();
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    rt.block_on(async {
+        let mut follow = PeerFollowState::new();
+        on_tx(&hub, &out_tx, &mut follow, Some(&peer), &mixed_parent)
+            .await
+            .unwrap();
+        assert!(mp.contains(&mixed_parent.compute_txid()));
+        assert!(
+            !mp.contains(&pay_y.compute_txid()),
+            "other peer's paying sibling must not run inline"
+        );
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+        while !mp.contains(&pay_y.compute_txid()) && std::time::Instant::now() < deadline {
+            tokio::time::sleep(std::time::Duration::from_millis(1)).await;
+        }
+        assert!(
+            mp.contains(&low_x.compute_txid()) && mp.contains(&pay_y.compute_txid()),
+            "deferred low-fee co-announced orphan and its paying sibling must both enter"
+        );
+
+        on_tx(&hub, &out_tx, &mut follow, Some(&peer), &t_parent)
+            .await
+            .unwrap();
+        assert!(mp.contains(&t_parent.compute_txid()));
+        assert!(
+            !mp.contains(&t_child.compute_txid()),
+            "untrusted peer must not promote a trusted co-announced orphan inline"
+        );
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+        while !mp.contains(&t_child.compute_txid()) && std::time::Instant::now() < deadline {
+            tokio::time::sleep(std::time::Duration::from_millis(1)).await;
+        }
+        assert!(
+            mp.contains(&t_child.compute_txid()),
+            "trusted co-announced BIP68-locked orphan must enter via Shared pass"
+        );
+        mp.set_trusted_session(None);
+        hub.query.set_trust_peer(false);
+
+        on_tx(&hub, &out_tx, &mut follow, Some(&peer), &cap_parent)
+            .await
+            .unwrap();
+        assert!(mp.contains(&cap_parent.compute_txid()));
+        let promoted_inline = cap_children
+            .iter()
+            .chain(&cap_grandchildren)
+            .filter(|tx| mp.contains(&tx.compute_txid()))
+            .count();
+        assert_eq!(
+            promoted_inline,
+            rbitcoin_mempool::MAX_PACKAGE_COUNT,
+            "expected exactly MAX_PACKAGE_COUNT (14 children + 11 grandchildren) inline promotions"
+        );
+        assert!(mp.orphan_count() > 0, "overflow must stay deferred");
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+        while mp.orphan_count() > 0 && std::time::Instant::now() < deadline {
+            tokio::time::sleep(std::time::Duration::from_millis(1)).await;
+        }
+    });
+    let stuck = cap_children
+        .iter()
+        .chain(&cap_grandchildren)
+        .filter(|tx| !mp.contains(&tx.compute_txid()))
+        .count();
     assert_eq!((stuck, mp.orphan_count()), (0, 0));
 }
 

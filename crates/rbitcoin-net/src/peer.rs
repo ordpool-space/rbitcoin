@@ -9648,7 +9648,7 @@ pub async fn on_tx(
             let (settled, admitted) = tokio::sync::oneshot::channel();
             let task = crate::reactor::spawn_with_store_budget(async move {
                 let mp = Arc::clone(&mp_task);
-                mp.admit_then_promote(async move {
+                mp.admit_then_promote(from, settled, async move {
                     let mark = if !mp_task.relay_enabled() {
                         crate::tx_relay::AdmitUnbroadcast::Record
                     } else {
@@ -9668,7 +9668,7 @@ pub async fn on_tx(
                             flush_tx_invs(h, ph.as_ref());
                         }
                     }
-                    let _ = settled.send(result);
+                    result
                 })
                 .await
             });

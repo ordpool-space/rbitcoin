@@ -190,6 +190,12 @@ tokio::task_local! {
     static ASYNC_PROMOTE_NOTES: std::sync::Mutex<Option<Vec<Txid>>>;
 }
 
+/// Most orphans announced by the delivering peer that `admit_then_promote`
+/// verifies inline before answering `on_tx`: capped at one maximal ancestor
+/// chain ([`MAX_PACKAGE_COUNT`]) so larger floods and other peers' parked trees
+/// stay deferred under [`OrphanTurn::Shared`].
+const MAX_INLINE_OWN_ORPHANS: usize = MAX_PACKAGE_COUNT;
+
 /// Whether promoted orphans wait for each other across tasks.
 #[derive(Clone, Copy)]
 enum OrphanTurn {
@@ -1577,6 +1583,49 @@ struct ClaimedOrphans {
     claims: ClaimGuard,
 }
 
+impl ClaimedOrphans {
+    fn partition_for_peer(self, peer: u64, limit: usize) -> (Self, Self) {
+        let ClaimedOrphans { kids, mut claims } = self;
+        let hub = Arc::clone(&claims.hub);
+        let open = std::mem::take(&mut claims.open);
+        debug_assert_eq!(kids.len(), open.len());
+        let mut own_kids = Vec::new();
+        let mut own_open = Vec::new();
+        let mut rest_kids = Vec::new();
+        let mut rest_open = Vec::new();
+        let peer_trusted = hub.tx_from_trusted(Some(peer));
+        for (kid, claim) in kids.into_iter().zip(open) {
+            // Defer to `Shared` when another announcer is trusted: running an
+            // untrusted inline pass would turn a waivable fault into a final reject.
+            let defer_to_trusted =
+                !peer_trusted && kid.announcers.iter().any(|&a| hub.tx_from_trusted(Some(a)));
+            if !defer_to_trusted && kid.announcers.contains(&peer) && own_kids.len() < limit {
+                own_kids.push(kid);
+                own_open.push(claim);
+            } else {
+                rest_kids.push(kid);
+                rest_open.push(claim);
+            }
+        }
+        (
+            Self {
+                kids: own_kids,
+                claims: ClaimGuard {
+                    hub: Arc::clone(&hub),
+                    open: own_open,
+                },
+            },
+            Self {
+                kids: rest_kids,
+                claims: ClaimGuard {
+                    hub,
+                    open: rest_open,
+                },
+            },
+        )
+    }
+}
+
 impl ClaimGuard {
     fn new(hub: &Arc<MempoolHub>, kids: &[OrphanSnapshot]) -> Self {
         Self {
@@ -1590,6 +1639,12 @@ impl ClaimGuard {
 
     fn settled(&mut self, wtxid: &Wtxid) {
         self.open.retain(|(w, _)| w != wtxid);
+    }
+
+    fn move_to(&mut self, target: &mut ClaimGuard, wtxid: &Wtxid) {
+        if let Some(pos) = self.open.iter().position(|(w, _)| w == wtxid) {
+            target.open.push(self.open.swap_remove(pos));
+        }
     }
 }
 
@@ -5896,34 +5951,126 @@ impl MempoolHub {
             .await;
     }
 
-    /// Run a peer's `admit`, then promote the orphans it unlocked. `admit`
-    /// hands its result over itself: the peer that delivers a parent does not
-    /// wait for the orphans others parked on it. Core has the same aim with a
-    /// work set per announcer. Here the whole tree follows in this task, one
-    /// orphan per [`OrphanTurn::Shared`] turn.
-    pub(crate) async fn admit_then_promote(
+    /// Run a peer's `admit`, promote up to [`MAX_INLINE_OWN_ORPHANS`] orphans
+    /// that `from` itself announced so `send_and_ping` observes them, then
+    /// release `settled` before promoting other peers' orphans and overflow
+    /// under [`OrphanTurn::Shared`] (#1346).
+    pub(crate) async fn admit_then_promote<T>(
         self: &Arc<Self>,
-        admit: impl std::future::Future<Output = ()>,
+        from: Option<u64>,
+        settled: tokio::sync::oneshot::Sender<T>,
+        admit: impl std::future::Future<Output = T>,
     ) {
         ASYNC_PROMOTE_NOTES
             .scope(std::sync::Mutex::new(Some(Vec::new())), async {
-                admit.await;
+                let res = admit.await;
+                let deferred = match from {
+                    Some(peer) => self.promote_own_inline(peer, MAX_INLINE_OWN_ORPHANS).await,
+                    None => Vec::new(),
+                };
+                let _ = settled.send(res);
+                for batch in deferred {
+                    self.promote_children_async(batch, OrphanTurn::Shared).await;
+                }
                 self.promote_noted(OrphanTurn::Shared).await;
             })
             .await;
+    }
+
+    fn take_promote_notes() -> Vec<Txid> {
+        ASYNC_PROMOTE_NOTES.with(|slot| {
+            slot.lock()
+                .expect("promote notes")
+                .as_mut()
+                .map(std::mem::take)
+                .unwrap_or_default()
+        })
+    }
+
+    async fn promote_own_inline(self: &Arc<Self>, peer: u64, budget: usize) -> Vec<ClaimedOrphans> {
+        let mut remaining = budget;
+        let mut deferred = Vec::new();
+        while remaining > 0 {
+            let batch = Self::take_promote_notes();
+            if batch.is_empty() {
+                break;
+            }
+            for (idx, &id) in batch.iter().enumerate() {
+                if remaining == 0 {
+                    ASYNC_PROMOTE_NOTES.with(|slot| {
+                        if let Some(notes) = slot.lock().expect("promote notes").as_mut() {
+                            notes.extend_from_slice(&batch[idx..]);
+                        }
+                    });
+                    return deferred;
+                }
+                let hub = Arc::clone(self);
+                let kids = crate::reactor::off_pool(move || hub.claim_orphans_of(id)).await;
+                if kids.kids.is_empty() {
+                    continue;
+                }
+                let (own, mut rest) = kids.partition_for_peer(peer, remaining);
+                if !own.kids.is_empty() {
+                    remaining -= own.kids.len();
+                    self.promote_own_batch_inline(own, peer, &mut rest).await;
+                }
+                if !rest.kids.is_empty() {
+                    deferred.push(rest);
+                }
+            }
+        }
+        deferred
+    }
+
+    /// Promote `own` strictly with `peer` as the sole origin so another peer's
+    /// children are never checked inline (#1346). Any fee failure or
+    /// still-missing retry moves into `rest` with its claim intact so the
+    /// `Shared` pass retries it alongside sibling orphans with full announcers.
+    async fn promote_own_batch_inline(
+        self: &Arc<Self>,
+        own: ClaimedOrphans,
+        peer: u64,
+        rest: &mut ClaimedOrphans,
+    ) {
+        let ClaimedOrphans { kids, mut claims } = own;
+        for child in kids {
+            let wtxid = child.tx.compute_wtxid();
+            let txid = child.tx.compute_txid();
+            let result = self
+                .accept_with_utxo_async(
+                    child.tx.clone(),
+                    TxOrigin::Relay(Some(peer)),
+                    AdmitUnbroadcast::Skip,
+                    AcceptPath::Promote,
+                    None,
+                )
+                .await;
+            if matches!(&result, Err(e) if is_reconsiderable_fee_error(e)) {
+                claims.move_to(&mut rest.claims, &wtxid);
+                rest.kids.push(child);
+                continue;
+            }
+            log_promote_failure(&txid, &wtxid, &result);
+            let outcome = promote_outcome_of(&result);
+            let claim = child.claim;
+            let hub = Arc::clone(self);
+            if let Some(again) =
+                crate::reactor::off_pool(move || hub.finish_promote_orphan(&wtxid, claim, outcome))
+                    .await
+            {
+                claims.move_to(&mut rest.claims, &wtxid);
+                rest.kids.push(again);
+            } else {
+                claims.settled(&wtxid);
+            }
+        }
     }
 
     /// Promote the orphans of every txid noted in this task, and of those
     /// this admits, until there are none.
     async fn promote_noted(self: &Arc<Self>, turn: OrphanTurn) {
         loop {
-            let batch = ASYNC_PROMOTE_NOTES.with(|slot| {
-                slot.lock()
-                    .expect("promote notes")
-                    .as_mut()
-                    .map(std::mem::take)
-                    .unwrap_or_default()
-            });
+            let batch = Self::take_promote_notes();
             if batch.is_empty() {
                 break;
             }
