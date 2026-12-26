@@ -1959,26 +1959,17 @@ fn mempool_stats_over_the_cap_read_each_parent_once() {
             }
         }
     }
-    // The page budget ends the lookup between two parents, and more parents
-    // than `--heavy-sh-creates` take the heavy turn.
+    // The pooled txs bound the lookup, not the page budget, which a busy
+    // script would pass until they are mined. More parents than
+    // `--heavy-sh-creates` take the heavy turn.
     let txs_store = &q.store().txs;
     let _ = txs_store.sample_reset_outputs_at_calls();
-    {
-        let _budget = rbitcoin_query::sh_spend_reader::set_sh_spend_reader_page_budget(4);
-        let err = q.sh_confirmed_coins(&sh, &prevs, &view).unwrap_err();
-        assert!(
-            err.to_string().ends_with("page read budget exceeded"),
-            "{err}"
-        );
-        let read = txs_store.sample_reset_outputs_at_calls();
-        assert!((1..5).contains(&read), "stopped after {read} parents");
-    }
+    let _budget = rbitcoin_query::sh_spend_reader::set_sh_spend_reader_page_budget(4);
     q.set_heavy_sh_creates(9);
     let held = Arc::clone(&q.heavy_sh_join).try_acquire_owned().unwrap();
     let err = q.sh_confirmed_coins(&sh, &prevs, &view).unwrap_err();
     assert_eq!(err.to_string(), "heavy turn busy");
     drop(held);
-    let _budget = rbitcoin_query::sh_spend_reader::set_sh_spend_reader_page_budget(u64::MAX);
     let coins = q.sh_confirmed_coins(&sh, &prevs, &view).unwrap();
     assert_eq!(txs_store.sample_reset_outputs_at_calls(), 10, "ten parents");
     let alone: Vec<Option<i64>> = prevs

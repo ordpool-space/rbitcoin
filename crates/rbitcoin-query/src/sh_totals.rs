@@ -1485,8 +1485,9 @@ impl Query {
     /// the vouts asked, so it is an error [`Self::sh_confirmed_coin`] meets
     /// for every outpoint of that parent. `prevs` are whatever the pooled txs
     /// of a request spend, so the parents are read under the heavy turn when
-    /// they are more than `--heavy-sh-creates` and within the page budget of
-    /// a reader page ([`ShSpendRefusal::PageBudget`] past it).
+    /// they are more than `--heavy-sh-creates`. The pool bounds how many
+    /// there are; a page budget would refuse the stats of a busy script until
+    /// its pooled txs are mined.
     pub fn sh_confirmed_coins(
         &self,
         sh: &[u8; 32],
@@ -1504,13 +1505,8 @@ impl Query {
             parents[i].1.push(*vout);
         }
         let _turn = self.heavy_turn(u32::try_from(parents.len()).unwrap_or(u32::MAX))?;
-        let budget = ShSpendReadBudget {
-            start: rbitcoin_store::read_count::now(),
-            limit: sh_spend_reader_page_limit(self.max_sh_creates()),
-        };
         let mut coins: HashMap<([u8; 32], u32), i64> = HashMap::new();
         for (txid, vouts) in &parents {
-            budget.check()?;
             let Some((fk, height)) = self.store.get_fk_by_txid_tip_height(txid)? else {
                 continue;
             };

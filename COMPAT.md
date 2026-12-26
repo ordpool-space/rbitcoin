@@ -180,7 +180,7 @@ Either way the script is seeded next.
 The kept totals then move with the chain, and catch up with blocks they missed.
 A read at most 8 blocks from the kept height adds or subtracts those blocks, holding the heavy turn and within a page's read budget; past it the answer is `page read budget exceeded` below the kept height and `view too far ahead` above it.
 A farther `?asof=` view is answered as without the flag.
-`mempool_stats` of a script the spend index does not answer count the confirmed coins a pooled tx spends from that tx's prevouts, within the same read budget.
+`mempool_stats` of a script the spend index does not answer count the confirmed coins a pooled tx spends from that tx's prevouts, under the heavy turn when they are of more than `--heavy-sh-creates` transactions.
 At most 65536 scripts are kept; beyond that the stats are refused with the cap's 503.
 A script electrs does not index gets no kept totals.
 
