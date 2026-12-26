@@ -9,11 +9,12 @@ use crate::server::{
 };
 #[cfg(unix)]
 use crate::server::{not_found, parse_hash32, parse_path_scripthash, AsOf};
+use crate::tx_json::Listing;
 #[cfg(unix)]
 use crate::tx_json::{
-    build_tx_json, build_tx_json_from_tx, build_tx_json_from_tx_with_status, tx_status_json,
+    build_tx_json, build_tx_json_from_tx, build_tx_json_from_tx_with_status, pool_settle,
+    tx_status_json,
 };
-use crate::tx_json::{pool_settle, Listing};
 #[cfg(unix)]
 use axum::body::Bytes;
 use axum::extract::{Path, Query as AxumQuery, State};
