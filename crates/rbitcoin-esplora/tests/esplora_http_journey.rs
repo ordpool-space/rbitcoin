@@ -3263,6 +3263,147 @@ impl ChainPad {
     }
 }
 
+/// A pooled spend and its child that the followed `--connect` peer no longer
+/// has: they answer from `/tx`, and the coin is missing from `/utxo`. After
+/// one `notfound` nothing changes. After the second, 120 s later, both are
+/// gone from the pool, the coin is back in `/utxo` and unspent, and
+/// `/mempool/removed` names the reason.
+#[cfg(debug_assertions)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_spend_the_followed_peer_dropped_frees_its_coin() {
+    use bitcoin::p2p::message::NetworkMessage;
+    use bitcoin::p2p::message_blockdata::Inventory;
+    use rbitcoin_net::mempool_sync::{LIVENESS_RECHECK_SECS, LIVENESS_REPLY_WAIT_SECS};
+    use std::sync::atomic::Ordering::Relaxed;
+
+    let pad = ChainPad::open("peer-dropped-spend").await;
+    let fund = bitcoin::OutPoint {
+        txid: pad.fund.compute_txid(),
+        vout: 0,
+    };
+    let spend = op_true_spend(fund, 49_9998_0000, &[0x51]);
+    pad.mp.admit(&spend).expect("the spend enters the pool");
+    let child = op_true_spend(
+        bitcoin::OutPoint {
+            txid: spend.compute_txid(),
+            vout: 0,
+        },
+        49_9997_0000,
+        &[0x51],
+    );
+    pad.mp.admit(&child).expect("the child enters the pool");
+    let sh = pad.funded_sh();
+
+    pad.mp.set_relay_enabled(true);
+    pad.chain.set_peer_mempool_sync(true);
+    let mut now = pad.chain.clock.now_secs() + 1_000;
+    let peers = rbitcoin_net::peers::PeerHub::new();
+    peers.set_mock_now(now);
+    pad.mp.mock_now.store(now, Relaxed);
+    let addr = SocketAddr::from(([127, 0, 0, 1], 1));
+    peers
+        .connect_addrs
+        .lock()
+        .unwrap()
+        .push(rbitcoin_net::NetAddr::Ip(addr));
+    let none = bitcoin::p2p::ServiceFlags::NONE;
+    let ver = bitcoin::p2p::message_network::VersionMessage {
+        version: 70016,
+        services: bitcoin::p2p::ServiceFlags::NETWORK | bitcoin::p2p::ServiceFlags::WITNESS,
+        timestamp: 0,
+        receiver: bitcoin::p2p::address::Address::new(&addr, none),
+        sender: bitcoin::p2p::address::Address::new(&addr, none),
+        nonce: 1,
+        user_agent: "/rbitcoin:test/".into(),
+        start_height: 0,
+        relay: true,
+    };
+    let conn = rbitcoin_net::peers::PeerConnType::Manual;
+    let peer = peers.register(addr, addr, &ver, false, conn);
+    peer.set_wtxid_relay();
+    peer.mark_handshake_complete();
+    let mut follow = rbitcoin_net::peer::PeerFollowState::new();
+    let (out_tx, mut rx) = rbitcoin_net::send_queue::peer_out_channel();
+
+    // The peer lists the pad's own pooled tx and leaves out the other two.
+    let listed = [Inventory::WTx(pad.pooled.compute_wtxid())];
+    let gone = [spend.compute_wtxid(), child.compute_wtxid()].map(Inventory::WTx);
+    let mut asks = Vec::new();
+    for (round, wait) in [0, LIVENESS_REPLY_WAIT_SECS, LIVENESS_RECHECK_SECS]
+        .into_iter()
+        .enumerate()
+    {
+        now += wait;
+        pad.mp.mock_now.store(now, Relaxed);
+        rbitcoin_net::peer::on_heartbeat(
+            &pad.chain,
+            &out_tx,
+            &mut follow,
+            Some(&peer),
+            &mut None,
+            &mut None,
+            &mut None,
+            false,
+            false,
+        )
+        .await
+        .unwrap();
+        let mut asked: Vec<Inventory> = Vec::new();
+        while let Ok(m) = rx.try_recv() {
+            match m.expect_msg() {
+                NetworkMessage::GetData(items) => asked.extend(items),
+                NetworkMessage::MemPool => {
+                    assert_eq!(round, 0, "one list request");
+                    rbitcoin_net::peer::on_inv(
+                        &pad.chain,
+                        &out_tx,
+                        &mut follow,
+                        Some(&peer),
+                        &listed,
+                    )
+                    .await
+                    .unwrap();
+                }
+                _ => {}
+            }
+        }
+        if round == 0 {
+            assert!(asked.is_empty(), "nothing asked before the reply");
+            continue;
+        }
+        asks.push(asked.len());
+        assert!(gone.iter().all(|g| asked.contains(g)), "round {round}");
+        let utxo_path = format!("/scripthash/{sh}/utxo");
+        let (st, body) = http_get(pad.addr, &utxo_path).await;
+        assert_eq!((st, body.as_str()), (200, "[]"), "spent before {round}");
+        rbitcoin_net::peer::on_notfound(&pad.chain, Some(&peer), &gone);
+    }
+    assert_eq!(asks, [2, 2], "the listed tx is never asked");
+
+    for tx in [&spend, &child] {
+        let id = display_txid(tx.compute_txid());
+        let (st, body) = http_get(pad.addr, &format!("/tx/{id}")).await;
+        assert_eq!(st, 404, "{body}");
+    }
+    let (st, body) = http_get(pad.addr, &format!("/scripthash/{sh}/utxo")).await;
+    assert_eq!(st, 200, "{body}");
+    let utxo: Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(utxo.as_array().map(Vec::len), Some(1), "{body}");
+    let fund_id = display_txid(fund.txid);
+    assert_eq!(utxo[0]["txid"], fund_id, "{body}");
+    assert_eq!(utxo[0]["status"]["confirmed"], true, "{body}");
+    let (st, body) = http_get(pad.addr, &format!("/tx/{fund_id}/outspend/0")).await;
+    assert_eq!((st, body.as_str()), (200, r#"{"spent":false}"#));
+    let (st, body) = http_get(pad.addr, "/mempool/removed").await;
+    assert_eq!(st, 200, "{body}");
+    let removed: Value = serde_json::from_str(&body).unwrap();
+    let rows = removed["removed"].as_array().unwrap();
+    assert_eq!(rows.len(), 2, "{body}");
+    assert!(rows.iter().all(|r| r["reason"] == "peerdropped"), "{body}");
+    assert!(pad.mp.contains(&pad.pooled.compute_txid()));
+    pad.close().await;
+}
+
 /// Between the tip move and the end of the pool strip the store is at the
 /// new tip while the pool still holds the block's transactions. No read
 /// answers from that mix: no `{"spent":false}` for the coin the block spent,
