@@ -2389,14 +2389,15 @@ enum BulkPage<T> {
 /// A row of a merged multi-script page: its order key and how a second
 /// script's row of the same tx folds into it.
 trait BulkRow {
-    /// Height and internal txid: newest first, deduplicated by txid.
-    fn key(&self) -> (i64, [u8; 32]);
+    /// Height, fk and internal txid: newest first in block order, as one
+    /// script's page (`HistoryOrder::NewestFirst`), deduplicated by txid.
+    fn key(&self) -> (i64, Fk, [u8; 32]);
     fn merge(&mut self, other: &Self);
 }
 
 impl BulkRow for rbitcoin_query::scripthash::ScriptHashHistoryItem {
-    fn key(&self) -> (i64, [u8; 32]) {
-        (self.height, self.txid)
+    fn key(&self) -> (i64, Fk, [u8; 32]) {
+        (self.height, self.tx_fk, self.txid)
     }
 
     /// The full-tx page keeps the first row: the tx JSON is the same for
@@ -2405,8 +2406,8 @@ impl BulkRow for rbitcoin_query::scripthash::ScriptHashHistoryItem {
 }
 
 impl BulkRow for ScriptHashTxSummary {
-    fn key(&self) -> (i64, [u8; 32]) {
-        (self.height, self.txid)
+    fn key(&self) -> (i64, Fk, [u8; 32]) {
+        (self.height, self.tx_fk, self.txid)
     }
 
     /// One row per tx, its value summed over every posted script, as
@@ -2447,7 +2448,7 @@ fn collect_bulk_pages<T: BulkRow>(
             return Ok(BulkPage::CursorMissing);
         };
         for item in items {
-            match seen.entry(item.key().1) {
+            match seen.entry(item.key().2) {
                 std::collections::hash_map::Entry::Occupied(at) => rows[*at.get()].merge(&item),
                 std::collections::hash_map::Entry::Vacant(slot) => {
                     slot.insert(rows.len());
@@ -2465,9 +2466,11 @@ fn collect_bulk_pages<T: BulkRow>(
         return Ok(BulkPage::CursorMissing);
     }
     rows.sort_by(|a, b| {
-        let (ha, ta) = a.key();
-        let (hb, tb) = b.key();
-        hb.cmp(&ha).then_with(|| tb.cmp(&ta))
+        let (ha, fa, ta) = a.key();
+        let (hb, fb, tb) = b.key();
+        hb.cmp(&ha)
+            .then_with(|| fb.0.cmp(&fa.0))
+            .then_with(|| tb.cmp(&ta))
     });
     rows.truncate(filter.limit.unwrap_or(25));
     Ok(BulkPage::Rows(rows))

@@ -8,7 +8,7 @@ fn item(height: i64, txid0: u8) -> ScriptHashHistoryItem {
     ScriptHashHistoryItem {
         height,
         txid,
-        tx_fk: Fk::NULL,
+        tx_fk: Fk(u64::from(txid0)),
         fee: None,
     }
 }
@@ -127,7 +127,7 @@ fn limit_truncates_after_window() {
 }
 
 /// A cursor that is not this scripthash keeps rows strictly older than
-/// `after_height`. Same-height txids after the cursor stay out.
+/// `after_height`. Same-height txs after the cursor stay out.
 #[test]
 fn after_absent_keeps_older_than_the_cursor_height() {
     let items = vec![item(10, 1), item(10, 3), item(11, 4), item(9, 5)];
@@ -140,7 +140,7 @@ fn after_absent_keeps_older_than_the_cursor_height() {
         after_txid: Some(after),
         order: HistoryOrder::HeightAsc,
         after_absent_keeps_older: true,
-        after_height: Some(10),
+        after_height: Some((10, Fk(2))),
         offset: 0,
     };
     let got = apply_history_filter(&items, &f);
