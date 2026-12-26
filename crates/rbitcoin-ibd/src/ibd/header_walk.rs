@@ -1102,7 +1102,7 @@ pub fn suppress_competing_chain(
     // The first header of a real chain is below `-minimumchainwork` for most
     // of IBD. Compare the batch when the parent work is known; only an
     // uncomparable low-work header is dropped here.
-    if work_at(st, hub, prev).is_none() && headers.iter().any(|h| hub.header_below_anti_dos(h)) {
+    if work_at(st, hub, prev).is_none() && hub.header_batch_below_anti_dos(&prev, headers) {
         return true;
     }
     // `Some(false)`: adopted, and the queue has room so the caller stores it.

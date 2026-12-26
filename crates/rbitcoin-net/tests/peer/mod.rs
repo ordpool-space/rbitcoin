@@ -13801,6 +13801,580 @@ mod peer_session_pins {
         );
     }
 
+    /// A low-work side-branch compact block must not stay in `pending_headers`
+    /// or let a follow-up `block` bypass anti-DoS, a previously announced
+    /// `headers` entry must not bypass anti-DoS on an unrequested `block`,
+    /// rejected unrequested `block` messages must not persist headers into the
+    /// store, and non-published side-branch checks must offload behind the
+    /// control-decode permit pool.
+    #[test]
+    fn low_work_side_branch_cmpctblock_does_not_bypass_followup_block() {
+        use std::future::Future as _;
+        let (_dir, hub) = rbitcoin_net::chain::tiny_regtest_hub_labeled("cmpct-low-side");
+        let hub = hub.into_arc();
+        hub.ensure_genesis().expect("genesis");
+        hub.confirm_empty_regtest(160).expect("deep tip");
+        let h1 = hub
+            .query
+            .header_at_height(rbitcoin_primitives::Height(1))
+            .unwrap()
+            .unwrap()
+            .1;
+        let spk = bitcoin::ScriptBuf::from_bytes(vec![0x51, 0x01]);
+        let side_p = rbitcoin_consensus::mine_regtest_paying(
+            BlockHash::from_byte_array(h1.hash),
+            h1.timestamp.saturating_add(101),
+            2,
+            spk.clone(),
+            vec![],
+        );
+        hub.process_submitted_header(&side_p.header)
+            .expect("side parent");
+        assert!(
+            !hub.is_connected(&side_p.block_hash()),
+            "side parent must stay off active chain"
+        );
+        let side_child = rbitcoin_consensus::mine_regtest_paying(
+            side_p.block_hash(),
+            h1.timestamp.saturating_add(102),
+            3,
+            spk.clone(),
+            vec![],
+        );
+        hub.process_submitted_header(&side_child.header)
+            .expect("side child");
+        let side_grandchild = rbitcoin_consensus::mine_regtest_paying(
+            side_child.block_hash(),
+            h1.timestamp.saturating_add(103),
+            4,
+            spk.clone(),
+            vec![],
+        );
+        let side_grandchild_2 = rbitcoin_consensus::mine_regtest_paying(
+            side_child.block_hash(),
+            h1.timestamp.saturating_add(104),
+            4,
+            spk,
+            vec![],
+        );
+        let hash = side_grandchild.block_hash();
+        let h2 = side_grandchild_2.block_hash();
+        assert!(!header_is_stored(&hub, &hash));
+        assert!(!header_is_stored(&hub, &h2));
+        assert!(hub.header_below_anti_dos(&side_grandchild.header));
+        assert!(hub.header_below_anti_dos(&side_grandchild_2.header));
+
+        let (_peers, live) = peer(PeerConnType::OutboundFullRelay);
+        let mut follow = PeerFollowState::new();
+        follow.cmpct_version = 2;
+        // Ensure `invalidated.set` is non-empty so `header_ancestry_invalid`
+        // would walk `prev_of` if called on the async worker.
+        hub.note_invalid_block(BlockHash::from_byte_array([0xee; 32]));
+        let (tx, mut rx) = peer_out_channel();
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(async {
+            let permits = u32::try_from(rbitcoin_net::msg_decode::ctrl_decode_permits()).unwrap();
+            let held = std::sync::Arc::clone(rbitcoin_net::msg_decode::ctrl_decode_semaphore())
+                .acquire_many_owned(permits)
+                .await
+                .expect("hold every ctrl permit");
+            let cb = cmpct_of(&side_grandchild);
+            {
+                let mut fut = std::pin::pin!(on_cmpctblock(
+                    &hub,
+                    &tx,
+                    &mut follow,
+                    Some(live.as_ref()),
+                    &cb,
+                ));
+                let _ = hub.take_stored_header_lookups();
+                std::future::poll_fn(|cx| {
+                    assert!(
+                        fut.as_mut().poll(cx).is_pending(),
+                        "non-published side-branch on_cmpctblock must offload behind header permit"
+                    );
+                    assert_eq!(
+                        hub.take_stored_header_lookups(),
+                        0,
+                        "non-published side-branch on_cmpctblock must not read header store on worker"
+                    );
+                    std::task::Poll::Ready(())
+                })
+                .await;
+                drop(held);
+                fut.await.expect("cmpctblock");
+            }
+        });
+        assert!(
+            rx.try_recv().is_err(),
+            "low-work side-branch compact block must not queue messages"
+        );
+        assert!(
+            !follow.pending_headers.contains_key(&hash),
+            "rejected low-work compact block must be removed from pending_headers"
+        );
+        assert!(!header_is_stored(&hub, &hash));
+
+        rt.block_on(on_block(
+            &hub,
+            &tx,
+            &mut follow,
+            Some(live.as_ref()),
+            &side_grandchild,
+        ))
+        .expect("followup block");
+        assert!(
+            !follow.pending_headers.contains_key(&hash),
+            "follow-up block must stop at anti-DoS before remember_admitted"
+        );
+        assert!(
+            !header_is_stored(&hub, &hash),
+            "rejected unrequested follow-up block must not persist header"
+        );
+        assert!(
+            hub.held_body(&hash).is_none(),
+            "follow-up block must not enter held_bodies"
+        );
+        assert!(
+            rx.try_recv().is_err(),
+            "follow-up block must not queue outbound messages"
+        );
+
+        // Even if `headers` already put the low-work hash in `pending_headers`,
+        // an unrequested `block` must still be dropped without storing or
+        // holding, and must wait on the control-decode permit pool when the
+        // parent is not published.
+        follow.pending_headers.insert(h2, side_grandchild_2.header);
+        rt.block_on(async {
+            let permits = u32::try_from(rbitcoin_net::msg_decode::ctrl_decode_permits()).unwrap();
+            let held = std::sync::Arc::clone(rbitcoin_net::msg_decode::ctrl_decode_semaphore())
+                .acquire_many_owned(permits)
+                .await
+                .expect("hold every ctrl permit");
+            {
+                let mut fut = std::pin::pin!(on_block(
+                    &hub,
+                    &tx,
+                    &mut follow,
+                    Some(live.as_ref()),
+                    &side_grandchild_2,
+                ));
+                let _ = hub.take_stored_header_lookups();
+                std::future::poll_fn(|cx| {
+                    assert!(
+                        fut.as_mut().poll(cx).is_pending(),
+                        "non-published side-branch on_block check must offload behind header permit"
+                    );
+                    assert_eq!(
+                        hub.take_stored_header_lookups(),
+                        0,
+                        "non-published side-branch on_block must not read header store on worker"
+                    );
+                    std::task::Poll::Ready(())
+                })
+                .await;
+                drop(held);
+                fut.await.expect("announced low-work block");
+            }
+        });
+        assert!(
+            !header_is_stored(&hub, &h2),
+            "announced low-work unrequested block must not persist header"
+        );
+        assert!(
+            hub.held_body(&h2).is_none(),
+            "announced low-work unrequested block must not enter held_bodies"
+        );
+        assert!(rx.try_recv().is_err());
+
+        // An unrequested block on a non-published stored side parent with a
+        // temporary future timestamp must return Ok(()) and keep ban_score == 0
+        // (inner error must not propagate out of `run_header_job` to kill the session).
+        let now = u32::try_from(
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_secs(),
+        )
+        .unwrap();
+        let future_side = rbitcoin_consensus::mine_regtest_paying(
+            side_child.block_hash(),
+            now + 3 * 3600,
+            4,
+            bitcoin::ScriptBuf::from_bytes(vec![0x51, 0x05]),
+            vec![],
+        );
+        let future_hash = future_side.block_hash();
+        rt.block_on(on_block(
+            &hub,
+            &tx,
+            &mut follow,
+            Some(live.as_ref()),
+            &future_side,
+        ))
+        .expect("future unrequested side block must not kill the session");
+        assert_eq!(follow.ban_score, 0);
+        assert!(!header_is_stored(&hub, &future_hash));
+
+        // An operator-requested (`getblockfrompeer`) low-work side-branch
+        // compact block must not be dropped by `BelowAntiDos`.
+        let op_block = rbitcoin_consensus::mine_regtest_paying(
+            side_child.block_hash(),
+            h1.timestamp.saturating_add(105),
+            4,
+            bitcoin::ScriptBuf::from_bytes(vec![0x51, 0x06]),
+            vec![],
+        );
+        let op_hash = op_block.block_hash();
+        follow.requested_blocks.ask(&hub, op_hash);
+        follow.requested_blocks.mark_operator(op_hash);
+        rt.block_on(on_cmpctblock(
+            &hub,
+            &tx,
+            &mut follow,
+            Some(live.as_ref()),
+            &cmpct_of(&op_block),
+        ))
+        .expect("operator compact block");
+        assert!(
+            header_is_stored(&hub, &op_hash),
+            "operator-requested low-work side-branch compact block must be kept"
+        );
+    }
+
+    /// Valid high-work unrequested blocks more than 288 heights above the tip
+    /// still persist their header (matching Core `AcceptBlock` /
+    /// `p2p_unrequested_blocks.py`), so their child is dropped quietly instead
+    /// of disconnecting the peer as `prev-blk-not-found`.
+    #[test]
+    fn unrequested_too_far_ahead_keeps_header_and_does_not_score_child() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let (_dir, hub) = rbitcoin_net::chain::tiny_regtest_hub_labeled("too-far-ahead-hdr");
+        let hub = hub.into_arc();
+        hub.ensure_genesis().expect("genesis");
+        hub.confirm_empty_regtest(1).expect("height 1");
+        let spk = bitcoin::ScriptBuf::from_bytes(vec![0x51, 0x07]);
+        let tip = hub.tip_header().expect("tip");
+        let mut prev = tip.block_hash();
+        let mut time = tip.time;
+        for h in 2..=289u32 {
+            time = time.saturating_add(1);
+            let b = rbitcoin_consensus::mine_regtest_paying(prev, time, h, spk.clone(), vec![]);
+            hub.process_submitted_header(&b.header).expect("hdr");
+            prev = b.block_hash();
+        }
+        let b290 = rbitcoin_consensus::mine_regtest_paying(
+            prev,
+            time.saturating_add(1),
+            290,
+            spk.clone(),
+            vec![],
+        );
+        let b291 = rbitcoin_consensus::mine_regtest_paying(
+            b290.block_hash(),
+            time.saturating_add(2),
+            291,
+            spk,
+            vec![],
+        );
+        let h290 = b290.block_hash();
+        let h291 = b291.block_hash();
+
+        let (_peers, live) = peer(PeerConnType::OutboundFullRelay);
+        let mut follow = PeerFollowState::new();
+        let (tx, _rx) = peer_out_channel();
+
+        rt.block_on(on_block(&hub, &tx, &mut follow, Some(live.as_ref()), &b290))
+            .expect("b290");
+        assert!(
+            header_is_stored(&hub, &h290),
+            "too-far-ahead block header must be persisted"
+        );
+        assert!(hub.held_body(&h290).is_none());
+        assert_eq!(follow.ban_score, 0);
+
+        rt.block_on(on_block(&hub, &tx, &mut follow, Some(live.as_ref()), &b291))
+            .expect("b291");
+        assert!(
+            header_is_stored(&hub, &h291),
+            "child of too-far-ahead block header must be persisted"
+        );
+        assert!(hub.held_body(&h291).is_none());
+        assert_eq!(
+            follow.ban_score, 0,
+            "child of too-far-ahead block must not disconnect the peer"
+        );
+    }
+
+    /// Exact pending-aware anti-DoS on `on_cmpctblock`:
+    /// 1. An honest compact block >512 headers above the confirmed tip is not
+    ///    rejected on a partial work sum.
+    /// 2. A low-work compact block whose parent exists only in
+    ///    `pending_headers` is rejected and neither parent nor child is stored
+    ///    even when another pending path meets `-minimumchainwork`.
+    #[test]
+    fn cmpctblock_anti_dos_accepts_deep_honest_chain_and_rejects_pending_only_low_work() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let spk = bitcoin::ScriptBuf::from_bytes(vec![0x51, 0x02]);
+
+        // Case A: >512 unconfirmed honest headers above confirmed tip.
+        {
+            let (_dir, hub) = rbitcoin_net::chain::tiny_regtest_hub_labeled("cmpct-deep-honest");
+            let hub = hub.into_arc();
+            hub.ensure_genesis().expect("genesis");
+            hub.confirm_empty_regtest(10).expect("confirmed tip");
+            let tip = hub.tip_header().expect("tip");
+            let mut prev = tip.block_hash();
+            let mut time = tip.time;
+            for h in 11..=530u32 {
+                time = time.saturating_add(1);
+                let b = rbitcoin_consensus::mine_regtest_paying(prev, time, h, spk.clone(), vec![]);
+                hub.process_submitted_header(&b.header).expect("hdr");
+                prev = b.block_hash();
+            }
+            let b531 = rbitcoin_consensus::mine_regtest_paying(
+                prev,
+                time.saturating_add(1),
+                531,
+                spk.clone(),
+                vec![],
+            );
+            let h531 = b531.block_hash();
+            let full_work = hub.work_with_header(&b531.header).to_be_bytes();
+            hub.set_minimum_chain_work(Some(full_work));
+
+            let (_peers, live) = peer(PeerConnType::OutboundFullRelay);
+            let mut follow = PeerFollowState::new();
+            follow.cmpct_version = 2;
+            let (tx, _rx) = peer_out_channel();
+            rt.block_on(on_cmpctblock(
+                &hub,
+                &tx,
+                &mut follow,
+                Some(live.as_ref()),
+                &cmpct_of(&b531),
+            ))
+            .expect("deep honest cmpctblock");
+            assert!(
+                header_is_stored(&hub, &h531),
+                "honest compact block >512 headers above confirmed tip must be stored"
+            );
+        }
+
+        // Case B: low-work compact block whose parent is only in pending_headers.
+        {
+            let (_dir, hub) = rbitcoin_net::chain::tiny_regtest_hub_labeled("cmpct-pending-low");
+            let hub = hub.into_arc();
+            hub.ensure_genesis().expect("genesis");
+            hub.confirm_empty_regtest(1).expect("height 1");
+            let gen = hub
+                .query
+                .wire_header_at_height(rbitcoin_primitives::Height(0))
+                .expect("genesis");
+            let tip = hub.tip_header().expect("tip");
+            let one = tip.work();
+            let mut floor = bitcoin::Work::from_be_bytes([0u8; 32]);
+            for _ in 0..5 {
+                floor = rbitcoin_net::most_work::saturating_add_work(floor, one);
+            }
+            hub.set_minimum_chain_work(Some(floor.to_be_bytes()));
+
+            let low_p = rbitcoin_consensus::mine_regtest_paying(
+                gen.block_hash(),
+                gen.time.saturating_add(10),
+                1,
+                spk.clone(),
+                vec![],
+            );
+            let p_hash = low_p.block_hash();
+            let low_c = rbitcoin_consensus::mine_regtest_paying(
+                p_hash,
+                gen.time.saturating_add(11),
+                2,
+                spk.clone(),
+                vec![],
+            );
+            let c_hash = low_c.block_hash();
+
+            let (_peers, live) = peer(PeerConnType::OutboundFullRelay);
+            let mut follow = PeerFollowState::new();
+            follow.cmpct_version = 2;
+            let (tx, mut rx) = peer_out_channel();
+
+            // P stays in pending_headers below minwork, and the check runs
+            // behind the control-decode permit pool.
+            rt.block_on(async {
+                use std::future::Future as _;
+                let permits =
+                    u32::try_from(rbitcoin_net::msg_decode::ctrl_decode_permits()).unwrap();
+                let held = std::sync::Arc::clone(rbitcoin_net::msg_decode::ctrl_decode_semaphore())
+                    .acquire_many_owned(permits)
+                    .await
+                    .expect("hold every ctrl permit");
+                let low_p_cmpct = cmpct_of(&low_p);
+                {
+                    let mut fut = std::pin::pin!(on_cmpctblock(
+                        &hub,
+                        &tx,
+                        &mut follow,
+                        Some(live.as_ref()),
+                        &low_p_cmpct,
+                    ));
+                    let _ = hub.take_stored_header_lookups();
+                    std::future::poll_fn(|cx| {
+                        assert!(
+                            fut.as_mut().poll(cx).is_pending(),
+                            "cmpctblock minwork check must wait for a control-decode permit"
+                        );
+                        assert_eq!(
+                            hub.take_stored_header_lookups(),
+                            0,
+                            "non-published side-branch on_cmpctblock must not read header store on worker"
+                        );
+                        std::task::Poll::Ready(())
+                    })
+                    .await;
+                    drop(held);
+                    fut.await.expect("low_p");
+                }
+            });
+            assert!(follow.pending_headers.contains_key(&p_hash));
+            assert!(!header_is_stored(&hub, &p_hash));
+
+            // Add an unrelated path meeting minwork so any_header_path_meets_minwork_in passes.
+            let mut prev = tip.block_hash();
+            let mut time = tip.time;
+            for h in 2..=6u32 {
+                time = time.saturating_add(1);
+                let b = rbitcoin_consensus::mine_regtest_paying(prev, time, h, spk.clone(), vec![]);
+                follow.pending_headers.insert(b.block_hash(), b.header);
+                prev = b.block_hash();
+            }
+
+            rt.block_on(on_cmpctblock(
+                &hub,
+                &tx,
+                &mut follow,
+                Some(live.as_ref()),
+                &cmpct_of(&low_c),
+            ))
+            .expect("low_c");
+            assert!(
+                !follow.pending_headers.contains_key(&c_hash),
+                "low-work compact child of pending-only parent must be removed"
+            );
+            assert!(
+                !header_is_stored(&hub, &p_hash),
+                "low-work pending-only parent must not be persisted"
+            );
+            assert!(
+                !header_is_stored(&hub, &c_hash),
+                "low-work compact child must not be persisted"
+            );
+            while let Ok(item) = rx
+                .try_recv()
+                .map(rbitcoin_net::send_queue::Queued::into_out)
+            {
+                if let PeerOut::Msg(msg) = item {
+                    assert!(
+                        matches!(msg, NetworkMessage::GetHeaders(_)),
+                        "rejected low-work compact block must not request bodies, got {msg:?}"
+                    );
+                }
+            }
+        }
+
+        // Case C: accepted non-published side-branch `on_block` validates and
+        // persists inside the off-worker permit-gated job.
+        {
+            use std::future::Future as _;
+            let (_dir, hub) = rbitcoin_net::chain::tiny_regtest_hub_labeled("block-side-accept");
+            let hub = hub.into_arc();
+            hub.ensure_genesis().expect("genesis");
+            hub.confirm_empty_regtest(160).expect("tip 160");
+            let h158 = hub
+                .query
+                .header_at_height(rbitcoin_primitives::Height(158))
+                .unwrap()
+                .unwrap()
+                .1;
+            let side_p = rbitcoin_consensus::mine_regtest_paying(
+                BlockHash::from_byte_array(h158.hash),
+                h158.timestamp.saturating_add(101),
+                159,
+                spk.clone(),
+                vec![],
+            );
+            hub.process_submitted_header(&side_p.header)
+                .expect("side parent 159");
+            let accepted = rbitcoin_consensus::mine_regtest_paying(
+                side_p.block_hash(),
+                h158.timestamp.saturating_add(102),
+                160,
+                spk,
+                vec![],
+            );
+            let accepted_hash = accepted.block_hash();
+            assert!(!header_is_stored(&hub, &accepted_hash));
+            assert!(!hub.header_below_anti_dos(&accepted.header));
+
+            let (_peers, live) = peer(PeerConnType::OutboundFullRelay);
+            let mut follow = PeerFollowState::new();
+            hub.note_invalid_block(BlockHash::from_byte_array([0xee; 32]));
+            let (tx, _rx) = peer_out_channel();
+            rt.block_on(async {
+                let permits =
+                    u32::try_from(rbitcoin_net::msg_decode::ctrl_decode_permits()).unwrap();
+                let held = std::sync::Arc::clone(rbitcoin_net::msg_decode::ctrl_decode_semaphore())
+                    .acquire_many_owned(permits)
+                    .await
+                    .expect("hold every ctrl permit");
+                {
+                    let mut fut = std::pin::pin!(on_block(
+                        &hub,
+                        &tx,
+                        &mut follow,
+                        Some(live.as_ref()),
+                        &accepted,
+                    ));
+                    let _ = hub.take_stored_header_lookups();
+                    std::future::poll_fn(|cx| {
+                        assert!(
+                            fut.as_mut().poll(cx).is_pending(),
+                            "accepted side-branch on_block must offload validation and persist"
+                        );
+                        assert_eq!(
+                            hub.take_stored_header_lookups(),
+                            0,
+                            "accepted side-branch on_block must not read header store on worker"
+                        );
+                        assert!(
+                            !header_is_stored(&hub, &accepted_hash),
+                            "accepted side-branch header must not be persisted before control-decode permit is acquired"
+                        );
+                        std::task::Poll::Ready(())
+                    })
+                    .await;
+                    drop(held);
+                    fut.await.expect("accepted side-branch block");
+                }
+            });
+            assert!(
+                header_is_stored(&hub, &accepted_hash),
+                "accepted side-branch block header must be persisted by the off-worker job"
+            );
+        }
+    }
+
     /// The peer who announced the orphan is asked for the missing parent.
     /// The peer who delivered the orphan is not asked twice.
     #[test]

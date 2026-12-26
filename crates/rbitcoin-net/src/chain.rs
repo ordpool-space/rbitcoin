@@ -1259,6 +1259,9 @@ pub struct ChainHub {
     /// `prefix[h] = work through height h` on the best chain. Process cache;
     /// rebuilt from wire headers when short, truncated on disconnect.
     pub chain_work_prefix: RwLock<Vec<Work>>,
+    /// Immutable cumulative chain work cache for stored non-active headers.
+    /// Leaf lock only: never held across store reads or other `ChainHub` locks.
+    side_work_cache: RwLock<HashMap<BlockHash, Work>>,
     /// Once the relay-inhibited latch clears, stay out.
     pub finished_ibd: AtomicBool,
     /// `-blocksonly`. A fresh tip must not enable tx relay.
@@ -1493,6 +1496,7 @@ impl ChainHub {
             asked_blocks: Arc::default(),
             seqsigwit_restores: std::sync::Mutex::new(HashMap::new()),
             chain_work_prefix: RwLock::new(Vec::new()),
+            side_work_cache: RwLock::new(HashMap::new()),
             finished_ibd: AtomicBool::new(false),
             blocks_only: AtomicBool::new(false),
             catch_up: Arc::new(RwLock::new(CatchUp {
@@ -1933,46 +1937,119 @@ impl ChainHub {
         target <= self.params.pow_limit && header.validate_pow(target).is_ok()
     }
 
-    /// Work of `header` hanging off a known parent (tip-extend, header-only
-    /// chain, or side), else just the header's own work.
-    pub fn work_with_header(&self, header: &Header) -> Work {
-        let mut extra = Vec::new();
-        if self.header_claimed_pow_ok(header) {
-            if let Ok(w) = crate::most_work::header_work_checked(header) {
-                extra.push(w);
-            }
+    fn exact_work_at_active(&self, hash: &BlockHash, h: u32) -> Option<Work> {
+        self.ensure_chain_work_prefix().ok()?;
+        let base = {
+            let p = self.chain_work_prefix.read().unwrap();
+            *p.get(h as usize)?
+        };
+        if self
+            .query
+            .height_of_hash(&hash.to_byte_array())
+            .ok()
+            .flatten()
+            != Some(Height(h))
+        {
+            return None;
         }
-        let mut prev = header.prev_blockhash;
-        for _ in 0..10_000 {
-            if prev.to_byte_array() == [0u8; 32] {
-                return crate::most_work::sum_work(extra.into_iter())
-                    .unwrap_or(Work::from_be_bytes([0xff; 32]));
-            }
+        Some(base)
+    }
+
+    /// Exact cumulative work from genesis through a stored header (active,
+    /// cached, held, or stored side branch). Walks all stored ancestors up to
+    /// the total stored-header count (plus a small safety margin for
+    /// cache/held entries) and caches strided checkpoints plus the leaf in
+    /// `side_work_cache`. On concurrent disconnects or same-height replacements
+    /// at the active chain, falls through to the stored-header walk to resolve
+    /// the new ancestor's work. Returns `None` on missing parents, invalid
+    /// claimed PoW, store faults, or corrupt cycles.
+    pub(crate) fn exact_stored_header_work(&self, hash: &BlockHash) -> Option<Work> {
+        const SIDE_WORK_CACHE_CAP: usize = 65_536;
+        const SIDE_WORK_CACHE_STRIDE: usize = 64;
+        let max_steps = (self.query.store().header_count() as usize)
+            .saturating_add(HeldBodies::CAP)
+            .saturating_add(4_096);
+        let mut path: Vec<(BlockHash, Work)> = Vec::new();
+        let mut cur = *hash;
+        let mut walked = false;
+        let mut base = Work::from_be_bytes([0u8; 32]);
+        for _ in 0..max_steps {
             if let Some(h) = self
                 .query
-                .height_of_hash(&prev.to_byte_array())
+                .height_of_hash(&cur.to_byte_array())
                 .ok()
                 .flatten()
             {
-                let base = self
-                    .work_through_height(h.0)
-                    .unwrap_or(Work::from_be_bytes([0u8; 32]));
-                extra.push(base);
-                return crate::most_work::sum_work(extra.into_iter())
-                    .unwrap_or(Work::from_be_bytes([0xff; 32]));
-            }
-            let Some(hdr) = self.header_of(&prev) else {
-                return crate::most_work::sum_work(extra.into_iter())
-                    .unwrap_or(Work::from_be_bytes([0xff; 32]));
-            };
-            if self.header_claimed_pow_ok(&hdr) {
-                if let Ok(w) = crate::most_work::header_work_checked(&hdr) {
-                    extra.push(w);
+                if let Some(w) = self.exact_work_at_active(&cur, h.0) {
+                    base = w;
+                    walked = true;
+                    break;
                 }
             }
-            prev = hdr.prev_blockhash;
+            if let Some(w) = self.side_work_cache.read().unwrap().get(&cur).copied() {
+                base = w;
+                walked = true;
+                break;
+            }
+            let hdr = self.header_of(&cur)?;
+            if !self.header_claimed_pow_ok(&hdr) {
+                return None;
+            }
+            let w = crate::most_work::header_work_checked(&hdr).ok()?;
+            path.push((cur, w));
+            if hdr.prev_blockhash.to_byte_array() == [0u8; 32] {
+                walked = true;
+                break;
+            }
+            cur = hdr.prev_blockhash;
         }
-        crate::most_work::sum_work(extra.into_iter()).unwrap_or(Work::from_be_bytes([0xff; 32]))
+        if !walked {
+            return None;
+        }
+        let mut acc = base;
+        let mut to_cache: Vec<(BlockHash, Work)> = Vec::new();
+        let last_idx = path.len().saturating_sub(1);
+        for (idx, (node, w)) in path.into_iter().rev().enumerate() {
+            acc = crate::most_work::checked_add_work(acc, w).ok()?;
+            if idx % SIDE_WORK_CACHE_STRIDE == 0 || idx == last_idx {
+                to_cache.push((node, acc));
+            }
+        }
+        if !to_cache.is_empty() {
+            let mut cache = self.side_work_cache.write().unwrap();
+            if cache.len().saturating_add(to_cache.len()) > SIDE_WORK_CACHE_CAP {
+                cache.clear();
+            }
+            cache.extend(to_cache);
+        }
+        Some(acc)
+    }
+
+    fn work_with_header_exact(&self, header: &Header) -> Option<Work> {
+        let base = if header.prev_blockhash.to_byte_array() == [0u8; 32] {
+            Work::from_be_bytes([0u8; 32])
+        } else {
+            self.exact_stored_header_work(&header.prev_blockhash)?
+        };
+        if self.header_claimed_pow_ok(header) {
+            let w = crate::most_work::header_work_checked(header).ok()?;
+            crate::most_work::checked_add_work(base, w).ok()
+        } else {
+            Some(base)
+        }
+    }
+
+    /// Work of `header` hanging off a known parent (tip-extend, header-only
+    /// chain, or side), else just the header's own work.
+    pub fn work_with_header(&self, header: &Header) -> Work {
+        if let Some(w) = self.work_with_header_exact(header) {
+            return w;
+        }
+        if self.header_claimed_pow_ok(header) {
+            crate::most_work::header_work_checked(header).unwrap_or(Work::from_be_bytes([0xff; 32]))
+        } else {
+            Work::from_be_bytes([0u8; 32])
+        }
     }
 
     /// Unrequested body more than 288 heights above the validated tip.
@@ -1997,7 +2074,8 @@ impl ChainHub {
         let Some(min) = self.min_chain_work_floor() else {
             return false;
         };
-        self.work_with_header(header).to_be_bytes() < min
+        self.work_with_header_exact(header)
+            .is_some_and(|w| w.to_be_bytes() < min)
     }
 
     /// Core `GetAntiDoSWorkThreshold`: `max(tip_work - 144*tip_proof, minchainwork)`.
@@ -2016,20 +2094,44 @@ impl ChainHub {
         }
     }
 
-    /// Compact/header whose claimed work is below the anti-DoS threshold.
-    /// Unknown prev is not low-work (Core sends getheaders instead).
+    /// True when exact chain work through `header` (walking all stored
+    /// side-branch headers back to a confirmed ancestor or genesis) is below
+    /// the anti-DoS threshold. Returns `false` when the parent is unknown or
+    /// work cannot be determined.
     pub fn header_below_anti_dos(&self, header: &Header) -> bool {
-        let prev = header.prev_blockhash;
-        if self
-            .query
-            .height_of_hash(&prev.to_byte_array())
-            .ok()
-            .flatten()
-            .is_none()
-        {
+        self.work_with_header_exact(header)
+            .is_some_and(|w| w < self.anti_dos_work_threshold())
+    }
+
+    /// True when the full work of `headers` extending stored header `prev`
+    /// is below the anti-DoS threshold (one exact lookup for `prev`, then
+    /// summing the batch in memory). Returns `false` on empty batches,
+    /// unknown `prev`, or invalid claimed PoW.
+    #[doc(hidden)]
+    pub fn header_batch_below_anti_dos(&self, prev: &BlockHash, headers: &[Header]) -> bool {
+        if headers.is_empty() {
             return false;
         }
-        self.work_with_header(header) < self.anti_dos_work_threshold()
+        let Some(mut acc) = (if prev.to_byte_array() == [0u8; 32] {
+            Some(Work::from_be_bytes([0u8; 32]))
+        } else {
+            self.exact_stored_header_work(prev)
+        }) else {
+            return false;
+        };
+        for hdr in headers {
+            if !self.header_claimed_pow_ok(hdr) {
+                return false;
+            }
+            let Ok(w) = crate::most_work::header_work_checked(hdr) else {
+                return false;
+            };
+            let Ok(next) = crate::most_work::checked_add_work(acc, w) else {
+                return false;
+            };
+            acc = next;
+        }
+        acc < self.anti_dos_work_threshold()
     }
 
     /// True when tip work meets `-minimumchainwork` (or the flag is unset).
@@ -2419,8 +2521,8 @@ impl ChainHub {
             record(&mut out, h, status);
         }
         // The header and held walks below re-read `header_tips` and
-        // `held_bodies` (`prev_of`, `load_side_body`), so each set is copied
-        // out and its guard dropped first; see `best_header_height`.
+        // `held_bodies` (`prev_of`, `held_body`), so each set is copied out
+        // and its guard dropped first; see `best_header_height`.
         {
             let (covered, hashes): (HashSet<BlockHash>, Vec<BlockHash>) = {
                 let headers = self.header_tips.read().unwrap();
@@ -2524,7 +2626,12 @@ impl ChainHub {
             if self.is_connected(&h) {
                 return false;
             }
-            if self.load_side_body(&h).is_none() {
+            if self.held_body(&h).is_none()
+                && !self
+                    .query
+                    .has_reconstructable_archived_body(&h.to_byte_array())
+                    .unwrap_or(false)
+            {
                 return true;
             }
             let Some(prev) = self.prev_of(&h) else {
@@ -2547,6 +2654,8 @@ impl ChainHub {
         if let Some((prev, _)) = self.header_tips.read().unwrap().get(hash) {
             return Some(prev);
         }
+        #[cfg(debug_assertions)]
+        self.note_stored_header_lookup();
         let (_, rec) = self
             .query
             .get_header_by_hash(&hash.to_byte_array())
@@ -2564,6 +2673,9 @@ impl ChainHub {
     #[doc(hidden)]
     pub fn header_ancestry_invalid(&self, tip: BlockHash) -> bool {
         let inv = self.invalidated.set.read().unwrap();
+        if inv.is_empty() {
+            return false;
+        }
         if inv.contains(&tip) {
             return true;
         }
@@ -2633,7 +2745,7 @@ impl ChainHub {
 
     /// Whether `hash` is marked invalid (`invalidateblock` or rejected `submitblock`).
     pub fn is_block_invalid(&self, hash: &BlockHash) -> bool {
-        self.invalidated.set.read().unwrap().contains(hash) || self.header_ancestry_invalid(*hash)
+        self.header_ancestry_invalid(*hash)
     }
 
     /// Remember a consensus-invalid block (not a mutated merkle).
@@ -2864,6 +2976,13 @@ impl ChainHub {
         }
         // A submitted header is local. The cell stays off, so the mode does not soften it.
         self.ensure_header(header).map_err(|e| e.to_string())
+    }
+
+    /// Validate a header (parent exists, PoW, timestamp/MTP, difficulty)
+    /// without writing it to the header store or `header_tips`.
+    pub(crate) fn check_header_without_storing(&self, header: &Header) -> Result<(), NetError> {
+        let _ = self.header_sync_prev_fk(header, &HashMap::new())?;
+        Ok(())
     }
 
     /// Like `ensure_header`, but returns the header fk for the archive writer
@@ -5400,17 +5519,96 @@ impl ChainHub {
             })
     }
 
+    fn resolve_held_parent_height(
+        &self,
+        hash: BlockHash,
+        memo: &mut HashMap<BlockHash, Option<u32>>,
+        budget: &mut usize,
+    ) -> Option<u32> {
+        let mut cur = hash;
+        let mut path: Vec<BlockHash> = Vec::new();
+        loop {
+            if let Some(&cached) = memo.get(&cur) {
+                let mut h = cached;
+                for node in path.into_iter().rev() {
+                    h = h.map(|v| v.saturating_add(1));
+                    memo.insert(node, h);
+                }
+                return h;
+            }
+            let base = self
+                .query
+                .height_of_hash(&cur.to_byte_array())
+                .ok()
+                .flatten()
+                .map(|h| h.0)
+                .or_else(|| self.header_tips.read().unwrap().height_of(&cur));
+            if let Some(base) = base {
+                let mut h = Some(base);
+                memo.insert(cur, h);
+                for node in path.into_iter().rev() {
+                    h = h.map(|v| v.saturating_add(1));
+                    memo.insert(node, h);
+                }
+                return h;
+            }
+            if *budget == 0 {
+                return None;
+            }
+            *budget -= 1;
+            let Some(hdr) = self.header_of(&cur) else {
+                memo.insert(cur, None);
+                for node in path {
+                    memo.insert(node, None);
+                }
+                return None;
+            };
+            if hdr.prev_blockhash.to_byte_array() == [0u8; 32] {
+                let mut h = Some(0u32);
+                memo.insert(cur, h);
+                for node in path.into_iter().rev() {
+                    h = h.map(|v| v.saturating_add(1));
+                    memo.insert(node, h);
+                }
+                return h;
+            }
+            path.push(cur);
+            cur = hdr.prev_blockhash;
+        }
+    }
+
     #[doc(hidden)]
     pub fn trim_held_bodies(&self, tip: u32) {
-        let drop: Vec<BlockHash> = {
+        const TRIM_HELD_WALK_BUDGET: usize = 1024;
+        const TRIM_HELD_PER_ENTRY_MAX: usize = 256;
+        let entries: Vec<(BlockHash, BlockHash)> = {
             let held = self.held_bodies.read().unwrap();
             held.entries()
-                .filter_map(|(hash, b)| {
-                    let h = self.held_body_height(b)?;
-                    (tip.saturating_sub(h) > HeldBodies::STALE_BELOW).then_some(hash)
-                })
+                .map(|(h, b)| (h, b.header.prev_blockhash))
                 .collect()
         };
+        if entries.is_empty() {
+            return;
+        }
+        let mut memo: HashMap<BlockHash, Option<u32>> = HashMap::new();
+        let mut budget = TRIM_HELD_WALK_BUDGET;
+        let drop: Vec<BlockHash> = entries
+            .into_iter()
+            .filter_map(|(hash, prev)| {
+                let h = if prev.to_byte_array() == [0u8; 32] {
+                    0
+                } else {
+                    let cap = budget.min(TRIM_HELD_PER_ENTRY_MAX);
+                    let mut entry_budget = cap;
+                    let resolved =
+                        self.resolve_held_parent_height(prev, &mut memo, &mut entry_budget);
+                    let used = cap.saturating_sub(entry_budget);
+                    budget = budget.saturating_sub(used);
+                    resolved?.saturating_add(1)
+                };
+                (tip.saturating_sub(h) > HeldBodies::STALE_BELOW).then_some(hash)
+            })
+            .collect();
         if drop.is_empty() {
             return;
         }
@@ -5498,18 +5696,19 @@ impl ChainHub {
         use crate::most_work::{header_work_checked, work_better};
         let prev = block.header.prev_blockhash;
         let mine = header_work_checked(&block.header).ok()?;
-        let held = self.held_bodies.read().unwrap();
-        for h in held.keys() {
-            if h == hash {
-                continue;
-            }
-            let Some(b) = held.get(&h) else {
-                continue;
-            };
-            if b.header.prev_blockhash != prev {
-                continue;
-            }
-            if held.waive(&h) != waive || self.is_block_invalid(&h) {
+        let candidates: Vec<(BlockHash, Arc<Block>)> = {
+            let held = self.held_bodies.read().unwrap();
+            held.keys()
+                .filter(|h| *h != hash)
+                .filter_map(|h| {
+                    let b = held.get(&h)?;
+                    (b.header.prev_blockhash == prev && held.waive(&h) == waive)
+                        .then(|| (h, Arc::clone(b)))
+                })
+                .collect()
+        };
+        for (h, b) in candidates {
+            if self.is_block_invalid(&h) {
                 continue;
             }
             let Ok(theirs) = header_work_checked(&b.header) else {
@@ -5518,7 +5717,7 @@ impl ChainHub {
             if work_better(mine, theirs) || work_better(theirs, mine) {
                 continue;
             }
-            return Some(Arc::clone(b));
+            return Some(b);
         }
         None
     }
@@ -5600,30 +5799,29 @@ impl ChainHub {
     /// Parents of held bodies that are neither on the best chain nor held
     /// (nor reconstructable from archive). Peer download window uses this.
     pub fn held_missing_parents(&self) -> Vec<BlockHash> {
-        let held = self.held_bodies.read().unwrap();
-        let mut missing = Vec::new();
-        for b in held.blocks() {
-            let prev = b.header.prev_blockhash;
-            if prev.to_byte_array() == [0u8; 32] {
-                continue;
-            }
-            if self.is_connected(&prev) || held.contains(&prev) {
-                continue;
-            }
-            if self
-                .query
-                .reconstruct_archived_block(&prev.to_byte_array())
-                .ok()
-                .flatten()
-                .is_some()
-            {
-                continue;
-            }
-            if !missing.contains(&prev) {
-                missing.push(prev);
+        let mut prevs = Vec::new();
+        {
+            let held = self.held_bodies.read().unwrap();
+            for b in held.blocks() {
+                let prev = b.header.prev_blockhash;
+                if prev.to_byte_array() == [0u8; 32] || held.contains(&prev) {
+                    continue;
+                }
+                if !prevs.contains(&prev) {
+                    prevs.push(prev);
+                }
             }
         }
-        missing
+        prevs
+            .into_iter()
+            .filter(|prev| {
+                !self.is_connected(prev)
+                    && !self
+                        .query
+                        .has_reconstructable_archived_body(&prev.to_byte_array())
+                        .unwrap_or(false)
+            })
+            .collect()
     }
 
     #[doc(hidden)]

@@ -3156,7 +3156,15 @@ async fn best_known_work_survives_low_forks_and_earlier_blocks() {
         assert_eq!(p2.best_known(), Some(tip), "an earlier block does not replace a best known header");
         follow.cmpct_version = 2;
         let hsi = HeaderAndShortIds::from_block(&early, 1, 2, &[0]).unwrap();
-        on_cmpctblock_reject_early(&hub, &mut follow, Some(p2.as_ref()), &hsi, early.block_hash()).unwrap();
+        on_cmpctblock(
+            &hub,
+            &out_tx,
+            &mut follow,
+            Some(p2.as_ref()),
+            &bitcoin::p2p::message_compact_blocks::CmpctBlock { compact_block: hsi },
+        )
+        .await
+        .unwrap();
         assert_eq!(p2.best_known(), Some(tip), "an earlier compact block does not replace a best known header");
         p2.note_best_known(early.block_hash());
         on_block(&hub, &out_tx, &mut follow, Some(p2.as_ref()), &tip_block).await.unwrap();
@@ -4605,12 +4613,13 @@ async fn path_work_memo_keeps_a_bounded_number_of_stored_headers() {
     }
     assert_eq!(
         all.entries(),
-        leaves.len() + 18,
-        "every stored header walked is kept under the default cap"
+        leaves.len(),
+        "stored headers resolve via ChainHub side_work_cache, not PathWorkMemo"
     );
-    assert!(
-        capped.entries() <= leaves.len() + 4,
-        "a capped memo keeps the parked leaves and four stored headers: {}",
+    assert_eq!(
+        capped.entries(),
+        leaves.len(),
+        "a capped memo keeps only the parked leaves: {}",
         capped.entries()
     );
 }
