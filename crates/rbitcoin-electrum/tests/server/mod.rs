@@ -2758,7 +2758,7 @@ async fn tip_pushes_a_pool_funder_whose_parent_left_the_pool() {
         .call(4, "blockchain.scripthash.subscribe", json!([sh]))
         .await;
     assert_eq!(sub["result"], json!(one_row), "{sub}");
-    assert_eq!(pad.mp.remove_expired_roots(&[child.compute_txid()]), 1);
+    assert_eq!(pad.mp.remove_for_block(&[child.compute_txid()]), 1);
     pad_block(&pad.q, 4, 0, &[pad_coinbase(4, 0)]);
     pad_tip(&pad, 4, None);
     let pushes = [pad.read().await, pad.read().await];
@@ -2774,7 +2774,7 @@ async fn tip_pushes_a_pool_funder_whose_parent_left_the_pool() {
     let late = pad_spend(funded, 70_000);
     pad.mp.admit(&late).expect("accept late spend");
     assert!(pad.read().await["params"][1].is_string());
-    assert_eq!(pad.mp.remove_expired_roots(&[late.compute_txid()]), 1);
+    assert_eq!(pad.mp.remove_for_block(&[late.compute_txid()]), 1);
     pad_block(&pad.q, 5, 0, &[pad_coinbase(5, 0)]);
     pad_tip(&pad, 5, None);
     assert_eq!(pad.read().await, sh_push(Value::Null));
@@ -2813,6 +2813,47 @@ async fn accept_pushes_a_subscribed_outpoint_it_creates_or_replaces() {
         ping["id"], 2,
         "pushed {other}, which nobody subscribed: {ping}"
     );
+}
+
+/// An expired tx takes its descendants along, and the subscribed scripthash
+/// and outpoints of both are pushed at once, without a new block.
+#[tokio::test]
+async fn expiry_pushes_the_scripthash_and_outpoints_of_the_txs_it_drops() {
+    use bitcoin::OutPoint;
+
+    let mut pad = pool_pad().await;
+    let funded = pad_funded_outpoint(&pad.q);
+    pad.mp.set_relay_enabled(true);
+    let parent = pad_spend(funded, 90_000);
+    pad.mp.admit(&parent).expect("accept parent");
+    let child = pad_spend(OutPoint::new(parent.compute_txid(), 0), 80_000);
+    pad.mp.admit(&child).expect("accept child");
+    let sh = electrum_scripthash_hex(&[0x52]);
+    let sub = pad
+        .call(1, "blockchain.scripthash.subscribe", json!([sh.clone()]))
+        .await;
+    assert!(sub["result"].is_string(), "{sub}");
+    let ops = [
+        (funded, json!({"funder_height": 2})),
+        (OutPoint::new(child.compute_txid(), 0), json!({})),
+    ];
+    let mut want = vec![json!({
+        "jsonrpc": "2.0",
+        "method": "blockchain.scripthash.subscribe",
+        "params": [sh, null],
+    })];
+    for (id, (op, gone)) in (2..).zip(ops) {
+        let params = json!([op.txid.to_string(), op.vout]);
+        pad.call(id, "blockchain.outpoint.subscribe", params).await;
+        want.push(json!({
+            "jsonrpc": "2.0",
+            "method": "blockchain.outpoint.subscribe",
+            "params": [op.txid.to_string(), op.vout, gone],
+        }));
+    }
+    assert_eq!(pad.mp.remove_expired_roots(&[parent.compute_txid()]), 2);
+    let pushes = [pad.read().await, pad.read().await, pad.read().await];
+    assert!(want.iter().all(|w| pushes.contains(w)), "{pushes:?}");
 }
 
 /// A disconnect that takes out an outpoint's funder while its pool spender

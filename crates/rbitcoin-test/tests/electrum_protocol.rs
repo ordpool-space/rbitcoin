@@ -1512,7 +1512,7 @@ async fn electrum_tip_restatuses_spent_and_freed_outpoints_on() {
     .await;
     assert_eq!(v["result"], true, "{v}");
     let ids: Vec<_> = spenders.iter().map(Transaction::compute_txid).collect();
-    assert_eq!(mp.remove_expired_roots(&ids), 3);
+    assert_eq!(mp.remove_for_block(&ids), 3);
     // A rollback puts back a victim still in the relay index without an
     // announce: a new spender of coin 0, and a first spender of coin 4.
     let mut again = spend(coin(0), 1);

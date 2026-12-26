@@ -1321,7 +1321,8 @@ impl UnbroadcastDirty {
     }
 }
 
-/// Broadcast unit for mempool accepts (P2P inv, Electrum status, Esplora WS).
+/// Broadcast unit for mempool accepts (P2P inv, Electrum status, Esplora WS),
+/// and for expired txs, whose scripthashes are all in `removed_scripthashes`.
 ///
 /// `replaced` lists conflict txids removed by full-RBF/RBFR when admitting `txid`
 /// (empty when there was no replacement). `removed_scripthashes` are the output
@@ -1335,11 +1336,25 @@ pub struct MempoolAnnounce {
     pub removed_scripthashes: Vec<[u8; 32]>,
     /// Output + spent-input scripthashes of the **new** body (Electrum notify filter).
     pub scripthashes: Vec<[u8; 32]>,
-    /// Outpoints whose status this accept may have changed: the inputs and
-    /// outputs of the new body and of every replaced body, sorted and
-    /// deduplicated.
+    /// Outpoints whose status this accept or expiry may have changed: the
+    /// inputs and outputs of the new body and of every replaced or expired
+    /// body, sorted and deduplicated.
     /// Shared, so each receiver's clone does not copy the list.
     pub outpoints: Arc<[OutPoint]>,
+}
+
+/// The inputs and outputs of `txs`, sorted and deduplicated.
+fn touched_outpoints<'a>(txs: impl Iterator<Item = &'a Transaction>) -> Arc<[OutPoint]> {
+    let mut outpoints: Vec<OutPoint> = txs
+        .flat_map(|t| {
+            let txid = t.compute_txid();
+            let created = (0..t.output.len() as u32).map(move |vout| OutPoint { txid, vout });
+            t.input.iter().map(|i| i.previous_output).chain(created)
+        })
+        .collect();
+    outpoints.sort_unstable();
+    outpoints.dedup();
+    outpoints.into()
 }
 
 /// Reverse index: scripthash → live mempool txids (Electrum status / listunspent).
@@ -3601,7 +3616,7 @@ impl MempoolHub {
             return 0;
         }
         let mut unsaved = false;
-        let n = {
+        let (n, ann) = {
             let mut n = 0usize;
             // One write guard over collect and remove, as Core `Expire` holds
             // `cs`: a child admitted between the two would outlive its parent.
@@ -3626,18 +3641,27 @@ impl MempoolHub {
                     n += 1;
                 }
             }
+            let outpoints = touched_outpoints(present.iter().filter_map(|t| g.get_tx(t)));
             let _ = g.remove_live_txids(&present, Removal::Committed(RemovalReason::Expiry));
-            for t in &present {
-                if !g.graph.contains(t) {
-                    unsaved |= self.unindex_txid(t).1;
-                    n += 1;
-                }
-            }
+            present.retain(|t| !g.graph.contains(t));
+            n += present.len();
+            let (removed_scripthashes, dropped) = self.unindex_txids(&present);
+            unsaved |= dropped;
+            let ann = present.first().map(|txid| MempoolAnnounce {
+                txid: *txid,
+                replaced: Vec::new(),
+                removed_scripthashes,
+                scripthashes: Vec::new(),
+                outpoints,
+            });
             if n > 0 {
                 self.note_template_update();
             }
-            n
+            (n, ann)
         };
+        if let Some(ann) = ann {
+            self.emit_announce(ann);
+        }
         if unsaved {
             self.persist_unbroadcast_drop();
         }
@@ -4203,23 +4227,14 @@ impl MempoolHub {
         scripthashes: Vec<[u8; 32]>,
         removed_scripthashes: Vec<[u8; 32]>,
     ) -> MempoolAnnounce {
-        let mut outpoints: Vec<OutPoint> = std::iter::once(tx)
-            .chain(r.replaced_txs.iter())
-            .flat_map(|t| {
-                let txid = t.compute_txid();
-                let created = (0..t.output.len() as u32).map(move |vout| OutPoint { txid, vout });
-                t.input.iter().map(|i| i.previous_output).chain(created)
-            })
-            .collect();
-        outpoints.sort_unstable();
-        outpoints.dedup();
+        let outpoints = touched_outpoints(std::iter::once(tx).chain(r.replaced_txs.iter()));
         self.enqueue_inv(tx.compute_wtxid(), tx.total_size() as u32);
         MempoolAnnounce {
             txid: r.txid,
             replaced: r.replaced.clone(),
             removed_scripthashes,
             scripthashes,
-            outpoints: outpoints.into(),
+            outpoints,
         }
     }
 
