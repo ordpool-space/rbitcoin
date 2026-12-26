@@ -12153,6 +12153,113 @@ fn submitpackage_pass2_trim_rollback_re_trims_to_budget() {
 }
 
 #[test]
+fn pair_child_spending_replaced_parent_is_recorded_and_falls_back() {
+    let (_store, q, cbs) = pad_cbs(6);
+    let dir = tmp();
+    let hub = MempoolHub::open_with_weight(&dir, Arc::clone(&q), 50_000).unwrap();
+    hub.set_relay_enabled(true);
+    let spk = op_true_script();
+    let heavy = ScriptBuf::from_bytes(vec![0x51; 9_000]);
+    let filler = spend_true(cbs[0], 200_000, heavy.clone());
+    let bumper = spend_true(cbs[1], 400_000, heavy);
+    let bumper_id = bumper.compute_txid();
+    let tx_old_a = spend_true(cbs[2], 3_000, spk.clone());
+    let tx_old_a_id = tx_old_a.compute_txid();
+    let tx_old_b = spend_true(cbs[3], 3_000, spk.clone());
+    let tx_old_b_id = tx_old_b.compute_txid();
+    hub.admit(&filler).expect("filler");
+    hub.admit(&tx_old_a).expect("tx_old_a");
+    hub.admit(&tx_old_b).expect("tx_old_b");
+    hub.admit(&bumper).expect("bumper");
+    assert!(!hub.contains(&filler.compute_txid()));
+    assert!(hub.contains(&tx_old_a_id) && hub.contains(&tx_old_b_id) && hub.contains(&bumper_id));
+    hub.prioritise_tx(tx_old_a_id, -3_000);
+    hub.prioritise_tx(tx_old_b_id, -3_000);
+
+    let peer = 42u64;
+    let origin = TxOrigin::Relay(Some(peer));
+
+    // Sub-case A: newest orphan `bad_a` spends both `parent_a` and `tx_old_a`
+    // (replaced by `parent_a`). It must fail as a conflict, leave the
+    // orphanage, and let 1p1c fall back to older valid `good_a`.
+    let parent_a = spend_true(cbs[2], 1_000, spk.clone());
+    let parent_a_id = parent_a.compute_txid();
+    let good_a = spend_vout(
+        OutPoint::new(parent_a_id, 0),
+        parent_a.output[0].value.to_sat() - 10_000,
+    );
+    let good_a_id = good_a.compute_txid();
+    let bad_a = tx_v2(
+        vec![
+            tx_in_out_rbf(OutPoint::new(parent_a_id, 0)),
+            tx_in_out_rbf(OutPoint::new(tx_old_a_id, 0)),
+        ],
+        vec![tx_out(
+            parent_a.output[0].value.to_sat() + tx_old_a.output[0].value.to_sat() - 10_000,
+            spk.clone(),
+        )],
+    );
+    let bad_a_id = bad_a.compute_txid();
+    assert!(matches!(
+        hub.admit_from(&good_a, origin),
+        Err(AcceptError::Orphaned { .. })
+    ));
+    assert!(matches!(
+        hub.admit_from(&bad_a, origin),
+        Err(AcceptError::Orphaned { .. })
+    ));
+    hub.admit_from(&parent_a, origin)
+        .expect("bad_a must be recorded and dropped so good_a admits parent_a");
+    assert!(hub.contains(&parent_a_id));
+    assert!(hub.contains(&good_a_id));
+    assert!(!hub.contains(&tx_old_a_id));
+    assert!(!hub.contains(&bad_a_id));
+    assert_eq!(hub.orphan_count(), 0);
+
+    // Sub-case B: failed pair `(parent_b, bad_b)` is cached so resending
+    // `parent_b` does not re-stage and drop a re-parked `bad_b`.
+    let parent_b = spend_true(cbs[3], 1_000, spk.clone());
+    let parent_b_id = parent_b.compute_txid();
+    let bad_b = tx_v2(
+        vec![
+            tx_in_out_rbf(OutPoint::new(parent_b_id, 0)),
+            tx_in_out_rbf(OutPoint::new(tx_old_b_id, 0)),
+        ],
+        vec![tx_out(
+            parent_b.output[0].value.to_sat() + tx_old_b.output[0].value.to_sat() - 10_000,
+            spk,
+        )],
+    );
+    assert!(matches!(
+        hub.admit_from(&bad_b, origin),
+        Err(AcceptError::Orphaned { .. })
+    ));
+    assert_eq!(hub.orphan_count(), 1);
+    let err = hub.admit_from(&parent_b, origin).unwrap_err();
+    assert!(
+        matches!(err, AcceptError::Policy("mempool min fee")),
+        "expected mempool min fee, got {err:?}"
+    );
+    assert_eq!(hub.orphan_count(), 0);
+
+    assert!(matches!(
+        hub.admit_from(&bad_b, origin),
+        Err(AcceptError::Orphaned { .. })
+    ));
+    assert_eq!(hub.orphan_count(), 1);
+    let err = hub.admit_from(&parent_b, origin).unwrap_err();
+    assert!(
+        matches!(err, AcceptError::Policy("mempool min fee")),
+        "expected mempool min fee, got {err:?}"
+    );
+    assert_eq!(
+        hub.orphan_count(),
+        1,
+        "cached failed pair must be skipped on parent resend"
+    );
+}
+
+#[test]
 fn package_success_unindexes_make_room_protecting_evictions() {
     use rbitcoin_store::script_hash;
     let (_store, _dir, _q, cbs, hub) = pad_relay_hub(12);

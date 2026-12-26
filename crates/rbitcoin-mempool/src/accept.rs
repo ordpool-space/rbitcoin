@@ -807,6 +807,7 @@ impl PreparedAdmit {
 pub struct TestedMembers {
     members: BTreeMap<Txid, TestedMember>,
     replaced: BTreeSet<Txid>,
+    independent_commits: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -818,9 +819,21 @@ struct TestedMember {
 static NO_TESTED: TestedMembers = TestedMembers {
     members: BTreeMap::new(),
     replaced: BTreeSet::new(),
+    independent_commits: false,
 };
 
 impl TestedMembers {
+    /// Create a staging tracker whose earlier members commit independently
+    /// (such as `submitpackage` pass 1), so a later member spending an
+    /// already-replaced pool parent fails with `MissingPrevout` rather than
+    /// `bad-txns-spends-conflicting-tx`.
+    pub fn for_independent_commits() -> Self {
+        Self {
+            independent_commits: true,
+            ..Self::default()
+        }
+    }
+
     fn of(tested: &Option<Arc<TestedMembers>>) -> &TestedMembers {
         tested.as_deref().unwrap_or(&NO_TESTED)
     }
@@ -846,13 +859,34 @@ impl TestedMembers {
     /// Filter `scan` against pool txids replaced by earlier staged members:
     /// fail if `scan` spends an already-replaced pool parent, otherwise drop
     /// those replaced txids from `scan.direct_conflicts`.
-    fn filter_scan(&self, scan: &mut ConflictScan, in_package: bool) -> Result<(), AcceptError> {
+    ///
+    /// - Inside package evaluation (`in_package`): `PackageConflict`.
+    /// - Independent-commit staging (`self.independent_commits`, e.g.
+    ///   `submitpackage` pass 1): `MissingPrevout(op)`, because the parent
+    ///   no longer exists once the earlier member commits (Core
+    ///   `bad-txns-inputs-missingorspent`).
+    /// - Atomic pair staging (`!in_package && !self.independent_commits`):
+    ///   `Policy("bad-txns-spends-conflicting-tx")`, so pair failure
+    ///   recording drops the bad child and tries the peer's next candidate.
+    fn filter_scan(
+        &self,
+        tx: &Transaction,
+        scan: &mut ConflictScan,
+        in_package: bool,
+    ) -> Result<(), AcceptError> {
         if self.replaced.is_empty() {
             return Ok(());
         }
-        if scan.parent_txids.iter().any(|p| self.replaced.contains(p)) {
+        if let Some(op) = tx
+            .input
+            .iter()
+            .map(|i| i.previous_output)
+            .find(|op| self.replaced.contains(&op.txid) && scan.parent_txids.contains(&op.txid))
+        {
             return Err(if in_package {
                 AcceptError::PackageConflict
+            } else if self.independent_commits {
+                AcceptError::MissingPrevout(op)
             } else {
                 AcceptError::Policy("bad-txns-spends-conflicting-tx")
             });
@@ -2836,7 +2870,7 @@ impl ActiveMempool {
 
         let tested = TestedMembers::of(&prep.tested);
         let mut scan = self.scan_conflicts_and_parents(txid, tx, &prep.chain_coins, tested)?;
-        tested.filter_scan(&mut scan, prep.package.is_some())?;
+        tested.filter_scan(tx, &mut scan, prep.package.is_some())?;
         // A package dry run may not replace. Prepare asks before the coins;
         // this asks again after scripts, when a conflict may have arrived.
         if !prep.allow_replacement && !scan.direct_conflicts.is_empty() {

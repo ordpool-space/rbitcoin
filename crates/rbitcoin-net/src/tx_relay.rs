@@ -10259,7 +10259,7 @@ impl MempoolHub {
         let mut stages = rbitcoin_mempool::AcceptStageUs::default();
         let mut lock_us = 0u64;
         let t0 = Instant::now();
-        let mut pass1_tested = rbitcoin_mempool::TestedMembers::default();
+        let mut pass1_tested = rbitcoin_mempool::TestedMembers::for_independent_commits();
         let mut pass1: Vec<Result<rbitcoin_mempool::PreparedAdmit, AcceptError>> =
             Vec::with_capacity(txs.len());
         let mut pass1_indices: Vec<(usize, Transaction, rbitcoin_mempool::PreparedAdmit)> =
