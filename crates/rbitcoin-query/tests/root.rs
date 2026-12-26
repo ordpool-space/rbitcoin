@@ -2045,16 +2045,17 @@ fn sh_views_of_a_skipped_script_load_no_posting_list() {
     assert_eq!(reads(&kept).0 .0, 6);
     assert_eq!(q.sample_reset_sh_script_probes(), 1);
 
-    // Block 5's coinbase has 3 outputs. Past the cap it is not decoded, for a
+    // Block 5's coinbase has 3 outputs. Past the outputs bound (2 at a cap
+    // of 1) it is not decoded, for a
     // skipped script either, also on a thread that has just judged it: the
     // read is refused.
     assert_eq!(reads(&script_hash(&verif)).0, (0, 0, 0, 0));
-    q.set_max_sh_creates(2);
+    q.set_max_sh_creates(1);
     let refused = q.scripthash_history(&script_hash(&verif)).map(|h| h.len());
     assert!(
         matches!(
             refused,
-            Err(StoreError::ShTxOutputsCap { outputs: 3, cap: 2 })
+            Err(StoreError::ShTxOutputsCap { outputs: 3, cap: 1 })
         ),
         "{refused:?}"
     );

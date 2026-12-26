@@ -654,13 +654,15 @@ fn both_reads(
 
 /// A list no longer than a page is bounded alike in either order, live and
 /// at an `asof` view: the outputs beyond the first of each transaction
-/// count against the cap, and no transaction past it is decoded.
+/// count against the outputs bound of the cap, and no transaction past it
+/// is decoded.
 #[test]
 fn a_short_page_has_one_output_bound_in_both_orders() {
     use HistoryOrder::{HeightAsc, NewestFirst};
-    // Nine outputs, seven beyond the first of each transaction.
+    // Nine outputs, seven beyond the first of each transaction: within the
+    // bound of a cap of 4 (9), past that of a cap of 3 (6).
     let (_dir, q) = wide_chain("sh-page-short-bound", &[4, 5]);
-    q.set_max_sh_creates(8);
+    q.set_max_sh_creates(4);
     for limit in [2, 25, 1000] {
         let [a, b] = both_reads(&q, &esplora_page(NewestFirst, limit, None));
         let mut newest = a.unwrap();
@@ -673,9 +675,9 @@ fn a_short_page_has_one_output_bound_in_both_orders() {
             assert_eq!(rest.unwrap(), newest[1..], "limit={limit}");
         }
     }
-    q.set_max_sh_creates(6);
+    q.set_max_sh_creates(3);
     let (_dir, wide) = wide_chain("sh-page-wide-tx", &[1, 9]);
-    wide.set_max_sh_creates(8);
+    wide.set_max_sh_creates(3);
     for order in [NewestFirst, HeightAsc] {
         for r in both_reads(&q, &esplora_page(order, 25, None)) {
             let err = r.unwrap_err();
@@ -778,7 +780,8 @@ fn a_txid_confirmed_twice_is_paged_from_its_cursor() {
 #[test]
 fn an_oldest_first_walk_has_one_bound() {
     let (_dir, q) = wide_chain("sh-page-asc-bound", &[1, 1, 4, 4]);
-    q.set_max_sh_creates(8);
+    // Ten outputs, one past the outputs bound.
+    q.set_max_sh_creates(4);
     let first = both_reads(&q, &esplora_page(HistoryOrder::HeightAsc, 1, None));
     let id = coinbase(0, Fk::NULL, None).1.tx.txid;
     let second = both_reads(&q, &esplora_page(HistoryOrder::HeightAsc, 1, Some(id)));

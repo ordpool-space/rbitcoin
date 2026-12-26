@@ -36,8 +36,8 @@ pub enum StoreError {
         creates: u32,
         cap: u32,
     },
-    /// Unpaged scripthash join that expanded more than `--max-sh-creates`
-    /// outputs paying the script (resource cap), not on-disk corruption.
+    /// Scripthash join that expanded more outputs paying the script than
+    /// the outputs bound of `--max-sh-creates` (`cap`) (resource cap), not on-disk corruption.
     /// `outputs` is the count when the join stopped, a lower bound.
     ShOutputsCap {
         outputs: u32,
@@ -45,8 +45,8 @@ pub enum StoreError {
     },
     /// Unpaged scripthash join refused before decoding one transaction
     /// paying the script whose outputs, all of them and not only those
-    /// paying the script, are more than `--max-sh-creates` (resource cap),
-    /// not on-disk corruption. `outputs` is that transaction's output count.
+    /// paying the script, are more than the outputs bound of
+    /// `--max-sh-creates` (`cap`) (resource cap), not on-disk corruption. `outputs` is that transaction's output count.
     ShTxOutputsCap {
         outputs: u32,
         cap: u32,

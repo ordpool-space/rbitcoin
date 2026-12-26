@@ -945,70 +945,83 @@ fn pay_outputs(tag: u8, outputs: u32, spk: &[u8]) -> TxApply {
     }
 }
 
-/// Two scripts, each paid by two transactions, below `--max-sh-creates`
-/// (set to 8). The cap also counts the outputs paying the script:
-/// at the cap in outputs, chain stats and `/utxo` answer; one output past
-/// it, both are 503 with the cap's text.
+/// `--max-sh-creates` (set to 8) admits a script on its creates; the
+/// outputs paying it have their own bound
+/// ([`rbitcoin_query::scripthash::sh_outputs_bound`], 18). Both scripts have
+/// 8 creates. The one with 16 outputs, more than the cap, answers on every
+/// address route, a page shorter than its history included. The one with 19
+/// is 503 with the cap's text wherever every create is read.
 #[tokio::test]
 async fn output_cap_counts_outputs_not_transactions() {
     let cap = 8;
-    let half = cap / 2;
-    let at: &[u8] = &[0x00, 0x14, 0xa1, 0xa1, 0xa1, 0xa1, 0xa1, 0xa1, 0xa1, 0xa1, 0xa1, 0xa1,
+    let within: &[u8] = &[0x00, 0x14, 0xa1, 0xa1, 0xa1, 0xa1, 0xa1, 0xa1, 0xa1, 0xa1, 0xa1, 0xa1,
         0xa1, 0xa1, 0xa1, 0xa1, 0xa1, 0xa1, 0xa1, 0xa1, 0xa1, 0xa1];
-    let over: &[u8] = &[0x00, 0x14, 0xb2, 0xb2, 0xb2, 0xb2, 0xb2, 0xb2, 0xb2, 0xb2, 0xb2, 0xb2,
+    let past: &[u8] = &[0x00, 0x14, 0xb2, 0xb2, 0xb2, 0xb2, 0xb2, 0xb2, 0xb2, 0xb2, 0xb2, 0xb2,
         0xb2, 0xb2, 0xb2, 0xb2, 0xb2, 0xb2, 0xb2, 0xb2, 0xb2, 0xb2];
     let (_dir, q) = temp_query("esplora-output-cap");
     q.set_max_sh_creates(cap);
-    assert_eq!(q.max_sh_creates(), cap);
-    assert_eq!(q.heavy_sh_creates(), rbitcoin_query::DEFAULT_HEAVY_SH_CREATES);
+    assert_eq!(rbitcoin_query::scripthash::sh_outputs_bound(cap), 18);
     let (h0, cb0) = coinbase(0, Fk::NULL, None);
-    let h0fk = q
-        .connect_block(
-            Height(0),
-            &h0,
-            &[cb0, pay_outputs(1, half, at), pay_outputs(2, half, at)],
-        )
-        .unwrap();
+    let mut txs = vec![cb0];
+    txs.extend((1..=8).map(|tag| pay_outputs(tag, 2, within)));
+    let h0fk = q.connect_block(Height(0), &h0, &txs).unwrap();
     let (h1, cb1) = coinbase(1, h0fk, Some(h0.hash));
-    q.connect_block(
-        Height(1),
-        &h1,
-        &[cb1, pay_outputs(3, half, over), pay_outputs(4, half + 1, over)],
-    )
-    .unwrap();
-    let sh_at = hex_encode(script_hash(at));
-    let sh_over = hex_encode(script_hash(over));
-    assert_eq!(q.scripthash_create_count(&script_hash(at)).unwrap(), 2);
-    assert_eq!(q.scripthash_create_count(&script_hash(over)).unwrap(), 2);
+    let mut txs = vec![cb1, pay_outputs(9, 5, past)];
+    txs.extend((10..=16).map(|tag| pay_outputs(tag, 2, past)));
+    q.connect_block(Height(1), &h1, &txs).unwrap();
+    for script in [within, past] {
+        assert_eq!(q.scripthash_create_count(&script_hash(script)).unwrap(), cap);
+    }
 
     let cfg = EsploraConfig::with_network("127.0.0.1:0".parse().unwrap(), Network::Regtest);
     let handle = run_esplora(cfg, Arc::new(q), None).await.expect("listen");
-    let (st, body) = http_get(handle.local_addr, &format!("/scripthash/{sh_at}")).await;
+    let get = |script: &[u8], route: &str| {
+        let path = format!("/scripthash/{}{route}", hex_encode(script_hash(script)));
+        async move { http_get(handle.local_addr, &path).await }
+    };
+    let (st, body) = get(within, "").await;
     assert_eq!(st, 200, "{body}");
     let info: Value = serde_json::from_str(&body).unwrap();
-    assert_eq!(info["chain_stats"]["tx_count"], 2);
-    assert_eq!(info["chain_stats"]["funded_txo_count"], cap);
-    let (st, body) = http_get(handle.local_addr, &format!("/scripthash/{sh_at}/utxo")).await;
-    assert_eq!(st, 200);
-    let utxos: Value = serde_json::from_str(&body).unwrap();
-    assert_eq!(utxos.as_array().unwrap().len(), cap as usize);
+    assert_eq!(info["chain_stats"]["tx_count"], 8);
+    assert_eq!(info["chain_stats"]["funded_txo_count"], 16);
+    for (route, rows) in [
+        ("/utxo", 16),
+        ("/txs", 8),
+        ("/txs?limit=5", 5),
+        ("/txs?order=asc&limit=5", 5),
+        ("/txs/chain", 8),
+        ("/txs/chain?limit=5", 5),
+        ("/txs/chain?order=asc&limit=5", 5),
+        ("/txs/summary", 8),
+        ("/txs/summary?limit=5", 5),
+        ("/txs/summary?order=asc&limit=5", 5),
+    ] {
+        let (st, body) = get(within, route).await;
+        assert_eq!(st, 200, "{route}: {body}");
+        let answer: Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(answer.as_array().unwrap().len(), rows, "{route}");
+    }
 
-    let refusal = format!(
-        "scripthash join exceeds --max-sh-creates (at least {} outputs, cap {cap})",
-        cap + 1
-    );
-    let (st, body) = http_get(handle.local_addr, &format!("/scripthash/{sh_over}")).await;
-    assert_eq!(st, 503, "{body}");
-    assert!(body.contains(&refusal), "{body}");
-    let (st, body) = http_get(handle.local_addr, &format!("/scripthash/{sh_over}/utxo")).await;
-    assert_eq!(st, 503, "{body}");
-    assert!(body.contains(&refusal), "{body}");
+    let refusal = "scripthash join exceeds --max-sh-creates (at least 19 outputs, cap 8)";
+    for route in [
+        "",
+        "/utxo",
+        "/txs?limit=5",
+        "/txs/chain?limit=5",
+        "/txs/chain?order=asc&limit=5",
+        "/txs/summary?limit=5",
+    ] {
+        let (st, body) = get(past, route).await;
+        assert_eq!(st, 503, "{route}: {body}");
+        assert!(body.contains(refusal), "{route}: {body}");
+    }
     handle.shutdown().await;
 }
 
-/// A transaction paying the script once among more outputs than
-/// `--max-sh-creates` (set to 4) is refused before its decode: chain stats
-/// are 503 with the transaction-wide text, not a 500.
+/// A transaction paying the script once among more outputs than the outputs
+/// bound of `--max-sh-creates` (set to 4, bound 9) is refused before its
+/// decode: chain stats are 503 with the transaction-wide text, not a 500.
+/// One with as many outputs as the bound answers.
 #[tokio::test]
 async fn transaction_past_the_output_cap_is_503() {
     let paid: &[u8] = &[0x00, 0x14, 0xc3, 0xc3, 0xc3, 0xc3, 0xc3, 0xc3, 0xc3, 0xc3, 0xc3, 0xc3,
@@ -1017,11 +1030,16 @@ async fn transaction_past_the_output_cap_is_503() {
         0xd4, 0xd4, 0xd4, 0xd4, 0xd4, 0xd4, 0xd4, 0xd4, 0xd4, 0xd4];
     let (_dir, q) = temp_query("esplora-tx-output-cap");
     q.set_max_sh_creates(4);
-    let mut mixed = pay_outputs(1, 5, other);
-    mixed.outputs[0] = OutputRecord::unspent(1, paid.to_vec());
+    let at: &[u8] = &[0x53];
+    let once = |tag, outputs, script: &[u8]| {
+        let mut t = pay_outputs(tag, outputs, other);
+        t.outputs[0] = OutputRecord::unspent(1, script.to_vec());
+        t
+    };
     let (h0, cb0) = coinbase(0, Fk::NULL, None);
-    q.connect_block(Height(0), &h0, &[cb0, mixed]).unwrap();
+    q.connect_block(Height(0), &h0, &[cb0, once(1, 10, paid), once(2, 9, at)]).unwrap();
     let sh = hex_encode(script_hash(paid));
+    let sh_at = hex_encode(script_hash(at));
 
     let cfg = EsploraConfig::with_network("127.0.0.1:0".parse().unwrap(), Network::Regtest);
     let handle = run_esplora(cfg, Arc::new(q), None).await.expect("listen");
@@ -1029,10 +1047,12 @@ async fn transaction_past_the_output_cap_is_503() {
     assert_eq!(st, 503, "{body}");
     assert!(
         body.contains(
-            "scripthash join exceeds --max-sh-creates (a transaction paying the script has 5 outputs, cap 4)"
+            "scripthash join exceeds --max-sh-creates (a transaction paying the script has 10 outputs, cap 4)"
         ),
         "{body}"
     );
+    let (st, body) = http_get(handle.local_addr, &format!("/scripthash/{sh_at}")).await;
+    assert_eq!(st, 200, "{body}");
     handle.shutdown().await;
 }
 

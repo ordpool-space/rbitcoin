@@ -1651,15 +1651,18 @@ fn pay_outputs(tag: u8, outputs: u32, spk: &[u8]) -> TxApply {
     }
 }
 
-/// Two scripts, each paid by two transactions, below `--max-sh-creates`
-/// (set to 8). The cap also counts the outputs paying the script:
-/// at the cap in outputs, `get_balance` and `listunspent` answer; one
-/// output past it, both return the cap's error.
+/// Two scripts below `--max-sh-creates` (set to 8) in creates. The outputs
+/// paying a script have their own bound
+/// ([`rbitcoin_query::scripthash::sh_outputs_bound`], 18): at it, more than
+/// the cap, `get_balance`, `listunspent` and `get_history` answer; one output
+/// past it, all three return the cap's error.
 #[test]
 fn output_cap_counts_outputs_not_transactions() {
     let (_dir, q) = tmp_store();
     let cap = 8;
-    let half = cap / 2;
+    let bound = u32::try_from(rbitcoin_query::scripthash::sh_outputs_bound(cap)).unwrap();
+    assert_eq!(bound, 18);
+    let half = bound / 2;
     q.set_max_sh_creates(cap);
     assert_eq!(q.max_sh_creates(), cap);
     assert_eq!(
@@ -1716,11 +1719,11 @@ fn output_cap_counts_outputs_not_transactions() {
     let bal = call("blockchain.scripthash.get_balance", at).unwrap();
     assert_eq!(bal["confirmed"], expected, "{bal}");
     let unspent = call("blockchain.scripthash.listunspent", at).unwrap();
-    assert_eq!(unspent.as_array().unwrap().len(), cap as usize);
+    assert_eq!(unspent.as_array().unwrap().len(), bound as usize);
 
     let refusal = format!(
         "scripthash join exceeds --max-sh-creates (at least {} outputs, cap {cap})",
-        cap + 1
+        bound + 1
     );
     for method in [
         "blockchain.scripthash.get_balance",
@@ -1731,7 +1734,7 @@ fn output_cap_counts_outputs_not_transactions() {
         assert!(err.contains(&refusal), "{method}: {err}");
     }
 
-    // get_history answers for the at-cap script too: a bare call is unpaged,
+    // get_history answers for the script at the bound too: a bare call is unpaged,
     // so it takes the same output-counting path as balance and listunspent.
     let hist = call("blockchain.scripthash.get_history", at).unwrap();
     assert_eq!(hist.as_array().unwrap().len(), 2, "{hist}");

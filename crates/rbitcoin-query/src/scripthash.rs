@@ -104,13 +104,30 @@ impl Drop for MaxShCreatesLifted {
     }
 }
 
+/// Outputs a read capped at `cap` (`--max-sh-creates`) may hold: those
+/// paying the script in an unpaged answer ([`StoreError::ShOutputsCap`]),
+/// those beyond the first of each transaction on a page, and all outputs of
+/// one transaction paying the script ([`StoreError::ShTxOutputsCap`]).
+///
+/// The cap counts creates, the transactions paying the script, and a read is
+/// admitted on that count. A transaction can pay the script more than once
+/// and can carry more outputs than the cap, so a bound equal to the cap would
+/// refuse scripts the cap admits. This is the entry bound of the spend
+/// index's unpaged answers
+/// ([`crate::sh_spend_reader::sh_spend_reader_max_entries`]), so an answer
+/// is held to the same number of outputs whichever path serves it.
+/// `cap` 0 has no bound.
+pub fn sh_outputs_bound(cap: u32) -> u64 {
+    crate::sh_spend_reader::sh_spend_reader_max_entries(cap)
+}
+
 /// [`StoreError::ShTxOutputsCap`] for a transaction of `n_out` outputs
-/// above `cap` (0: no cap). Checked from its `create.loc` row before its
+/// above [`sh_outputs_bound`] of `cap`. Checked from its `create.loc` row before its
 /// body is decoded: a create's whole output body decodes at once, so a
 /// transaction past the cap would hold that many decoded outputs however
 /// few of them pay the script.
 fn refuse_tx_outputs_past(n_out: u64, cap: u32) -> Result<(), QueryError> {
-    if cap > 0 && n_out > u64::from(cap) {
+    if n_out > sh_outputs_bound(cap) {
         return Err(StoreError::ShTxOutputsCap {
             outputs: u32::try_from(n_out).unwrap_or(u32::MAX),
             cap,
@@ -120,12 +137,12 @@ fn refuse_tx_outputs_past(n_out: u64, cap: u32) -> Result<(), QueryError> {
 }
 
 /// [`StoreError::ShOutputsCap`] once `extra`, the outputs paying the script
-/// beyond the first of each transaction, passes `cap` (0: no cap). Every
-/// row of a newest page pays the script or spends from it at least once,
+/// beyond the first of each transaction, passes [`sh_outputs_bound`] of
+/// `cap`. Every row of a newest page pays the script or spends from it at least once,
 /// so the extra outputs, not the rows, are what such a page can hold
 /// without bound.
 fn refuse_extra_outputs_past(extra: u64, cap: u32) -> Result<(), QueryError> {
-    if cap > 0 && extra > u64::from(cap) {
+    if extra > sh_outputs_bound(cap) {
         return Err(StoreError::ShOutputsCap {
             outputs: u32::try_from(extra).unwrap_or(u32::MAX),
             cap,
@@ -160,12 +177,12 @@ pub const SH_JOIN_WAVE_OUTPUTS: u64 = 16_384;
 /// Output-accounting mode for one [`ShWaveScan`].
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum WaveBudget {
-    /// Refuse past `--max-sh-creates` outputs (and single-tx `n_out`), and
+    /// Refuse past [`sh_outputs_bound`] outputs (and single-tx `n_out`), and
     /// escalate to the heavy turn past `--heavy-sh-creates` outputs.
     Counted,
     /// A page that decodes no more creates than its rows need: refuse
     /// single-tx `n_out` and extra outputs paying the script beyond the
-    /// first of each tx past `--max-sh-creates`.
+    /// first of each tx past [`sh_outputs_bound`].
     ShortPage,
     /// Esplora history walk: decode in output-bounded waves with no output
     /// cap refusal and no mid-scan escalation (heavy turn admitted up front).
@@ -348,7 +365,7 @@ impl<'q> ShWaveScan<'q> {
                     }
                 } else {
                     let cap = self.q.sh_decode_cap();
-                    if cap > 0 && self.outputs > u64::from(cap) {
+                    if self.outputs > sh_outputs_bound(cap) {
                         return Err(StoreError::ShOutputsCap {
                             outputs: u32::try_from(self.outputs).unwrap_or(u32::MAX),
                             cap,
@@ -1682,8 +1699,8 @@ impl Query {
     }
 
     /// `--max-sh-creates`, or 0 (no cap) while this thread holds
-    /// [`MaxShCreatesLifted`]: the outputs a decode of a capped read may
-    /// hold for one transaction.
+    /// [`MaxShCreatesLifted`]: what the output bound of a capped read
+    /// ([`sh_outputs_bound`]) is derived from.
     fn sh_decode_cap(&self) -> u32 {
         if MAX_SH_CREATES_LIFTED.with(std::cell::Cell::get) {
             0
@@ -2590,7 +2607,7 @@ impl Query {
     /// creates. Every output of a scripthash has the same script. `None` when
     /// no output of `fk` pays it: a create of another script on its list.
     ///
-    /// A create past [`Self::sh_decode_cap`] is not decoded to find out and
+    /// A create past [`sh_outputs_bound`] is not decoded to find out and
     /// answers `None` too. A read then counts the script as indexed: the one
     /// that reaches the create refuses it, and [`Self::expand_create_fks_wave`] leaves out a skipped script.
     fn sh_script_skipped(&self, scripthash: &[u8; 32], fk: Fk) -> Result<Option<bool>, QueryError> {
