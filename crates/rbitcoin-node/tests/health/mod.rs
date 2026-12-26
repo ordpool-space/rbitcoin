@@ -382,24 +382,36 @@ async fn health_client_that_never_reads_is_closed() {
     socket.set_recv_buffer_size(4096).unwrap();
     let mut client = socket.connect(handle.local_addr).await.expect("connect");
     let probes = b"GET /healthz HTTP/1.1\r\nHost: x\r\n\r\n".repeat(1024);
+    let mut at = 0;
     // The listener stops reading once its own write blocks, so this write
     // blocks too.
     while let Ok(sent) =
-        tokio::time::timeout(Duration::from_millis(300), client.write_all(&probes)).await
+        tokio::time::timeout(Duration::from_millis(300), client.write(&probes[at..])).await
     {
-        sent.expect("closed before the write deadline");
+        at = (at + sent.expect("closed before the write deadline")) % probes.len();
     }
-    // Only the step is on the paused clock. A clock left paused jumps to its
+    // The deadline starts again with each byte the kernel still takes from the
+    // listener, so one step can come too early: step until the close arrives.
+    // Only the steps are on the paused clock. A clock left paused jumps to its
     // next timer while the kernel still delivers the close.
-    tokio::time::pause();
-    tokio::time::advance(REQUEST_TIMEOUT).await;
-    tokio::time::resume();
-    let closed = tokio::time::timeout(REQUEST_TIMEOUT / 2, async {
-        while client.write_all(&probes).await.is_ok() {}
-    })
-    .await;
+    let mut closed = false;
+    for _ in 0..20 {
+        tokio::time::pause();
+        tokio::time::advance(REQUEST_TIMEOUT).await;
+        tokio::time::resume();
+        closed = tokio::time::timeout(Duration::from_millis(250), async {
+            while let Ok(sent) = client.write(&probes[at..]).await {
+                at = (at + sent) % probes.len();
+            }
+        })
+        .await
+        .is_ok();
+        if closed {
+            break;
+        }
+    }
     assert!(
-        closed.is_ok(),
+        closed,
         "a client that reads nothing still held its health connection"
     );
 }
