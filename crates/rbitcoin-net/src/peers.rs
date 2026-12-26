@@ -1197,6 +1197,13 @@ impl LivePeer {
             .take()
     }
 
+    pub(crate) fn clone_tcp_shutdown(&self) -> Option<std::net::TcpStream> {
+        let g = self.tcp_shutdown.lock().unwrap_or_else(|e| e.into_inner());
+        let cloned = g.as_ref()?.try_clone().ok()?;
+        cloned.set_nonblocking(true).ok()?;
+        Some(cloned)
+    }
+
     #[doc(hidden)]
     pub fn clear_out_tx(&self) {
         *self.out_tx.lock().unwrap_or_else(|e| e.into_inner()) = None;

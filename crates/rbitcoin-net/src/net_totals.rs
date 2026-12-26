@@ -2,12 +2,14 @@
 //!
 //! Each direction of a socket has one writer. [`CountersHandle`] is not
 //! `Clone`, and [`CountersHandle::wrap`] consumes it to make the socket's one
-//! [`CountRead`] and one [`CountWrite`]. Nothing else in this file writes to
-//! `FlowCounters`, so `FlowCounters::add` can use a plain load and store.
+//! [`CountRead`] and one [`CountWrite`]. [`NetTotals::resume_recv`] only hands
+//! the receive flow to a successor [`CountRead`] after the previous one drops
+//! (`Release`/`Acquire`). Nothing else in this file writes to `FlowCounters`,
+//! so `FlowCounters::add` can use a plain load and store.
 
 use crate::v2::node_secs;
 use std::pin::Pin;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll};
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
@@ -54,6 +56,19 @@ impl NetTotals {
     #[doc(hidden)]
     pub fn open_sockets(&self) -> usize {
         self.sockets().open.len()
+    }
+
+    #[doc(hidden)]
+    pub fn resume_recv<R>(&self, counters: Arc<SocketCounters>, read: R) -> Option<CountRead<R>> {
+        counters
+            .recv_active
+            .compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed)
+            .ok()?;
+        Some(CountRead {
+            inner: read,
+            counters,
+            clock: Arc::clone(&self.clock),
+        })
     }
 
     fn sockets(&self) -> std::sync::MutexGuard<'_, Sockets> {
@@ -127,10 +142,21 @@ impl CountersHandle {
 
 /// Contains the counters for one socket.
 #[doc(hidden)]
-#[derive(Debug, Default)]
+#[derive(Debug)]
 pub struct SocketCounters {
     recv: FlowCounters,
     sent: FlowCounters,
+    recv_active: AtomicBool,
+}
+
+impl Default for SocketCounters {
+    fn default() -> Self {
+        Self {
+            recv: FlowCounters::default(),
+            sent: FlowCounters::default(),
+            recv_active: AtomicBool::new(true),
+        }
+    }
 }
 
 impl SocketCounters {
@@ -165,6 +191,12 @@ pub struct CountRead<R> {
     inner: R,
     counters: Arc<SocketCounters>,
     clock: Arc<AtomicU64>,
+}
+
+impl<R> Drop for CountRead<R> {
+    fn drop(&mut self) {
+        self.counters.recv_active.store(false, Ordering::Release);
+    }
 }
 
 impl<R: AsyncRead + Unpin> AsyncRead for CountRead<R> {

@@ -335,6 +335,35 @@ fn net_totals_disconnected_sweep_and_two_threads() {
         (nt4.totals(), nt4.open_sockets()),
         (net_bytes(7_000, 5_000), 0)
     );
+
+    // resume_recv enforces one live CountRead and continues without recounting.
+    let nt5 = NetTotals::new(Arc::default());
+    let h5 = nt5.open_socket();
+    let c5 = h5.counters();
+    assert!(
+        nt5.resume_recv(Arc::clone(&c5), tokio::io::repeat(0))
+            .is_none(),
+        "resume_recv must refuse before CountersHandle::wrap"
+    );
+    let (mut r5, w5) = halves(h5);
+    rt.block_on(r5.read_exact(&mut [0u8; 64])).unwrap();
+    assert!(
+        nt5.resume_recv(Arc::clone(&c5), tokio::io::repeat(0))
+            .is_none(),
+        "resume_recv must refuse while the first CountRead is alive"
+    );
+    drop(r5);
+    let mut r5_next = nt5
+        .resume_recv(Arc::clone(&c5), tokio::io::repeat(0))
+        .expect("resume_recv succeeds after the first CountRead drops");
+    rt.block_on(r5_next.read_exact(&mut [0u8; 200])).unwrap();
+    assert_eq!(c5.recv(), 64 + 200);
+    assert_eq!(nt5.totals(), net_bytes(64 + 200, 0));
+    drop((r5_next, w5, c5));
+    assert_eq!(
+        (nt5.totals(), nt5.open_sockets()),
+        (net_bytes(64 + 200, 0), 0)
+    );
 }
 
 #[test]

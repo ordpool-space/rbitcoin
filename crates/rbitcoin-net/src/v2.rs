@@ -649,7 +649,7 @@ pub async fn wait_v1_prefix_mismatch<R: AsyncRead + Unpin>(
 }
 
 /// BIP324 garbage cap (Core `MAX_GARBAGE_LEN`).
-const MAX_GARBAGE_LEN: usize = 4095;
+pub(crate) const MAX_GARBAGE_LEN: usize = 4095;
 
 /// Core `GenerateRandomGarbage`. A u16 modulo 4096 has no bias.
 fn handshake_garbage() -> Vec<u8> {

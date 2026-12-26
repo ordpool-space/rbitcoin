@@ -1275,6 +1275,7 @@ async fn marked_onion_handshake_uses_and_releases_a_shared_inbound_slot() {
     use rbitcoin_net::peers::PeerHub;
     use std::sync::atomic::AtomicBool;
     use std::sync::Mutex;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::net::TcpStream;
     use tokio::sync::{watch, Semaphore};
     use tokio::time::timeout;
@@ -1286,7 +1287,7 @@ async fn marked_onion_handshake_uses_and_releases_a_shared_inbound_slot() {
         onion_bind: Some(onion),
         ..Default::default()
     });
-    peers.set_peer_timeout_secs(10);
+    peers.set_peer_timeout_secs(30);
     let inbound_slots = Arc::new(Semaphore::new(1));
     let occupied = inbound_slots.try_acquire().unwrap();
     let (stop, stop_rx) = watch::channel(false);
@@ -1313,19 +1314,150 @@ async fn marked_onion_handshake_uses_and_releases_a_shared_inbound_slot() {
         .await
         .expect("marked listener answers within the test deadline")
     };
+    let open_magic_prefixed = || async {
+        let mut stream = TcpStream::connect(onion).await.unwrap();
+        let mut key = [0xffu8; 64];
+        key[..4].copy_from_slice(&Magic::REGTEST.to_bytes());
+        stream.write_all(&key).await.unwrap();
+        let mut responder_key = [0u8; 64];
+        timeout(
+            Duration::from_secs(2),
+            stream.read_exact(&mut responder_key),
+        )
+        .await
+        .expect("responder sends ellswift after v1-prefix mismatch")
+        .unwrap();
+        stream
+    };
+    let wait_slot_released = |what: &'static str, wait: Duration| {
+        let inbound_slots = Arc::clone(&inbound_slots);
+        let peers = Arc::clone(&peers);
+        async move {
+            let permit = timeout(wait, inbound_slots.acquire())
+                .await
+                .unwrap_or_else(|_| panic!("{what}: shared slot was not released"))
+                .unwrap();
+            assert!(peers.snapshot().is_empty(), "{what}: peer row still live");
+            drop(permit);
+        }
+    };
+
     assert!(
         open_transport().await.is_err(),
         "the shared slot is occupied"
     );
     drop(occupied);
+
+    // 1. Clean close after magic-prefixed non-v1 key releases the slot before timeout.
+    let closed = open_magic_prefixed().await;
+    assert_eq!(
+        inbound_slots.available_permits(),
+        0,
+        "clean close: slot held"
+    );
+    drop(closed);
+    wait_slot_released("clean close", Duration::from_secs(2)).await;
+
+    let real_v2 = open_transport()
+        .await
+        .expect("clean close: subsequent real v2 peer accepted");
+    drop(real_v2);
+    wait_slot_released("real v2 close", Duration::from_secs(2)).await;
+
+    // 2. Half-close after trailing garbage releases the slot and returns EOF.
+    let recv_before = peers.byte_totals().recv;
+    let mut half_closed = open_magic_prefixed().await;
+    assert_eq!(
+        inbound_slots.available_permits(),
+        0,
+        "half-close: slot held"
+    );
+    half_closed.write_all(&[0x55u8; 200]).await.unwrap();
+    half_closed.shutdown().await.unwrap();
+    wait_slot_released("half-close", Duration::from_secs(2)).await;
+    assert_eq!(
+        peers.byte_totals().recv - recv_before,
+        64 + 200,
+        "half-close: parked drain counted in byte totals"
+    );
+    let mut tail = Vec::new();
+    timeout(Duration::from_secs(2), half_closed.read_to_end(&mut tail))
+        .await
+        .expect("half-close: client read half sees EOF promptly")
+        .unwrap();
+
+    // 3. Excess garbage (> MAX_GARBAGE_LEN + 16) disconnects an open peer.
+    let mut excess = open_magic_prefixed().await;
+    assert_eq!(
+        inbound_slots.available_permits(),
+        0,
+        "excess garbage: slot held"
+    );
+    excess.write_all(&[0xaau8; 4095 + 16 + 1]).await.unwrap();
+    wait_slot_released("excess garbage", Duration::from_secs(2)).await;
+    drop(excess);
+
+    // Single-burst key + excess trailing bytes pulled into open_inbound's BufReader.
+    let mut burst_peer = TcpStream::connect(onion).await.unwrap();
+    let mut burst = vec![0xffu8; 64 + 4095 + 16 + 1];
+    burst[..4].copy_from_slice(&Magic::REGTEST.to_bytes());
+    burst[64..].fill(0xaa);
+    burst_peer.write_all(&burst).await.unwrap();
+    let mut burst_responder_key = [0u8; 64];
+    timeout(
+        Duration::from_secs(2),
+        burst_peer.read_exact(&mut burst_responder_key),
+    )
+    .await
+    .expect("single-burst excess garbage: responder sends ellswift")
+    .unwrap();
+    wait_slot_released("single-burst excess garbage", Duration::from_secs(2)).await;
+    drop(burst_peer);
+
+    // 4. Open silent magic-prefixed peer keeps per-peer bytesrecv/last_recv and stays parked.
+    let mut silent = open_magic_prefixed().await;
+    assert_eq!(
+        inbound_slots.available_permits(),
+        0,
+        "silent magic-prefixed: slot held"
+    );
+    assert!(
+        !peers.snapshot().is_empty(),
+        "silent magic-prefixed: row visible"
+    );
+    silent.write_all(&[0x33u8; 200]).await.unwrap();
+    let recv_deadline = std::time::Instant::now() + Duration::from_secs(2);
+    loop {
+        let snap = peers.snapshot();
+        if snap.len() == 1 && snap[0].bytesrecv == 64 + 200 && snap[0].last_recv > 0 {
+            break;
+        }
+        assert!(
+            std::time::Instant::now() < recv_deadline,
+            "silent magic-prefixed: peer row did not record trailing bytes: {snap:?}"
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    tokio::time::pause();
+    tokio::time::sleep(Duration::from_secs(20)).await;
+    assert_eq!(
+        inbound_slots.available_permits(),
+        0,
+        "silent magic-prefixed: still held at 20s"
+    );
+    assert!(
+        !peers.snapshot().is_empty(),
+        "silent magic-prefixed: row still visible at 20s"
+    );
+    wait_slot_released("silent magic-prefixed timeout", Duration::from_secs(12)).await;
+    drop(silent);
+    tokio::time::resume();
+
+    // 5. Pending VERSION stays parked until handshake timeout.
     let _pending = open_transport().await.expect("the shared slot is free");
     tokio::time::pause();
     assert_eq!(inbound_slots.available_permits(), 0, "VERSION is pending");
-    let _released = timeout(Duration::from_secs(11), inbound_slots.acquire())
-        .await
-        .expect("the handshake deadline releases the shared slot")
-        .unwrap();
-    assert!(peers.snapshot().is_empty(), "the timed-out peer is removed");
+    wait_slot_released("VERSION timeout", Duration::from_secs(31)).await;
 
     stop.send(true).unwrap();
     accept.await.unwrap();

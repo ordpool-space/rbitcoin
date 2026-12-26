@@ -11,7 +11,7 @@ use crate::codec::{
 };
 use crate::error::NetError;
 use crate::msg_decode::decode_framed_offload;
-use crate::net_totals::{CountersHandle, SocketCounters};
+use crate::net_totals::{CountersHandle, NetTotals, SocketCounters};
 use crate::peer_dos::{PeerRateLimiter, OVERSIZE_BAN_SCORE, RATE_LIMIT_BAN_SCORE};
 use crate::peers::{CappedSet, PeerOut};
 use crate::send_queue::{PeerOutRx, PeerOutTx, Queued};
@@ -35,6 +35,7 @@ use std::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::task::Poll;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use tokio::io::AsyncReadExt;
 use tokio::net::TcpStream;
 use tokio::sync::broadcast;
 use tokio::sync::watch;
@@ -1498,6 +1499,67 @@ pub fn inbound_handshake_limit(peer_timeout_secs: u64) -> Duration {
     Duration::from_secs(peer_timeout_secs).min(HANDSHAKE_TIMEOUT)
 }
 
+const MAX_PARKED_ELLSWIFT_DRAIN: u64 = (crate::v2::MAX_GARBAGE_LEN + 16) as u64;
+
+async fn wait_parked_ellswift(
+    sess: &crate::peers::LivePeer,
+    net_totals: &NetTotals,
+    counters: Arc<SocketCounters>,
+    mut drained: u64,
+) -> NetError {
+    if sess.stop.load(Ordering::SeqCst) {
+        return NetError::Timeout;
+    }
+    if drained > MAX_PARKED_ELLSWIFT_DRAIN {
+        rbitcoin_log::info!("{}", crate::v2::v2_missing_garbage_terminator_log());
+        return NetError::Bip324(crate::v2::v2_missing_garbage_terminator_log().to_string());
+    }
+    let mut stream = sess
+        .clone_tcp_shutdown()
+        .and_then(|s| TcpStream::from_std(s).ok())
+        .and_then(|s| net_totals.resume_recv(counters, s));
+    if sess.stop.load(Ordering::SeqCst) {
+        return NetError::Timeout;
+    }
+    let mut buf = [0u8; 256];
+    let mut tick = tokio::time::interval_at(
+        tokio::time::Instant::now() + Duration::from_millis(50),
+        Duration::from_millis(50),
+    );
+    tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    loop {
+        tokio::select! {
+            read = async {
+                match stream.as_mut() {
+                    Some(s) => s.read(&mut buf).await,
+                    None => std::future::pending().await,
+                }
+            } => match read {
+                Ok(0) | Err(_) => {
+                    return if sess.stop.load(Ordering::SeqCst) {
+                        NetError::Timeout
+                    } else {
+                        NetError::Disconnected
+                    };
+                }
+                Ok(n) => {
+                    drained = drained.saturating_add(n as u64);
+                    if drained > MAX_PARKED_ELLSWIFT_DRAIN {
+                        rbitcoin_log::info!("{}", crate::v2::v2_missing_garbage_terminator_log());
+                        return NetError::Bip324(
+                            crate::v2::v2_missing_garbage_terminator_log().to_string(),
+                        );
+                    }
+                }
+            },
+            _ = tick.tick() => {}
+        }
+        if sess.stop.load(Ordering::SeqCst) {
+            return NetError::Timeout;
+        }
+    }
+}
+
 #[allow(clippy::too_many_arguments)] // call-site args stay unbundled
 pub async fn inbound_connect_and_handshake(
     stream: TcpStream,
@@ -1532,6 +1594,7 @@ pub async fn inbound_connect_and_handshake(
         crate::peers::PeerConnType::Inbound,
     );
     let counters_handle = sess.open_socket();
+    let counters_pre = counters_handle.counters();
     sess.attach_tcp_shutdown(tcp_pre);
     // One deadline from accept through key exchange and VERSION/VERACK.
     // A per-read deadline would reset on each drip byte.
@@ -1542,10 +1605,14 @@ pub async fn inbound_connect_and_handshake(
             match open_inbound(stream, magic, counters_handle, perms).await {
                 Ok(x) => x,
                 Err(NetError::Protocol("magic-prefixed ellswift")) => {
-                    while !sess.stop.load(Ordering::SeqCst) {
-                        tokio::time::sleep(Duration::from_millis(50)).await;
-                    }
-                    return Err(NetError::Timeout);
+                    let pre_drained = counters_pre.recv().saturating_sub(64);
+                    return Err(wait_parked_ellswift(
+                        &sess,
+                        peers.net_totals(),
+                        counters_pre,
+                        pre_drained,
+                    )
+                    .await);
                 }
                 Err(e) => return Err(e),
             };
