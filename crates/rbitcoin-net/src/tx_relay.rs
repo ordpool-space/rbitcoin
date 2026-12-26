@@ -32,7 +32,7 @@ use std::path::{Path, PathBuf};
 #[cfg(all(debug_assertions, feature = "testutil"))]
 use std::sync::atomic::AtomicUsize;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, RwLock};
+use std::sync::{Arc, Mutex, OnceLock, RwLock};
 use std::time::{Duration, Instant};
 use tokio::sync::{broadcast, Notify};
 
@@ -1423,6 +1423,12 @@ pub struct MempoolPerfSample {
     pub get_coin_create_mtp: u64,
 }
 
+/// How long a pool loaded from disk holds `/readyz` while it waits for its
+/// first check against the followed peer (`--peer-mempool-sync`), counted
+/// from the first time readiness asks. A peer that never completes the check
+/// does not keep the node unready.
+pub const PEER_CHECK_MAX_SECS: u64 = 15 * 60;
+
 /// Core default `-mempoolexpiry` (336 hours) in seconds.
 #[doc(hidden)]
 pub const DEFAULT_MEMPOOL_EXPIRY_SECS: u64 = 336 * 3600;
@@ -1999,6 +2005,11 @@ pub struct MempoolHub {
     /// Local txs not yet requested by a peer. Taken under the pool lock, so
     /// never held across the file write.
     pub unbroadcast: Mutex<Unbroadcast>,
+    /// The pool loaded txs from disk and no check against the followed peer
+    /// has finished since (`--peer-mempool-sync`).
+    peer_check_pending: AtomicBool,
+    /// When readiness first asked for a pending check.
+    peer_check_since: OnceLock<Instant>,
     /// Serializes the writes of the `unbroadcast` file.
     unbroadcast_file: Mutex<()>,
     /// Core `ReattemptInitialBroadcast`: node second of the next pass. `0`
@@ -2822,6 +2833,8 @@ impl MempoolHub {
             meter_get_coin_create_mtp: AtomicU64::new(0),
             sh_index: Mutex::new(MempoolShIndex::new()),
             unbroadcast: Mutex::new(Unbroadcast { live: unbroadcast }),
+            peer_check_pending: AtomicBool::new(false),
+            peer_check_since: OnceLock::new(),
             unbroadcast_file: Mutex::new(()),
             unbroadcast_reattempt_at: AtomicU64::new(0),
             local_origin: Mutex::new(local_origin),
@@ -2878,6 +2891,8 @@ impl MempoolHub {
         // Stored accept times feed expiry and `getmempoolentry.time`. A loaded
         // tx is not queued for INV. Like Core's load, it takes a fresh entry
         // sequence, so a peer cannot getdata it before an INV.
+        hub.peer_check_pending
+            .store(!loaded.is_empty(), Ordering::Release);
         for (txid, wtxid, at) in loaded {
             if hub.contains(&txid) {
                 let seq = hub.next_relay_seq.fetch_add(1, Ordering::Relaxed);
@@ -3542,6 +3557,104 @@ impl MempoolHub {
 
     #[doc(hidden)]
     pub fn remove_expired_roots(&self, roots: &[Txid]) -> usize {
+        self.remove_roots_with(roots, RemovalReason::Expiry, |_, _| true)
+    }
+
+    /// Drop txs the followed peer no longer has, with their in-mempool
+    /// descendants, as Core's removals there take descendants along. A root
+    /// that came back as a new entry since the comparison stays
+    /// ([`Self::peer_may_drop`] with `before`).
+    pub(crate) fn remove_peer_dropped(&self, roots: &[Txid], before: u64) -> usize {
+        self.remove_roots_with(roots, RemovalReason::PeerDropped, |g, t| {
+            self.peer_may_drop(g, t, before)
+        })
+    }
+
+    /// The pooled txs a peer's `mempool` reply can be compared with, as a
+    /// count, and those of them the reply did not list. Comparable is a row
+    /// this node may show a peer ([`Self::relay_rows_in_mining_order`], so
+    /// never a tx in isolated broadcast), accepted at or before `max_at`, at
+    /// or above the feefilter the peer was sent (Core leaves a tx below it
+    /// out of the reply, `src/net_processing.cpp:5742-5745`, v30.2), and not
+    /// in the unbroadcast set, which no peer has asked for yet. A single tx
+    /// from an Esplora or Electrum client is comparable: it is not in that
+    /// set, so nothing offers it again, and one the only peer does not hold
+    /// would keep its coins out of `/utxo` until it expires. `listed` holds
+    /// wtxids when `by_wtxid`, else txids.
+    pub(crate) fn liveness_candidates(
+        &self,
+        max_at: u64,
+        listed: &HashSet<[u8; 32]>,
+        by_wtxid: bool,
+        filter_sat_kvb: i64,
+    ) -> (usize, Vec<(Txid, Wtxid)>) {
+        let filter = u64::try_from(filter_sat_kvb).unwrap_or(0);
+        let (mut rows, _) = self.relay_rows_in_mining_order();
+        let unbroadcast = self.unbroadcast.lock().unwrap().live.clone();
+        {
+            let ix = self.relay_index.lock().unwrap();
+            rows.retain(|row| {
+                row.rate_sat_kvb >= filter
+                    && !unbroadcast.contains(&row.txid)
+                    && ix.accept_at.get(&row.wtxid).is_some_and(|at| *at <= max_at)
+            });
+        }
+        let missing = rows
+            .iter()
+            .filter(|row| {
+                let key = if by_wtxid {
+                    row.wtxid.to_byte_array()
+                } else {
+                    row.txid.to_byte_array()
+                };
+                !listed.contains(&key)
+            })
+            .map(|row| (row.txid, row.wtxid))
+            .collect();
+        (rows.len(), missing)
+    }
+
+    /// The pooled `txid` is still the entry [`Self::liveness_candidates`]
+    /// compared: its insert took a `mempool_sequence` below `before`, the
+    /// next one at the comparison, and it is neither unbroadcast nor in
+    /// isolated broadcast. The accept time does not tell: `importmempool`
+    /// can admit a tx under the time its dump saved. A removal asks under
+    /// its write guard `g`.
+    pub(crate) fn peer_may_drop(&self, g: &ActiveMempool, txid: &Txid, before: u64) -> bool {
+        g.graph.get(txid).is_some_and(|e| e.seq < before)
+            && !self.unbroadcast.lock().unwrap().live.contains(txid)
+            && !(self.isolated_broadcast()
+                && self.local_origin.lock().unwrap().txs.contains_key(txid))
+    }
+
+    /// The loaded pool has not been checked against the followed peer yet,
+    /// and [`PEER_CHECK_MAX_SECS`] since the first call have not passed.
+    pub fn peer_check_pending(&self) -> bool {
+        self.peer_check_pending_at(Instant::now())
+    }
+
+    /// [`Self::peer_check_pending`] asked at `now`. A monotonic clock keeps
+    /// the bound when the node clock is set back.
+    #[doc(hidden)]
+    pub fn peer_check_pending_at(&self, now: Instant) -> bool {
+        self.peer_check_pending.load(Ordering::Acquire)
+            && now.saturating_duration_since(*self.peer_check_since.get_or_init(|| now))
+                < Duration::from_secs(PEER_CHECK_MAX_SECS)
+    }
+
+    /// A full comparison with the followed peer finished.
+    pub(crate) fn note_peer_check_done(&self) {
+        self.peer_check_pending.store(false, Ordering::Release);
+    }
+
+    /// Remove `roots` that `still` confirms under the write guard, with their
+    /// in-mempool descendants.
+    fn remove_roots_with(
+        &self,
+        roots: &[Txid],
+        reason: RemovalReason,
+        still: impl Fn(&ActiveMempool, &Txid) -> bool,
+    ) -> usize {
         if roots.is_empty() {
             return 0;
         }
@@ -3552,7 +3665,7 @@ impl MempoolHub {
             // `cs`: a child admitted between the two would outlive its parent.
             let mut g = self.lock_write();
             let mut kill = BTreeSet::new();
-            for t in roots {
+            for t in roots.iter().filter(|t| still(&g, t)) {
                 if let Some(set) = g.graph.descendant_set(t) {
                     kill.extend(set);
                 } else {
@@ -3571,7 +3684,7 @@ impl MempoolHub {
                     n += 1;
                 }
             }
-            let _ = g.remove_live_txids(&present, Removal::Committed(RemovalReason::Expiry));
+            let _ = g.remove_live_txids(&present, Removal::Committed(reason));
             for t in &present {
                 if !g.graph.contains(t) {
                     unsaved |= self.unindex_txid(t).1;

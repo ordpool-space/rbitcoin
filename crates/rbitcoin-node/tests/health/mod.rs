@@ -22,6 +22,7 @@ fn following() -> ReadySnapshot {
         max_tip_age_secs: 24 * 60 * 60,
         sh: ShStatus::Off,
         electrum_listen: rbitcoin_electrum::LISTEN_OFF,
+        mempool_unchecked: false,
     }
 }
 
@@ -109,6 +110,21 @@ fn readiness_reports_the_first_failing_gate() {
             ..following()
         },
         Ok(()),
+    ));
+    let unchecked = |sh: ShStatus| ReadySnapshot {
+        mempool_unchecked: true,
+        sh,
+        ..following()
+    };
+    for sh in [ShStatus::Off, ShStatus::Lag(0)] {
+        cases.push((
+            unchecked(sh),
+            Err("mempool not yet checked against the peer".into()),
+        ));
+    }
+    cases.push((
+        unchecked(ShStatus::Degraded),
+        Err("scripthash index degraded".into()),
     ));
     for (snap, want) in cases {
         assert_eq!(readiness(&snap), want, "{snap:?}");
