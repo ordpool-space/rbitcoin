@@ -2162,7 +2162,10 @@ pub fn summary_page_sh(
     asof: Option<[u8; 32]>,
     client: Option<&str>,
 ) -> Response {
-    let filter = spec.filter(after);
+    let mut filter = spec.filter(after);
+    if spec.limit.is_none() {
+        filter.limit = Some(HISTORY_SUMMARY_MAX_LIMIT);
+    }
     // Only a cursor can be a pooled tx.
     let pool = after.and(st.mempool.as_deref());
     let read = joined_with(st, pool, ChainViewKind::ScriptHash, asof, |read| {
@@ -2775,7 +2778,8 @@ pub fn multi_summary(
     after: Option<[u8; 32]>,
     client: Option<&str>,
 ) -> Response {
-    let filter = multi_page_filter(after, scripts.len());
+    let mut filter = multi_page_filter(after, scripts.len());
+    filter.limit = Some(HISTORY_SUMMARY_MAX_LIMIT);
     // Only a cursor can be a pooled tx.
     let pool = after.and(st.mempool.as_deref());
     sh_bulk_at_view(st, pool, client, |read, bag, view| {
@@ -3464,16 +3468,20 @@ fn page_too_large() -> Response {
         .into_response()
 }
 
-/// Largest `limit` of `/txs/summary`: mempool/electrs' summary length,
-/// `--rest-default-max-address-summary-txs` (default 5000).
+/// Rows of one `/txs/summary` page without `limit`, single-script and
+/// merged, and the largest `limit`: mempool/electrs `e55bd2a`
+/// `--rest-default-max-address-summary-txs`, default 5000
+/// (`src/config.rs:259-263`, read at `src/rest.rs:1205-1206` and
+/// `:1281-1282`).
 pub const HISTORY_SUMMARY_MAX_LIMIT: usize = 5000;
 
 /// Rows (`limit`) and direction of one history page. A cursor is keyset:
 /// the page holds the rows after that txid in the page's order.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
 pub struct PageSpec {
-    /// `None` is Esplora's 25, and on `/txs` what [`TXS_PAGE`] leaves after
-    /// the mempool rows.
+    /// `None` is Esplora's 25, on `/txs` what [`TXS_PAGE`] leaves after
+    /// the mempool rows, and on `/txs/summary`
+    /// [`HISTORY_SUMMARY_MAX_LIMIT`].
     pub limit: Option<usize>,
     /// Oldest first (height, then position in the block): the exact reverse of
     /// the default newest first.
