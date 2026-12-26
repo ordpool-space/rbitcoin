@@ -115,11 +115,11 @@ joins with more than N creates (transactions paying the script), more than N out
 the script, or one transaction paying the script with more than N outputs in total. Esplora answers HTTP **503**. Electrum answers the JSON-RPC error
 `scripthash join exceeds --max-sh-creates`. Stats stay full when under the cap.
 
-`--heavy-sh-creates N` (default **10000**; **0** = off) runs unpaged joins with
-more than N creates, or more than N outputs paying the script, one at a time
-across the node; lighter joins stay parallel.
-Outspends replies over 10,000 entries share that one turn whatever the flag
-says (see the Tx row).
+`--heavy-sh-creates N` (default **10000**; **0** = off) runs SH joins, paged
+history reads, and streaming history walks whose creates or accumulated decoded
+outputs (`create.loc` `n_out`) pass N one at a time across the node; lighter
+reads stay parallel. Outspends replies over 10,000 entries share that one turn
+whatever the flag says (see the Tx row).
 
 A create is a transaction that pays the script, not an output. The unix-socket
 `/internal/address/:address` and `/internal/scripthash/:hash` stats skip

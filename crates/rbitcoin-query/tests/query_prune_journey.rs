@@ -1818,3 +1818,105 @@ fn prune_tip_only_window_pin_sync_and_reopen_guard() {
         "{err:?}"
     );
 }
+
+#[test]
+fn load_class_a_rows_batches_spill_reads_and_dedups_prev_txids() {
+    use rbitcoin_store::InputRecord;
+    let (dir, q) = temp_query("class-a-spill-batch");
+    q.set_prune_seqsigwit(true).unwrap();
+    let (mut h0, mut cb0) = coinbase_block(0, Fk::NULL, None);
+    cb0.tx.output_count = 3;
+    cb0.outputs = vec![
+        OutputRecord::unspent(10_000, vec![0x51]),
+        OutputRecord::unspent(10_000, vec![0x51]),
+        OutputRecord::unspent(10_000, vec![0x51]),
+    ];
+    let cb0_txid = cb0.tx.txid;
+    h0.merkle_root = cb0_txid;
+    h0.hash = rbitcoin_store::block_header_hash(
+        h0.version,
+        &[0u8; 32],
+        &h0.merkle_root,
+        h0.timestamp,
+        h0.bits,
+        h0.nonce,
+    );
+    let h0_fk = q.connect_block(Height(0), &h0, &[cb0]).unwrap();
+    let cb0_fk = q.block_tx_fks(Height(0)).unwrap()[0];
+
+    let (mut h1, cb1) = coinbase_block(1, h0_fk, Some(h0.hash));
+    let tx1_fk = Fk(cb0_fk.0 + 2);
+    let tx1_txid = [0x21; 32];
+    let mut txs = vec![cb1];
+    // 3 non-coinbase txs: tx 1 spends 2 outputs of cb0 (duplicate parent create_fk),
+    // tx 2 spends cb0, tx 3 spends tx 1 (same-block parent exercising prev_txid_cache).
+    for i in 1u32..=3 {
+        let mut t = coinbase_block(10 + i, Fk::NULL, None).1;
+        t.tx.txid = [0x20 + i as u8; 32];
+        if i == 1 {
+            t.tx.input_count = 2;
+            t.inputs = vec![
+                InputRecord::prevout(cb0_txid, cb0_fk, 0, u32::MAX, vec![], vec![vec![i as u8]]),
+                InputRecord::prevout(cb0_txid, cb0_fk, 1, u32::MAX, vec![], vec![vec![i as u8]]),
+            ];
+            t.tx.output_count = 1;
+            t.outputs = vec![OutputRecord::unspent(19_000, vec![0x51])];
+        } else if i == 2 {
+            t.tx.input_count = 1;
+            t.inputs = vec![InputRecord::prevout(
+                cb0_txid,
+                cb0_fk,
+                2,
+                u32::MAX,
+                vec![],
+                vec![vec![i as u8]],
+            )];
+            t.tx.output_count = 1;
+            t.outputs = vec![OutputRecord::unspent(9_000, vec![0x51])];
+        } else {
+            t.tx.input_count = 1;
+            t.inputs = vec![InputRecord::prevout(
+                tx1_txid,
+                tx1_fk,
+                0,
+                u32::MAX,
+                vec![],
+                vec![vec![i as u8]],
+            )];
+            t.tx.output_count = 1;
+            t.outputs = vec![OutputRecord::unspent(18_000, vec![0x51])];
+        }
+        txs.push(t);
+    }
+    h1.merkle_root = bitcoin::merkle_tree::calculate_root(
+        txs.iter()
+            .map(|t| bitcoin::Txid::from_byte_array(t.tx.txid).to_raw_hash()),
+    )
+    .expect("merkle root")
+    .to_byte_array();
+    h1.hash = rbitcoin_store::block_header_hash(
+        h1.version,
+        &h0.hash,
+        &h1.merkle_root,
+        h1.timestamp,
+        h1.bits,
+        h1.nonce,
+    );
+    q.connect_block(Height(1), &h1, &txs).unwrap();
+    flush_seed(q);
+    let q = Query::open_or_create_tiny(dir.path()).unwrap();
+    assert!(q.prune_seqsigwit() && q.store().prune_seqsigwit_mode());
+    let fks = q.block_tx_fks(Height(1)).unwrap();
+    assert_eq!(fks.len(), 4);
+    rbitcoin_query::arm_spill_read_trace();
+    let rows = q.load_class_a_rows(&fks).unwrap();
+    let spill_reads = rbitcoin_query::take_spill_reads();
+    assert_eq!(rows.len(), 4);
+    assert_eq!(
+        spill_reads, 1,
+        "load_class_a_rows must batch all pruned txs of one height into 1 spill read, got {spill_reads}"
+    );
+    assert!(rows[1].1.iter().all(|inp| inp.prev_txid == cb0_txid));
+    assert_eq!(rows[2].1[0].prev_txid, cb0_txid);
+    assert_eq!(rows[3].1[0].prev_txid, tx1_txid);
+}

@@ -325,6 +325,7 @@ impl Query {
         cache: &mut U64Map<[u8; 32]>,
     ) -> Result<(), QueryError> {
         let mut need: Vec<Fk> = Vec::new();
+        let mut seen = rbitcoin_store::U64Set::default();
         for inp in inputs.iter() {
             if inp.is_coinbase() || inp.prev_txid != [0u8; 32] {
                 continue;
@@ -337,7 +338,7 @@ impl Query {
             if cache.get(&id).is_some() {
                 continue;
             }
-            if !need.iter().any(|fk| fk.get() == Some(id)) {
+            if seen.insert(id) {
                 need.push(Fk(id));
             }
         }
@@ -411,13 +412,78 @@ impl Query {
                 return Ok(rows);
             }
         }
+        let mut meta_outs = Vec::with_capacity(tx_fks.len());
+        let mut inputs_by_idx: Vec<Option<Vec<InputRecord>>> = vec![None; tx_fks.len()];
+        let mut spill_by_height: std::collections::HashMap<u32, Vec<(usize, Fk, u32)>> =
+            std::collections::HashMap::new();
+        let use_spill = self.prune_seqsigwit() && self.store.prune_seqsigwit_mode();
+        for (i, &fk) in tx_fks.iter().enumerate() {
+            let (rec_tx, stored_outputs) = self.store.get_tx_meta_and_outputs(fk)?;
+            if let Some(id) = fk.get() {
+                prev_txid_cache.insert(id, rec_tx.txid);
+            }
+            if let Some(ins) = self.seqsigwit_ram_inputs(fk) {
+                inputs_by_idx[i] = Some(ins);
+            } else if use_spill {
+                if let Some(height) = self.store.tx_height_get(fk)? {
+                    spill_by_height
+                        .entry(height)
+                        .or_default()
+                        .push((i, fk, rec_tx.input_count));
+                }
+            }
+            meta_outs.push((rec_tx, stored_outputs));
+        }
+        self.load_class_a_spill_inputs(spill_by_height, &mut inputs_by_idx)?;
         let mut rows = Vec::with_capacity(tx_fks.len());
-        for &fk in tx_fks {
-            let (rec_tx, stored_outputs, mut stored_inputs) = self.load_body_from_store(fk)?;
+        for ((fk, (rec_tx, stored_outputs)), slot_ins) in
+            tx_fks.iter().zip(meta_outs).zip(inputs_by_idx)
+        {
+            let mut stored_inputs = self.load_class_a_tx_inputs(*fk, &rec_tx, slot_ins)?;
             self.fill_input_prev_txids_cached(&mut stored_inputs, &mut prev_txid_cache)?;
             rows.push((rec_tx, stored_inputs, stored_outputs));
         }
         Ok(rows)
+    }
+
+    fn load_class_a_spill_inputs(
+        &self,
+        spill_by_height: std::collections::HashMap<u32, Vec<(usize, Fk, u32)>>,
+        inputs_by_idx: &mut [Option<Vec<InputRecord>>],
+    ) -> Result<(), QueryError> {
+        for (height, items) in spill_by_height {
+            let wants: Vec<(Fk, u32)> = items.iter().map(|&(_, fk, n_in)| (fk, n_in)).collect();
+            let mut got = self.read_spill_rows(height, &wants)?;
+            for (idx, fk, _) in items {
+                if let Some(ins) = got.remove(&fk) {
+                    inputs_by_idx[idx] = Some(ins);
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn load_class_a_tx_inputs(
+        &self,
+        fk: Fk,
+        rec_tx: &TxRecord,
+        slot_ins: Option<Vec<InputRecord>>,
+    ) -> Result<Vec<InputRecord>, QueryError> {
+        if let Some(ins) = slot_ins {
+            if ins.len() as u32 != rec_tx.input_count {
+                return Err(StoreError::Corrupt("packed input count mismatch"));
+            }
+            return Ok(ins);
+        }
+        self.require_seqsigwit_fk(fk)?;
+        match self.store.get_tx_full(fk) {
+            Ok((_, ins, _)) => Ok(ins),
+            Err(StoreError::NotFound) if self.prune_seqsigwit() => {
+                let height = self.store.tx_height_get(fk)?.unwrap_or(0);
+                Err(StoreError::Pruned { height })
+            }
+            Err(e) => Err(e),
+        }
     }
 
     /// Consensus block payload (header + witness txs) without a `bitcoin::Block` AST.
