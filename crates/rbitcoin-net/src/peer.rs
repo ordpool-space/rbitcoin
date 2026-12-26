@@ -2338,6 +2338,7 @@ pub async fn on_heartbeat(
     queue_due_tx_invs(hub, s, &follow.from_this_peer, out_tx);
     crate::mempool_reply::queue_reply(hub, out_tx, follow, s).await?;
     crate::mempool_sync::queue_backlog_getdata(hub, s, out_tx).await?;
+    crate::mempool_sync::queue_liveness_getdata(hub, s, out_tx).await?;
     queue_due_parent_getdata(hub, s, out_tx);
     let _ = maybe_queue_local_addr(hub, s, out_tx);
     let _ = maybe_queue_initial_getheaders(out_tx, hub, s);
@@ -4737,6 +4738,9 @@ pub async fn handle_decoded_peer_msg(
             }
             on_inv(hub, out_tx, follow, session, &items).await?
         }
+        NetworkMessage::NotFound(items) => {
+            return on_notfound_job(hub, follow, session, items).await;
+        }
         NetworkMessage::GetHeaders(gh) => {
             if session.is_some_and(|s| s.send_over_budget()) {
                 return Ok(());
@@ -5075,14 +5079,10 @@ pub fn handle_peer_inventory_msg(
     match payload {
         NetworkMessage::Addr(list) => on_addr_list(follow, session, list)?,
         NetworkMessage::AddrV2(list) => on_addrv2(follow, session, list)?,
-        NetworkMessage::Inv(_) => {
+        NetworkMessage::Inv(_) | NetworkMessage::NotFound(_) => {
             return Err(NetError::Protocol(
                 "inventory messages are not on the sync inventory path",
             ));
-        }
-        NetworkMessage::NotFound(items) => {
-            settle_operator_block_notfound(follow, session, items);
-            on_notfound(hub, session, items);
         }
         NetworkMessage::FilterLoad(_)
         | NetworkMessage::FilterAdd(_)
@@ -6749,6 +6749,9 @@ pub async fn on_inv(
         misbehaving(&mut follow.ban_score, session);
         return Ok(());
     }
+    if let Some(s) = session {
+        crate::mempool_sync::note_listed(s, items);
+    }
     let mut collected = collect_inv_items_job(hub, session, items).await?;
     if let Some(s) = session.filter(|_| !collected.deferred.is_empty()) {
         let deferred = std::mem::take(&mut collected.deferred);
@@ -6794,6 +6797,25 @@ pub async fn on_inv(
     Ok(())
 }
 
+/// [`on_notfound`] for a session task. A `notfound` that answers a pool
+/// check can remove txs from the pool, so a live node handles it on the
+/// blocking pool.
+async fn on_notfound_job(
+    hub: &ChainHub,
+    follow: &mut PeerFollowState,
+    session: Option<&crate::peers::LivePeer>,
+    items: Vec<Inventory>,
+) -> Result<(), NetError> {
+    let Some(s) = session else {
+        return Ok(());
+    };
+    if s.send_over_budget() {
+        return Ok(());
+    }
+    settle_operator_block_notfound(follow, session, &items);
+    crate::mempool_sync::off_reactor(hub, s, move |hub, s| on_notfound(hub, Some(s), &items)).await
+}
+
 #[doc(hidden)]
 pub fn on_notfound(hub: &ChainHub, session: Option<&crate::peers::LivePeer>, items: &[Inventory]) {
     let Some(s) = session else {
@@ -6802,7 +6824,7 @@ pub fn on_notfound(hub: &ChainHub, session: Option<&crate::peers::LivePeer>, ite
     let Some(mp) = hub.mempool() else {
         return;
     };
-    let mut hashes = items
+    let hashes: Vec<[u8; 32]> = items
         .iter()
         .filter_map(|item| match item {
             Inventory::WTx(w) => Some(w.to_byte_array()),
@@ -6811,8 +6833,9 @@ pub fn on_notfound(hub: &ChainHub, session: Option<&crate::peers::LivePeer>, ite
             }
             _ => None,
         })
-        .peekable();
-    if hashes.peek().is_none() {
+        .collect();
+    let hashes = crate::mempool_sync::on_liveness_notfound(hub, s, hashes);
+    if hashes.is_empty() {
         return;
     }
     mp.note_tx_not_found(s.id, hashes);
@@ -9228,6 +9251,9 @@ pub async fn on_tx(
 ) -> Result<(), NetError> {
     rbitcoin_log::trace!(Txrelay, "{}", received_tx_log());
     if hub.in_ibd() {
+        return Ok(());
+    }
+    if session.is_some_and(|s| crate::mempool_sync::on_liveness_tx(hub, s, tx)) {
         return Ok(());
     }
     if reject_unsolicited_tx(hub, session) {
