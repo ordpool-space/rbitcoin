@@ -188,10 +188,10 @@ A script electrs does not index gets no kept totals.
 Each tracked script has one set, its unspent outputs as of a block at least 6 below the scripthash view it was seeded at.
 A read starts from the set, adds the blocks above it, and lays the mempool over the result.
 One background thread seeds the set of every tracked script at the backfill's read budget and moves it forward once its anchor is more than 144 blocks behind the block 6 below the view.
-A script without a set, whose set's block a reorg took out of the best chain, or whose added blocks read more than a page's budget, is **503** `scripthash totals not yet kept, seeding` with `Retry-After: 60`, and is seeded next.
+A script without a set, whose set's block a reorg took out of the best chain, or whose set is more than 6 blocks below the view and whose added blocks read more than a page's budget, is **503** `scripthash totals not yet kept, seeding` with `Retry-After: 60`, and is seeded next.
 Of a script above `--utxos-limit` the set holds the oldest N + 1 outputs; when the blocks above the set spent so many of them that the read has to look for others past its budget, it stays that 503 until those blocks are 6 deep.
 A view below the set's block (`?asof=`) is answered as without the flag: from the spend index within its bound, else `page read budget exceeded`.
-A read from a set of more than `--heavy-sh-creates` outputs holds the heavy turn.
+A read from a set of more than `--heavy-sh-creates` outputs holds the heavy turn, and so does one whose at most 6 added blocks read more than a page's budget.
 At most 65536 set files and `--sh-unspent-max-bytes` bytes (default 2147483648) are kept; a new set removes the ones a request read least recently.
 A byte cap below the largest set `--utxos-limit N` allows, 137 + 56 × N bytes, is refused at start.
 Without room for one more set of that size, only a read has a script that lacks a set seeded.

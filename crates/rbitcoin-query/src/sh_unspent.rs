@@ -1171,7 +1171,8 @@ impl Query {
     /// and the set once they are not. A read that would need the whole
     /// history (a reorg took the set's block out of the best chain, or a
     /// marker without its coins) or passes a reader page's budget is
-    /// `Self::sh_unspent_whole_history`'s. A set larger than
+    /// `Self::sh_unspent_whole_history`'s; past the budget from the newest
+    /// set a seed can give it holds the heavy turn instead. A set larger than
     /// `--heavy-sh-creates` outputs holds the heavy turn (a read without it
     /// is refused, marked so that its
     /// [`crate::scripthash::heavy_turn_job`] runs again holding it, the
@@ -1218,6 +1219,12 @@ impl Query {
             self.sh_unspent.queue_seed_first(sh);
             return Err(StoreError::ShTotalsSeeding);
         };
+        // A seed leaves such a set as it is. A marker is not one: its fold
+        // reads the creates after its last coin, not only the blocks above.
+        let newest = !set.too_many
+            && self.sh_visible_through_height().is_some_and(|h| {
+                h.max(view.height.0) <= set.anchor.0.saturating_add(SH_UNSPENT_ANCHOR_DEPTH)
+            });
         let start = if !self.sh_unspent_anchor_live(set.anchor)? {
             None
         } else if set.anchor.0 > view.height.0 {
@@ -1239,7 +1246,7 @@ impl Query {
             }
             start.coins
         } else {
-            match self.sh_unspent_fold_read(sh, start, view, limit)? {
+            match self.sh_unspent_fold_read(sh, start, view, limit, newest)? {
                 Some(coins) => coins,
                 None => return Ok(None),
             }
@@ -1274,16 +1281,26 @@ impl Query {
     /// [`Self::sh_unspent_listunspent`] within a reader page's budget, with
     /// the heavy turn or without. Past it the read is
     /// [`Self::sh_unspent_whole_history`]'s.
+    ///
+    /// A start from the `newest` set a seed can give, at most
+    /// [`SH_UNSPENT_ANCHOR_DEPTH`] blocks below the view, has no budget under
+    /// the heavy turn and requires that turn past it: another seed would
+    /// change nothing, so the read would be refused until the next block.
     fn sh_unspent_fold_read(
         &self,
         sh: &[u8; 32],
         start: ShUnspentStart,
         view: &ChainView,
         limit: u32,
+        newest: bool,
     ) -> Result<Option<Vec<ScriptHashUtxo>>, QueryError> {
         let budget = crate::sh_spend_reader::ShSpendReadBudget {
             start: rbitcoin_store::read_count::now(),
-            limit: crate::sh_spend_reader::sh_spend_reader_page_limit(self.max_sh_creates()),
+            limit: if newest && self.heavy_turn_held() {
+                u64::MAX
+            } else {
+                crate::sh_spend_reader::sh_spend_reader_page_limit(self.max_sh_creates())
+            },
         };
         let mut step = || budget.check().map(|()| true);
         match self.sh_unspent_fold(sh, start, view, &|| budget.check(), &mut step) {
@@ -1291,6 +1308,9 @@ impl Query {
             Ok(Some(folded)) => Ok(Some(folded.coins)),
             Ok(None) => Err(StoreError::Corrupt("invariant: SH unspent read stopped")),
             Err(StoreError::ShSpendUnavailable(ShSpendRefusal::PageBudget)) => {
+                if newest {
+                    self.require_heavy_turn()?;
+                }
                 self.sh_unspent_whole_history(sh, view)
             }
             Err(e) => Err(e),

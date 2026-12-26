@@ -1737,3 +1737,44 @@ fn a_read_at_an_old_view_ends_at_the_view() {
     let after = cost(&c);
     assert!(after <= before + 5, "{after} pages, {before} before");
 }
+
+/// A set no more than [`SH_UNSPENT_ANCHOR_DEPTH`] blocks below the view is as
+/// new as a seed makes it. A read of it past the page budget takes the heavy
+/// turn and answers, and queues no seed, as one would keep the set as it is.
+/// One block further down the seed has a block to add: seeding, one seed,
+/// then the answer.
+#[test]
+fn a_read_past_the_page_budget_from_a_fresh_set_answers_with_the_heavy_turn() {
+    let (mut c, _) = busy_chain("sh-unspent-fold-budget");
+    let sh = script_hash(A);
+    c.q.set_sh_unspent(true, u64::MAX);
+    for _ in 0..SH_UNSPENT_ANCHOR_DEPTH {
+        let cb = c.coinbase(&[(2, A), (3, A)]);
+        c.block(&[cb], 0);
+    }
+    assert!(c.q.sh_unspent.queue_seed(&sh));
+    seed_queue(&c);
+    let view = tip_view(&c);
+    let anchor = c.q.sh_unspent_load(&sh).unwrap().expect("kept").anchor.0;
+    assert_eq!(view.height.0 - anchor, SH_UNSPENT_ANCHOR_DEPTH);
+    let want = Ok(Some(lifted_list(&c, &sh, &view)));
+    assert_eq!(
+        kept_read(&c, &sh, &view, Some(1)),
+        Err("heavy turn busy".into())
+    );
+    assert_eq!(with_turn(&c, || kept_read(&c, &sh, &view, Some(1))), want);
+    assert_eq!(c.q.sh_unspent.seeds_pending(), 0, "no seed queued");
+
+    let cb = c.coinbase(&[(4, A)]);
+    c.block(&[cb], 0);
+    let view = tip_view(&c);
+    assert_eq!(
+        with_turn(&c, || kept_read(&c, &sh, &view, Some(1))),
+        Err(SEEDING.into())
+    );
+    assert_eq!(c.q.sh_unspent.seeds_pending(), 1);
+    seed_queue(&c);
+    let want = Ok(Some(lifted_list(&c, &sh, &view)));
+    assert_eq!(with_turn(&c, || kept_read(&c, &sh, &view, Some(1))), want);
+    assert_eq!(c.q.sh_unspent.seeds_pending(), 0);
+}
