@@ -1273,6 +1273,10 @@ pub const MAX_PARENTS_PER_PARK: usize = 100;
 /// Most released INV rows one session tick reads. A long log resumes from
 /// the session's cursor on the next tick.
 pub const RELEASED_INV_SCAN_MAX: usize = 1024;
+/// Most dead backlog or released-log rows one `drain_inv_backlog` call drops
+/// per direction.
+#[doc(hidden)]
+pub const INV_DEAD_CLEANUP_MAX: usize = 2_048;
 /// Hard bound on one direction's released log. A live tx at the front would
 /// otherwise keep every later dead row until it leaves the pool.
 pub const RELEASED_INV_LOG_CAP: usize = 100_000;
@@ -3570,13 +3574,6 @@ impl MempoolHub {
         g.bucket_mut(dir).set_tokens(count, size);
     }
 
-    /// Live txid for a wtxid. `None` means the mempool read lock is busy and
-    /// the caller must retry; `Some(None)` means the tx left the pool.
-    fn try_live_txid(&self, wtxid: &Wtxid) -> Option<Option<Txid>> {
-        let g = self.inner.try_read().ok()?;
-        Some(g.graph.txid_for_wtxid(wtxid))
-    }
-
     /// One live mempool lookup for the INV filter path. `None` is a busy
     /// mempool read (retry), `Some(None)` is a tx that left the pool.
     #[doc(hidden)]
@@ -3595,13 +3592,16 @@ impl MempoolHub {
         }))
     }
 
-    /// Refill both buckets and release the wtxids the tokens cover. A dead
-    /// backlog entry is dropped without spending a token.
+    /// Refill both buckets and release the wtxids the tokens cover. Dead
+    /// backlog and released-log front entries are dropped without spending
+    /// tokens, capped at [`INV_DEAD_CLEANUP_MAX`] per direction per call.
+    /// Acquires the mempool read lock at most once per call.
     pub fn drain_inv_backlog(&self, now_ms: u64) {
         let mut g = self.inv_buckets.lock().unwrap();
         let g = &mut *g;
         g.inbound.refill(now_ms);
         g.outbound.refill(now_ms);
+        let mp = self.inner.try_read().ok();
         let mut next = g.next_release;
         for dir in [InvDirection::Inbound, InvDirection::Outbound] {
             let (bucket, log) = match dir {
@@ -3615,14 +3615,19 @@ impl MempoolHub {
                 bucket.shrink_if_idle();
                 continue;
             }
+            let Some(mp) = mp.as_deref() else {
+                bucket.shrink_if_idle();
+                continue;
+            };
+            let mut dead_dropped = 0usize;
             while let Some(&(w, size)) = bucket.backlog.front() {
-                let txid = match self.try_live_txid(&w) {
-                    None => break,
-                    Some(None) => {
-                        bucket.dequeue();
-                        continue;
+                let Some(txid) = mp.graph.txid_for_wtxid(&w) else {
+                    bucket.dequeue();
+                    dead_dropped += 1;
+                    if dead_dropped >= INV_DEAD_CLEANUP_MAX {
+                        break;
                     }
-                    Some(Some(txid)) => txid,
+                    continue;
                 };
                 bucket.dequeue();
                 let count_ok = bucket.count.decrement(1.0);
@@ -3637,18 +3642,23 @@ impl MempoolHub {
         }
         g.next_release = next;
         // A released tx that confirmed or was evicted before a slow session
-        // read it is not announced. Drop it from the front so the log stays
-        // bounded by the live pool.
+        // read it is not announced. Drop it from the front (bounded per call)
+        // so the log stays bounded by the live pool.
         for dir in [InvDirection::Inbound, InvDirection::Outbound] {
             let log = match dir {
                 InvDirection::Inbound => &mut g.released_inbound,
                 InvDirection::Outbound => &mut g.released_outbound,
             };
-            while let Some(w) = log.first_key_value().map(|(_, (_, w))| *w) {
-                match self.try_live_txid(&w) {
-                    None | Some(Some(_)) => break,
-                    Some(None) => {
-                        log.pop_first();
+            if let Some(mp) = mp.as_deref() {
+                let mut dead_dropped = 0usize;
+                while let Some(w) = log.first_key_value().map(|(_, (_, w))| *w) {
+                    if mp.graph.txid_for_wtxid(&w).is_some() {
+                        break;
+                    }
+                    log.pop_first();
+                    dead_dropped += 1;
+                    if dead_dropped >= INV_DEAD_CLEANUP_MAX {
+                        break;
                     }
                 }
             }
@@ -3658,10 +3668,10 @@ impl MempoolHub {
         }
     }
 
-    /// Released `(txid, wtxid)` after `cursor`, at most `limit`. Rows whose
-    /// tx has left the pool are skipped and the cursor moves past them, so a
-    /// dead row cannot block a later live one. A busy mempool read stops the
-    /// walk without moving the cursor.
+    /// Released `(txid, wtxid)` after `cursor`, scanning at most `limit`
+    /// rows (live or dead). Rows whose tx has left the pool are skipped and
+    /// the cursor moves past them, so a dead row cannot block a later live
+    /// one. A busy mempool read returns immediately without moving the cursor.
     pub fn take_released_invs(
         &self,
         dir: InvDirection,
@@ -3669,23 +3679,24 @@ impl MempoolHub {
         limit: usize,
     ) -> (u64, Vec<(u64, Txid, Wtxid)>) {
         let g = self.inv_buckets.lock().unwrap();
+        let Ok(mp) = self.inner.try_read() else {
+            return (cursor, Vec::new());
+        };
         let log = g.released(dir);
         let mut last = cursor;
+        let mut scanned = 0usize;
         let mut out = Vec::new();
         for (&seq, &(txid, w)) in log.range(cursor.saturating_add(1)..) {
-            if out.len() >= limit {
+            if out.len() >= limit || scanned >= limit {
                 break;
             }
-            match self.try_live_txid(&w) {
-                None => break,
-                Some(None) => last = seq,
-                Some(Some(_)) => {
-                    out.push((seq, txid, w));
-                    last = seq;
-                }
+            scanned += 1;
+            if mp.graph.txid_for_wtxid(&w).is_some() {
+                out.push((seq, txid, w));
             }
+            last = seq;
         }
-        if out.is_empty() {
+        if out.is_empty() && scanned == 0 {
             match log.first_key_value() {
                 Some((&first, _)) if first > cursor.saturating_add(1) => {
                     last = first.saturating_sub(1);
@@ -5333,6 +5344,33 @@ impl MempoolHub {
             })
     }
 
+    /// First waiting child across `peers` under a single read lock (dropping
+    /// to write only if a stale pooled orphan must be erased). Returns
+    /// `(offset_in_peers, peer, child)`.
+    fn waiting_spender_for_any(
+        &self,
+        parent: &Transaction,
+        peers: &[u64],
+    ) -> Option<(usize, u64, Transaction)> {
+        let pid = parent.compute_txid();
+        let pwtxid = parent.compute_wtxid();
+        let mut g = self.lock_read();
+        for (offset, &peer) in peers.iter().enumerate() {
+            if g.has_pooled_orphan_of(&pid, peer) {
+                drop(g);
+                self.lock_write().erase_pooled_orphans(&pid, peer);
+                g = self.lock_read();
+            }
+            if let Some(child) = g.pair_child(parent, peer, |child_wtxid, child_txid| {
+                self.is_recent_reject_txid(child_txid)
+                    || self.is_reconsiderable_reject(&package_hash_wtxids(pwtxid, *child_wtxid))
+            }) {
+                return Some((offset, peer, child));
+            }
+        }
+        None
+    }
+
     /// Put conflicts removed by a failed replacement back, with scripts off
     /// the store permit. Each conflict's coin read takes a permit and drops
     /// it before script verify.
@@ -5780,14 +5818,18 @@ impl MempoolHub {
             Err(e) if is_reconsiderable_fee_error(&e) && announcers.len() > 1 => e,
             other => return other,
         };
-        for &peer in &announcers[1..] {
+        let mut remaining = MAX_1P1C_CANDIDATES_PER_PARENT;
+        let mut idx = 1usize;
+        while remaining > 0 && idx < announcers.len() {
             let hub = Arc::clone(self);
             let tx_c = child.tx.clone();
-            let waiting =
-                crate::reactor::off_pool(move || hub.waiting_spender_for(&tx_c, peer, &[])).await;
-            let Some(waiting) = waiting else {
-                continue;
+            let rest = announcers[idx..].to_vec();
+            let found =
+                crate::reactor::off_pool(move || hub.waiting_spender_for_any(&tx_c, &rest)).await;
+            let Some((offset, peer, waiting)) = found else {
+                break;
             };
+            idx += offset + 1;
             match self
                 .admit_waiting_pair_work(
                     &child.tx,
@@ -5796,6 +5838,7 @@ impl MempoolHub {
                     AdmitUnbroadcast::Skip,
                     peer,
                     parent_err,
+                    &mut remaining,
                 )
                 .await
             {
@@ -6288,8 +6331,17 @@ impl MempoolHub {
                 peer,
                 parent_err,
             } => {
+                let mut budget = MAX_1P1C_CANDIDATES_PER_PARENT;
                 match self
-                    .admit_waiting_pair_work(&tx, child, origin, mark, peer, parent_err)
+                    .admit_waiting_pair_work(
+                        &tx,
+                        child,
+                        origin,
+                        mark,
+                        peer,
+                        parent_err,
+                        &mut budget,
+                    )
                     .await
                 {
                     Ok(r) => {
@@ -6355,8 +6407,17 @@ impl MempoolHub {
                 )
             }
             ResentStep::Pair { child, floor_err } => {
+                let mut budget = MAX_1P1C_CANDIDATES_PER_PARENT;
                 match self
-                    .admit_waiting_pair_work(parent, child, origin, mark, peer, floor_err)
+                    .admit_waiting_pair_work(
+                        parent,
+                        child,
+                        origin,
+                        mark,
+                        peer,
+                        floor_err,
+                        &mut budget,
+                    )
                     .await
                 {
                     Ok(r) => {
@@ -6385,10 +6446,10 @@ impl MempoolHub {
         }
     }
 
-    /// Evaluate `(parent, child)` as 1p1c (Core `Find1P1CPackage`), retrying up
-    /// to [`MAX_1P1C_CANDIDATES_PER_PARENT`] candidates from `peer` when a
-    /// newer child fails for child-specific reasons (bad script, out-of-range
-    /// parent vout, etc.).
+    /// Evaluate `(parent, child)` as 1p1c (Core `Find1P1CPackage`), sharing
+    /// `remaining` (initialized from [`MAX_1P1C_CANDIDATES_PER_PARENT`]) across
+    /// retries and across announcers during orphan promotion.
+    #[allow(clippy::too_many_arguments)] // one pair plus its admit context and shared retry budget
     async fn admit_waiting_pair_work(
         self: &Arc<Self>,
         parent: &Transaction,
@@ -6397,9 +6458,11 @@ impl MempoolHub {
         mark: AdmitUnbroadcast,
         peer: u64,
         parent_err: AcceptError,
+        remaining: &mut usize,
     ) -> Result<AcceptResult, AcceptError> {
         let mut skipped = Vec::new();
-        for attempt in 0..MAX_1P1C_CANDIDATES_PER_PARENT {
+        while *remaining > 0 {
+            *remaining -= 1;
             let key = package_hash(parent, &child);
             let hub = Arc::clone(self);
             let parent_c = parent.clone();
@@ -6416,7 +6479,7 @@ impl MempoolHub {
                     if let Some(w) = skip_wtxid {
                         skipped.push(w);
                     }
-                    if attempt + 1 < MAX_1P1C_CANDIDATES_PER_PARENT {
+                    if *remaining > 0 {
                         let hub = Arc::clone(self);
                         let parent_c = parent.clone();
                         let skipped_c = skipped.clone();
@@ -6449,10 +6512,11 @@ impl MempoolHub {
                     let parent_c = parent.clone();
                     let child_f = child.clone();
                     let skipped_c = skipped.clone();
+                    let can_retry = *remaining > 0;
                     let next_candidate = crate::reactor::off_pool(move || {
                         let retry_next =
                             hub.finish_pair_child_failure(&parent_c, &child_f, key, &err);
-                        if retry_next && attempt + 1 < MAX_1P1C_CANDIDATES_PER_PARENT {
+                        if retry_next && can_retry {
                             hub.waiting_spender_for(&parent_c, peer, &skipped_c)
                         } else {
                             None

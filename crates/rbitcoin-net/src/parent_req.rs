@@ -8,8 +8,10 @@
 //!
 //! Every live peer can therefore wait on the same hashes. When a request
 //! ends early, the work is a pass over that hash's rows and one index move
-//! per waiter, with no scan of a waiter's other rows. A heartbeat reads one
-//! index entry per due row of a hash another peer is being asked for.
+//! per waiter, with no scan of a waiter's other rows. A heartbeat scans at
+//! most `MAX_DUE_SCAN_PER_TICK` due entries per peer and defers rows blocked
+//! by an active in-flight request to that request's expiry (releasing them
+//! early on `notfound` or resolution).
 
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::num::NonZeroU64;
@@ -22,6 +24,8 @@ use super::{
 
 /// Announcements one peer may add. Past this the map does not grow.
 pub const MAX_PARENT_ANN_PER_PEER: usize = 5_000;
+/// Most due rows `ParentTracker::take_due` inspects for one peer per tick.
+const MAX_DUE_SCAN_PER_TICK: usize = MAX_PARENTS_PER_PARK * 4;
 
 /// An announcer, as Core's `TxDownloadConnectionInfo`, plus the one fact
 /// about the rest of the node that `TXID_RELAY_DELAY` reads.
@@ -407,7 +411,7 @@ impl ParentTracker {
     /// in-flight expiry, and in-flight ordinary rows set `rearm_after_inflight`
     /// for one retry on expiry or `notfound`.
     pub fn schedule(&mut self, hash: [u8; 32], peer: u64, preferred: bool, reqtime: u64) {
-        let inflight = self.kind_inflight_until(&hash, false);
+        let inflight = self.by_hash.inflight_until(&hash).map(NonZeroU64::get);
         let mut reindex: Option<(Option<u64>, u64, u64)> = None;
         if let Some(slot) = self.by_hash.get_mut(&hash) {
             if let Some(ann) = slot.anns.iter_mut().find(|a| a.peer == peer && !a.wtxid) {
@@ -442,13 +446,14 @@ impl ParentTracker {
         if self.peer_at_cap(peer) {
             return;
         }
+        let due_at = inflight.map_or(reqtime, |u| u.max(reqtime));
         self.add_ann(
             hash,
             ParentAnn {
                 peer,
                 preferred,
                 reqtime,
-                due_at: Some(reqtime),
+                due_at: Some(due_at),
                 requested_until: None,
                 failed: false,
                 wtxid: false,
@@ -683,20 +688,18 @@ impl ParentTracker {
         mut already_have: impl FnMut(&[u8; 32], bool, bool) -> ParentHave,
     ) -> Vec<DueParent> {
         self.expire_peer_inflight(peer, now);
-        let due_hashes = self.due_hashes(peer, now);
+        let due_hashes = self.due_hashes_bounded(peer, now, MAX_DUE_SCAN_PER_TICK);
         let mut out = Vec::new();
         let mut seen = HashSet::new();
         for hash in due_hashes {
             if out.len() >= MAX_PARENTS_PER_PARK {
                 break;
             }
-            // A request that has not ended blocks every row of this hash,
-            // and nothing below would change one.
-            if self
-                .by_hash
-                .inflight_until(&hash)
-                .is_some_and(|until| until.get() > now)
-            {
+            // A request that has not ended blocks every row of this hash;
+            // defer this peer's waiting row(s) until that request expires so
+            // subsequent heartbeats do not re-scan them.
+            if let Some(until) = self.by_hash.inflight_until(&hash).filter(|u| u.get() > now) {
+                self.defer_peer_due_hash(peer, &hash, until.get());
                 continue;
             }
             if !seen.insert(hash) {
@@ -731,18 +734,41 @@ impl ParentTracker {
         out
     }
 
-    /// Hashes of `peer`'s rows due at or before `now`, in announcement order.
-    #[doc(hidden)]
-    pub fn due_hashes(&self, peer: u64, now: u64) -> Vec<[u8; 32]> {
+    /// Up to `limit` hashes of `peer`'s rows due at or before `now`, ordered
+    /// by announcement sequence within that bounded slice.
+    fn due_hashes_bounded(&self, peer: u64, now: u64, limit: usize) -> Vec<[u8; 32]> {
         let Some(rows) = self.due_by_peer.get(&peer) else {
             return Vec::new();
         };
         let mut due: Vec<(u64, [u8; 32])> = rows
             .range(..=due_through(now))
+            .take(limit)
             .map(|&(_, seq, h, _)| (seq, h))
             .collect();
         due.sort_unstable_by_key(|&(seq, _)| seq);
         due.into_iter().map(|(_, h)| h).collect()
+    }
+
+    fn defer_peer_due_hash(&mut self, peer: u64, hash: &[u8; 32], until: u64) {
+        let Some(slot) = self.by_hash.get_mut(hash) else {
+            return;
+        };
+        let mut moved = Vec::new();
+        for ann in &mut slot.anns {
+            if ann.peer != peer || ann.failed || ann.requested_until.is_some() {
+                continue;
+            }
+            let Some(old_due) = ann.due_at.filter(|d| *d < until) else {
+                continue;
+            };
+            let new_due = until.max(ann.reqtime);
+            ann.due_at = Some(new_due);
+            moved.push((old_due, new_due, ann.seq, ann.wtxid));
+        }
+        for (old_due, new_due, seq, wtxid) in moved {
+            unindex_due(&mut self.due_by_peer, peer, old_due, seq, hash, wtxid);
+            index_due(&mut self.due_by_peer, peer, new_due, seq, *hash, wtxid);
+        }
     }
 
     /// When this kind is already in flight, the time that request ends.
@@ -989,11 +1015,14 @@ impl ParentTracker {
         }
     }
 
-    /// The in-flight request is gone. Waiters of this kind were due when
-    /// that window ended. They are due at their own announcement time.
+    /// The in-flight request is gone. Waiters deferred behind it are due at
+    /// their own announcement time. When no request of either kind remains in
+    /// flight on `hash`, waiters of both kinds are released (matching
+    /// `schedule` and `take_due` cross-kind deferral).
     #[doc(hidden)]
     pub fn release_waiters(&mut self, hash: &[u8; 32], wtxid: bool) {
-        if self.kind_inflight_until(hash, wtxid).is_some() {
+        let all_clear = self.by_hash.inflight_until(hash).is_none();
+        if !all_clear && self.kind_inflight_until(hash, wtxid).is_some() {
             return;
         }
         let Some(slot) = self.by_hash.get_mut(hash) else {
@@ -1001,18 +1030,18 @@ impl ParentTracker {
         };
         let mut moved = Vec::new();
         for ann in &mut slot.anns {
-            if ann.wtxid != wtxid || ann.failed {
+            if (!all_clear && ann.wtxid != wtxid) || ann.failed {
                 continue;
             }
             let Some(due_at) = ann.due_at.filter(|due| *due > ann.reqtime) else {
                 continue;
             };
             ann.due_at = Some(ann.reqtime);
-            moved.push((ann.peer, due_at, ann.reqtime, ann.seq));
+            moved.push((ann.peer, due_at, ann.reqtime, ann.seq, ann.wtxid));
         }
-        for (peer, due_at, reqtime, seq) in moved {
-            unindex_due(&mut self.due_by_peer, peer, due_at, seq, hash, wtxid);
-            index_due(&mut self.due_by_peer, peer, reqtime, seq, *hash, wtxid);
+        for (peer, due_at, reqtime, seq, ann_wtxid) in moved {
+            unindex_due(&mut self.due_by_peer, peer, due_at, seq, hash, ann_wtxid);
+            index_due(&mut self.due_by_peer, peer, reqtime, seq, *hash, ann_wtxid);
         }
     }
 }

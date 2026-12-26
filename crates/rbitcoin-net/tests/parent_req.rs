@@ -333,9 +333,9 @@ fn tracker_with_shared_hashes(peers: u64, hashes: u32) -> ParentTracker {
 /// The peer that holds their requests going away, its notfounds, and a
 /// heartbeat over hashes another peer is asking for all run under the
 /// tracker mutex. The first two fetch the rows of a hash at most eight
-/// times per hash, not once per waiter, and the heartbeat fetches no rows
-/// of a hash another peer is being asked for. Pins fetches (`Slots`
-/// charges each one the slot's row count), not time.
+/// times per hash, not once per waiter, and a subsequent heartbeat after
+/// deferral fetches zero entries for hashes another peer is being asked for.
+/// Pins fetches (`Slots` charges each one the slot's row count), not time.
 #[test]
 fn work_on_shared_hashes_is_linear_in_rows() {
     let (peers, hashes) = (40u64, 400u32);
@@ -365,8 +365,8 @@ fn work_on_shared_hashes_is_linear_in_rows() {
     );
     assert_eq!(
         t.by_hash.take_steps(),
-        u64::from(hashes),
-        "a heartbeat reads one entry for each hash another peer is asked for"
+        0,
+        "a heartbeat after deferral skips hashes another peer is asked for"
     );
 
     let mut t = tracker_with_shared_hashes(peers, hashes);
@@ -1172,5 +1172,123 @@ fn inflight_ordinary_txid_upgraded_to_orphan_parent_rearms_once_on_expiry_and_no
         "resolve(false) must not re-request a tx the peer just delivered"
     );
     assert!(!t.by_hash.contains_key(&hash4));
+    assert_indexes_match_rows(&t);
+}
+
+#[test]
+fn schedule_defers_behind_inflight_and_take_due_defers_and_bounds_scan() {
+    // 1. Same-kind in-flight: new schedule row defers until expiry, then
+    //    releases immediately on early notfound.
+    let mut t = ParentTracker::new();
+    let h1 = [0xd1; 32];
+    assert_eq!(
+        t.note_inv(InvSource::new(1, true), h1, 1_000, false),
+        ParentNote::RequestNow
+    );
+    t.schedule(h1, 2, false, 1_000);
+    let exp1 = 1_000 + GETDATA_TX_INTERVAL_SECS;
+    let ann2 = t
+        .by_hash
+        .get(&h1)
+        .unwrap()
+        .anns
+        .iter()
+        .find(|a| a.peer == 2)
+        .unwrap();
+    assert_eq!(ann2.due_at, Some(exp1));
+    assert!(t.take_due(2, 1_000, |_, _, _| ParentHave::Need).is_empty());
+    t.note_not_found(1, [h1]);
+    assert_eq!(t.take_due(2, 1_000, |_, _, _| ParentHave::Need).len(), 1);
+    assert_indexes_match_rows(&t);
+
+    // 2. Cross-kind in-flight: wtxid in-flight to peer 1 defers peer 2's
+    //    scheduled !wtxid row and releases it on peer 1 notfound.
+    let mut t = ParentTracker::new();
+    let h2 = [0xd2; 32];
+    assert_eq!(
+        t.note_inv(InvSource::new(1, true), h2, 2_000, true),
+        ParentNote::RequestNow
+    );
+    t.schedule(h2, 2, false, 2_000);
+    let exp2 = 2_000 + GETDATA_TX_INTERVAL_SECS;
+    let ann2 = t
+        .by_hash
+        .get(&h2)
+        .unwrap()
+        .anns
+        .iter()
+        .find(|a| a.peer == 2)
+        .unwrap();
+    assert_eq!(ann2.due_at, Some(exp2));
+    assert!(t.take_due(2, 2_000, |_, _, _| ParentHave::Need).is_empty());
+    t.note_not_found(1, [h2]);
+    assert_eq!(t.take_due(2, 2_000, |_, _, _| ParentHave::Need).len(), 1);
+    assert_indexes_match_rows(&t);
+
+    // 3. take_due defers skipped in-flight rows past now and bounds work.
+    let mut t = ParentTracker::new();
+    let now = 3_000u64;
+    let exp3 = now + GETDATA_TX_INTERVAL_SECS;
+    let mut blocked = Vec::new();
+    for i in 0..50u32 {
+        let mut h = [0u8; 32];
+        h[..4].copy_from_slice(&i.to_le_bytes());
+        h[31] = 0xe1;
+        t.add_ann(
+            h,
+            ParentAnn {
+                peer: 1,
+                preferred: true,
+                reqtime: now,
+                due_at: None,
+                requested_until: Some(exp3),
+                failed: false,
+                wtxid: false,
+                orphan_parent: false,
+                rearm_after_inflight: false,
+                seq: 0,
+            },
+        );
+        t.add_ann(
+            h,
+            ParentAnn {
+                peer: 2,
+                preferred: true,
+                reqtime: now,
+                due_at: Some(now),
+                requested_until: None,
+                failed: false,
+                wtxid: false,
+                orphan_parent: true,
+                rearm_after_inflight: false,
+                seq: 0,
+            },
+        );
+        blocked.push(h);
+    }
+    let total_free = MAX_PARENTS_PER_PARK * 4 + 50;
+    for i in 0..total_free {
+        let mut h = [0u8; 32];
+        h[..8].copy_from_slice(&(i as u64).to_le_bytes());
+        h[31] = 0xe2;
+        t.schedule(h, 2, true, now);
+    }
+    let got = t.take_due(2, now, |_, _, _| ParentHave::Need);
+    assert_eq!(got.len(), MAX_PARENTS_PER_PARK);
+    for h in &blocked {
+        let ann = t
+            .by_hash
+            .get(h)
+            .unwrap()
+            .anns
+            .iter()
+            .find(|a| a.peer == 2)
+            .unwrap();
+        assert_eq!(
+            ann.due_at,
+            Some(exp3),
+            "skipped in-flight row must be deferred to expiry"
+        );
+    }
     assert_indexes_match_rows(&t);
 }
