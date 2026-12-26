@@ -767,8 +767,11 @@ Live `/outspend(s)` overlay mempool spends of confirmed coins.
 `?asof=<hash>` on `/status` and `/outspend(s)` gives confirmed/spent as of that ancestor.
 It is 404 if not on chain.
 `GET /tx/:txid/outspends` answers every output, as Esplora does.
-An outspends reply over 10,000 entries (this route, `GET /txs/outspends`, or `/internal/txs/outspends/by-txid`) is built under the node's single heavy turn, the one heavy unpaged SH joins take.
+An outspends reply over 10,000 entries (`GET /tx/:txid/outspends`, `GET /txs/outspends`, `/internal/txs/outspends/by-txid`, or `/internal/txs/outspends/by-outpoint`) is built under the node's single heavy turn, the one heavy unpaged SH joins take.
 Such replies are built one at a time and the rest wait.
+All four outspends routes (`GET /tx/:txid/outspends`, `GET /txs/outspends`, `/internal/txs/outspends/by-txid`, and `/internal/txs/outspends/by-outpoint`) use a dedicated **32 MiB** outspends reply-byte budget for replies estimated over **64 KiB**, isolated from `/mempool/txids` and `GET /block-template`.
+Replies estimated at or below 64 KiB skip that budget so a slow large client cannot starve them, and a single reply larger than 32 MiB takes the whole outspends budget so one still goes out at a time.
+If the budget stays spent for 30 s, those routes answer **503** `reply budget exceeded`.
 `?start_index=N` (dialect, any offset) answers vouts `N..N+10,000` without the turn.
 A `start_index` past the last output is **404** `start index out of range`.
 0 on a tx with no outputs is `[]`.
@@ -941,7 +944,7 @@ Public `/txs` stays 25/page.
 `POST /internal/txs/outspends/by-txid` returns same-length slots, unknown → `[]`.
 It takes at most 1,000 txids, else 400 `Too many txids requested`.
 Output counts summed over the txids are at most 250,000, else 400 `Too many outputs requested`.
-`POST /internal/txs/outspends/by-outpoint` takes `txid:vout`.
+`POST /internal/txs/outspends/by-outpoint` takes `txid:vout` (at most 250,000 entries, else 400 `Too many outputs requested`).
 Malformed → `{"spent":false}`.
 `GET /internal/address/:address` and `GET /internal/scripthash/:hash` return the public stats body, `?asof=`, and chain-tip headers, not refused by `--max-sh-creates`.
 The public routes on the socket keep the cap.

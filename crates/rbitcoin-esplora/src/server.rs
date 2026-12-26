@@ -32,6 +32,11 @@ pub use rbitcoin_rpc::http::{
     CachedReply, ReplyBytes, SharedReply, DEFAULT_REPLY_BYTES as ESPLORA_REPLY_BYTES,
     DEFAULT_REPLY_CHUNK as ESPLORA_REPLY_CHUNK,
 };
+/// Dedicated reply-byte budget for large outspends responses (> 64 KiB),
+/// isolated from [`ESPLORA_REPLY_BYTES`] so slow outspends clients cannot
+/// starve `/mempool/txids` or `GET /block-template`.
+#[doc(hidden)]
+pub const ESPLORA_OUTSPENDS_REPLY_BYTES: usize = 32 * 1024 * 1024;
 use rbitcoin_store::StoreError;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -1004,6 +1009,9 @@ pub struct AppState {
     pub gbt_build: Arc<GbtFlight>,
     /// Built bulk reply bytes held by caches or still draining to clients.
     pub reply_bytes: ReplyBytes,
+    /// Dedicated reply-byte budget for large outspends replies (> 64 KiB),
+    /// isolated from `reply_bytes` (`/mempool/txids` and `GET /block-template`).
+    pub outspends_reply_bytes: ReplyBytes,
     /// Cached `GET /mempool/txids` JSON body keyed by `mempool_sequence`.
     pub mempool_txids_cache: Arc<Mutex<Option<MempoolTxidsCache>>>,
     /// Singleflight gate for `GET /mempool/txids` builds.
@@ -1720,6 +1728,7 @@ pub async fn run_esplora(
         gbt_cache: Arc::new(Mutex::new(None)),
         gbt_build: Arc::new(GbtFlight::default()),
         reply_bytes: ReplyBytes::new(ESPLORA_REPLY_BYTES),
+        outspends_reply_bytes: ReplyBytes::new(ESPLORA_OUTSPENDS_REPLY_BYTES),
         mempool_txids_cache: Arc::new(Mutex::new(None)),
         mempool_txids_flight: Arc::new(MempoolTxidsFlight::default()),
         send_stall: timeout,

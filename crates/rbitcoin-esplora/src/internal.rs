@@ -4,16 +4,17 @@ use crate::handlers::{confirmed_output_count, spawn_join, write_outspends};
 #[cfg(unix)]
 use crate::handlers::{outspend_json, resolve_address_sh, sh_info_reply};
 use crate::server::{
-    block_hash_hex, json_bytes_reply, json_reply_here, maybe_attach_view, parse_path_hash32,
-    pin_or_reject, store_err, stored_tx_listing, AppState,
+    block_hash_hex, json_reply_here, parse_path_hash32, pin_or_reject, store_err,
+    stored_tx_listing, AppState,
 };
 #[cfg(unix)]
 use crate::server::{not_found, parse_hash32, parse_path_scripthash, AsOf};
+use crate::tx_json::Listing;
 #[cfg(unix)]
 use crate::tx_json::{
-    build_tx_json, build_tx_json_from_tx, build_tx_json_from_tx_with_status, tx_status_json,
+    build_tx_json, build_tx_json_from_tx, build_tx_json_from_tx_with_status, pool_settle,
+    tx_status_json,
 };
-use crate::tx_json::{pool_settle, Listing};
 #[cfg(unix)]
 use axum::body::Bytes;
 use axum::extract::{Path, Query as AxumQuery, State};
@@ -28,7 +29,7 @@ use rbitcoin_query::ChainViewKind;
 use rbitcoin_store::StoreError;
 use serde::Deserialize;
 #[cfg(unix)]
-use serde_json::{json, Value};
+use serde_json::Value;
 
 #[doc(hidden)]
 pub const DEFAULT_MAX_TXS: usize = 10_000;
@@ -592,19 +593,16 @@ pub const MAX_OUTSPENDS_TXIDS: usize = 1_000;
 /// every txid (repeats included). Over it the request is a 400.
 pub const MAX_OUTSPENDS_ENTRIES: u64 = 250_000;
 
-/// One slot array per id, encoded slot by slot into the body. Output counts
-/// are summed first, and the request is refused as soon as the sum passes
-/// [`MAX_OUTSPENDS_ENTRIES`], before any slot is built.
-pub fn outspends_for_txid_opts(st: &AppState, ids: Vec<Option<[u8; 32]>>) -> Response {
+#[allow(clippy::result_large_err)] // public error enum
+fn plan_outspends_for_txid_opts(
+    st: &AppState,
+    ids: &[Option<[u8; 32]>],
+    settle0: u64,
+) -> Result<(Vec<u32>, u64), Response> {
     let mp = st.mempool.as_deref();
-    let settle0 = pool_settle(mp);
     let mut nouts = Vec::with_capacity(ids.len());
     let mut total = 0u64;
-    for id in &ids {
-        let from_mempool = |id: &[u8; 32]| {
-            mp.and_then(|mp| mp.get_tx(&Txid::from_byte_array(*id)))
-                .map_or(0, |tx| tx.output.len() as u32)
-        };
+    for id in ids {
         let nout = match id {
             None => 0,
             // A stored row that is neither confirmed nor in the mempool is
@@ -612,53 +610,93 @@ pub fn outspends_for_txid_opts(st: &AppState, ids: Vec<Option<[u8; 32]>>) -> Res
             Some(id) => match st.query.tx_fk_by_txid(id) {
                 Ok(Some(fk)) => match stored_tx_listing(st, fk, id, settle0) {
                     Ok(Listing::Gone) => 0,
-                    Ok(_) => match confirmed_output_count(&st.query, fk) {
-                        Ok(n) => n,
-                        Err(e) => return store_err(e),
-                    },
-                    Err(e) => return store_err(e),
+                    Ok(_) => confirmed_output_count(&st.query, fk).map_err(store_err)?,
+                    Err(e) => return Err(store_err(e)),
                 },
-                Ok(None) => from_mempool(id),
+                Ok(None) => mp
+                    .and_then(|mp| mp.get_tx(&Txid::from_byte_array(*id)))
+                    .map_or(0, |tx| tx.output.len() as u32),
                 // A failed lookup is not an unknown txid: `[]` would say
                 // nothing spends its outputs.
-                Err(e) => return store_err(e),
+                Err(e) => return Err(store_err(e)),
             },
         };
         total += u64::from(nout);
         if total > MAX_OUTSPENDS_ENTRIES {
-            return bad_request("Too many outputs requested");
+            return Err(bad_request("Too many outputs requested"));
         }
         nouts.push(nout);
     }
-    let _turn = match crate::handlers::outspends_heavy_turn(&st.query, total) {
-        Ok(t) => t,
-        Err(e) => return store_err(e),
+    Ok((nouts, total))
+}
+
+fn build_outspends_for_txid_opts_attempt(
+    st: &AppState,
+    ids: &[Option<[u8; 32]>],
+    reserved: usize,
+    at_cap: bool,
+    grant: Option<tokio::sync::OwnedSemaphorePermit>,
+) -> crate::handlers::OutspendsAttempt {
+    let Some(settle0) =
+        crate::handlers::settle_for_outspends_attempt(st.mempool.as_deref(), None, grant.is_some())
+    else {
+        drop(grant);
+        return crate::handlers::OutspendsAttempt::NeedSettle;
     };
-    let view = match pin_or_reject(&st.query, ChainViewKind::Tip, None) {
-        Ok(v) => v,
-        Err(r) => return r,
+    let (nouts, total) = match plan_outspends_for_txid_opts(st, ids, settle0) {
+        Ok(p) => p,
+        Err(r) => return crate::handlers::OutspendsAttempt::Reply(r),
     };
-    let mut body = vec![b'['];
-    for (i, (id, nout)) in ids.iter().zip(nouts).enumerate() {
-        if i > 0 {
-            body.push(b',');
-        }
-        // An unparseable id has `nout == 0`, so it writes `[]`.
-        let id = id.as_ref().unwrap_or(&[0; 32]);
-        if let Err(e) = write_outspends(&mut body, &st.query, mp, id, nout, view.as_ref(), settle0)
-        {
-            return store_err(e);
-        }
+    let needed = crate::handlers::outspends_initial_bytes(total, ids.len());
+    if needed > reserved && !at_cap {
+        return crate::handlers::OutspendsAttempt::NeedBytes(needed);
     }
-    body.push(b']');
-    // The middleware checks this view, the one the slots were read on, is
-    // still live once the body is built.
-    maybe_attach_view(json_bytes_reply(body), view)
+    crate::handlers::with_outspends_turn(grant, || {
+        let _turn = match crate::handlers::outspends_heavy_turn(&st.query, total) {
+            Ok(t) => t,
+            Err(e) => return crate::handlers::OutspendsAttempt::Reply(store_err(e)),
+        };
+        let view = match pin_or_reject(&st.query, ChainViewKind::Tip, None) {
+            Ok(v) => v,
+            Err(r) => return crate::handlers::OutspendsAttempt::Reply(r),
+        };
+        let mp = st.mempool.as_deref();
+        let mut body = vec![b'['];
+        for (i, (id, &nout)) in ids.iter().zip(&nouts).enumerate() {
+            if i > 0 {
+                body.push(b',');
+            }
+            // An unparseable id has `nout == 0`, so it writes `[]`.
+            let id = id.as_ref().unwrap_or(&[0; 32]);
+            if let Err(e) =
+                write_outspends(&mut body, &st.query, mp, id, nout, view.as_ref(), settle0)
+            {
+                return crate::handlers::OutspendsAttempt::Reply(store_err(e));
+            }
+        }
+        body.push(b']');
+        body.shrink_to_fit();
+        crate::handlers::OutspendsAttempt::Done(body, view)
+    })
+}
+
+/// One slot array per id, encoded slot by slot into the body. Output counts
+/// are summed first, and the request is refused as soon as the sum passes
+/// [`MAX_OUTSPENDS_ENTRIES`], before any slot is built. Replies estimated at or
+/// below `OUTSPENDS_BUDGET_SKIP_MAX` plan and build in a single blocking pass
+/// without touching `outspends_reply_bytes`; larger replies return `NeedBytes`,
+/// acquire from `outspends_reply_bytes`, and re-plan fresh before building.
+pub async fn outspends_for_txid_opts(st: &AppState, ids: Vec<Option<[u8; 32]>>) -> Response {
+    let st_build = st.clone();
+    crate::handlers::run_budgeted_outspends(st, 0, move |reserved, at_cap, grant| {
+        build_outspends_for_txid_opts_attempt(&st_build, &ids, reserved, at_cap, grant)
+    })
+    .await
 }
 
 #[cfg(unix)]
-pub fn outspends_for_txids(st: &AppState, ids: Vec<[u8; 32]>) -> Response {
-    outspends_for_txid_opts(st, ids.into_iter().map(Some).collect())
+pub async fn outspends_for_txids(st: &AppState, ids: Vec<[u8; 32]>) -> Response {
+    outspends_for_txid_opts(st, ids.into_iter().map(Some).collect()).await
 }
 
 #[cfg(unix)]
@@ -666,17 +704,99 @@ pub async fn post_outspends_by_txid(State(st): State<AppState>, body: Bytes) -> 
     if body.len() > st.max_body {
         return (StatusCode::PAYLOAD_TOO_LARGE, "body too large").into_response();
     }
-    spawn_join(move || {
-        let ids = match parse_txid_array(&body) {
-            Ok(v) => v,
-            Err(r) => return r,
-        };
+    let Ok(parsed) = crate::handlers::store_blocking(move |_| {
+        let ids = parse_txid_array(&body)?;
         if ids.len() > MAX_OUTSPENDS_TXIDS {
-            return bad_request("Too many txids requested");
+            return Err(bad_request("Too many txids requested"));
         }
-        outspends_for_txids(&st, ids)
+        Ok(ids)
     })
     .await
+    else {
+        return (StatusCode::INTERNAL_SERVER_ERROR, "outspends join failed").into_response();
+    };
+    let ids = match parsed {
+        Ok(v) => v,
+        Err(r) => return r,
+    };
+    outspends_for_txids(&st, ids).await
+}
+
+#[cfg(unix)]
+type OutpointEntry = Option<([u8; 32], u32)>;
+
+#[cfg(unix)]
+#[allow(clippy::result_large_err)] // public error enum
+fn parse_outpoint_array(body: &[u8]) -> Result<Vec<OutpointEntry>, Response> {
+    let v: Value = serde_json::from_slice(body).map_err(|_| bad_request("invalid json"))?;
+    let Some(arr) = v.as_array() else {
+        return Err(bad_request("body must be a JSON array of txid:vout"));
+    };
+    if arr.len() as u64 > MAX_OUTSPENDS_ENTRIES {
+        return Err(bad_request("Too many outputs requested"));
+    }
+    let out = arr
+        .iter()
+        .map(|x| {
+            let s = x.as_str()?;
+            let (tid_s, vout_s) = s.rsplit_once(':')?;
+            let txid = parse_hash32(tid_s).ok()?;
+            let vout = vout_s.parse::<u32>().ok()?;
+            Some((txid, vout))
+        })
+        .collect();
+    Ok(out)
+}
+
+#[cfg(unix)]
+fn build_outspends_by_outpoint_attempt(
+    st: &AppState,
+    entries: &[OutpointEntry],
+    grant: Option<tokio::sync::OwnedSemaphorePermit>,
+) -> crate::handlers::OutspendsAttempt {
+    let mp = st.mempool.as_deref();
+    // On a retry with a granted turn, never block in `SettleGate::wait_even`
+    // while holding `heavy_sh_join`; odd generation drops the grant and waits
+    // via `NeedSettle` with neither permit held.
+    let Some(settle0) = crate::handlers::settle_for_outspends_attempt(mp, None, grant.is_some())
+    else {
+        drop(grant);
+        return crate::handlers::OutspendsAttempt::NeedSettle;
+    };
+    crate::handlers::with_outspends_turn(grant, || {
+        let _turn = match crate::handlers::outspends_heavy_turn(&st.query, entries.len() as u64) {
+            Ok(t) => t,
+            Err(e) => return crate::handlers::OutspendsAttempt::Reply(store_err(e)),
+        };
+        let view = match pin_or_reject(&st.query, ChainViewKind::Tip, None) {
+            Ok(v) => v,
+            Err(r) => return crate::handlers::OutspendsAttempt::Reply(r),
+        };
+        #[cfg(all(unix, debug_assertions, feature = "testutil"))]
+        outspends_pinned(&st.query);
+        let mut body = vec![b'['];
+        for (i, entry) in entries.iter().enumerate() {
+            if i > 0 {
+                body.push(b',');
+            }
+            let Some((txid, vout)) = entry else {
+                body.extend_from_slice(br#"{"spent":false}"#);
+                continue;
+            };
+            let slot = match outspend_json(&st.query, mp, txid, *vout, view.as_ref(), settle0) {
+                Ok(s) => s,
+                Err(e) => return crate::handlers::OutspendsAttempt::Reply(store_err(e)),
+            };
+            if serde_json::to_writer(&mut body, &slot).is_err() {
+                return crate::handlers::OutspendsAttempt::Reply(
+                    (StatusCode::INTERNAL_SERVER_ERROR, "json encode failed").into_response(),
+                );
+            }
+        }
+        body.push(b']');
+        body.shrink_to_fit();
+        crate::handlers::OutspendsAttempt::Done(body, view)
+    })
 }
 
 #[cfg(unix)]
@@ -684,46 +804,21 @@ pub async fn post_outspends_by_outpoint(State(st): State<AppState>, body: Bytes)
     if body.len() > st.max_body {
         return (StatusCode::PAYLOAD_TOO_LARGE, "body too large").into_response();
     }
-    spawn_join(move || {
-        let v: Value = match serde_json::from_slice(&body) {
-            Ok(v) => v,
-            Err(_) => return bad_request("invalid json"),
-        };
-        let Some(arr) = v.as_array() else {
-            return bad_request("body must be a JSON array of txid:vout");
-        };
-        let mp = st.mempool.as_deref();
-        let settle0 = pool_settle(mp);
-        let view = match pin_or_reject(&st.query, ChainViewKind::Tip, None) {
-            Ok(v) => v,
-            Err(r) => return r,
-        };
-        #[cfg(all(unix, debug_assertions, feature = "testutil"))]
-        outspends_pinned(&st.query);
-        let mut out = Vec::with_capacity(arr.len());
-        for x in arr {
-            let Some(s) = x.as_str() else {
-                out.push(json!({"spent": false}));
-                continue;
-            };
-            let Some((tid_s, vout_s)) = s.rsplit_once(':') else {
-                out.push(json!({"spent": false}));
-                continue;
-            };
-            let Ok(txid) = parse_hash32(tid_s) else {
-                out.push(json!({"spent": false}));
-                continue;
-            };
-            let Ok(vout) = vout_s.parse::<u32>() else {
-                out.push(json!({"spent": false}));
-                continue;
-            };
-            match outspend_json(&st.query, mp, &txid, vout, view.as_ref(), settle0) {
-                Ok(v) => out.push(v),
-                Err(e) => return store_err(e),
-            }
-        }
-        json_reply_here(out)
+    let Ok(parsed) = crate::handlers::store_blocking(move |_| parse_outpoint_array(&body)).await
+    else {
+        return (StatusCode::INTERNAL_SERVER_ERROR, "outspends join failed").into_response();
+    };
+    let entries = match parsed {
+        Ok(v) => v,
+        Err(r) => return r,
+    };
+    let valid = entries.iter().filter(|e| e.is_some()).count() as u64;
+    let invalid = entries.len() as u64 - valid;
+    let initial = crate::handlers::outspends_initial_bytes(valid, 1)
+        .saturating_add(usize::try_from(invalid.saturating_mul(16)).unwrap_or(usize::MAX));
+    let st_build = st.clone();
+    crate::handlers::run_budgeted_outspends(&st, initial, move |_reserved, _at_cap, grant| {
+        build_outspends_by_outpoint_attempt(&st_build, &entries, grant)
     })
     .await
 }
