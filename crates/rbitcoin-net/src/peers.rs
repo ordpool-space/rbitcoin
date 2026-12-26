@@ -2546,6 +2546,10 @@ pub struct PeerHub {
     /// Times a session has entered `on_heartbeat`. The wait, not the contract.
     #[cfg(debug_assertions)]
     heartbeat_laps: AtomicU64,
+    /// Test hook. Runs once right before a heartbeat lists the peers for
+    /// handshake timeouts ([`Self::set_before_handshake_list`]).
+    #[cfg(debug_assertions)]
+    before_handshake_list: Mutex<Option<crate::chain::TestHook>>,
     /// Outbound version nonces registered. Stays after the nonce is cleared.
     #[cfg(debug_assertions)]
     outbound_attempts: AtomicU64,
@@ -2929,6 +2933,8 @@ impl PeerHub {
             session_heartbeat: watch::channel(0).0,
             #[cfg(debug_assertions)]
             heartbeat_laps: AtomicU64::new(0),
+            #[cfg(debug_assertions)]
+            before_handshake_list: Mutex::new(None),
             #[cfg(debug_assertions)]
             outbound_attempts: AtomicU64::new(0),
             pass_skipped_pinned: AtomicU64::new(0),
@@ -4419,7 +4425,7 @@ impl PeerHub {
     pub fn on_session_heartbeat(&self) {
         let now = self.now_secs();
         self.check_headers_sync_timeouts(now);
-        self.check_handshake_timeouts(now);
+        self.check_handshake_timeouts();
     }
 
     pub fn handshake_timed_out(&self, peer: &LivePeer, now: u64) -> bool {
@@ -4429,9 +4435,14 @@ impl PeerHub {
         now.saturating_sub(peer.connected_at_secs()) >= self.peer_timeout_secs()
     }
 
-    pub fn check_handshake_timeouts(&self, now: u64) {
-        let mut timed_out: Vec<Arc<LivePeer>> = self
-            .live_peers()
+    /// The clock is read after the peers are listed. A peer that registers
+    /// after `setmocktime` moved the clock back would look timed out against
+    /// a reading from before the move.
+    pub fn check_handshake_timeouts(&self) {
+        self.run_before_handshake_list();
+        let live = self.live_peers();
+        let now = self.now_secs();
+        let mut timed_out: Vec<Arc<LivePeer>> = live
             .into_iter()
             .filter(|p| self.handshake_timed_out(p, now))
             .collect();
@@ -4441,6 +4452,31 @@ impl PeerHub {
         }
         for p in timed_out {
             let _ = self.disconnect_id(p.id);
+        }
+    }
+
+    /// Test hook: `hook` runs once right before the next heartbeat lists the
+    /// peers for handshake timeouts.
+    #[cfg(debug_assertions)]
+    #[doc(hidden)]
+    pub fn set_before_handshake_list(&self, hook: impl FnOnce() + Send + 'static) {
+        *self
+            .before_handshake_list
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = Some(Box::new(hook));
+    }
+
+    fn run_before_handshake_list(&self) {
+        #[cfg(debug_assertions)]
+        {
+            let hook = self
+                .before_handshake_list
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .take();
+            if let Some(hook) = hook {
+                hook();
+            }
         }
     }
 

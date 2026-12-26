@@ -748,6 +748,32 @@ fn session_heartbeat_replaces_stalled_headers_sync_peer_only_with_another_prefer
     );
 }
 
+/// A heartbeat that began before `setmocktime` moved the clock back judges
+/// a connecting peer by the clock it has now, not by the later time it
+/// started with.
+#[cfg(debug_assertions)]
+#[test]
+fn a_heartbeat_across_a_clock_set_back_keeps_a_connecting_peer() {
+    let hub = PeerHub::new();
+    let a = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 1);
+    hub.set_mock_now(1_700_000_000);
+    let p = hub.register_connecting(a, a, true, PeerConnType::Inbound);
+    let clock = Arc::clone(&hub.mock_now);
+    let set_back = Arc::new(AtomicBool::new(false));
+    let ran = Arc::clone(&set_back);
+    hub.set_before_handshake_list(move || {
+        clock.store(1_700_000_000, Ordering::Release);
+        ran.store(true, Ordering::Release);
+    });
+    hub.mock_now.store(1_700_001_000, Ordering::Release);
+    hub.on_session_heartbeat();
+    assert!(set_back.load(Ordering::Acquire), "set back during the beat");
+    assert!(!p.stop.load(Ordering::SeqCst));
+    assert!(hub.get(p.id).is_some());
+    hub.set_mock_now(1_700_001_000);
+    assert!(p.stop.load(Ordering::SeqCst), "the timeout still applies");
+}
+
 #[test]
 fn noban_headers_timeout_clears_awaiting_so_a_new_getheaders_can_send() {
     pin_noban_headers_timeout_keep(true);
