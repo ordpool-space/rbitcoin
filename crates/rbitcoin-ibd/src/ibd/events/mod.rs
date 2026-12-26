@@ -489,7 +489,10 @@ pub fn apply_peer_event(
                 // re-armed peer holds IBD open until it is asked again.
                 let unseen = hashes.iter().any(|h| {
                     !st.hash_height.contains_key(h)
-                        && !matches!(hub.query.height_of_hash(&h.to_byte_array()), Ok(Some(_)))
+                        && hub
+                            .query
+                            .published_height_of_hash(&h.to_byte_array())
+                            .is_none()
                 });
                 note_announcement(st, peer, hashes.iter().copied());
                 // The peer's chain no longer ends below a path block it

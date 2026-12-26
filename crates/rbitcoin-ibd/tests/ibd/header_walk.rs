@@ -9331,3 +9331,18 @@ fn renote_far_anchor_notes_stored_chain_ascending() {
         Some(anchor.to_byte_array())
     );
 }
+
+#[test]
+fn blocks_inv_skips_header_store_when_height_index_lags() {
+    let (_dir, hub, gen) = hw_hub("sec-p16-blocks-inv-ram");
+    let (mut st, _rx) = single_slot_state(gen);
+    st.hash_height.remove(&gen);
+    hub.query.invalidate_height_by_hash_index();
+    let before = rbitcoin_query::header_lookup_count();
+    blocks_inv(&mut st, &hub, 0, vec![gen]);
+    assert_eq!(
+        rbitcoin_query::header_lookup_count(),
+        before,
+        "BlocksInv must not touch the header store when the RAM height index lags"
+    );
+}

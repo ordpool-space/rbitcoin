@@ -1590,6 +1590,37 @@ fn queued_getdata_merges_and_keeps_command_order() {
     assert!(matches!(rx.try_recv(), Ok(PeerCmd::GetData { hashes }) if hashes == [hash(5)]));
 }
 
+#[test]
+fn relay_blocks_inv_dedups_and_caps_per_message() {
+    let (body_tx, _body_rx) = mpsc::unbounded_channel();
+    let (ctrl_tx, mut ctrl_rx) = mpsc::unbounded_channel();
+    let sinks = PeerEventSinks {
+        rpc_id: None,
+        body: body_tx,
+        ctrl: ctrl_tx,
+    };
+    let mut inv = Vec::new();
+    for i in 0u32..300 {
+        let mut raw = [0u8; 32];
+        raw[..4].copy_from_slice(&i.to_le_bytes());
+        let h = BlockHash::from_byte_array(raw);
+        inv.push(Inventory::Block(h));
+        inv.push(Inventory::WitnessBlock(h));
+    }
+    relay_blocks_inv(7, &sinks, &inv);
+    let PeerEvent::BlocksInv { peer, hashes } = ctrl_rx.try_recv().unwrap() else {
+        panic!("expected BlocksInv");
+    };
+    assert_eq!(peer, 7);
+    assert_eq!(hashes.len(), 128, "must dedup and cap BlocksInv at 128");
+    let mut expected_0 = [0u8; 32];
+    expected_0[..4].copy_from_slice(&0u32.to_le_bytes());
+    let mut expected_127 = [0u8; 32];
+    expected_127[..4].copy_from_slice(&127u32.to_le_bytes());
+    assert_eq!(hashes[0], BlockHash::from_byte_array(expected_0));
+    assert_eq!(hashes[127], BlockHash::from_byte_array(expected_127));
+}
+
 #[tokio::test]
 async fn ibd_drops_ignored_commands_and_gates_unsolicited_heavy_decodes() {
     // In-budget ignored commands are charged without spawning or taking a permit.
