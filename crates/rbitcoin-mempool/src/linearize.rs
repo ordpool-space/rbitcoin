@@ -199,6 +199,16 @@ impl DepGraph {
         self.feerate.len()
     }
 
+    /// Inclusive ancestor positions of `i` in `0..self.len()`.
+    pub fn ancestor_positions(&self, i: usize) -> impl Iterator<Item = usize> + '_ {
+        self.ancestors[i].iter()
+    }
+
+    /// Inclusive descendant positions of `i` in `0..self.len()`.
+    pub fn descendant_positions(&self, i: usize) -> impl Iterator<Item = usize> + '_ {
+        self.descendants[i].iter()
+    }
+
     fn set_feerate(&self, set: &TxSet) -> FeeFrac {
         let mut f = FeeFrac::default();
         for i in set.iter() {

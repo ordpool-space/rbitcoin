@@ -1874,6 +1874,68 @@ fn verbose_mempool_snapshot_parity_single_linearization_and_no_torn_rows() {
     assert!(snaps.load(std::sync::atomic::Ordering::Relaxed) >= 50);
 }
 
+#[cfg(debug_assertions)]
+#[test]
+fn verbose_mempool_snapshot_releases_lock_before_row_computation() {
+    let (ctx, _dir, _hub) = mature_ctx();
+    let (_, root) = mature_coinbase_spend_hex(&ctx, generated_coinbase_value(&ctx, 1) - 1_000);
+    let child = op_true_child(&root, 0, 1_000, 1);
+    let grandchild = op_true_child(&child, 0, 1_000, 2);
+    let root_tid = root.compute_txid();
+    let child_tid = child.compute_txid();
+    let grandchild_tid = grandchild.compute_txid();
+    send_tx(&ctx, &root);
+    send_tx(&ctx, &child);
+    send_tx(&ctx, &grandchild);
+    let (_, late_tx) = spend_generated_coinbase(
+        &ctx,
+        2,
+        generated_coinbase_value(&ctx, 2) - 1_000,
+        op_true_script(),
+    );
+    let late_tid = late_tx.compute_txid();
+
+    let (entered_tx, entered_rx) = std::sync::mpsc::channel();
+    let (resume_tx, resume_rx) = std::sync::mpsc::channel();
+    ctx.mempool.set_after_verbose_copy(move || {
+        entered_tx.send(()).unwrap();
+        resume_rx
+            .recv_timeout(std::time::Duration::from_secs(3))
+            .expect("writer blocked on inner lock while verbose rows were being computed");
+    });
+
+    let mp_w = Arc::clone(&ctx.mempool);
+    let late_tx_w = late_tx.clone();
+    let writer = std::thread::spawn(move || {
+        entered_rx.recv().unwrap();
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(mp_w.accept_tx_from_async(late_tx_w, rbitcoin_net::TxOrigin::Relay(None)))
+            .expect("admit late_tx");
+        assert_eq!(mp_w.remove_expired_roots(&[child_tid]), 2);
+        resume_tx.send(()).unwrap();
+    });
+
+    let rows = ctx.mempool.verbose_mempool_snapshot(None);
+    writer.join().unwrap();
+
+    let by_id: std::collections::HashMap<_, _> = rows.iter().map(|r| (r.txid, r)).collect();
+    assert_eq!(rows.len(), 3, "snapshot must reflect pre-write 3-tx chain");
+    assert!(by_id.contains_key(&root_tid));
+    assert!(by_id.contains_key(&child_tid));
+    assert!(by_id.contains_key(&grandchild_tid));
+    assert!(
+        !by_id.contains_key(&late_tid),
+        "snapshot must not include tx admitted after copy"
+    );
+    assert_eq!(by_id[&root_tid].descendantcount, 3);
+    assert_eq!(by_id[&child_tid].ancestorcount, 2);
+    assert_eq!(by_id[&child_tid].descendantcount, 2);
+    assert_eq!(by_id[&grandchild_tid].ancestorcount, 3);
+}
+
 #[test]
 fn getmempoolentry_vsize_ceils_weight() {
     use bitcoin::Transaction;
