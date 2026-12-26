@@ -3389,9 +3389,7 @@ fn open_scripthash(path: &Path, scale: HeadScale) -> Result<ScriptHashTable, Sto
     };
     match ScriptHashTable::open_with_scale(path, scale) {
         Err(e) if cut(&e) && crate::scripthash::sh_dirty_marked(path) => {
-            rbitcoin_log::warn!(
-                "store: dirty scripthash index does not decode ({e}); rebuilding it"
-            );
+            rbitcoin_log::warn!("store: dirty scripthash index does not open ({e}); rebuilding it");
             crate::scripthash::mark_sh_rebuild(path)?;
             crate::scripthash::discard_index_for_rebuild(path)?;
             ScriptHashTable::create_with_scale(path, scale)
