@@ -3091,3 +3091,112 @@ fn queue_feefilter_all_skips_block_relay_and_forcerelay() {
     assert_eq!(forced.sent_feefilter_sat_kvb(), 1_000);
     assert_eq!(block_relay.sent_feefilter_sat_kvb(), -1);
 }
+
+#[test]
+fn forwarded_eviction_skips_loopback_pause_and_noban_bypasses_discouragement() {
+    use rbitcoin_net::ban::parse_ban_target;
+    use rbitcoin_net::net_permissions::{parse_whitebind, parse_whitelist, NetPermTable};
+    use rbitcoin_net::peers::{DiscourageKey, PeerEndpoint};
+    use rbitcoin_net::NetAddr;
+
+    let endpoint = |addr: SocketAddr, bind: SocketAddr| PeerEndpoint {
+        addr,
+        net: NetAddr::from_socket(addr),
+        addrbind: NetAddr::from_socket(bind),
+    };
+    let ordinary: SocketAddr = "0.0.0.0:8333".parse().unwrap();
+    let ordinary_v6: SocketAddr = "[::]:8333".parse().unwrap();
+    let wallet: SocketAddr = "127.0.0.1:8335".parse().unwrap();
+    let lo_sock = SocketAddr::from(([127, 0, 0, 1], 40030));
+    let mapped_lo = IpAddr::V6(Ipv4Addr::LOCALHOST.to_ipv6_mapped());
+
+    // 1. Forwarded loopback (v4 and IPv4-mapped v6) eviction skips slot pause so
+    //    a v1 wallet bind without noban is not paused for 10 min.
+    for (src_ip, bind) in [
+        (IpAddr::V4(Ipv4Addr::LOCALHOST), ordinary),
+        (mapped_lo, ordinary_v6),
+    ] {
+        let hub = PeerHub::new();
+        let mut t = NetPermTable::default();
+        t.whitebind
+            .push(parse_whitebind("v1@127.0.0.1:8335").unwrap());
+        hub.set_net_perms(t);
+        hub.set_external_endpoints(vec![
+            "pg6mmjiyjmcrsslvykfwnntlaru7p5svn6y2ymmju6nubxndf4pscryd.onion:8333"
+                .parse()
+                .unwrap(),
+        ]);
+        for port in 40000..40030 {
+            hub.register_connecting(
+                SocketAddr::new(src_ip, port),
+                bind,
+                true,
+                PeerConnType::Inbound,
+            );
+        }
+        assert!(hub.try_evict_inbound());
+        assert!(
+            hub.discouraged_groups.lock().unwrap().is_empty(),
+            "evicting forwarded {src_ip} on {bind} must not pause loopback netgroup"
+        );
+        assert!(!hub.inbound_discouraged(lo_sock, wallet));
+        assert!(!hub.inbound_endpoint_discouraged(&endpoint(lo_sock, wallet)));
+    }
+
+    // 2. noban via whitebind, whitelist, or hub-wide set_noban bypasses exact-IP
+    //    discouragement and slot-pause; negative pin keeps whitelist noban off
+    //    forwarded ordinary Tor ingress; manual ban still blocks noban.
+    let clear: SocketAddr = "10.0.3.1:40030".parse().unwrap();
+    let other: SocketAddr = "10.0.4.1:40030".parse().unwrap();
+    let hub = PeerHub::new();
+    let mut t = NetPermTable::default();
+    t.whitebind
+        .push(parse_whitebind("v1,noban@127.0.0.1:8335").unwrap());
+    t.whitelist.push(parse_whitelist("noban@10.0.3.1").unwrap());
+    t.whitelist
+        .push(parse_whitelist("noban@127.0.0.1").unwrap());
+    hub.set_net_perms(t);
+    hub.set_external_endpoints(vec![
+        "pg6mmjiyjmcrsslvykfwnntlaru7p5svn6y2ymmju6nubxndf4pscryd.onion:8333"
+            .parse()
+            .unwrap(),
+    ]);
+    hub.note_misbehavior_key(DiscourageKey::Ip(lo_sock.ip()));
+    hub.note_misbehavior_key(DiscourageKey::Ip(clear.ip()));
+    hub.note_misbehavior_key(DiscourageKey::Ip(other.ip()));
+    hub.note_slot_evict(rbitcoin_net::netgroup::slot_pause_group(lo_sock));
+    hub.note_slot_evict(rbitcoin_net::netgroup::slot_pause_group(clear));
+    hub.note_slot_evict(rbitcoin_net::netgroup::slot_pause_group(other));
+
+    assert!(!hub.inbound_discouraged(lo_sock, wallet));
+    assert!(!hub.inbound_endpoint_discouraged(&endpoint(lo_sock, wallet)));
+    assert!(!hub.inbound_discouraged(clear, ordinary));
+    assert!(!hub.inbound_endpoint_discouraged(&endpoint(clear, ordinary)));
+    // Negative pin: forwarded Tor peer on ordinary ignores whitelist noban@127.0.0.1.
+    assert!(hub.inbound_discouraged(lo_sock, ordinary));
+    assert!(hub.inbound_endpoint_discouraged(&endpoint(lo_sock, ordinary)));
+    // Non-noban peer stays discouraged until hub-wide set_noban(true).
+    assert!(hub.inbound_discouraged(other, ordinary));
+    let i2p_ep = PeerEndpoint {
+        addr: other,
+        net: NetAddr::I2p {
+            dest: [0x42; 32],
+            port: 0,
+        },
+        addrbind: NetAddr::I2p {
+            dest: [0x43; 32],
+            port: 0,
+        },
+    };
+    hub.note_misbehavior_key(DiscourageKey::from_net(i2p_ep.net).unwrap());
+    assert!(hub.inbound_endpoint_discouraged(&i2p_ep));
+    hub.set_noban(true);
+    assert!(!hub.inbound_discouraged(other, ordinary));
+    assert!(!hub.inbound_endpoint_discouraged(&endpoint(other, ordinary)));
+    assert!(!hub.inbound_endpoint_discouraged(&i2p_ep));
+
+    // Manual ban still blocks even noban peers.
+    let target = parse_ban_target("10.0.3.1").unwrap();
+    hub.ban_add_relative(target, 3_600, true).unwrap();
+    assert!(hub.inbound_endpoint_banned(&endpoint(clear, ordinary)));
+}
