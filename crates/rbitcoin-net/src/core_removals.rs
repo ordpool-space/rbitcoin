@@ -12,9 +12,12 @@ use bitcoin::Txid;
 use std::collections::hash_map::Entry;
 use std::collections::{HashMap, VecDeque};
 use std::net::SocketAddr;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 use tokio::net::TcpStream;
+use tokio::sync::Semaphore;
+use tokio::task::{JoinError, JoinHandle};
 
 /// Bound on one connect with its ZMTP handshake.
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
@@ -86,36 +89,117 @@ impl Reports {
     }
 }
 
+/// Most blocking jobs at once: a due batch, and a removal that found no room.
+const JOBS: u32 = 2;
+
+/// Blocking work of the follower. A job outlives the task that started it, so
+/// it holds a permit for [`CoreRemovals::shutdown`] to wait on, and looks at
+/// `stop` between two txs.
+struct Work {
+    stop: AtomicBool,
+    permits: Arc<Semaphore>,
+}
+
+impl Work {
+    async fn run(
+        self: &Arc<Self>,
+        job: impl FnOnce(&AtomicBool) + Send + 'static,
+    ) -> Result<(), JoinError> {
+        let permit = Arc::clone(&self.permits).acquire_owned().await;
+        let work = Arc::clone(self);
+        tokio::task::spawn_blocking(move || {
+            let _permit = permit;
+            let _region = BlockingRegion::enter();
+            job(&work.stop);
+        })
+        .await
+    }
+}
+
+/// The running follower. Dropping it stops it, so an early return of the node
+/// leaves none behind.
+pub struct CoreRemovals {
+    task: JoinHandle<()>,
+    work: Arc<Work>,
+}
+
+impl Drop for CoreRemovals {
+    fn drop(&mut self) {
+        self.work.stop.store(true, Ordering::Release);
+        self.task.abort();
+    }
+}
+
+impl CoreRemovals {
+    /// Start [`follow_core_removals`] for the Core node at `addr`.
+    pub fn spawn(
+        hub: Arc<ChainHub>,
+        peers: Arc<PeerHub>,
+        addr: SocketAddr,
+        timing: FollowTiming,
+    ) -> Self {
+        let work = Arc::new(Work {
+            stop: AtomicBool::new(false),
+            permits: Arc::new(Semaphore::new(JOBS as usize)),
+        });
+        let task = follow_core_removals(hub, peers, addr, timing, Arc::clone(&work));
+        Self {
+            task: tokio::spawn(task),
+            work,
+        }
+    }
+
+    /// Stop, and wait until no job changes the pool any more.
+    pub async fn shutdown(mut self) {
+        self.work.stop.store(true, Ordering::Release);
+        self.task.abort();
+        let _ = (&mut self.task).await;
+        drop(self.work.permits.acquire_many(JOBS).await);
+    }
+
+    #[doc(hidden)]
+    pub fn is_finished(&self) -> bool {
+        self.task.is_finished()
+    }
+}
+
 /// Apply the removals the Core node at `addr` publishes to the pool of `hub`,
 /// until the task is dropped, and ask the `--connect` peers in `peers` for an
 /// added tx the pool still lacks: Core does not announce a tx it dropped and
 /// took again to a peer it announced it to before. A lost or refused
 /// connection is tried again; one warning covers an outage, however many
 /// tries it takes.
-pub async fn follow_core_removals(
+async fn follow_core_removals(
     hub: Arc<ChainHub>,
     peers: Arc<PeerHub>,
     addr: SocketAddr,
     timing: FollowTiming,
+    work: Arc<Work>,
 ) {
     let Some(mp) = hub.mempool().map(Arc::clone) else {
         return;
     };
     let reports = Mutex::default();
     tokio::join!(
-        follow(&mp, addr, timing.retry, &reports),
-        act_on_settled(&hub, &peers, timing.settle, &reports),
+        follow(&mp, addr, timing.retry, &reports, &work),
+        act_on_settled(&hub, &peers, timing.settle, &reports, &work),
     );
 }
 
-async fn follow(mp: &Arc<MempoolHub>, addr: SocketAddr, retry: Duration, reports: &Mutex<Reports>) {
+async fn follow(
+    mp: &Arc<MempoolHub>,
+    addr: SocketAddr,
+    retry: Duration,
+    reports: &Mutex<Reports>,
+    work: &Arc<Work>,
+) {
     let mut warned = false;
     loop {
         let e = match subscribe(addr).await {
             Ok(mut core) => {
                 rbitcoin_log::info!("core removals: subscribed to {addr}");
                 warned = false;
-                note_until_lost(mp, &mut core, reports).await
+                note_until_lost(mp, &mut core, reports, work).await
             }
             Err(e) => e,
         };
@@ -132,6 +216,7 @@ async fn act_on_settled(
     peers: &Arc<PeerHub>,
     settle: Duration,
     reports: &Mutex<Reports>,
+    work: &Arc<Work>,
 ) {
     let mut tick = tokio::time::interval(settle.min(Duration::from_secs(1)));
     loop {
@@ -144,10 +229,7 @@ async fn act_on_settled(
             continue;
         }
         let (hub, peers) = (Arc::clone(hub), Arc::clone(peers));
-        let job = tokio::task::spawn_blocking(move || {
-            let _region = BlockingRegion::enter();
-            act_on(&hub, &peers, &due);
-        });
+        let job = work.run(move |stop| act_on(&hub, &peers, &due, stop));
         if job.await.is_err() {
             rbitcoin_log::warn!("core removals: applying reports failed");
         }
@@ -155,14 +237,18 @@ async fn act_on_settled(
 }
 
 /// Remove what Core dropped, and ask for what it added and the pool lacks.
-/// Takes mempool locks, so it runs on the blocking pool.
+/// Takes mempool locks, so it runs on the blocking pool. Leaves the rest once
+/// `stop` is set.
 #[doc(hidden)]
-pub fn act_on(hub: &ChainHub, peers: &PeerHub, due: &[(Txid, Report)]) {
+pub fn act_on(hub: &ChainHub, peers: &PeerHub, due: &[(Txid, Report)], stop: &AtomicBool) {
     let Some(mp) = hub.mempool() else {
         return;
     };
     let mut missing = Vec::new();
     for (txid, report) in due {
+        if stop.load(Ordering::Acquire) {
+            return;
+        }
         match report {
             Report::Removed => {
                 mp.remove_core_dropped(txid);
@@ -205,6 +291,7 @@ async fn note_until_lost(
     mp: &Arc<MempoolHub>,
     core: &mut SequenceSubscriber<TcpStream>,
     reports: &Mutex<Reports>,
+    work: &Arc<Work>,
 ) -> NetError {
     let mut warned_full = false;
     loop {
@@ -230,20 +317,13 @@ async fn note_until_lost(
             warned_full = true;
         }
         if report == Report::Removed {
-            if let Err(e) = remove(mp, txid).await {
-                return e;
+            let mp = Arc::clone(mp);
+            let job = work.run(move |_| {
+                mp.remove_core_dropped(&txid);
+            });
+            if job.await.is_err() {
+                return NetError::Protocol("core removal job join failed");
             }
         }
     }
-}
-
-/// The removal takes mempool locks, so it runs on the blocking pool.
-async fn remove(mp: &Arc<MempoolHub>, txid: Txid) -> Result<usize, NetError> {
-    let mp = Arc::clone(mp);
-    tokio::task::spawn_blocking(move || {
-        let _region = BlockingRegion::enter();
-        mp.remove_core_dropped(&txid)
-    })
-    .await
-    .map_err(|_| NetError::Protocol("core removal job join failed"))
 }
