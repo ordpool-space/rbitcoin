@@ -9,9 +9,10 @@ use crate::reactor::BlockingRegion;
 use crate::tx_relay::MempoolHub;
 use crate::zmq_sequence::{SequenceEvent, SequenceSubscriber};
 use bitcoin::Txid;
-use std::collections::VecDeque;
+use std::collections::hash_map::Entry;
+use std::collections::{HashMap, VecDeque};
 use std::net::SocketAddr;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 use tokio::net::TcpStream;
 
@@ -23,24 +24,67 @@ const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 pub struct FollowTiming {
     /// Pause before connecting again.
     pub retry: Duration,
-    /// How long after Core reported a tx added the pool may lack it before it
-    /// is asked for. Core answers `notfound` for a tx it took after its last
-    /// `inv` round to us, and announces most of them by itself.
-    pub ask_after: Duration,
+    /// How long a report waits before it is acted on. Core reports a change
+    /// at once but sends us the tx with a later `inv` round, 5 s apart on
+    /// average. A replacement has to arrive first, to be recorded as one, and
+    /// most added txs arrive without being asked for.
+    pub settle: Duration,
 }
 
 impl FollowTiming {
     pub const DEFAULT: Self = Self {
         retry: Duration::from_secs(5),
-        ask_after: Duration::from_secs(60),
+        settle: Duration::from_secs(60),
     };
 }
 
-/// Most added txs waiting for their check. Later ones are not checked.
-const MAX_ADDED: usize = 100_000;
+/// Most reports waiting at once.
+pub const MAX_REPORTS: usize = 100_000;
 
-/// Txs Core reported added, oldest first, each with its report time.
-type Added = Mutex<VecDeque<(Instant, Txid)>>;
+/// What Core reported about a tx.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Report {
+    Added,
+    Removed,
+}
+
+/// Reports waiting for their time. The last one about a tx counts.
+#[derive(Default)]
+pub struct Reports {
+    queue: VecDeque<(Instant, u64, Txid)>,
+    last: HashMap<Txid, (u64, Report)>,
+    next: u64,
+}
+
+impl Reports {
+    /// Keep a report made at `at`. `false` when [`MAX_REPORTS`] wait: then it
+    /// is not kept, and an earlier one about the same tx no longer counts.
+    #[must_use]
+    pub fn note(&mut self, at: Instant, txid: Txid, report: Report) -> bool {
+        if self.queue.len() >= MAX_REPORTS {
+            self.last.remove(&txid);
+            return false;
+        }
+        self.queue.push_back((at, self.next, txid));
+        self.last.insert(txid, (self.next, report));
+        self.next += 1;
+        true
+    }
+
+    /// Take the reports made up to `until`, oldest first.
+    pub fn take_until(&mut self, until: Instant) -> Vec<(Txid, Report)> {
+        let n = self.queue.partition_point(|(at, _, _)| *at <= until);
+        let mut due = Vec::new();
+        for (_, number, txid) in self.queue.drain(..n) {
+            if let Entry::Occupied(last) = self.last.entry(txid) {
+                if last.get().0 == number {
+                    due.push((txid, last.remove().1));
+                }
+            }
+        }
+        due
+    }
+}
 
 /// Apply the removals the Core node at `addr` publishes to the pool of `hub`,
 /// until the task is dropped, and ask the `--connect` peers in `peers` for an
@@ -57,21 +101,21 @@ pub async fn follow_core_removals(
     let Some(mp) = hub.mempool().map(Arc::clone) else {
         return;
     };
-    let added = Added::default();
+    let reports = Mutex::default();
     tokio::join!(
-        follow(&mp, addr, timing.retry, &added),
-        ask_for_missing(&hub, &peers, timing.ask_after, &added),
+        follow(&mp, addr, timing.retry, &reports),
+        act_on_settled(&hub, &peers, timing.settle, &reports),
     );
 }
 
-async fn follow(mp: &Arc<MempoolHub>, addr: SocketAddr, retry: Duration, added: &Added) {
+async fn follow(mp: &Arc<MempoolHub>, addr: SocketAddr, retry: Duration, reports: &Mutex<Reports>) {
     let mut warned = false;
     loop {
         let e = match subscribe(addr).await {
             Ok(mut core) => {
                 rbitcoin_log::info!("core removals: subscribed to {addr}");
                 warned = false;
-                apply_until_lost(mp, &mut core, added).await
+                note_until_lost(mp, &mut core, reports).await
             }
             Err(e) => e,
         };
@@ -83,59 +127,86 @@ async fn follow(mp: &Arc<MempoolHub>, addr: SocketAddr, retry: Duration, added: 
     }
 }
 
-async fn ask_for_missing(
+async fn act_on_settled(
     hub: &Arc<ChainHub>,
     peers: &Arc<PeerHub>,
-    ask_after: Duration,
-    added: &Added,
+    settle: Duration,
+    reports: &Mutex<Reports>,
 ) {
-    let mut tick = tokio::time::interval(ask_after.min(Duration::from_secs(1)));
+    let mut tick = tokio::time::interval(settle.min(Duration::from_secs(1)));
     loop {
         tick.tick().await;
-        let due = take_due(added, ask_after);
+        let Some(until) = Instant::now().checked_sub(settle) else {
+            continue;
+        };
+        let due = lock(reports).take_until(until);
         if due.is_empty() {
             continue;
         }
         let (hub, peers) = (Arc::clone(hub), Arc::clone(peers));
         let job = tokio::task::spawn_blocking(move || {
             let _region = BlockingRegion::enter();
-            let mut missing = due;
-            missing.retain(|t| hub.mempool().is_some_and(|mp| !mp.contains(t)));
-            queue_missing(&hub, &peers, &missing);
+            act_on(&hub, &peers, &due);
         });
         if job.await.is_err() {
-            rbitcoin_log::warn!("core removals: the check for missing txs failed");
+            rbitcoin_log::warn!("core removals: applying reports failed");
         }
     }
 }
 
-fn take_due(added: &Added, ask_after: Duration) -> Vec<Txid> {
-    let mut added = added.lock().unwrap_or_else(|e| e.into_inner());
-    let n = added.partition_point(|(at, _)| at.elapsed() >= ask_after);
-    added.drain(..n).map(|(_, txid)| txid).collect()
+/// Remove what Core dropped, and ask for what it added and the pool lacks.
+/// Takes mempool locks, so it runs on the blocking pool.
+#[doc(hidden)]
+pub fn act_on(hub: &ChainHub, peers: &PeerHub, due: &[(Txid, Report)]) {
+    let Some(mp) = hub.mempool() else {
+        return;
+    };
+    let mut missing = Vec::new();
+    for (txid, report) in due {
+        match report {
+            Report::Removed => {
+                mp.remove_core_dropped(txid);
+            }
+            Report::Added if !mp.contains(txid) => missing.push(*txid),
+            Report::Added => {}
+        }
+    }
+    if !missing.is_empty() {
+        queue_missing(hub, peers, &missing);
+    }
 }
 
-fn note_added(added: &Added, txid: Txid) {
-    let mut added = added.lock().unwrap_or_else(|e| e.into_inner());
-    if added.len() < MAX_ADDED {
-        added.push_back((Instant::now(), txid));
-    }
+fn lock(reports: &Mutex<Reports>) -> MutexGuard<'_, Reports> {
+    reports.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// Connect with TCP keepalive: the topic can be quiet for long, and a Core
+/// host that went away without closing would otherwise never be noticed.
+#[doc(hidden)]
+pub async fn connect(addr: SocketAddr) -> std::io::Result<TcpStream> {
+    let stream = TcpStream::connect(addr).await?;
+    let keepalive = socket2::TcpKeepalive::new()
+        .with_time(Duration::from_secs(60))
+        .with_interval(Duration::from_secs(15));
+    socket2::SockRef::from(&stream).set_tcp_keepalive(&keepalive)?;
+    Ok(stream)
 }
 
 async fn subscribe(addr: SocketAddr) -> Result<SequenceSubscriber<TcpStream>, NetError> {
     tokio::time::timeout(CONNECT_TIMEOUT, async {
-        SequenceSubscriber::subscribe(TcpStream::connect(addr).await?).await
+        SequenceSubscriber::subscribe(connect(addr).await?).await
     })
     .await
     .map_err(|_| NetError::Timeout)?
 }
 
-/// Apply messages in order until the connection fails, and return why.
-async fn apply_until_lost(
+/// Keep the reports until the connection fails, and return why.
+async fn note_until_lost(
     mp: &Arc<MempoolHub>,
     core: &mut SequenceSubscriber<TcpStream>,
-    added: &Added,
+    reports: &Mutex<Reports>,
 ) -> NetError {
+    let mut warned_full = false;
     loop {
         let message = match core.next().await {
             Ok(message) => message,
@@ -144,14 +215,24 @@ async fn apply_until_lost(
         if message.lost {
             rbitcoin_log::warn!("core removals: messages were lost, a removal may be missing");
         }
-        match message.event {
-            SequenceEvent::Added { txid, .. } => note_added(added, txid),
-            SequenceEvent::Removed { txid, .. } => {
-                if let Err(e) = remove(mp, txid).await {
-                    return e;
-                }
+        let (txid, report) = match message.event {
+            SequenceEvent::Added { txid, .. } => (txid, Report::Added),
+            SequenceEvent::Removed { txid, .. } => (txid, Report::Removed),
+            SequenceEvent::BlockConnected(_) | SequenceEvent::BlockDisconnected(_) => continue,
+        };
+        if lock(reports).note(Instant::now(), txid, report) {
+            continue;
+        }
+        if !warned_full {
+            rbitcoin_log::warn!(
+                "core removals: {MAX_REPORTS} reports wait, applying removals at once"
+            );
+            warned_full = true;
+        }
+        if report == Report::Removed {
+            if let Err(e) = remove(mp, txid).await {
+                return e;
             }
-            SequenceEvent::BlockConnected(_) | SequenceEvent::BlockDisconnected(_) => {}
         }
     }
 }

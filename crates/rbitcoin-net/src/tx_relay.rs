@@ -3728,14 +3728,19 @@ impl MempoolHub {
 
     /// Drop `txid`, which the followed Core node reported removed, with its
     /// in-mempool descendants, as Core's own removals take them along. A tx
-    /// this node is still broadcasting stays: unbroadcast, or in isolated
-    /// broadcast. Returns how many left.
+    /// this node is still broadcasting stays (unbroadcast, or in isolated
+    /// broadcast), and so do its ancestors: a child may be sent to bring its
+    /// parent back. Returns how many left.
     #[doc(hidden)]
     pub fn remove_core_dropped(&self, txid: &Txid) -> usize {
         self.remove_roots_with(
             std::slice::from_ref(txid),
             RemovalReason::PeerDropped,
-            |g, t| g.graph.contains(t) && !self.is_own_broadcast(t),
+            |g, t| {
+                g.graph
+                    .descendant_set(t)
+                    .is_some_and(|set| !set.iter().any(|d| self.is_own_broadcast(d)))
+            },
         )
     }
 
