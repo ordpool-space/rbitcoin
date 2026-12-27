@@ -236,19 +236,22 @@ fn vin_inner_scripts_follow_prevout_type() {
         keypath["vin"][4]
     );
 
-    // BIP342 has no script size limit: a leaf of 10,001 bytes is shown whole.
+    // An empty leaf has no asm. BIP342 has no script size limit: a leaf over
+    // the 10,000 bytes of a P2WSH script is shown whole.
     let control = [&[0xc0][..], &[0x44; 32][..]].concat();
-    child.input[4].witness = Witness::from_slice(&[&vec![0x51; 10_001][..], &control[..]]);
+    for len in [0, 10_000, 10_001] {
+        child.input[4].witness = Witness::from_slice(&[&vec![0x51; len][..], &control[..]]);
+        let v = build_tx_json_from_tx(&q, &child, Network::Regtest, None, None).unwrap();
+        let asm = v["vin"][4].get("inner_witnessscript_asm").cloned();
+        let want = (len > 0).then(|| vec!["OP_PUSHNUM_1"; len].join(" ").into());
+        assert_eq!(asm, want, "leaf of {len} bytes");
+    }
     // BIP341 leaves a v1 program wrapped in P2SH unencumbered: its witness has
     // no leaf script.
     let wrapped = [&[0x22][..], spks[4].as_bytes()].concat();
     child.input[1].script_sig = ScriptBuf::from_bytes(wrapped);
     child.input[1].witness = Witness::from_slice(&[&[0x51][..], &control[..]]);
     let v = build_tx_json_from_tx(&q, &child, Network::Regtest, None, None).unwrap();
-    assert_eq!(
-        v["vin"][4]["inner_witnessscript_asm"],
-        vec!["OP_PUSHNUM_1"; 10_001].join(" ")
-    );
     assert_eq!(
         v["vin"][1]["inner_redeemscript_asm"],
         format!("OP_PUSHNUM_1 OP_PUSHBYTES_32 {}", "44".repeat(32))
@@ -264,14 +267,6 @@ fn vin_inner_scripts_follow_prevout_type() {
     child.input[1].witness = Witness::from_slice(&[witness_script.as_bytes()]);
     let v = build_tx_json_from_tx(&q, &child, Network::Regtest, None, None).unwrap();
     assert_eq!(v["vin"][1]["inner_witnessscript_asm"], "OP_PUSHNUM_1");
-}
-
-#[test]
-fn script_asm_drops_only_empty() {
-    // `script_asm`: empty, length 10_000, length 10_001. Inner scripts call this.
-    assert!(script_asm(&[]).is_none());
-    assert!(script_asm(&vec![0x51; 10_000]).is_some());
-    assert!(script_asm(&vec![0x51; 10_001]).is_some());
 }
 
 #[test]

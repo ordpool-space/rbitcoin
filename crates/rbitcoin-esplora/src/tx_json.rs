@@ -767,8 +767,7 @@ pub fn attach_inner_scripts(
     }
 }
 
-#[doc(hidden)]
-pub fn script_asm(bytes: &[u8]) -> Option<String> {
+fn script_asm(bytes: &[u8]) -> Option<String> {
     if bytes.is_empty() {
         return None;
     }
