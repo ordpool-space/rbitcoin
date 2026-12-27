@@ -873,12 +873,12 @@ pub async fn run_p2p(config: NodeConfig) -> Result<(), NodeError> {
     }
     status.attach_mempool(&mempool);
     let core_removals = config.core_zmq_sequence.map(|addr| {
-        tokio::spawn(rbitcoin_net::core_removals::follow_core_removals(
+        rbitcoin_net::core_removals::CoreRemovals::spawn(
             Arc::clone(&node.hub),
             Arc::clone(&node.peers),
             addr,
             rbitcoin_net::core_removals::FollowTiming::DEFAULT,
-        ))
+        )
     });
     // Proxy and onion are how the one trusted peer is reached. This node's
     // own txs stay on that session. Isolated broadcast dials other nodes.
@@ -2031,8 +2031,7 @@ pub async fn run_p2p(config: NodeConfig) -> Result<(), NodeError> {
     // then the address book.
     let tail_start = Instant::now();
     if let Some(h) = core_removals {
-        h.abort();
-        let _ = h.await;
+        h.shutdown().await;
     }
     for e in electrum_handles {
         e.shutdown().await;
