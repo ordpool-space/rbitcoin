@@ -53,6 +53,7 @@ mod v1;
 mod v2;
 mod versionbits_warn;
 mod write_deadline;
+mod zmq_sequence;
 
 /// Admit through [`rbitcoin_net::MempoolHub::accept_tx_from_async`], the async
 /// path that peer relay and local submits ship. The task runs on a suite
