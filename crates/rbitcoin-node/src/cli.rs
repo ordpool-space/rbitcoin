@@ -444,6 +444,8 @@ Peer mempool sync: --peer-mempool-sync (default off) sends BIP35 `mempool` once 
   The node trusts that peer to say a tx is gone: while it is the only tx source, a pooled tx it answers\n\
   `notfound` for twice, 120 s apart, is removed. A `notfound` from any other peer, or once a second\n\
   tx source is connected, removes nothing. Name only a peer you control.\n\
+  The request repeats every 10 minutes; with a working --core-zmq-sequence only after a gap in its\n\
+  reports and once a day.\n\
   --peer-mempool-max-mb N is the peer's -maxmempool (default 300); it bounds the reply entries kept per session.\n\
 Core removals: --core-zmq-sequence ADDR (default off) subscribes to a Core node's -zmqpubsequence=tcp://ADDR\n\
   and drops the transactions it reports removed, with their descendants. For a pool that follows that node.\n\

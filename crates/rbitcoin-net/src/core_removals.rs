@@ -181,6 +181,7 @@ async fn follow_core_removals(
     let Some(mp) = hub.mempool().map(Arc::clone) else {
         return;
     };
+    mp.core_reports.follow();
     let reports = Mutex::default();
     tokio::join!(
         follow(&mp, addr, timing.retry, &reports, &work),
@@ -201,7 +202,10 @@ async fn follow(
             Ok(mut core) => {
                 rbitcoin_log::info!("core removals: subscribed to {addr}");
                 warned = false;
-                note_until_lost(mp, &mut core, reports, work).await
+                mp.core_reports.note_gap();
+                let e = note_until_lost(mp, &mut core, reports, work).await;
+                mp.core_reports.set_live(false);
+                e
             }
             Err(e) => e,
         };
@@ -301,17 +305,23 @@ async fn note_until_lost(
             Ok(message) => message,
             Err(e) => return e,
         };
+        mp.core_reports.set_live(true);
         if message.lost {
             rbitcoin_log::warn!("core removals: messages were lost, a removal may be missing");
+            mp.core_reports.note_gap();
         }
         let (txid, report) = match message.event {
             SequenceEvent::Added { txid, .. } => (txid, Report::Added),
             SequenceEvent::Removed { txid, .. } => (txid, Report::Removed),
             SequenceEvent::BlockConnected(_) | SequenceEvent::BlockDisconnected(_) => continue,
         };
+        if report == Report::Added {
+            mp.core_reports.note_reported(&txid);
+        }
         if lock(reports).note(Instant::now(), txid, report) {
             continue;
         }
+        mp.core_reports.note_gap();
         if !warned_full {
             rbitcoin_log::warn!(
                 "core removals: {MAX_REPORTS} reports wait, applying removals at once"

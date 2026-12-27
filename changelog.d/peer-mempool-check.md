@@ -10,7 +10,8 @@ Fixed
   `notfound` answers 120 s apart remove it with its descendants
   (`/mempool/removed` reason `peerdropped`) and tell the Electrum
   subscribers of their scripthashes and outpoints. The request repeats
-  every 10 minutes. A reply that leaves out more than 500 txs and more
+  every 10 minutes; while `--core-zmq-sequence` delivers Core's reports, only
+  after a gap in them and once a day. A reply that leaves out more than 500 txs and more
   than half of the pool is taken as partial and removes nothing, so a
   Core that is still loading its own pool after a restart does not empty
   this one.
