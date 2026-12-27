@@ -235,6 +235,8 @@ async fn a_tx_core_took_again_is_asked_for() {
     let mp = loaded_pool(&dir, &hub, &[&again, &held]);
     let hub = Arc::new(hub);
     let peers = PeerHub::new();
+    let mut now = POOL_T0;
+    peers.set_mock_now(now);
     let p = connect_peer(&peers, 1);
     p.mark_handshake_complete();
     let other = peer(&peers, 2, PeerConnType::OutboundFullRelay, true);
@@ -268,6 +270,9 @@ async fn a_tx_core_took_again_is_asked_for() {
 
     let asked = tokio::time::timeout(Duration::from_secs(10), async {
         loop {
+            // Past the delay of an ask by txid, without waiting for it.
+            now += 2;
+            peers.set_mock_now(now);
             heartbeat(&hub, &out_tx, &mut follow, &p).await;
             let asked = asked_txids(&drain(&mut rx));
             if !asked.is_empty() {
