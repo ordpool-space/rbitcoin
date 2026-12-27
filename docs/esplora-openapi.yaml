@@ -1534,7 +1534,7 @@ components:
         scriptpubkey_asm: { type: string }
         scriptpubkey_type:
           type: string
-          enum: [p2pkh, p2sh, p2pk, v0_p2wpkh, v0_p2wsh, v1_p2tr, op_return, multisig, unknown]
+          enum: [p2pkh, p2sh, p2pk, v0_p2wpkh, v0_p2wsh, v1_p2tr, op_return, multisig, anchor, empty, unknown]
         scriptpubkey_address: { type: string }
         value: { type: integer, description: sats }
     TxOut:

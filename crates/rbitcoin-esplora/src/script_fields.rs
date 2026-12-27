@@ -1,7 +1,8 @@
 //! Pure Esplora script → asm / type / address projection.
 //!
-//! Matches the documented Esplora API.md vin/vout script fields (not electrs-only
-//! extensions). Address is best-effort when the script is a standard pay-to form.
+//! Matches the documented Esplora API.md vin/vout script fields. The types
+//! `multisig` and `anchor` are the ones mempool's electrs adds. Address is
+//! best-effort when the script is a standard pay-to form.
 
 use bitcoin::address::Address;
 use bitcoin::script::Script;
@@ -35,7 +36,9 @@ pub fn esplora_script_fields(script: &[u8], network: Network) -> EsploraScriptFi
 
 #[doc(hidden)]
 pub fn classify_script(s: &Script) -> &'static str {
-    if s.is_p2pkh() {
+    if s.is_empty() {
+        "empty"
+    } else if s.is_p2pkh() {
         "p2pkh"
     } else if s.is_p2sh() {
         "p2sh"
@@ -49,9 +52,11 @@ pub fn classify_script(s: &Script) -> &'static str {
         "op_return"
     } else if s.is_p2pk() {
         "p2pk"
-    } else if TxoutType::of(s) == TxoutType::Multisig {
-        "multisig"
     } else {
-        "unknown"
+        match TxoutType::of(s) {
+            TxoutType::Multisig => "multisig",
+            TxoutType::Anchor => "anchor",
+            _ => "unknown",
+        }
     }
 }

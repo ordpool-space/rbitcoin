@@ -1053,6 +1053,11 @@ fn script_classes() -> Vec<(String, &'static str)> {
         (format!("51{key}0101ae"), "unknown"),
         // OP_CHECKMULTISIGVERIFY
         (format!("51{key}51af"), "unknown"),
+        // P2A, then the same program under v2 and another two-byte v1 program
+        ("51024e73".into(), "anchor"),
+        ("52024e73".into(), "unknown"),
+        ("51024e74".into(), "unknown"),
+        (String::new(), "empty"),
         ("6a026869".into(), "op_return"),
     ]
 }
