@@ -848,7 +848,13 @@ pub fn annotate_slots_from_connected_hash(
                     "invariant: non-coinbase input edge",
                 )));
             }
-            let create_fk = edge.parent;
+            let create_fk = query
+                .store()
+                .connected_row(edge.parent, height)
+                .map_err(ConfirmError::from)?
+                .ok_or(ConfirmError::Store(StoreError::Corrupt(
+                    "invariant: spend replay parent not connected",
+                )))?;
             let vout = edge.vout;
             let (off, len) = query
                 .store()

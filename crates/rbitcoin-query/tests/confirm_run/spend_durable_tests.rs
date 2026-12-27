@@ -273,6 +273,75 @@ fn zeroed_spend_slot_after_tip_seal_rejects_respend() {
     );
 }
 
+/// [`sealed_spend_chain`] plus a block that spends its last coin, with the
+/// block that creates that coin stored again under it: the stored input still
+/// names the coin's first row. Returns the store, the consensus inputs, the
+/// creating height and block, the coin and the tip's time.
+fn coin_of_a_block_stored_again() -> (
+    rbitcoin_query::testutil::TempDir,
+    Query,
+    ChainParams,
+    Milestone,
+    u32,
+    Block,
+    Txid,
+    u32,
+) {
+    let (dir, q, params, ms, h_create, _c1, create, tip_time) = sealed_spend_chain();
+    let coin = create.txdata[1].compute_txid();
+    let (mut tip, mut time) = (create.block_hash(), tip_time + 600);
+    let tx = spend_one(coin, Amount::from_sat(48_0000_0000));
+    let spend = connect_next(&q, &params, ms, h_create + 1, &mut tip, &mut time, vec![tx]);
+    let first = q.tx_fk_by_txid(coin.as_byte_array()).unwrap();
+    for _ in 0..2 {
+        q.disconnect_tip().unwrap();
+    }
+    let hash = create.block_hash().to_byte_array();
+    assert!(q.clear_archived_body(&hash).unwrap());
+    for (h, block) in [(h_create, &create), (h_create + 1, &spend)] {
+        accept_and_connect_block(&q, &params, Height(h), block, ms).unwrap();
+    }
+    assert_ne!(q.tx_fk_by_txid(coin.as_byte_array()).unwrap(), first);
+    (dir, q, params, ms, h_create, create, coin, time)
+}
+
+/// The replay marks the coin spent at the row the chain holds.
+#[test]
+fn replay_marks_a_coin_of_a_block_stored_again() {
+    let (_dir, q, params, ms, _h, _create, coin, time) = coin_of_a_block_stored_again();
+    let store = q.store().path().to_path_buf();
+    drop(q);
+
+    let q = reopen_spend_query(&store);
+    assert!(rbitcoin_query::replay_spend_annotations(&q).unwrap() >= 2);
+    assert_eq!(q.spenders(coin.as_byte_array(), 0).unwrap().len(), 1);
+    let again = "a coin of a block stored again must stay spent after the replay";
+    assert_respend_rejected(&q, &params, ms, time + 600, coin, 47_0000_0000, again);
+}
+
+/// Disconnecting the spending block frees the coin for another block, with
+/// and without a restart and replay in between.
+#[test]
+fn disconnect_frees_a_coin_of_a_block_stored_again() {
+    for restart in [false, true] {
+        let (_dir, mut q, params, ms, h, create, coin, mut time) = coin_of_a_block_stored_again();
+        if restart {
+            let store = q.store().path().to_path_buf();
+            drop(q);
+            q = reopen_spend_query(&store);
+            rbitcoin_query::replay_spend_annotations(&q).unwrap();
+        }
+        assert!(q.is_outpoint_spent(coin.as_byte_array(), 0).unwrap());
+        q.disconnect_tip().unwrap();
+        assert!(!q.is_outpoint_spent(coin.as_byte_array(), 0).unwrap());
+        let mut tip = create.block_hash();
+        let other = spend_one(coin, Amount::from_sat(47_0000_0000));
+        connect_next(&q, &params, ms, h + 1, &mut tip, &mut time, vec![other]);
+        let spenders = q.spenders(coin.as_byte_array(), 0).unwrap();
+        assert_eq!(spenders.len(), 1, "restart {restart}");
+    }
+}
+
 /// A matching last-6 window does not prove spends below it. With no marker
 /// those spends were never device-flushed.
 #[test]
