@@ -1661,8 +1661,8 @@ components:
         txid: { $ref: "#/components/schemas/Hash" }
         reason:
           type: string
-          enum: [expiry, sizelimit, reorg, block, conflict, replaced]
-          description: Core `MemPoolRemovalReason`
+          enum: [expiry, sizelimit, reorg, block, conflict, replaced, peerdropped]
+          description: Core `MemPoolRemovalReason`, or `peerdropped` when the node `--core-zmq-sequence` follows dropped it
         by:
           allOf: [{ $ref: "#/components/schemas/Hash" }]
           description: The replacing txid. Present only when `reason` is `replaced`.
