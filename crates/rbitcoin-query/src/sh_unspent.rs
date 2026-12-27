@@ -876,7 +876,7 @@ impl Query {
                 for chunk in run.chunks(SH_UNSPENT_SPENDS_STEP) {
                     for &s in chunk {
                         if self.confirmed_strong_in(s, view)? {
-                            for (parent, vout) in self.tx_prevouts_for_fk(s)? {
+                            for (parent, vout) in self.tx_prevouts_connected(s, view.height.0)? {
                                 coins.remove(parent.0, vout);
                             }
                         }
