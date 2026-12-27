@@ -301,6 +301,7 @@ fn operator_conf_and_argv() {
         "--prefill-compact",
         "--peer-mempool-sync",
         "--peer-mempool-max-mb",
+        "--core-zmq-sequence",
         "--limit-cluster-count",
         "--limit-cluster-size",
         "--min-relay-tx-fee",
@@ -673,6 +674,11 @@ fn operator_conf_and_argv() {
     ] {
         assert_eq!(ready(argv).peer_mempool_sync, want, "{argv:?}");
     }
+    assert_eq!(ready(&[]).core_zmq_sequence, None);
+    assert_eq!(
+        ready(&["--core-zmq-sequence", "127.0.0.1:28332"]).core_zmq_sequence,
+        Some("127.0.0.1:28332".parse().unwrap())
+    );
     let mut sync_conf = NodeConfig::default();
     sync_conf.apply_kv("peer_mempool_sync", "1").unwrap();
     assert!(sync_conf.peer_mempool_sync && sync_conf.peer_mempool_max_mb == 300);

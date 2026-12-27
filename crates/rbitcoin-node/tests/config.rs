@@ -875,6 +875,8 @@ fn conf_keys_parse_and_error_paths() {
         ("electrum_listen=bad\n", "electrum"),
         ("esplora_listen=bad\n", "esplora"),
         ("health_listen=bad\n", "health"),
+        ("core_zmq_sequence=\n", "core_zmq_sequence"),
+        ("core_zmq_sequence=bad\n", "core_zmq_sequence"),
         ("mempool_size_mb=0\n", "mempool"),
         ("log_level=\n", "log_level"),
         ("network=notanet\n", "network"),
