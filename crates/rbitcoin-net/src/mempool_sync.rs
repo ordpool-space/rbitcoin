@@ -198,17 +198,15 @@ fn wants_peer_mempool(hub: &ChainHub, s: &LivePeer) -> bool {
 pub(crate) fn queue_missing(hub: &ChainHub, peers: &PeerHub, txids: &[bitcoin::Txid]) {
     crate::reactor::assert_not_reactor("queue missing txs");
     let cap = hub.peer_mempool_backlog_cap();
-    let is_connect = |s: &LivePeer| {
-        (0..100).find_map(|_| {
-            let known = peers.try_session_is_connect_peer(s);
-            if known.is_none() {
-                std::thread::sleep(std::time::Duration::from_millis(1));
-            }
-            known
-        })
+    // A table is held for a lookup or an insert, never across a wait.
+    let is_connect = |s: &LivePeer| loop {
+        if let Some(known) = peers.try_session_is_connect_peer(s) {
+            return known;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(1));
     };
     for s in peers.live_peers() {
-        if !s.relay || is_connect(&s) != Some(true) {
+        if !s.relay || !is_connect(&s) {
             continue;
         }
         let mut backlog = s.mempool_sync.backlog();

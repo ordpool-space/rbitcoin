@@ -864,7 +864,7 @@ in
         type = types.nullOr types.str;
         default = null;
         example = "127.0.0.1:28332";
-        description = "Pass `--core-zmq-sequence`: a Core node's `-zmqpubsequence` address as IP:port. Transactions it reports removed leave this mempool too. ZMQ has no authentication. Null omits the flag.";
+        description = "Pass `--core-zmq-sequence`: a Core node's `-zmqpubsequence` address as IP:port. Transactions it reports removed leave this mempool too, unless this node is still broadcasting them or a descendant. ZMQ has no authentication. Null omits the flag.";
       };
 
       limitClusterCount = mkOption {

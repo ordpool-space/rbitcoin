@@ -1,3 +1,4 @@
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -7,7 +8,7 @@ use bitcoin::{OutPoint, Transaction, Txid};
 use rbitcoin_mempool::RemovalReason;
 use rbitcoin_net::chain::ChainHub;
 use rbitcoin_net::core_removals::{
-    act_on, follow_core_removals, FollowTiming, Report, Reports, MAX_REPORTS,
+    act_on, CoreRemovals, FollowTiming, Report, Reports, MAX_REPORTS,
 };
 use rbitcoin_net::peers::PeerHub;
 use rbitcoin_net::tx_relay::MempoolHub;
@@ -16,6 +17,9 @@ use rbitcoin_query::testutil::TempDir;
 
 /// Pool clock second of the hubs here.
 const POOL_T0: u64 = 1_700_000_000;
+
+/// The `stop` flag of a follower that goes on.
+static GOING: AtomicBool = AtomicBool::new(false);
 
 /// One input spending `prev`, one `OP_TRUE` output.
 fn pool_tx(prev: OutPoint) -> Transaction {
@@ -178,28 +182,29 @@ fn own_txs_still_being_broadcast_stay() {
 }
 
 /// A removal decides under the pool write lock whether a tx is still being
-/// broadcast. A mark from another thread waits for that lock, so it cannot
-/// land between the decision and the removal and be dropped with the tx.
+/// broadcast. The mark is set under the pool lock too, so it cannot land
+/// between the decision and the removal and be dropped with the tx.
 #[test]
-fn an_unbroadcast_mark_waits_for_a_removal_in_progress() {
+fn an_unbroadcast_mark_is_set_under_the_pool_lock() {
     let (dir, hub, coins) = coin_hub("core-removal-mark", 1);
     let tx = pool_tx(coins[0]);
     let txid = tx.compute_txid();
     let mp = loaded_pool(&dir, &hub, &[&tx]);
+    let writable = || mp.inner.try_write().is_ok();
     std::thread::scope(|s| {
-        let removal = mp.lock_write();
-        let (started, start) = std::sync::mpsc::channel();
-        let mark = s.spawn({
-            let mp = &mp;
-            move || {
-                started.send(()).unwrap();
-                mp.note_unbroadcast(txid);
-            }
-        });
-        start.recv().unwrap();
-        std::thread::sleep(Duration::from_millis(100));
-        assert!(!mp.is_unbroadcast(&txid), "the mark waits");
-        drop(removal);
+        // The mark cannot be stored now: it waits here with the pool locked.
+        let marks = mp.unbroadcast.lock().unwrap();
+        let mark = s.spawn(|| mp.note_unbroadcast(txid));
+        let since = Instant::now();
+        while writable() {
+            assert!(!mark.is_finished() && since.elapsed() < Duration::from_secs(10));
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        for _ in 0..50 {
+            assert!(!writable(), "the pool stays locked until the mark is set");
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        drop(marks);
         mark.join().unwrap();
     });
     assert!(mp.is_unbroadcast(&txid));
@@ -244,12 +249,12 @@ async fn a_tx_core_took_again_is_asked_for() {
     let (out_tx, mut rx) = rbitcoin_net::send_queue::peer_out_channel();
     let mut follow = rbitcoin_net::peer::PeerFollowState::new();
     let core = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let follower = tokio::spawn(follow_core_removals(
+    let follower = CoreRemovals::spawn(
         Arc::clone(&hub),
         Arc::clone(&peers),
         core.local_addr().unwrap(),
         FAST,
-    ));
+    );
     let (again, held) = (again.compute_txid(), held.compute_txid());
     let (conn, _) = core.accept().await.unwrap();
     publisher(conn, message(&sequence_body(again, b'R'), 0)).await;
@@ -285,7 +290,7 @@ async fn a_tx_core_took_again_is_asked_for() {
     .expect("the missing tx is asked for");
     assert_eq!(asked, [again.to_byte_array()]);
     assert!(other.mempool_sync.backlog().is_empty());
-    follower.abort();
+    drop(follower);
 }
 
 /// A mark that comes after the removal is not recorded: nothing would clear it
@@ -338,6 +343,7 @@ fn a_replacement_reported_ahead_is_recorded_as_one() {
         &hub,
         &PeerHub::new(),
         &reports.take_until(t0 - Duration::from_secs(1)),
+        &GOING,
     );
     assert!(
         mp.contains(&old.compute_txid()),
@@ -347,7 +353,7 @@ fn a_replacement_reported_ahead_is_recorded_as_one() {
         .expect("replaces");
     let due = reports.take_until(t0);
     assert_eq!(due.len(), 2);
-    act_on(&hub, &PeerHub::new(), &due);
+    act_on(&hub, &PeerHub::new(), &due, &GOING);
 
     let rows = mp.removed_rows().rows;
     assert_eq!(rows.len(), 1);
@@ -374,7 +380,7 @@ fn a_tx_that_arrives_after_its_removal_leaves() {
     assert!(reports.note(t0, late.compute_txid(), Report::Removed));
     mp.admit_from(&late, TxOrigin::Relay(None))
         .expect("arrives");
-    act_on(&hub, &PeerHub::new(), &reports.take_until(t0));
+    act_on(&hub, &PeerHub::new(), &reports.take_until(t0), &GOING);
     assert_eq!(removed(&mp), [(late.compute_txid(), "peerdropped")]);
 }
 
@@ -432,12 +438,12 @@ async fn follower_applies_removals_and_reconnects() {
     let mp = loaded_pool(&dir, &hub, &txs.each_ref());
     let mut announces = mp.subscribe_announces();
     let core = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let follower = tokio::spawn(follow_core_removals(
+    let follower = CoreRemovals::spawn(
         Arc::new(hub),
         PeerHub::new(),
         core.local_addr().unwrap(),
         FAST,
-    ));
+    );
 
     for (gone, number) in [(first, 7), (second, 0)] {
         let (conn, _) = tokio::time::timeout(Duration::from_secs(10), core.accept())
@@ -459,5 +465,105 @@ async fn follower_applies_removals_and_reconnects() {
     }
     assert!(mp.contains(&added));
     assert!(!follower.is_finished(), "a closed connection is retried");
-    follower.abort();
+    drop(follower);
+}
+
+/// The next fee and tx list requests must not be answered from a snapshot
+/// that still holds the dropped tx.
+#[test]
+fn a_removal_outdates_the_published_snapshots() {
+    let (dir, hub, coins) = coin_hub("core-removal-snapshots", 1);
+    let tx = pool_tx(coins[0]);
+    let mp = loaded_pool(&dir, &hub, &[&tx]);
+    let clean = || {
+        mp.fee_dirty.store(false, Ordering::Release);
+        mp.tx_snap_dirty.store(false, Ordering::Release);
+    };
+    let dirty = || {
+        (
+            mp.fee_dirty.load(Ordering::Acquire),
+            mp.tx_snap_dirty.load(Ordering::Acquire),
+        )
+    };
+    clean();
+    assert_eq!(mp.remove_core_dropped(&Txid::from_byte_array([9; 32])), 0);
+    assert_eq!(dirty(), (false, false), "nothing left");
+    assert_eq!(mp.remove_core_dropped(&tx.compute_txid()), 1);
+    assert_eq!(dirty(), (true, true));
+}
+
+/// A removal job outlives the task that started it. A stop waits for it, and
+/// it leaves the reports it has not come to.
+#[tokio::test]
+async fn a_stop_waits_for_the_running_job() {
+    use crate::zmq_sequence::{message, publisher};
+    let (dir, hub, coins) = coin_hub("core-removal-stop", 2);
+    let txs = [0, 1].map(|i| pool_tx(coins[i]));
+    let mp = loaded_pool(&dir, &hub, &txs.each_ref());
+    let core = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let (release, released) = std::sync::mpsc::channel::<()>();
+    let (hold, held) = tokio::sync::oneshot::channel();
+    let holder = std::thread::spawn({
+        let mp = Arc::clone(&mp);
+        move || {
+            let _marks = mp.unbroadcast.lock().unwrap();
+            hold.send(()).unwrap();
+            let _ = released.recv();
+        }
+    });
+    held.await.unwrap();
+    let follower = CoreRemovals::spawn(
+        Arc::new(hub),
+        PeerHub::new(),
+        core.local_addr().unwrap(),
+        FAST,
+    );
+    let (conn, _) = core.accept().await.unwrap();
+    let stream = txs
+        .iter()
+        .zip(0..)
+        .flat_map(|(tx, n)| message(&sequence_body(tx.compute_txid(), b'R'), n))
+        .collect();
+    publisher(conn, stream).await;
+    tokio::time::timeout(Duration::from_secs(10), async {
+        // The job holds the pool while it waits for the marks.
+        while mp.inner.try_write().is_ok() {
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+    })
+    .await
+    .expect("the job runs");
+
+    let mut stop = std::pin::pin!(follower.shutdown());
+    tokio::time::timeout(Duration::from_millis(100), &mut stop)
+        .await
+        .expect_err("the job still runs");
+    release.send(()).unwrap();
+    tokio::time::timeout(Duration::from_secs(10), stop)
+        .await
+        .expect("the job ends");
+    holder.join().unwrap();
+    assert!(mp.contains(&txs[1].compute_txid()), "left for good");
+}
+
+/// Whether a peer is a `--connect` one can be unknown for a while. The tx is
+/// asked for all the same: Core reports it once.
+#[test]
+fn a_busy_connect_table_does_not_lose_an_added_tx() {
+    let (dir, hub, _) = coin_hub("core-removal-busy", 1);
+    loaded_pool(&dir, &hub, &[]);
+    let peers = PeerHub::new();
+    peers.set_connect_hosts(vec!["core.example:18444".into()], 18444);
+    let p = crate::mempool_sync::named_peer(&peers, 1, "core.example", 18444);
+    let names = rbitcoin_net::netaddr::hold_name_table();
+    std::thread::scope(|s| {
+        let job = s.spawn(|| {
+            let lacking = Txid::from_byte_array([9; 32]);
+            act_on(&hub, &peers, &[(lacking, Report::Added)], &GOING);
+        });
+        std::thread::sleep(Duration::from_millis(300));
+        drop(names);
+        job.join().unwrap();
+    });
+    assert_eq!(p.mempool_sync.backlog().len(), 1);
 }
