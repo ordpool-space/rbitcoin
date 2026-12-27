@@ -11044,7 +11044,15 @@ impl MempoolHub {
     /// import). Admits use [`AdmitUnbroadcast::Record`] so the mark is written
     /// under the commit lock.
     pub fn note_unbroadcast(&self, txid: Txid) {
-        self.unbroadcast.lock().unwrap().live.insert(txid);
+        {
+            // A removal keeps an unbroadcast tx, and decides that under the
+            // write lock.
+            let pool = self.inner.read().unwrap();
+            if !pool.graph.contains(&txid) {
+                return;
+            }
+            self.unbroadcast.lock().unwrap().live.insert(txid);
+        }
         self.persist_unbroadcast();
         // A peer whose own relay flag is off may have read the accept-time
         // release before this note and skipped it. The note itself queues the
