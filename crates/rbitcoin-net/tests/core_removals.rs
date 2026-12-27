@@ -1,12 +1,17 @@
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
+use crate::Admit;
 use bitcoin::hashes::Hash;
 use bitcoin::{OutPoint, Transaction, Txid};
+use rbitcoin_mempool::RemovalReason;
 use rbitcoin_net::chain::ChainHub;
-use rbitcoin_net::core_removals::{follow_core_removals, FollowTiming};
+use rbitcoin_net::core_removals::{
+    act_on, follow_core_removals, FollowTiming, Report, Reports, MAX_REPORTS,
+};
 use rbitcoin_net::peers::PeerHub;
 use rbitcoin_net::tx_relay::MempoolHub;
+use rbitcoin_net::TxOrigin;
 use rbitcoin_query::testutil::TempDir;
 
 /// Pool clock second of the hubs here.
@@ -212,7 +217,7 @@ fn sequence_body(txid: Txid, label: u8) -> Vec<u8> {
 
 const FAST: FollowTiming = FollowTiming {
     retry: Duration::from_millis(1),
-    ask_after: Duration::from_millis(1),
+    settle: Duration::from_millis(1),
 };
 
 /// Core takes a dropped tx again and does not announce it to a peer it
@@ -227,7 +232,7 @@ async fn a_tx_core_took_again_is_asked_for() {
     let (dir, hub, coins) = coin_hub("core-removal-again", 2);
     let again = pool_tx(coins[0]);
     let held = pool_tx(coins[1]);
-    let _mp = loaded_pool(&dir, &hub, &[&again, &held]);
+    let mp = loaded_pool(&dir, &hub, &[&again, &held]);
     let hub = Arc::new(hub);
     let peers = PeerHub::new();
     let p = connect_peer(&peers, 1);
@@ -243,12 +248,21 @@ async fn a_tx_core_took_again_is_asked_for() {
         core.local_addr().unwrap(),
         FAST,
     ));
-    let (conn, _) = core.accept().await.unwrap();
     let (again, held) = (again.compute_txid(), held.compute_txid());
-    let stream = [(again, b'R'), (held, b'A'), (again, b'A')]
+    let (conn, _) = core.accept().await.unwrap();
+    publisher(conn, message(&sequence_body(again, b'R'), 0)).await;
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while mp.contains(&again) {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("the removal is applied");
+    let (conn, _) = core.accept().await.unwrap();
+    let stream = [held, again]
         .iter()
         .zip(0..)
-        .flat_map(|((txid, label), n)| message(&sequence_body(*txid, *label), n))
+        .flat_map(|(txid, n)| message(&sequence_body(*txid, b'A'), n))
         .collect();
     publisher(conn, stream).await;
 
@@ -280,6 +294,126 @@ fn a_tx_that_left_the_pool_is_not_marked_unbroadcast() {
     assert_eq!(mp.remove_core_dropped(&txid), 1);
     mp.note_unbroadcast(txid);
     assert!(!mp.is_unbroadcast(&txid));
+}
+
+/// A dropped tx stays while a descendant is still being broadcast from here:
+/// the child may be the fee bump that brings its parent back.
+#[test]
+fn a_parent_of_an_own_broadcast_stays() {
+    let (dir, hub, coins) = coin_hub("core-removal-own-child", 1);
+    let parent = pool_tx(coins[0]);
+    let child = pool_tx(OutPoint::new(parent.compute_txid(), 0));
+    let own = pool_tx(OutPoint::new(child.compute_txid(), 0));
+    let mp = loaded_pool(&dir, &hub, &[&parent, &child, &own]);
+    mp.note_unbroadcast(own.compute_txid());
+
+    assert_eq!(mp.remove_core_dropped(&parent.compute_txid()), 0);
+    for tx in [&parent, &child, &own] {
+        assert!(mp.contains(&tx.compute_txid()));
+    }
+    assert!(removed(&mp).is_empty());
+}
+
+/// Core reports a replacement as the old tx removed and the new one added,
+/// before it announces the new one. The old tx stays until the new one is
+/// here, which then replaces it, and the pool records who replaced it.
+#[test]
+fn a_replacement_reported_ahead_is_recorded_as_one() {
+    let (dir, hub, coins) = coin_hub("core-removal-rbf", 1);
+    let old = pool_tx(coins[0]);
+    let mut new = old.clone();
+    new.output[0].value = bitcoin::Amount::from_sat(500_000);
+    let mp = loaded_pool(&dir, &hub, &[&old]);
+    let mut reports = Reports::default();
+    let t0 = Instant::now();
+    assert!(reports.note(t0, old.compute_txid(), Report::Removed));
+    assert!(reports.note(t0, new.compute_txid(), Report::Added));
+
+    act_on(
+        &hub,
+        &PeerHub::new(),
+        &reports.take_until(t0 - Duration::from_secs(1)),
+    );
+    assert!(
+        mp.contains(&old.compute_txid()),
+        "waits for the replacement"
+    );
+    mp.admit_from(&new, TxOrigin::Relay(None))
+        .expect("replaces");
+    let due = reports.take_until(t0);
+    assert_eq!(due.len(), 2);
+    act_on(&hub, &PeerHub::new(), &due);
+
+    let rows = mp.removed_rows().rows;
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].txid, old.compute_txid());
+    assert_eq!(
+        rows[0].reason,
+        RemovalReason::Replaced {
+            by: new.compute_txid()
+        }
+    );
+    assert!(mp.contains(&new.compute_txid()));
+}
+
+/// A tx reported removed while it was still on its way here leaves once its
+/// report is due.
+#[test]
+fn a_tx_that_arrives_after_its_removal_leaves() {
+    let (dir, hub, coins) = coin_hub("core-removal-early", 1);
+    let mut late = pool_tx(coins[0]);
+    late.output[0].value = bitcoin::Amount::from_sat(500_000);
+    let mp = loaded_pool(&dir, &hub, &[]);
+    let mut reports = Reports::default();
+    let t0 = Instant::now();
+    assert!(reports.note(t0, late.compute_txid(), Report::Removed));
+    mp.admit_from(&late, TxOrigin::Relay(None))
+        .expect("arrives");
+    act_on(&hub, &PeerHub::new(), &reports.take_until(t0));
+    assert_eq!(removed(&mp), [(late.compute_txid(), "peerdropped")]);
+}
+
+/// Only the last report about a tx counts, at its own time, and one that
+/// finds no room cancels the earlier one instead of leaving it to be applied.
+#[test]
+fn the_last_report_about_a_tx_counts() {
+    let txid = |n: u64| {
+        let mut b = [0u8; 32];
+        b[..8].copy_from_slice(&n.to_le_bytes());
+        Txid::from_byte_array(b)
+    };
+    let t0 = Instant::now();
+    let t1 = t0 + Duration::from_secs(1);
+    let mut reports = Reports::default();
+    assert!(reports.note(t0, txid(1), Report::Removed));
+    assert!(reports.note(t0, txid(2), Report::Added));
+    assert!(reports.note(t1, txid(1), Report::Added));
+    assert!(reports.note(t1, txid(2), Report::Removed));
+    assert_eq!(reports.take_until(t0), []);
+    assert_eq!(
+        reports.take_until(t1),
+        [(txid(1), Report::Added), (txid(2), Report::Removed)]
+    );
+    assert_eq!(reports.take_until(t1), []);
+
+    for n in 0..MAX_REPORTS as u64 {
+        assert!(reports.note(t0, txid(n), Report::Removed));
+    }
+    assert!(!reports.note(t0, txid(7), Report::Added));
+    let due = reports.take_until(t0);
+    assert_eq!(due.len(), MAX_REPORTS - 1);
+    assert!(due.iter().all(|(t, _)| *t != txid(7)));
+    assert!(reports.note(t0, txid(7), Report::Added), "room again");
+}
+
+/// A quiet topic is normal, so only keepalive notices a host that vanished.
+#[tokio::test]
+async fn the_connection_has_keepalive() {
+    let core = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let conn = rbitcoin_net::core_removals::connect(core.local_addr().unwrap())
+        .await
+        .unwrap();
+    assert!(socket2::SockRef::from(&conn).keepalive().unwrap());
 }
 
 /// The follower applies each reported removal, ignores an added tx, and
