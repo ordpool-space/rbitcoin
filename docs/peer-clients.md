@@ -200,7 +200,7 @@ peer**. Copying that would mean reintroducing a coins view.
   Making SH wait on Class A would regress tip-accept.
 - **Hornet UTXO LSM / speculative out-of-order apply.** Conflicts with
   “Class A never leads tip.”
-- **satd MCP, TUI, policy DSL, Core `-prune`, AssumeUTXO, ZMQ.** Non-goals
+- **satd MCP, TUI, policy DSL, Core `-prune`, AssumeUTXO, a ZMQ publisher.** Non-goals
   or later ([`quality.md`](./quality.md) Won't fix / [`COMPAT.md`](../COMPAT.md)).
   `--prune-seqsigwit` drops witness bytes outside its keep window (default 288).
   `txout` stays. AssumeUTXO is meaningless without a UTXO set.
