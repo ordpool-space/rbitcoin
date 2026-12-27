@@ -26,7 +26,12 @@ fn sync_hub(label: &str, flag: bool) -> (rbitcoin_query::testutil::TempDir, Chai
     (dir, hub)
 }
 
-fn peer(peers: &Arc<PeerHub>, port: u16, conn: PeerConnType, relay: bool) -> Arc<LivePeer> {
+pub(crate) fn peer(
+    peers: &Arc<PeerHub>,
+    port: u16,
+    conn: PeerConnType,
+    relay: bool,
+) -> Arc<LivePeer> {
     let p = txid_peer(peers, port, conn, relay);
     p.set_wtxid_relay();
     p
@@ -82,7 +87,7 @@ fn named_peer(peers: &Arc<PeerHub>, id: u16, host: &str, port: u16) -> Arc<LiveP
 }
 
 /// A `--connect` peer: a manual connection to an address `--connect` names.
-fn connect_peer(peers: &Arc<PeerHub>, port: u16) -> Arc<LivePeer> {
+pub(crate) fn connect_peer(peers: &Arc<PeerHub>, port: u16) -> Arc<LivePeer> {
     add_connect_addr(peers, port);
     peer(peers, port, PeerConnType::Manual, true)
 }
@@ -93,7 +98,12 @@ fn connect_txid_peer(peers: &Arc<PeerHub>, port: u16) -> Arc<LivePeer> {
     txid_peer(peers, port, PeerConnType::Manual, true)
 }
 
-async fn heartbeat(hub: &ChainHub, out_tx: &PeerOutTx, follow: &mut PeerFollowState, p: &LivePeer) {
+pub(crate) async fn heartbeat(
+    hub: &ChainHub,
+    out_tx: &PeerOutTx,
+    follow: &mut PeerFollowState,
+    p: &LivePeer,
+) {
     on_heartbeat(
         hub,
         out_tx,
@@ -109,7 +119,7 @@ async fn heartbeat(hub: &ChainHub, out_tx: &PeerOutTx, follow: &mut PeerFollowSt
     .unwrap();
 }
 
-fn drain(rx: &mut PeerOutRx) -> Vec<NetworkMessage> {
+pub(crate) fn drain(rx: &mut PeerOutRx) -> Vec<NetworkMessage> {
     let mut out = Vec::new();
     while let Ok(m) = rx.try_recv() {
         out.push(m.expect_msg());
@@ -138,7 +148,7 @@ fn asked(msgs: &[NetworkMessage]) -> Vec<[u8; 32]> {
         .collect()
 }
 
-fn asked_txids(msgs: &[NetworkMessage]) -> Vec<[u8; 32]> {
+pub(crate) fn asked_txids(msgs: &[NetworkMessage]) -> Vec<[u8; 32]> {
     msgs.iter()
         .filter_map(|m| match m {
             NetworkMessage::GetData(v) => Some(v),
