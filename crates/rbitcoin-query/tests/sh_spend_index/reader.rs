@@ -1453,8 +1453,9 @@ fn deep_cursors_follow_the_join_across_a_reorg_and_back() {
 
 /// A damaged block X leaves the best chain with the block Y above it, X's
 /// body is dropped and fetched again, and both connect: X has new fks, above
-/// the ones Y kept. Every cursor, in both orders, still gives the joined
-/// page.
+/// the ones Y kept. Y spends a coin of X, whose old row its input names.
+/// Every cursor, in both orders, still gives the joined page, and the
+/// unpaged reads give the join.
 #[test]
 fn deep_cursors_follow_the_join_over_a_block_stored_again() {
     let (_dir, q) = new_query("shsr-deep-stored-again");
@@ -1466,7 +1467,7 @@ fn deep_cursors_follow_the_join_over_a_block_stored_again() {
     let hx = g.block(&q, &x_txs);
     let x = fixture_header(hx, g.nonce, prev_fk, Some(prev_hash), &x_txs);
     assert_eq!((hx, x.hash), (h + 1, g.tip.unwrap().2));
-    let hy = g.spend(&q, &[coins[2], coins[3]], 1);
+    let hy = g.spend(&q, &[coins[2], coins[3], x_txs[1].tx.txid], 1);
     let y_hash = g.tip.unwrap().2;
     let y_fks = q.block_tx_fks(Height(hy)).unwrap();
 
@@ -1482,11 +1483,13 @@ fn deep_cursors_follow_the_join_over_a_block_stored_again() {
     for k in [1, 2, 5] {
         assert_every_cursor_is_join(&q, k);
     }
+    assert_unpaged_is_join(&q, A);
     // A block on top, at fks above both.
     g.spend(&q, &[coins[4]], 1);
     for k in [1, 2, 5] {
         assert_every_cursor_is_join(&q, k);
     }
+    assert_unpaged_is_join(&q, A);
     assert_lists_are_the_rows(&q);
 }
 

@@ -1677,7 +1677,7 @@ impl Query {
             if !self.confirmed_strong_in(spender, view)? {
                 continue;
             }
-            for (parent, vout) in self.tx_prevouts_for_fk(spender)? {
+            for (parent, vout) in self.tx_prevouts_connected(spender, view.height.0)? {
                 if let Some(&i) = at.get(&(parent, vout)) {
                     per_out[i].push(spender);
                 }

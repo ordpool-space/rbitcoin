@@ -4805,6 +4805,24 @@ impl Query {
         inputs.get(i as usize).cloned().ok_or(StoreError::NotFound)
     }
 
+    /// [`Self::tx_prevouts_for_fk`] of a tx confirmed at or below `height`,
+    /// each parent as the row the chain holds: a stored input keeps the row
+    /// its parent had, and a parent's block stored again has a new one.
+    pub(crate) fn tx_prevouts_connected(
+        &self,
+        fk: Fk,
+        height: u32,
+    ) -> Result<Vec<(Fk, u32)>, QueryError> {
+        let mut prevouts = self.tx_prevouts_for_fk(fk)?;
+        for (parent, _) in prevouts.iter_mut().filter(|(p, _)| !p.is_null()) {
+            *parent = self
+                .store
+                .connected_row(*parent, height)?
+                .ok_or(StoreError::Corrupt("invariant: spent parent not connected"))?;
+        }
+        Ok(prevouts)
+    }
+
     pub fn tx_prevouts_for_fk(&self, fk: Fk) -> Result<Vec<(Fk, u32)>, QueryError> {
         match self.store.get_tx_meta_and_prevouts(fk) {
             Ok((_, prevs)) => Ok(prevs),
