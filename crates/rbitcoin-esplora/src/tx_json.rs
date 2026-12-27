@@ -731,7 +731,9 @@ pub fn block_hash_hex(hash: &[u8; 32]) -> String {
 
 /// electrs `get_innerscripts`: redeem only for P2SH; witness script only for
 /// P2WSH (or a P2SH redeem that is P2WSH); Taproot leaf is the second-to-last
-/// witness item after a trailing annex (`0x50`). Unknown prevout emits neither.
+/// witness item after a trailing annex (`0x50`), only for a P2TR prevout:
+/// BIP341 leaves a v1 program in P2SH unencumbered. Unknown prevout emits
+/// neither.
 #[doc(hidden)]
 pub fn attach_inner_scripts(
     vin_obj: &mut Value,
@@ -750,13 +752,10 @@ pub fn attach_inner_scripts(
             vin_obj["inner_redeemscript_asm"] = Value::String(asm);
         }
     }
-    let nested = redeem
-        .map(bitcoin::Script::from_bytes)
-        .filter(|s| s.is_witness_program());
-    let program = nested.unwrap_or(prev);
+    let program = redeem.map_or(prev, bitcoin::Script::from_bytes);
     let leaf = if program.is_p2wsh() {
         witness.last().map(Vec::as_slice)
-    } else if program.is_p2tr() {
+    } else if prev.is_p2tr() {
         tapscript_leaf(witness)
     } else {
         None
@@ -770,7 +769,7 @@ pub fn attach_inner_scripts(
 
 #[doc(hidden)]
 pub fn script_asm(bytes: &[u8]) -> Option<String> {
-    if bytes.is_empty() || bytes.len() > 10_000 {
+    if bytes.is_empty() {
         return None;
     }
     Some(bitcoin::Script::from_bytes(bytes).to_asm_string())
