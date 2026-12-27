@@ -4,7 +4,8 @@ use std::time::Duration;
 use bitcoin::hashes::Hash;
 use bitcoin::{OutPoint, Transaction, Txid};
 use rbitcoin_net::chain::ChainHub;
-use rbitcoin_net::core_removals::follow_core_removals;
+use rbitcoin_net::core_removals::{follow_core_removals, FollowTiming};
+use rbitcoin_net::peers::PeerHub;
 use rbitcoin_net::tx_relay::MempoolHub;
 use rbitcoin_query::testutil::TempDir;
 
@@ -180,6 +181,65 @@ fn sequence_body(txid: Txid, label: u8) -> Vec<u8> {
     b
 }
 
+const FAST: FollowTiming = FollowTiming {
+    retry: Duration::from_millis(1),
+    ask_after: Duration::from_millis(1),
+};
+
+/// Core takes a dropped tx again and does not announce it to a peer it
+/// announced it to before. The follower asks the `--connect` peer for a
+/// reported tx the pool lacks, and not for one it has. An addrman peer is not
+/// asked.
+#[tokio::test]
+async fn a_tx_core_took_again_is_asked_for() {
+    use crate::mempool_sync::{asked_txids, connect_peer, drain, heartbeat, peer};
+    use crate::zmq_sequence::{message, publisher};
+    use rbitcoin_net::peers::PeerConnType;
+    let (dir, hub, coins) = coin_hub("core-removal-again", 2);
+    let again = pool_tx(coins[0]);
+    let held = pool_tx(coins[1]);
+    let _mp = loaded_pool(&dir, &hub, &[&again, &held]);
+    let hub = Arc::new(hub);
+    let peers = PeerHub::new();
+    let p = connect_peer(&peers, 1);
+    p.mark_handshake_complete();
+    let other = peer(&peers, 2, PeerConnType::OutboundFullRelay, true);
+    other.mark_handshake_complete();
+    let (out_tx, mut rx) = rbitcoin_net::send_queue::peer_out_channel();
+    let mut follow = rbitcoin_net::peer::PeerFollowState::new();
+    let core = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let follower = tokio::spawn(follow_core_removals(
+        Arc::clone(&hub),
+        Arc::clone(&peers),
+        core.local_addr().unwrap(),
+        FAST,
+    ));
+    let (conn, _) = core.accept().await.unwrap();
+    let (again, held) = (again.compute_txid(), held.compute_txid());
+    let stream = [(again, b'R'), (held, b'A'), (again, b'A')]
+        .iter()
+        .zip(0..)
+        .flat_map(|((txid, label), n)| message(&sequence_body(*txid, *label), n))
+        .collect();
+    publisher(conn, stream).await;
+
+    let asked = tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            heartbeat(&hub, &out_tx, &mut follow, &p).await;
+            let asked = asked_txids(&drain(&mut rx));
+            if !asked.is_empty() {
+                return asked;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("the missing tx is asked for");
+    assert_eq!(asked, [again.to_byte_array()]);
+    assert!(other.mempool_sync.backlog().is_empty());
+    follower.abort();
+}
+
 /// The follower applies each reported removal, ignores an added tx, and
 /// connects again when Core goes away, where the message numbers start over.
 #[tokio::test]
@@ -192,9 +252,10 @@ async fn follower_applies_removals_and_reconnects() {
     let mut announces = mp.subscribe_announces();
     let core = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let follower = tokio::spawn(follow_core_removals(
-        Arc::clone(&mp),
+        Arc::new(hub),
+        PeerHub::new(),
         core.local_addr().unwrap(),
-        Duration::from_millis(1),
+        FAST,
     ));
 
     for (gone, number) in [(first, 7), (second, 0)] {
