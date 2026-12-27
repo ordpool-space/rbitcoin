@@ -2050,47 +2050,50 @@ async fn two_notfounds_answering_one_ask_remove_nothing() {
 #[tokio::test]
 async fn notfound_while_the_peer_is_a_block_ahead_removes_nothing() {
     use rbitcoin_net::mempool_sync::LIVENESS_SWEEP_SECS;
-    let mut now = POOL_T0;
-    let (dir, hub, coins) = coin_hub("mempool-liveness-peer-ahead", 1);
-    let gone = pool_tx(coins[0]);
-    load_pool(&dir, &hub, &[(&gone, POOL_T0 - 10_000)], now);
-    let mp = Arc::clone(hub.mempool().unwrap());
-    let peers = PeerHub::new();
-    peers.set_mock_now(now);
-    let p = connect_peer(&peers, 1);
-    p.mark_handshake_complete();
-    let block = rbitcoin_consensus::mine_regtest_paying(
-        hub.tip_hash().unwrap(),
-        hub.tip_header().unwrap().time + 1,
-        hub.tip_height().unwrap() + 1,
-        bitcoin::ScriptBuf::from_bytes(vec![0x51]),
-        Vec::new(),
-    );
-    p.note_best_known_with_work(block.block_hash(), block.header.work());
-    assert!(!hub.is_connected(&block.block_hash()));
+    for reports in [false, true] {
+        let mut now = POOL_T0;
+        let (dir, hub, coins) = coin_hub(&format!("mempool-liveness-peer-ahead-{reports}"), 1);
+        let gone = pool_tx(coins[0]);
+        load_pool(&dir, &hub, &[(&gone, POOL_T0 - 10_000)], now);
+        let mp = Arc::clone(hub.mempool().unwrap());
+        mp.core_reports.set_live(reports);
+        let peers = PeerHub::new();
+        peers.set_mock_now(now);
+        let p = connect_peer(&peers, 1);
+        p.mark_handshake_complete();
+        let block = rbitcoin_consensus::mine_regtest_paying(
+            hub.tip_hash().unwrap(),
+            hub.tip_header().unwrap().time + 1,
+            hub.tip_height().unwrap() + 1,
+            bitcoin::ScriptBuf::from_bytes(vec![0x51]),
+            Vec::new(),
+        );
+        p.note_best_known_with_work(block.block_hash(), block.header.work());
+        assert!(!hub.is_connected(&block.block_hash()));
 
-    ask_twice(&hub, &mp, &mut now, &p, &gone, &[]).await;
-    rbitcoin_net::peer::on_notfound(&hub, Some(&p), &inv(&[wtx(&gone)]));
-    assert!(
-        mp.contains(&gone.compute_txid()),
-        "the peer is a block ahead: nothing removed"
-    );
-    assert_eq!(
-        p.mempool_sync.liveness().strikes(),
-        0,
-        "the next sweep decides again"
-    );
+        ask_twice(&hub, &mp, &mut now, &p, &gone, &[]).await;
+        rbitcoin_net::peer::on_notfound(&hub, Some(&p), &inv(&[wtx(&gone)]));
+        assert!(
+            mp.contains(&gone.compute_txid()),
+            "the peer is a block ahead: nothing removed"
+        );
+        assert_eq!(
+            p.mempool_sync.liveness().strikes(),
+            0,
+            "the next sweep decides again"
+        );
 
-    hub.accept_block(block.clone()).unwrap();
-    assert!(hub.is_connected(&block.block_hash()));
-    now = POOL_T0 + LIVENESS_SWEEP_SECS;
-    set_now(&mp, now);
-    ask_twice(&hub, &mp, &mut now, &p, &gone, &[]).await;
-    rbitcoin_net::peer::on_notfound(&hub, Some(&p), &inv(&[wtx(&gone)]));
-    assert!(
-        !mp.contains(&gone.compute_txid()),
-        "with the block connected, the second notfound removes"
-    );
+        hub.accept_block(block.clone()).unwrap();
+        assert!(hub.is_connected(&block.block_hash()));
+        now = POOL_T0 + LIVENESS_SWEEP_SECS;
+        set_now(&mp, now);
+        ask_twice(&hub, &mp, &mut now, &p, &gone, &[]).await;
+        rbitcoin_net::peer::on_notfound(&hub, Some(&p), &inv(&[wtx(&gone)]));
+        assert!(
+            !mp.contains(&gone.compute_txid()),
+            "with the block connected, the second notfound removes"
+        );
+    }
 }
 
 /// Core leaves a tx below the feefilter it was sent out of its `mempool`
@@ -2735,4 +2738,255 @@ async fn asked_tx_is_not_unsolicited_when_relay_goes_off() {
             .unwrap();
         assert_eq!(follow.ban_score, score);
     }
+}
+
+impl Fan {
+    /// Core reports the pool's changes from here on.
+    fn reports_arrive(&self) {
+        self.mp.core_reports.follow();
+        self.mp.core_reports.set_live(true);
+    }
+
+    /// The reply lists the whole pool and the comparison ends.
+    async fn compare_whole(&mut self) {
+        use rbitcoin_net::mempool_sync::LIVENESS_REPLY_WAIT_SECS;
+        self.list(0..self.hashes.len()).await;
+        assert!(self.beat(LIVENESS_REPLY_WAIT_SECS).await.is_empty());
+        assert!(self.beat(1).await.is_empty());
+        assert!(!self.hub.mempool_peer_check_pending(), "checked");
+    }
+}
+
+/// While Core reports removals, a comparison needs a reason: a gap in the
+/// reports, at the earliest [`LIVENESS_SWEEP_SECS`] after the last one and
+/// once for several gaps, or a day without any. Once the reports stop, the
+/// comparisons repeat.
+///
+/// [`LIVENESS_SWEEP_SECS`]: rbitcoin_net::mempool_sync::LIVENESS_SWEEP_SECS
+#[tokio::test]
+async fn reported_pool_is_compared_after_a_gap_and_once_a_day() {
+    use rbitcoin_net::mempool_sync::{
+        LIVENESS_IDLE_SWEEP_SECS, LIVENESS_REPLY_WAIT_SECS, LIVENESS_SWEEP_SECS,
+    };
+    let compared = LIVENESS_REPLY_WAIT_SECS + 1;
+    let mut f = Fan::new("mempool-reports-gap", 3).await;
+    f.reports_arrive();
+    f.compare_whole().await;
+    assert!(f.beat(LIVENESS_SWEEP_SECS).await.is_empty(), "no reason");
+
+    f.mp.core_reports.note_gap();
+    assert_eq!(mempool_requests(&f.beat(1).await), 1, "after a gap");
+    f.compare_whole().await;
+    f.mp.core_reports.note_gap();
+    f.mp.core_reports.note_gap();
+    let left = LIVENESS_SWEEP_SECS - compared;
+    assert!(f.beat(left - 1).await.is_empty(), "the least gap holds");
+    assert_eq!(mempool_requests(&f.beat(1).await), 1, "one for two gaps");
+    f.compare_whole().await;
+
+    let left = LIVENESS_IDLE_SWEEP_SECS - compared;
+    assert!(f.beat(left - 1).await.is_empty(), "less than a day");
+    assert_eq!(mempool_requests(&f.beat(1).await), 1, "a day");
+    f.compare_whole().await;
+
+    f.mp.core_reports.set_live(false);
+    let left = LIVENESS_SWEEP_SECS - compared;
+    assert_eq!(mempool_requests(&f.beat(left).await), 1, "reports stopped");
+}
+
+/// A gap during a comparison is not covered by it: another one follows.
+#[tokio::test]
+async fn gap_during_a_comparison_brings_one_more() {
+    use rbitcoin_net::mempool_sync::LIVENESS_SWEEP_SECS;
+    let mut f = Fan::new("mempool-reports-gap-open", 3).await;
+    f.reports_arrive();
+    f.mp.core_reports.note_gap();
+    f.compare_whole().await;
+    assert_eq!(mempool_requests(&f.beat(LIVENESS_SWEEP_SECS).await), 1);
+    f.compare_whole().await;
+    assert!(f.beat(LIVENESS_SWEEP_SECS).await.is_empty());
+}
+
+/// A comparison that did not run to its end is repeated although Core
+/// reports removals: a partial reply, and an ask the peer did not answer.
+#[tokio::test]
+async fn unfinished_comparison_is_repeated_while_reports_arrive() {
+    use rbitcoin_net::mempool_sync::{
+        LIVENESS_BATCH, LIVENESS_IDLE_SWEEP_SECS, LIVENESS_REPLY_TIMEOUT_SECS,
+        LIVENESS_REPLY_WAIT_SECS, LIVENESS_SWEEP_SECS,
+    };
+    let n = 2 * LIVENESS_BATCH + 2;
+    let mut f = Fan::new("mempool-reports-unfinished", n).await;
+    f.reports_arrive();
+    assert!(f.beat(LIVENESS_REPLY_WAIT_SECS).await.is_empty(), "partial");
+    let left = LIVENESS_SWEEP_SECS - LIVENESS_REPLY_WAIT_SECS;
+    assert_eq!(mempool_requests(&f.beat(left).await), 1, "after a part");
+
+    f.list(0..n - 1).await;
+    let msgs = f.beat(LIVENESS_REPLY_WAIT_SECS).await;
+    assert_eq!(asked(&msgs), vec![f.hashes[n - 1]]);
+    assert!(f.beat(LIVENESS_REPLY_TIMEOUT_SECS).await.is_empty());
+    let left = left - LIVENESS_REPLY_TIMEOUT_SECS;
+    assert_eq!(mempool_requests(&f.beat(left).await), 1, "after silence");
+
+    // A part again after a comparison that ran to its end, with no gap.
+    f.compare_whole().await;
+    assert_eq!(mempool_requests(&f.beat(LIVENESS_IDLE_SWEEP_SECS).await), 1);
+    assert!(f.beat(LIVENESS_REPLY_WAIT_SECS).await.is_empty(), "partial");
+    let left = LIVENESS_SWEEP_SECS - LIVENESS_REPLY_WAIT_SECS;
+    assert_eq!(mempool_requests(&f.beat(left).await), 1, "after a part");
+}
+
+/// With a follower the least gap between two comparisons holds across
+/// sessions, and a session that begins within it compares once it is over.
+#[tokio::test]
+async fn reconnecting_peer_does_not_repeat_the_comparison() {
+    use rbitcoin_net::mempool_sync::{LIVENESS_REPLY_WAIT_SECS, LIVENESS_SWEEP_SECS};
+    let mut f = Fan::new("mempool-reports-reconnect", 3).await;
+    f.reports_arrive();
+    f.compare_whole().await;
+    f._peers = PeerHub::new();
+    f._peers.set_mock_now(f.now);
+    f.p = connect_peer(&f._peers, 1);
+    f.p.mark_handshake_complete();
+    f.follow = PeerFollowState::new();
+    assert_eq!(
+        mempool_requests(&f.beat(0).await),
+        1,
+        "the request to fetch"
+    );
+    // Nothing listed: a comparison now would ask for the whole pool.
+    let left = LIVENESS_SWEEP_SECS - 1;
+    assert!(f.beat(left - 1).await.is_empty(), "compared a moment ago");
+    assert_eq!(mempool_requests(&f.beat(1).await), 1);
+    f.list(1..3).await;
+    let msgs = f.beat(LIVENESS_REPLY_WAIT_SECS).await;
+    assert_eq!(asked(&msgs), vec![f.hashes[0]]);
+}
+
+/// Core may refuse a tx this node's client sent, and reports nothing then.
+/// One it has not reported after [`UNREPORTED_ASK_SECS`] is asked for and
+/// leaves after two `notfound`s. A reported one is not asked, one this node
+/// is still broadcasting waits another turn, and without reports nothing is
+/// asked between two comparisons.
+///
+/// [`UNREPORTED_ASK_SECS`]: rbitcoin_net::mempool_sync::UNREPORTED_ASK_SECS
+#[tokio::test]
+async fn client_tx_core_never_reported_is_asked_and_leaves() {
+    use rbitcoin_net::mempool_sync::{
+        LIVENESS_RECHECK_SECS, LIVENESS_REPLY_WAIT_SECS, UNREPORTED_ASK_SECS,
+    };
+    let mut now = POOL_T0;
+    let (dir, hub, coins) = coin_hub("mempool-reports-client", 3);
+    let txs = [0, 1, 2].map(|i| client_tx(coins[i]));
+    let [refused, reported, unsent] = txs.each_ref();
+    load_pool(&dir, &hub, &[], now);
+    let mp = Arc::clone(hub.mempool().unwrap());
+    mp.core_reports.follow();
+    mp.core_reports.set_live(true);
+    let peers = PeerHub::new();
+    peers.set_mock_now(now);
+    let p = connect_peer(&peers, 1);
+    p.mark_handshake_complete();
+    let mut follow = PeerFollowState::new();
+    let (out_tx, mut rx) = rbitcoin_net::send_queue::peer_out_channel();
+    heartbeat(&hub, &out_tx, &mut follow, &p).await;
+    for wait in [LIVENESS_REPLY_WAIT_SECS, 1] {
+        now += wait;
+        set_now(&mp, now);
+        heartbeat(&hub, &out_tx, &mut follow, &p).await;
+    }
+    assert_eq!(mempool_requests(&drain(&mut rx)), 1, "one comparison");
+
+    for tx in &txs {
+        mp.broadcast_client_async(tx.clone()).await.unwrap();
+    }
+    mp.core_reports.note_reported(&reported.compute_txid());
+    let unsent_txid = unsent.compute_txid();
+    mp.unbroadcast.lock().unwrap().live.insert(unsent_txid);
+    now += UNREPORTED_ASK_SECS - 1;
+    set_now(&mp, now);
+    heartbeat(&hub, &out_tx, &mut follow, &p).await;
+    assert!(
+        asked(&drain(&mut rx)).is_empty(),
+        "Core may still report it"
+    );
+    now += 1;
+    set_now(&mp, now);
+    for round in ["first", "second"] {
+        heartbeat(&hub, &out_tx, &mut follow, &p).await;
+        assert_eq!(asked(&drain(&mut rx)), vec![wtx(refused)], "{round} ask");
+        rbitcoin_net::peer::on_notfound(&hub, Some(&p), &inv(&[wtx(refused)]));
+        now += LIVENESS_RECHECK_SECS;
+        set_now(&mp, now);
+    }
+    assert!(!mp.contains(&refused.compute_txid()));
+    assert!(mp.contains(&reported.compute_txid()));
+    assert!(mp.contains(&unsent_txid));
+
+    // The broadcast is over, and its next turn comes.
+    mp.unbroadcast.lock().unwrap().live.remove(&unsent_txid);
+    heartbeat(&hub, &out_tx, &mut follow, &p).await;
+    now += UNREPORTED_ASK_SECS - 2 * LIVENESS_RECHECK_SECS;
+    set_now(&mp, now);
+    heartbeat(&hub, &out_tx, &mut follow, &p).await;
+    let msgs = drain(&mut rx);
+    assert_eq!(asked(&msgs), vec![wtx(unsent)]);
+    assert_eq!(mempool_requests(&msgs), 0, "no comparison for it");
+}
+
+/// Only a tx that did not come from a peer waits for a report, and only
+/// while it is pooled.
+#[tokio::test]
+async fn only_a_pooled_tx_from_this_node_waits_for_a_report() {
+    let (dir, hub, coins) = coin_hub("mempool-reports-waiting", 2);
+    let own = client_tx(coins[0]);
+    let relayed = client_tx(coins[1]);
+    load_pool(&dir, &hub, &[], POOL_T0);
+    let mp = Arc::clone(hub.mempool().unwrap());
+    mp.core_reports.follow();
+    let peers = PeerHub::new();
+    peers.set_mock_now(POOL_T0);
+    let p = connect_peer(&peers, 1);
+    p.mark_handshake_complete();
+    let (out_tx, _rx) = rbitcoin_net::send_queue::peer_out_channel();
+    let mut follow = PeerFollowState::new();
+    rbitcoin_net::peer::on_tx(&hub, &out_tx, &mut follow, Some(&p), &relayed)
+        .await
+        .unwrap();
+    assert!(mp.contains(&relayed.compute_txid()));
+    assert_eq!(mp.core_reports.waiting(), 0);
+    mp.broadcast_client_async(own.clone()).await.unwrap();
+    assert_eq!(mp.core_reports.waiting(), 1);
+    assert_eq!(mp.remove_expired_roots(&[own.compute_txid()]), 1);
+    assert_eq!(mp.core_reports.waiting(), 0);
+}
+
+/// The asks for unreported txs are no comparison: a loaded pool the peer
+/// answered only in part stays unchecked after them.
+#[tokio::test]
+async fn asks_for_unreported_txs_do_not_end_the_wait_for_a_comparison() {
+    use rbitcoin_net::mempool_sync::{
+        LIVENESS_BATCH, LIVENESS_REPLY_WAIT_SECS, LIVENESS_SWEEP_SECS,
+    };
+    let mut f = Fan::new("mempool-reports-readiness", 2 * LIVENESS_BATCH + 2).await;
+    f.reports_arrive();
+    let own = f.mp.list_live_wtxids()[0];
+    f.mp.core_reports
+        .note_taken(own.0, POOL_T0 - LIVENESS_SWEEP_SECS);
+    let msgs = f.beat(LIVENESS_REPLY_WAIT_SECS).await;
+    assert_eq!(asked(&msgs), vec![own.1.to_byte_array()], "partial reply");
+    rbitcoin_net::peer::on_tx(
+        &f.hub,
+        &f.out_tx,
+        &mut f.follow,
+        Some(&f.p),
+        &f.mp.get_tx(&own.0).unwrap(),
+    )
+    .await
+    .unwrap();
+    f.beat(1).await;
+    f.beat(1).await;
+    assert_eq!(f.p.mempool_sync.liveness().outstanding(), 0);
+    assert!(f.hub.mempool_peer_check_pending(), "still unchecked");
 }

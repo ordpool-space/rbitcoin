@@ -1336,6 +1336,12 @@ impl TxOrigin {
     }
 }
 
+fn unix_now_secs() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs())
+}
+
 /// Whether committing a transaction records it in the unbroadcast set under
 /// the commit write lock.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -2146,6 +2152,11 @@ pub struct MempoolHub {
     /// The pool loaded txs from disk and no check against the followed peer
     /// has finished since (`--peer-mempool-sync`).
     peer_check_pending: AtomicBool,
+    /// What the followed Core node reported (`--core-zmq-sequence`).
+    #[doc(hidden)]
+    pub core_reports: crate::mempool_sync::CoreReports,
+    /// Start of [`Self::steady_now_secs`]: an instant and its node second.
+    steady_start: (Instant, u64),
     /// When readiness first asked for a pending check.
     peer_check_since: OnceLock<Instant>,
     /// Serializes the writes of the `unbroadcast` file.
@@ -2997,6 +3008,8 @@ impl MempoolHub {
             sh_index: Mutex::new(MempoolShIndex::new()),
             unbroadcast: Mutex::new(Unbroadcast { live: unbroadcast }),
             peer_check_pending: AtomicBool::new(false),
+            core_reports: crate::mempool_sync::CoreReports::default(),
+            steady_start: (Instant::now(), unix_now_secs()),
             peer_check_since: OnceLock::new(),
             unbroadcast_file: Mutex::new(()),
             unbroadcast_reattempt_at: AtomicU64::new(0),
@@ -3333,15 +3346,24 @@ impl MempoolHub {
         self.meter_unbroadcast_drops.fetch_add(1, Ordering::Relaxed);
     }
 
+    /// Node seconds for waits: like [`Self::relay_now_secs`] at the start, but
+    /// a clock that is set back or forward does not move it. Follows the
+    /// mocked clock.
+    pub fn steady_now_secs(&self) -> u64 {
+        let mock = self.mock_now.load(Ordering::Relaxed);
+        if mock != 0 {
+            return mock;
+        }
+        let (since, at) = self.steady_start;
+        at.saturating_add(since.elapsed().as_secs())
+    }
+
     pub fn relay_now_secs(&self) -> u64 {
         let mock = self.mock_now.load(Ordering::Relaxed);
         if mock != 0 {
             return mock;
         }
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|d| d.as_secs())
-            .unwrap_or(0)
+        unix_now_secs()
     }
 
     /// Index a live tx accepted at `at` (node seconds). The global INV
@@ -3376,6 +3398,7 @@ impl MempoolHub {
 
     #[doc(hidden)]
     pub fn remove_relay_maps(&self, txid: &Txid) {
+        self.core_reports.note_reported(txid);
         let removed = {
             let mut ix = self.relay_index.lock().unwrap();
             let ix = &mut *ix;
@@ -5066,6 +5089,9 @@ impl MempoolHub {
                     }
                 }
             }
+        }
+        if !matches!(origin, TxOrigin::Relay(Some(_))) {
+            self.core_reports.note_taken(r.txid, self.steady_now_secs());
         }
         let mut u = self.unbroadcast.lock().unwrap();
         match mark {

@@ -12,6 +12,23 @@
 //! them into the tracker as its rows are answered. A peer that was not sent
 //! `mempool` is still disconnected when it overruns the cap.
 //!
+//! While that peer is the node's only tx source, a reply is also compared
+//! with the pool ([`Liveness`]): a pooled tx it left out is asked for, and two
+//! `notfound` answers remove it. Each session starts with one comparison.
+//! When the next one runs depends on [`CoreReports`]:
+//!
+//! - No `--core-zmq-sequence`, or its subscription delivers nothing: every
+//!   [`LIVENESS_SWEEP_SECS`].
+//! - Core reports removals: after a gap in the reports (a new subscription,
+//!   lost messages, a report that could not be kept), after a comparison that
+//!   did not run to its end, and [`LIVENESS_IDLE_SWEEP_SECS`] after the last
+//!   one. Two comparisons are at least [`LIVENESS_SWEEP_SECS`] apart, across
+//!   sessions too. A tx taken from elsewhere than a peer that Core has not
+//!   reported after [`UNREPORTED_ASK_SECS`] is asked for on its own.
+//!
+//! A gap noted while a comparison runs is not covered by it and leads to
+//! another one ([`Liveness`] keeps the count its request went out with).
+//!
 //! Memory: each backlog entry is a 32-byte hash and a wtxid bit, and the
 //! backlog holds at most `backlog_cap` entries, so one session holds at
 //! most `backlog_cap(mb) * 33` bytes of entries. For Core's default
@@ -30,7 +47,7 @@ use bitcoin::p2p::message::NetworkMessage;
 use bitcoin::p2p::message_blockdata::Inventory;
 use bitcoin::{Txid, Wtxid};
 use std::collections::{HashMap, HashSet, VecDeque};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Mutex;
 
 /// Core's default `-maxmempool` in MB (`DEFAULT_MAX_MEMPOOL_SIZE_MB`,
@@ -81,6 +98,8 @@ pub struct PeerMempoolSync {
     sent: AtomicBool,
     /// Tx relay paused for this session after `sent`: ask again once it is back.
     resend: AtomicBool,
+    /// [`CoreReports::gaps`] when the last request went out.
+    gaps_at_request: AtomicU64,
     backlog: Mutex<Backlog>,
     liveness: Mutex<Liveness>,
 }
@@ -105,11 +124,157 @@ pub const LIVENESS_RECHECK_SECS: u64 = 120;
 pub const LIVENESS_BATCH: usize = 500;
 /// Least gap between two batches.
 pub const LIVENESS_BATCH_GAP_SECS: u64 = 1;
-/// A new `mempool` request goes out at most this often. The first one is
-/// the request sent after connect.
+/// Least gap between two comparisons in a session. While no Core reports
+/// removals ([`CoreReports`]), the next one follows after exactly this gap.
+/// With a follower it also holds across sessions, so a connection that comes
+/// and goes does not repeat them.
 pub const LIVENESS_SWEEP_SECS: u64 = 600;
+/// While Core reports removals, a comparison without a reason of its own
+/// runs this often, for a removal that was missed without a sign.
+pub const LIVENESS_IDLE_SWEEP_SECS: u64 = 86_400;
+/// A tx the followed peer did not send is asked for once Core has not
+/// reported it for this long: the peer may never have taken it.
+pub const UNREPORTED_ASK_SECS: u64 = 600;
 /// A batch with no answer by then is dropped without a strike.
 pub const LIVENESS_REPLY_TIMEOUT_SECS: u64 = 60;
+
+/// What the pool knows from the Core node `--core-zmq-sequence` follows. While
+/// its reports arrive, the pool needs a comparison with the peer only after a
+/// gap in them.
+#[doc(hidden)]
+#[derive(Default)]
+pub struct CoreReports {
+    /// A follower runs.
+    followed: AtomicBool,
+    /// The subscription stands and has delivered a message. A publisher of
+    /// other topics accepts a subscription too, and never sends one.
+    live: AtomicBool,
+    /// Times a report may have been missed.
+    gaps: AtomicU64,
+    /// Steady second of the last comparison with a reply. `0` before it.
+    compared_at: AtomicU64,
+    /// Pooled txs the peer did not send and Core has not reported, with the
+    /// steady second each was taken. Leaves the lock before any other is
+    /// taken.
+    unreported: Mutex<HashMap<Txid, u64>>,
+    /// Steady second the oldest of them is due. `0` with none.
+    unreported_due: AtomicU64,
+}
+
+impl CoreReports {
+    /// A follower runs from now on.
+    pub fn follow(&self) {
+        self.followed.store(true, Ordering::Release);
+    }
+
+    /// A report may have been missed: the subscription is new, messages were
+    /// lost, or a report could not be kept.
+    pub fn note_gap(&self) {
+        self.gaps.fetch_add(1, Ordering::AcqRel);
+    }
+
+    /// A message arrived (`true`), or the connection is gone.
+    pub fn set_live(&self, live: bool) {
+        self.live.store(live, Ordering::Release);
+    }
+
+    pub fn live(&self) -> bool {
+        self.live.load(Ordering::Acquire)
+    }
+
+    pub fn gaps(&self) -> u64 {
+        self.gaps.load(Ordering::Acquire)
+    }
+
+    fn unreported(&self) -> std::sync::MutexGuard<'_, HashMap<Txid, u64>> {
+        self.unreported.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Txs Core has not reported yet.
+    pub fn waiting(&self) -> usize {
+        self.unreported().len()
+    }
+
+    fn set_due(&self, waiting: &HashMap<Txid, u64>) {
+        let due = waiting
+            .values()
+            .min()
+            .map_or(0, |at| at.saturating_add(UNREPORTED_ASK_SECS));
+        self.unreported_due.store(due, Ordering::Release);
+    }
+
+    /// The pool took `txid` at `now` from elsewhere than a peer.
+    pub fn note_taken(&self, txid: Txid, now: u64) {
+        if !self.followed.load(Ordering::Acquire) {
+            return;
+        }
+        let mut waiting = self.unreported();
+        waiting.insert(txid, now);
+        self.set_due(&waiting);
+    }
+
+    /// Core reported `txid`, or it left the pool.
+    pub fn note_reported(&self, txid: &Txid) {
+        if self.unreported_due.load(Ordering::Acquire) == 0 {
+            return;
+        }
+        let mut waiting = self.unreported();
+        if waiting.remove(txid).is_some() {
+            self.set_due(&waiting);
+        }
+    }
+
+    fn unreported_due(&self, now: u64) -> bool {
+        let due = self.unreported_due.load(Ordering::Acquire);
+        due != 0 && now >= due && self.live()
+    }
+
+    /// Take the txs due at `now`.
+    fn take_unreported(&self, now: u64) -> Vec<Txid> {
+        let mut waiting = self.unreported();
+        let mut due = Vec::new();
+        waiting.retain(|txid, at| {
+            let keep = now < at.saturating_add(UNREPORTED_ASK_SECS);
+            if !keep {
+                due.push(*txid);
+            }
+            keep
+        });
+        self.set_due(&waiting);
+        due
+    }
+
+    /// A comparison covered every tx taken up to `at`.
+    fn note_compared(&self, at: u64, now: u64) {
+        self.compared_at.store(now, Ordering::Release);
+        let mut waiting = self.unreported();
+        waiting.retain(|_, taken| *taken >= at);
+        self.set_due(&waiting);
+    }
+
+    /// Steady second a new session may start its first comparison at.
+    fn next_allowed(&self) -> u64 {
+        if !self.followed.load(Ordering::Acquire) {
+            return 0;
+        }
+        match self.compared_at.load(Ordering::Acquire) {
+            0 => 0,
+            at => at.saturating_add(LIVENESS_SWEEP_SECS),
+        }
+    }
+}
+
+/// An open listing of the peer's pool.
+struct Listing {
+    /// Steady second of the request.
+    at: u64,
+    /// Node clock second of the request, which accept times are compared with.
+    wall: u64,
+    /// [`CoreReports::gaps`] when the request went out.
+    gaps: u64,
+    /// The hashes announced since.
+    seen: HashSet<[u8; 32]>,
+}
 
 /// Per-session check of the pool against the peer it follows: the reply to
 /// each `mempool` request lists the peer's pool; a pooled tx older than the
@@ -118,11 +283,13 @@ pub const LIVENESS_REPLY_TIMEOUT_SECS: u64 = 60;
 #[doc(hidden)]
 #[derive(Default)]
 pub struct Liveness {
-    /// The open listing: request second and the hashes announced since.
-    listing: Option<(u64, HashSet<[u8; 32]>)>,
-    /// Node seconds the next `mempool` request may go out at.
+    listing: Option<Listing>,
+    /// Steady second the next `mempool` request may go out at.
     next_sweep_at: u64,
-    /// Node seconds the next batch may go out at. With only struck txs left
+    /// The last comparison ran to its end and covers every report missed up
+    /// to this count ([`CoreReports::gaps`]). `None`: one is needed.
+    covers: Option<u64>,
+    /// Steady second the next batch may go out at. With only struck txs left
     /// to ask, the second the first of them is due.
     next_batch_at: u64,
     /// The pool's next `mempool_sequence` at the last comparison: an entry
@@ -133,10 +300,12 @@ pub struct Liveness {
     /// Asked hash (wtxid or txid, as asked) to the tx.
     outstanding: HashMap<[u8; 32], Txid>,
     sent_at: u64,
-    /// First `notfound` of a tx still in the pool.
+    /// Steady second of the first `notfound` of a tx still in the pool.
     strikes: HashMap<Txid, u64>,
     /// A compared reply still has candidates, asks or strikes open.
     settling: bool,
+    /// The open check is a comparison, not an ask for unreported txs alone.
+    full: bool,
     asked: u64,
     removed: u64,
 }
@@ -295,6 +464,10 @@ pub(crate) fn maybe_queue_mempool_request(hub: &ChainHub, out_tx: &PeerOutTx, s:
     }
     if sync.sent.swap(true, Ordering::AcqRel) && !sync.resend.swap(false, Ordering::AcqRel) {
         return;
+    }
+    if let Some(mp) = hub.mempool() {
+        sync.gaps_at_request
+            .store(mp.core_reports.gaps(), Ordering::Release);
     }
     if out_tx.send(NetworkMessage::MemPool).is_ok() {
         rbitcoin_log::info!("p2p: mempool request sent to peer={}", s.id);
@@ -510,7 +683,7 @@ fn peer_ahead_of_tip(hub: &ChainHub, s: &LivePeer) -> bool {
 /// next request decides again.
 pub(crate) fn note_listed(s: &LivePeer, items: &[Inventory], cap: usize) {
     let mut l = s.mempool_sync.liveness();
-    let Some((_, seen)) = l.listing.as_mut() else {
+    let Some(Listing { seen, .. }) = l.listing.as_mut() else {
         return;
     };
     for item in items {
@@ -529,6 +702,7 @@ pub(crate) fn note_listed(s: &LivePeer, items: &[Inventory], cap: usize) {
                 s.id
             );
             l.listing = None;
+            l.covers = None;
             return;
         }
     }
@@ -561,8 +735,9 @@ pub(crate) async fn queue_liveness_getdata(
     if !s.mempool_sync.sent() {
         return Ok(());
     }
-    let now = mp.relay_now_secs();
-    if s.mempool_sync.liveness().between_sweeps(now) {
+    let now = mp.steady_now_secs();
+    let reports = &mp.core_reports;
+    if s.mempool_sync.liveness().between_sweeps(now, reports) {
         return Ok(());
     }
     match follows_peer(hub, s) {
@@ -574,7 +749,7 @@ pub(crate) async fn queue_liveness_getdata(
         None => return Ok(()),
     }
     let backlog_empty = s.mempool_sync.backlog().is_empty();
-    if !s.mempool_sync.liveness().due(now, backlog_empty) {
+    if !s.mempool_sync.liveness().due(now, backlog_empty, reports) {
         return Ok(());
     }
     if let Some(msg) = off_reactor(hub, s, liveness_step).await? {
@@ -588,12 +763,20 @@ pub(crate) async fn queue_liveness_getdata(
 fn liveness_step(hub: &ChainHub, s: &LivePeer) -> Option<NetworkMessage> {
     crate::reactor::assert_not_reactor("mempool pool check");
     let mp = hub.mempool()?;
-    let now = mp.relay_now_secs();
+    let now = mp.steady_now_secs();
+    let reports = &mp.core_reports;
     let by_wtxid = s.wtxid_relay();
     let mut l = s.mempool_sync.liveness();
     if l.listing.is_none() && l.next_sweep_at == 0 {
+        let allowed = reports.next_allowed();
+        if now < allowed {
+            // The pool was compared shortly before this session began.
+            l.next_sweep_at = allowed;
+            return None;
+        }
         // The request `maybe_queue_mempool_request` just sent.
-        l.open_listing(now);
+        let gaps = s.mempool_sync.gaps_at_request.load(Ordering::Acquire);
+        l.open_listing(now, mp.relay_now_secs(), gaps);
     }
     if l.awaiting_reply(now) {
         return None;
@@ -605,13 +788,19 @@ fn liveness_step(hub: &ChainHub, s: &LivePeer) -> Option<NetworkMessage> {
     if now < l.next_batch_at {
         return None;
     }
-    let want = l.next_batch(mp, now);
+    let mut want = l.next_batch(mp, now);
     if want.is_empty() {
-        if l.listing.is_none() && !l.settling && now >= l.next_sweep_at {
-            l.open_listing(now);
+        if l.listing.is_some() || l.settling {
+            return None;
+        }
+        if l.sweep_due(now, reports) {
+            l.open_listing(now, mp.relay_now_secs(), reports.gaps());
             return Some(NetworkMessage::MemPool);
         }
-        return None;
+        want = l.next_unreported(mp, now);
+        if want.is_empty() {
+            return None;
+        }
     }
     Some(NetworkMessage::GetData(l.record_asks(want, now, by_wtxid)))
 }
@@ -619,24 +808,42 @@ fn liveness_step(hub: &ChainHub, s: &LivePeer) -> Option<NetworkMessage> {
 impl Liveness {
     /// No check is open and the next request is not due: there is nothing a
     /// second tx source could end.
-    fn between_sweeps(&self, now: u64) -> bool {
-        self.listing.is_none() && !self.settling && now < self.next_sweep_at
+    fn between_sweeps(&self, now: u64, reports: &CoreReports) -> bool {
+        self.listing.is_none()
+            && !self.settling
+            && self.next_sweep_at != 0
+            && !self.sweep_due(now, reports)
+            && !reports.unreported_due(now)
+    }
+
+    /// The next comparison may run and has a reason: Core reports no
+    /// removals, a report may have been missed since the last one, that one
+    /// did not run to its end, or it is a day old.
+    fn sweep_due(&self, now: u64, reports: &CoreReports) -> bool {
+        now >= self.next_sweep_at
+            && (!reports.live()
+                || self.covers != Some(reports.gaps())
+                || now.saturating_sub(self.next_sweep_at)
+                    >= LIVENESS_IDLE_SWEEP_SECS - LIVENESS_SWEEP_SECS)
     }
 
     /// Whether [`liveness_step`] has anything to do at `now`. Reads only this
     /// state, so the heartbeat asks it without a job or a pool lock.
-    fn due(&self, now: u64, backlog_empty: bool) -> bool {
+    fn due(&self, now: u64, backlog_empty: bool, reports: &CoreReports) -> bool {
         if !self.outstanding.is_empty() {
             return now.saturating_sub(self.sent_at) >= LIVENESS_REPLY_TIMEOUT_SECS;
         }
-        if let Some((at, _)) = &self.listing {
+        if let Some(Listing { at, .. }) = &self.listing {
             return backlog_empty && now.saturating_sub(*at) >= LIVENESS_REPLY_WAIT_SECS;
         }
         if self.settling {
             let settled = self.candidates.is_empty() && self.strikes.is_empty();
             return settled || now >= self.next_batch_at;
         }
-        now >= self.next_sweep_at.max(self.next_batch_at)
+        now >= self.next_batch_at
+            && (self.next_sweep_at == 0
+                || self.sweep_due(now, reports)
+                || reports.unreported_due(now))
     }
 
     /// Forget the open listing, asks and strikes: a `notfound` that answers
@@ -645,7 +852,9 @@ impl Liveness {
     /// the next one starts with a request of its own, because the reply to
     /// the session's first request was not collected in full.
     fn drop_checks(&mut self) {
-        self.listing = None;
+        if self.listing.take().is_some() || self.settling || self.next_sweep_at == 0 {
+            self.covers = None;
+        }
         self.next_sweep_at = self.next_sweep_at.max(1);
         self.candidates.clear();
         self.outstanding.clear();
@@ -654,8 +863,13 @@ impl Liveness {
     }
 
     /// Start collecting the reply to a `mempool` request sent at `now`.
-    fn open_listing(&mut self, now: u64) {
-        self.listing = Some((now, HashSet::new()));
+    fn open_listing(&mut self, now: u64, wall: u64, gaps: u64) {
+        self.listing = Some(Listing {
+            at: now,
+            wall,
+            gaps,
+            seen: HashSet::new(),
+        });
         self.next_sweep_at = now.saturating_add(LIVENESS_SWEEP_SECS);
     }
 
@@ -673,6 +887,7 @@ impl Liveness {
         for (_, txid) in self.outstanding.drain() {
             self.strikes.remove(&txid);
         }
+        self.covers = None;
         false
     }
 
@@ -683,21 +898,29 @@ impl Liveness {
         let reply_in = self
             .listing
             .as_ref()
-            .is_some_and(|(at, _)| now.saturating_sub(*at) >= LIVENESS_REPLY_WAIT_SECS);
+            .is_some_and(|l| now.saturating_sub(l.at) >= LIVENESS_REPLY_WAIT_SECS);
         if !reply_in {
             return;
         }
-        let Some((at, seen)) = self.listing.take() else {
+        let Some(Listing {
+            at,
+            wall,
+            gaps,
+            seen,
+        }) = self.listing.take()
+        else {
             return;
         };
+        self.covers = None;
         self.compared_before = mp.mempool_len_and_sequence().1;
         let (comparable, found) = mp.liveness_candidates(
-            at.saturating_sub(1),
+            wall.saturating_sub(1),
             &seen,
             by_wtxid,
             s.sent_feefilter_sat_kvb(),
         );
         if reply_is_partial(comparable, found.len()) {
+            mp.core_reports.compared_at.store(now, Ordering::Release);
             rbitcoin_log::info!(
                 "p2p: mempool reply of peer={} listed {} txs and leaves out {} of {comparable} pooled ones: taken as partial, nothing asked",
                 s.id,
@@ -712,8 +935,11 @@ impl Liveness {
             seen.len(),
             found.len()
         );
+        mp.core_reports.note_compared(at, now);
+        self.covers = Some(gaps);
         self.candidates = found.into();
         self.settling = true;
+        self.full = true;
         self.asked = 0;
         self.removed = 0;
     }
@@ -734,7 +960,44 @@ impl Liveness {
             self.asked,
             self.removed
         );
-        mp.note_peer_check_done();
+        if self.full {
+            mp.note_peer_check_done();
+        }
+    }
+
+    /// The first ask for txs the peer did not send and Core has not reported
+    /// in time ([`UNREPORTED_ASK_SECS`]): Core may have refused them. One this
+    /// node is still broadcasting waits another turn.
+    fn next_unreported(&mut self, mp: &MempoolHub, now: u64) -> Vec<(Txid, Wtxid)> {
+        if !mp.core_reports.unreported_due(now) {
+            return Vec::new();
+        }
+        self.compared_before = mp.mempool_len_and_sequence().1;
+        let mut wait = Vec::new();
+        {
+            let g = mp.lock_read();
+            for txid in mp.core_reports.take_unreported(now) {
+                let Some(e) = g.graph.get(&txid) else {
+                    continue;
+                };
+                if mp.peer_may_drop(&g, &txid, self.compared_before) {
+                    self.candidates.push_back((txid, e.wtxid));
+                } else {
+                    wait.push(txid);
+                }
+            }
+        }
+        for txid in wait {
+            mp.core_reports.note_taken(txid, now);
+        }
+        if self.candidates.is_empty() {
+            return Vec::new();
+        }
+        self.settling = true;
+        self.full = false;
+        self.asked = 0;
+        self.removed = 0;
+        self.next_batch(mp, now)
     }
 
     /// Up to [`LIVENESS_BATCH`] txs to ask: struck txs due for their second
@@ -837,7 +1100,7 @@ pub(crate) fn on_liveness_notfound(
         }
         return rest;
     }
-    let now = mp.relay_now_secs();
+    let now = mp.steady_now_secs();
     let ahead = peer_ahead_of_tip(hub, s);
     let mut drop_now = Vec::new();
     let mut rest = Vec::new();
@@ -856,7 +1119,9 @@ pub(crate) fn on_liveness_notfound(
             // (`next_batch`), so this is its second answer.
             if l.strikes.remove(&txid).is_none() {
                 l.strikes.insert(txid, now);
-            } else if !ahead {
+            } else if ahead {
+                l.covers = None;
+            } else {
                 drop_now.push(txid);
             }
         }
