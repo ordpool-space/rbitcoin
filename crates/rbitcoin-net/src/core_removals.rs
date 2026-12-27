@@ -158,6 +158,7 @@ impl CoreRemovals {
         drop(self.work.permits.acquire_many(JOBS).await);
     }
 
+    #[cfg(debug_assertions)]
     #[doc(hidden)]
     pub fn is_finished(&self) -> bool {
         self.task.is_finished()
