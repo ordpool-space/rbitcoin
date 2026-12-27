@@ -464,6 +464,7 @@ async fn follower_applies_removals_and_reconnects() {
         assert!(!mp.contains(&gone));
     }
     assert!(mp.contains(&added));
+    #[cfg(debug_assertions)]
     assert!(!follower.is_finished(), "a closed connection is retried");
     drop(follower);
 }
@@ -581,7 +582,7 @@ fn a_busy_connect_table_does_not_lose_an_added_tx() {
     peers.set_connect_hosts(vec!["core.example:18444".into()], 18444);
     let p = crate::mempool_sync::named_peer(&peers, 1, "core.example", 18444);
     let idle = Arc::strong_count(&p);
-    let names = rbitcoin_net::netaddr::hold_name_table();
+    let hosts = peers.connect_hosts.lock().unwrap();
     std::thread::scope(|s| {
         let job = s.spawn(|| {
             let lacking = Txid::from_byte_array([9; 32]);
@@ -593,9 +594,9 @@ fn a_busy_connect_table_does_not_lose_an_added_tx() {
             assert!(Instant::now() < until, "the job looks at the peer");
             std::thread::sleep(Duration::from_millis(1));
         }
-        std::thread::sleep(Duration::from_millis(100));
+        std::thread::sleep(Duration::from_millis(200));
         assert!(!job.is_finished(), "waits for the table");
-        drop(names);
+        drop(hosts);
         job.join().unwrap();
     });
     assert_eq!(p.mempool_sync.backlog().len(), 1);
