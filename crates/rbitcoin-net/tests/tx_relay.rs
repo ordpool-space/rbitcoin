@@ -6606,9 +6606,13 @@ fn arrivals_above_the_ladder_leave_near_targets_to_history() {
 /// `orphan_write`, `min_relay_sat_kvb`, and `rebroadcast_unbroadcast`).
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn tokio_worker_mempool_reactor_safety() {
-    let (_dir, hub) = tiny_relay_hub();
+    let (_store, _dir, _q, cbs, hub) = pad_relay_hub(12);
     hub.set_min_relay_sat_kvb(250);
-    hub.note_unbroadcast(Txid::from_byte_array([1u8; 32]));
+    let marked = spend_true(cbs[0], 10_000, op_true_script());
+    hub.admit(&marked).expect("admit");
+    hub.note_unbroadcast(marked.compute_txid());
+    assert!(hub.is_unbroadcast(&marked.compute_txid()));
+    let mut announced = hub.subscribe_announces();
 
     // 1. try_contains, empty erase_orphans_for_peer, min_relay_sat_kvb, rebroadcast stay safe.
     let miss = Txid::from_byte_array([0u8; 32]);
@@ -6628,6 +6632,10 @@ async fn tokio_worker_mempool_reactor_safety() {
     .expect("join worker");
     assert!(name.starts_with("tokio-rt-worker"), "{name:?}");
     assert_eq!(res.expect("no reactor panic"), (false, 250));
+    assert_eq!(
+        announced.try_recv().expect("rebroadcast announces").txid,
+        marked.compute_txid()
+    );
 
     // 2. accept_tx_from_async runs off a single-worker multi-thread reactor on a fresh hub.
     std::thread::spawn(|| {
