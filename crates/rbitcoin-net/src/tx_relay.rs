@@ -3791,6 +3791,7 @@ impl MempoolHub {
                 outpoints,
             });
             if n > 0 {
+                self.mark_fee_dirty();
                 self.note_template_update();
             }
             (n, ann)
