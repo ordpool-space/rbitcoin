@@ -546,6 +546,31 @@ async fn a_stop_waits_for_the_running_job() {
     assert!(mp.contains(&txs[1].compute_txid()), "left for good");
 }
 
+/// A stop during one removal leaves the next report of the same job.
+#[test]
+fn a_stop_between_two_reports_leaves_the_second() {
+    let (dir, hub, coins) = coin_hub("core-removal-stop-between", 2);
+    let txs = [0, 1].map(|i| pool_tx(coins[i]));
+    let mp = loaded_pool(&dir, &hub, &txs.each_ref());
+    let due = txs
+        .each_ref()
+        .map(|tx| (tx.compute_txid(), Report::Removed));
+    let stop = AtomicBool::new(false);
+    let marks = mp.unbroadcast.lock().unwrap();
+    std::thread::scope(|s| {
+        s.spawn(|| act_on(&hub, &PeerHub::new(), &due, &stop));
+        // The first removal holds the pool while it waits for the marks.
+        let until = Instant::now() + Duration::from_secs(10);
+        while mp.inner.try_write().is_ok() {
+            assert!(Instant::now() < until, "the job runs");
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        stop.store(true, Ordering::Release);
+        drop(marks);
+    });
+    assert_eq!(due.map(|(txid, _)| mp.contains(&txid)), [false, true]);
+}
+
 /// Whether a peer is a `--connect` one can be unknown for a while. The tx is
 /// asked for all the same: Core reports it once.
 #[test]
@@ -555,13 +580,21 @@ fn a_busy_connect_table_does_not_lose_an_added_tx() {
     let peers = PeerHub::new();
     peers.set_connect_hosts(vec!["core.example:18444".into()], 18444);
     let p = crate::mempool_sync::named_peer(&peers, 1, "core.example", 18444);
+    let idle = Arc::strong_count(&p);
     let names = rbitcoin_net::netaddr::hold_name_table();
     std::thread::scope(|s| {
         let job = s.spawn(|| {
             let lacking = Txid::from_byte_array([9; 32]);
             act_on(&hub, &peers, &[(lacking, Report::Added)], &GOING);
         });
-        std::thread::sleep(Duration::from_millis(300));
+        // The job holds the session while it finds out what peer it is.
+        let until = Instant::now() + Duration::from_secs(10);
+        while Arc::strong_count(&p) == idle && !job.is_finished() {
+            assert!(Instant::now() < until, "the job looks at the peer");
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        std::thread::sleep(Duration::from_millis(100));
+        assert!(!job.is_finished(), "waits for the table");
         drop(names);
         job.join().unwrap();
     });

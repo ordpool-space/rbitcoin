@@ -117,7 +117,8 @@ impl Work {
 }
 
 /// The running follower. Dropping it stops it, so an early return of the node
-/// leaves none behind.
+/// leaves none behind. A drop cannot wait: a removal in progress still ends
+/// after it. [`Self::shutdown`] waits for it.
 pub struct CoreRemovals {
     task: JoinHandle<()>,
     work: Arc<Work>,
