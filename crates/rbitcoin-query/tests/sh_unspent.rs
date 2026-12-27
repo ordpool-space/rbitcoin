@@ -1795,6 +1795,7 @@ fn three_pays(c: &mut Chain) -> Vec<rbitcoin_query::TxApply> {
 /// new and above theirs. The read is the join's whether the set was kept
 /// before that, holding coins by the old fks, or after it, from the block
 /// itself or from the one above it, also once the coins of either are spent.
+/// The block above spends a coin of it, whose old row its input names.
 /// The totals are the join's too.
 #[test]
 fn the_read_is_the_join_over_a_block_stored_again() {
@@ -1807,7 +1808,8 @@ fn the_read_is_the_join_over_a_block_stored_again() {
             let lower = three_pays(&mut c);
             c.block(&lower, 0);
             let low = c.q.tip_height().unwrap().0;
-            let upper = three_pays(&mut c);
+            let mut upper = three_pays(&mut c);
+            upper.push(c.spend(&[(lower[2].tx.txid, 0)], &[(3, C)]));
             c.block(&upper, 0);
             quiet_blocks(&mut c, depth - 1);
             let seed = |c: &Chain| {
