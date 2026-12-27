@@ -1995,6 +1995,39 @@ async fn a_full_book_saves_the_rows_learned_while_following() {
     assert!(!held(row(0)), "the evicted row does not come back");
 }
 
+/// `--core-zmq-sequence` connects the running node to that Core publisher,
+/// and a stop does not wait for it. The first bytes are the ZMTP greeting's
+/// signature.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn core_zmq_sequence_connects_the_running_node() {
+    use tokio::io::AsyncReadExt;
+    let dir = scratch("core-zmq-sequence");
+    plant_regtest_genesis(dir.path());
+    let core = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let mut cfg = tiny_regtest(dir.path());
+    cfg.listen.p2p = rbitcoin_node::config::P2pListen::Off;
+    cfg.listen.use_seeds = false;
+    cfg.max_run_secs = Some(60);
+    cfg.rpc.listen = Some("127.0.0.1:0".parse().unwrap());
+    cfg.core_zmq_sequence = Some(core.local_addr().unwrap());
+    let task = tokio::spawn(run_p2p(cfg));
+    let (mut conn, _) = tokio::time::timeout(Duration::from_secs(15), core.accept())
+        .await
+        .expect("the node connects")
+        .unwrap();
+    let mut signature = [0u8; 10];
+    conn.read_exact(&mut signature).await.unwrap();
+    assert_eq!((signature[0], signature[9]), (0xff, 0x7f));
+    let rpc = wait_published_listener(dir.path(), "rpc", Duration::from_secs(15)).await;
+    let token = std::fs::read_to_string(dir.path().join("rpc.token")).unwrap();
+    let _ = rpc_post(rpc, token.trim(), r#"{"id":1,"method":"stop","params":[]}"#).await;
+    tokio::time::timeout(Duration::from_secs(15), task)
+        .await
+        .expect("run_p2p stop timeout")
+        .expect("run_p2p join")
+        .expect("run_p2p exit ok");
+}
+
 /// A capped run whose catch-up did not finish exits without following. It
 /// serves no miner and does not say the node is ready. A run that cannot have
 /// the datadir leaves the running node's published address alone.

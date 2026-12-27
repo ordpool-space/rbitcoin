@@ -471,7 +471,7 @@ pub fn operator_usage() -> String {
     [--mempool-size-mb N] [--mempool-expiry HOURS] \\\n\
     [--test-activation-height name@HEIGHT] [--version-bits-params deployment:start:end[:min_activation_height]] [--test bip94] [--regtest-pow-bits BITS] [--regtest-block-time SECS] [--regtest-retarget-interval N] [--persist-mempool[=0|1]] [--trusted] [--always-relay] [--relay] \\\n\
     [--net-permission SPEC] [--net-permission-bind SPEC] [--net-permission-relay[=0|1]] [--net-permission-force-relay[=0|1]] \\\n\
-    [--blocks-only] [--prefill-compact[=0|1]] [--peer-mempool-sync[=0|1]] [--peer-mempool-max-mb N] [--min-relay-tx-fee BTC] \\\n\
+    [--blocks-only] [--prefill-compact[=0|1]] [--peer-mempool-sync[=0|1]] [--peer-mempool-max-mb N] [--core-zmq-sequence ADDR] [--min-relay-tx-fee BTC] \\\n\
     [--limit-cluster-count N] [--limit-cluster-size KVB] [--peer-timeout SECS] \\\n\
     [--external-ip ENDPOINT] [--ua-comment STR] \\\n\
     [--min-chain-work HEX] [--max-tip-age SECS] [--check-blocks N] [--mock-time UNIX] \\\n\
@@ -496,6 +496,8 @@ Peer mempool sync: --peer-mempool-sync (default off) sends BIP35 `mempool` to ea
   --trust-peer peer that relays transactions, after tx relay turns on and after a relay pause, and repeats it five times at doubling distances from 1 minute on, each once the reply before is worked off.\n\
   Addrman, addnode-only, block-relay-only, feeler and inbound peers are never asked. The peer must grant whitelist=mempool@<this node> (rbitcoin: --net-permission mempool@<this node>), or it disconnects. With only noban it stays connected and does not answer.\n\
   --peer-mempool-max-mb N is the peer's -maxmempool (default 300); it bounds the reply entries kept per session.\n\
+Core removals: --core-zmq-sequence ADDR (default off) subscribes to a Core node's -zmqpubsequence=tcp://ADDR\n\
+  and drops the transactions it reports removed, with their descendants. For a pool that follows that node.\n\
 Peers: --max-outbound (default 16 live download), --max-inbound (default 200; half for tx-relaying peers).\n\
 Trust-peer: --trust-peer ADDR (conf trustpeer=) dials only that address, the same grammar as --connect.\n\
   It turns listening off and sets max-inbound to 0. A second address, a different --connect,\n\
