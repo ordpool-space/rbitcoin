@@ -67,7 +67,7 @@ fn add_connect_addr(peers: &Arc<PeerHub>, port: u16) {
 
 /// A manual session dialled by name through a proxy, as `--proxy` does for
 /// a `--connect` or `addnode` hostname.
-fn named_peer(peers: &Arc<PeerHub>, id: u16, host: &str, port: u16) -> Arc<LivePeer> {
+pub(crate) fn named_peer(peers: &Arc<PeerHub>, id: u16, host: &str, port: u16) -> Arc<LivePeer> {
     let addr = SocketAddr::from(([127, 0, 0, 1], id));
     let ver = bitcoin::p2p::message_network::VersionMessage {
         version: 70016,
