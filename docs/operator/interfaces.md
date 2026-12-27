@@ -231,7 +231,7 @@ Unix `/internal` mempool-tx pages lazy-build one published body snapshot (JSON `
 
 `GET /mempool/removed` answers why a transaction left the pool. The body is `{"oldest": n, "removed": [{"seq", "txid", "reason", "by"?}, ...]}`, oldest first.
 
-`reason` is Core's name: `expiry`, `sizelimit`, `reorg`, `block`, `conflict`, or `replaced`; only `replaced` carries `by`, the replacing txid.
+`reason` is Core's name: `expiry`, `sizelimit`, `reorg`, `block`, `conflict`, or `replaced`; only `replaced` carries `by`, the replacing txid. `peerdropped` is not one of Core's: the node `--core-zmq-sequence` follows dropped the transaction.
 
 Every removal numbered `oldest` or later is listed. The list holds 16,666 rows (one maximal block of the smallest transactions; 2 to 3 MB of JSON when full); past that the oldest row drops.
 
