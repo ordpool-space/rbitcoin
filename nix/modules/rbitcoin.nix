@@ -478,6 +478,8 @@ let
   ++ optional cfg.mempool.peerMempoolSync "--peer-mempool-sync"
   ++ optional (cfg.mempool.peerMempoolMaxMb != null) "--peer-mempool-max-mb"
   ++ optional (cfg.mempool.peerMempoolMaxMb != null) (toString cfg.mempool.peerMempoolMaxMb)
+  ++ optional (cfg.mempool.coreZmqSequence != null) "--core-zmq-sequence"
+  ++ optional (cfg.mempool.coreZmqSequence != null) cfg.mempool.coreZmqSequence
   ++ optional (cfg.mempool.sizeMb != null) "--mempool-size-mb"
   ++ optional (cfg.mempool.sizeMb != null) (toString cfg.mempool.sizeMb)
   ++ optional (cfg.mempool.expiry != null) "--mempool-expiry"
@@ -856,6 +858,13 @@ in
         type = types.nullOr types.ints.positive;
         default = null;
         description = "Pass `--peer-mempool-max-mb`: the peer's `-maxmempool` in MB, which bounds the reply entries kept per session. Null omits the flag (default 300).";
+      };
+
+      coreZmqSequence = mkOption {
+        type = types.nullOr types.str;
+        default = null;
+        example = "127.0.0.1:28332";
+        description = "Pass `--core-zmq-sequence`: a Core node's `-zmqpubsequence` address as IP:port. Transactions it reports removed leave this mempool too. ZMQ has no authentication. Null omits the flag.";
       };
 
       limitClusterCount = mkOption {
