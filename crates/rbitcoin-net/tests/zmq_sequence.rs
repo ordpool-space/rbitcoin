@@ -1,6 +1,6 @@
 use rbitcoin_net::error::NetError;
 use rbitcoin_net::zmq_sequence::{SequenceEvent, SequenceSubscriber};
-use tokio::io::{AsyncReadExt, AsyncWriteExt, DuplexStream};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, DuplexStream};
 
 const TXID: &str = "00112233445566778899aabbccddeeff00112233445566778899aabbccddee01";
 
@@ -26,7 +26,7 @@ fn body(label: u8, sequence: Option<u64>) -> Vec<u8> {
     b
 }
 
-fn message(body: &[u8], number: u32) -> Vec<u8> {
+pub(crate) fn message(body: &[u8], number: u32) -> Vec<u8> {
     [
         frame(1, b"sequence"),
         frame(1, body),
@@ -37,7 +37,7 @@ fn message(body: &[u8], number: u32) -> Vec<u8> {
 
 /// A publisher that greets, checks what the subscriber sends, and then writes
 /// `stream`.
-async fn publisher(mut s: DuplexStream, stream: Vec<u8>) {
+pub(crate) async fn publisher<S: AsyncRead + AsyncWrite + Unpin>(mut s: S, stream: Vec<u8>) {
     s.write_all(&greeting(3, b"NULL")).await.unwrap();
     let mut theirs = [0u8; 64];
     s.read_exact(&mut theirs).await.unwrap();
