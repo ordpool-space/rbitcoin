@@ -1,0 +1,169 @@
+use std::sync::Arc;
+
+use bitcoin::{OutPoint, Transaction, Txid};
+use rbitcoin_net::chain::ChainHub;
+use rbitcoin_net::tx_relay::MempoolHub;
+use rbitcoin_query::testutil::TempDir;
+
+/// Pool clock second of the hubs here.
+const POOL_T0: u64 = 1_700_000_000;
+
+/// One input spending `prev`, one `OP_TRUE` output.
+fn pool_tx(prev: OutPoint) -> Transaction {
+    Transaction {
+        version: bitcoin::transaction::Version::TWO,
+        lock_time: bitcoin::absolute::LockTime::ZERO,
+        input: vec![bitcoin::TxIn {
+            previous_output: prev,
+            script_sig: bitcoin::ScriptBuf::new(),
+            sequence: bitcoin::Sequence::ENABLE_RBF_NO_LOCKTIME,
+            witness: bitcoin::Witness::new(),
+        }],
+        output: vec![bitcoin::TxOut {
+            value: bitcoin::Amount::from_sat(1_000),
+            script_pubkey: bitcoin::ScriptBuf::from_bytes(vec![0x51]),
+        }],
+    }
+}
+
+/// A regtest hub with `n` mature coinbases paying `OP_TRUE`.
+fn coin_hub(label: &str, n: u32) -> (TempDir, ChainHub, Vec<OutPoint>) {
+    let (dir, hub) = rbitcoin_net::chain::tiny_regtest_hub_labeled(label);
+    hub.ensure_genesis().unwrap();
+    let params = rbitcoin_consensus::ChainParams::regtest();
+    let genesis = bitcoin::blockdata::constants::genesis_block(bitcoin::Network::Regtest);
+    let (_tip, _t, coinbases) = rbitcoin_query::pad_empty_from(
+        &hub.query,
+        &params,
+        genesis.block_hash(),
+        genesis.header.time,
+        1,
+        n + params.coinbase_maturity(),
+        n,
+    );
+    let t = hub.tip_header().unwrap().time;
+    hub.clock.set_mock(i64::from(t) + 1);
+    let coins = coinbases
+        .into_iter()
+        .map(|txid| OutPoint { txid, vout: 0 })
+        .collect();
+    (dir, hub, coins)
+}
+
+/// `hub`'s pool, reopened from disk with `txs` saved in it.
+fn loaded_pool(dir: &TempDir, hub: &ChainHub, txs: &[&Transaction]) -> Arc<MempoolHub> {
+    {
+        let mut pool = rbitcoin_mempool::Mempool::open_or_create(dir.join("mp")).unwrap();
+        for tx in txs {
+            let vins: Vec<rbitcoin_mempool::VinAux> = tx
+                .input
+                .iter()
+                .map(|i| rbitcoin_mempool::VinAux {
+                    prev_txid: i.previous_output.txid,
+                    vout: i.previous_output.vout,
+                    script_hash: None,
+                    create_fk: None,
+                })
+                .collect();
+            pool.append_live_tx(
+                tx,
+                &tx.compute_txid(),
+                &tx.compute_wtxid(),
+                1_000,
+                tx.weight().to_wu(),
+                0,
+                POOL_T0,
+                &vins,
+            )
+            .unwrap();
+        }
+        pool.flush().unwrap();
+    }
+    let mp = MempoolHub::open(dir.join("mp"), Arc::clone(&hub.query)).unwrap();
+    mp.mock_now
+        .store(POOL_T0, std::sync::atomic::Ordering::Relaxed);
+    mp.set_relay_enabled(true);
+    assert!(hub.attach_mempool(mp).is_ok());
+    let mp = Arc::clone(hub.mempool().unwrap());
+    for tx in txs {
+        assert!(mp.contains(&tx.compute_txid()), "loaded from disk");
+    }
+    mp
+}
+
+fn removed(mp: &MempoolHub) -> Vec<(Txid, &'static str)> {
+    let mut rows: Vec<_> = mp
+        .removed_rows()
+        .rows
+        .iter()
+        .map(|r| (r.txid, r.reason.as_str()))
+        .collect();
+    rows.sort_unstable();
+    rows
+}
+
+/// Core dropped a tx: it leaves with its in-pool descendants, one row each
+/// with the reason, and one announcement names every script and outpoint
+/// whose state changed. Others stay, and a tx that is not pooled is a no-op.
+#[test]
+fn a_tx_core_dropped_leaves_with_its_descendants() {
+    let (dir, hub, coins) = coin_hub("core-removal", 2);
+    let gone = pool_tx(coins[0]);
+    let child = pool_tx(OutPoint::new(gone.compute_txid(), 0));
+    let other = pool_tx(coins[1]);
+    let mp = loaded_pool(&dir, &hub, &[&gone, &child, &other]);
+    let mut announces = mp.subscribe_announces();
+
+    assert_eq!(mp.remove_core_dropped(&gone.compute_txid()), 2);
+
+    assert!(!mp.contains(&gone.compute_txid()));
+    assert!(!mp.contains(&child.compute_txid()));
+    assert!(mp.contains(&other.compute_txid()));
+    let mut want = vec![
+        (gone.compute_txid(), "peerdropped"),
+        (child.compute_txid(), "peerdropped"),
+    ];
+    want.sort_unstable();
+    assert_eq!(removed(&mp), want);
+
+    let ann = announces.try_recv().expect("the removal is announced");
+    let paid = rbitcoin_store::script_hash(&gone.output[0].script_pubkey.to_bytes());
+    // One entry for each of the two txs, which pay the same script.
+    assert_eq!(ann.removed_scripthashes, [paid, paid]);
+    let mut touched = vec![
+        coins[0],
+        OutPoint::new(gone.compute_txid(), 0),
+        OutPoint::new(child.compute_txid(), 0),
+    ];
+    touched.sort_unstable();
+    assert_eq!(ann.outpoints[..], touched[..]);
+
+    assert_eq!(mp.remove_core_dropped(&gone.compute_txid()), 0);
+    assert_eq!(removed(&mp), want, "a repeat writes no row");
+    assert!(announces.try_recv().is_err(), "a repeat announces nothing");
+}
+
+/// This node still owes the network its own txs: one no peer has asked for
+/// yet, and one in isolated broadcast. Core dropping them does not end that.
+/// Once isolated broadcast is off, only the unbroadcast one stays.
+#[test]
+fn own_txs_still_being_broadcast_stay() {
+    let (dir, hub, coins) = coin_hub("core-removal-own", 2);
+    let unsent = pool_tx(coins[0]);
+    let isolated = pool_tx(coins[1]);
+    let mp = loaded_pool(&dir, &hub, &[&unsent, &isolated]);
+    mp.note_unbroadcast(unsent.compute_txid());
+    mp.set_isolated_broadcast(true);
+    mp.queue_isolated(isolated.compute_txid());
+
+    assert_eq!(mp.remove_core_dropped(&unsent.compute_txid()), 0);
+    assert_eq!(mp.remove_core_dropped(&isolated.compute_txid()), 0);
+    assert!(mp.contains(&unsent.compute_txid()));
+    assert!(mp.contains(&isolated.compute_txid()));
+    assert!(removed(&mp).is_empty());
+
+    mp.set_isolated_broadcast(false);
+    assert_eq!(mp.remove_core_dropped(&unsent.compute_txid()), 0);
+    assert_eq!(mp.remove_core_dropped(&isolated.compute_txid()), 1);
+    assert_eq!(removed(&mp), [(isolated.compute_txid(), "peerdropped")]);
+}

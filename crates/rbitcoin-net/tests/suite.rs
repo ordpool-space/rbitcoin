@@ -12,6 +12,7 @@ mod catch_up_lease;
 mod chain;
 mod codec;
 mod compact;
+mod core_removals;
 mod ephemeral;
 mod error;
 mod eviction;
