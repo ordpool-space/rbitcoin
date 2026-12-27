@@ -1097,6 +1097,19 @@ impl Store {
         Ok(self.fence().height_of(tx_fk))
     }
 
+    /// The row the chain holds for the tx an input of a block at
+    /// `spend_height` names by `fk`: `fk` itself, or the row of the same txid
+    /// when the block that creates it was stored again after the input was.
+    /// Rows above `spend_height` do not count. `None` when no row is left.
+    pub fn connected_row(&self, fk: Fk, spend_height: u32) -> Result<Option<Fk>, StoreError> {
+        if self.tx_height_get(fk)?.is_some_and(|h| h <= spend_height) {
+            return Ok(Some(fk));
+        }
+        let txid = self.txs.body_txid(fk)?;
+        let row = self.get_fk_by_txid_tip_height_at(&txid, Some(spend_height))?;
+        Ok(row.map(|(fk, _)| fk))
+    }
+
     /// Rebuild the fence from `confirmed[]` + `header_txs` (open / tests).
     pub fn rebuild_height_fence(&self) -> Result<(), StoreError> {
         let f = HeightFence::from_confirmed(&self.confirmed, &self.header_txs)?;
