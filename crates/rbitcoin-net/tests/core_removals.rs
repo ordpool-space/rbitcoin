@@ -1,7 +1,10 @@
 use std::sync::Arc;
+use std::time::Duration;
 
+use bitcoin::hashes::Hash;
 use bitcoin::{OutPoint, Transaction, Txid};
 use rbitcoin_net::chain::ChainHub;
+use rbitcoin_net::core_removals::follow_core_removals;
 use rbitcoin_net::tx_relay::MempoolHub;
 use rbitcoin_query::testutil::TempDir;
 
@@ -130,7 +133,7 @@ fn a_tx_core_dropped_leaves_with_its_descendants() {
     let paid = rbitcoin_store::script_hash(&gone.output[0].script_pubkey.to_bytes());
     // One entry for each of the two txs, which pay the same script.
     assert_eq!(ann.removed_scripthashes, [paid, paid]);
-    let mut touched = vec![
+    let mut touched = [
         coins[0],
         OutPoint::new(gone.compute_txid(), 0),
         OutPoint::new(child.compute_txid(), 0),
@@ -166,4 +169,53 @@ fn own_txs_still_being_broadcast_stay() {
     assert_eq!(mp.remove_core_dropped(&unsent.compute_txid()), 0);
     assert_eq!(mp.remove_core_dropped(&isolated.compute_txid()), 1);
     assert_eq!(removed(&mp), [(isolated.compute_txid(), "peerdropped")]);
+}
+
+/// Core's `sequence` body for `txid` with `label`, at mempool sequence 1.
+fn sequence_body(txid: Txid, label: u8) -> Vec<u8> {
+    let mut b = txid.to_byte_array().to_vec();
+    b.reverse();
+    b.push(label);
+    b.extend(1u64.to_le_bytes());
+    b
+}
+
+/// The follower applies each reported removal, ignores an added tx, and
+/// connects again when Core goes away, where the message numbers start over.
+#[tokio::test]
+async fn follower_applies_removals_and_reconnects() {
+    use crate::zmq_sequence::{message, publisher};
+    let (dir, hub, coins) = coin_hub("core-removal-follow", 3);
+    let txs = [0, 1, 2].map(|i| pool_tx(coins[i]));
+    let [first, second, added] = txs.each_ref().map(|t| t.compute_txid());
+    let mp = loaded_pool(&dir, &hub, &txs.each_ref());
+    let mut announces = mp.subscribe_announces();
+    let core = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let follower = tokio::spawn(follow_core_removals(
+        Arc::clone(&mp),
+        core.local_addr().unwrap(),
+        Duration::from_millis(1),
+    ));
+
+    for (gone, number) in [(first, 7), (second, 0)] {
+        let (conn, _) = tokio::time::timeout(Duration::from_secs(10), core.accept())
+            .await
+            .expect("the follower connects")
+            .unwrap();
+        let stream = [
+            message(&sequence_body(added, b'A'), number),
+            message(&sequence_body(gone, b'R'), number + 1),
+        ]
+        .concat();
+        publisher(conn, stream).await;
+        let ann = tokio::time::timeout(Duration::from_secs(10), announces.recv())
+            .await
+            .expect("the removal is applied")
+            .unwrap();
+        assert_eq!(ann.txid, gone);
+        assert!(!mp.contains(&gone));
+    }
+    assert!(mp.contains(&added));
+    assert!(!follower.is_finished(), "a closed connection is retried");
+    follower.abort();
 }
