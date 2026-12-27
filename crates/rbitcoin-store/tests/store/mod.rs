@@ -2146,6 +2146,18 @@ fn tip_then_any_connected_in_cold_beats_unconnected_hot() {
         .set_many(&write, &[(Height(1), Fk(2)), (Height(2), Fk(3))])
         .unwrap();
     s.rebuild_height_fence().unwrap();
+    // Two connected rows of one txid, as the coinbases of heights 91,722 and
+    // 91,880 are: an input keeps the row it names unless that row is above
+    // the spend or off the chain.
+    for (named, spend_height, row) in [
+        (sealed, 1, Some(sealed)),
+        (sealed, 2, Some(sealed)),
+        (new, 2, Some(new)),
+        (new, 1, Some(sealed)),
+        (new, 0, Some(old)),
+    ] {
+        assert_eq!(s.connected_row(named, spend_height).unwrap(), row);
+    }
     let old_pack = dir.join("tx.head").join("000000.mphf");
     std::fs::OpenOptions::new()
         .write(true)

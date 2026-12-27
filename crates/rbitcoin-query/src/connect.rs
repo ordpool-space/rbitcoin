@@ -838,7 +838,11 @@ impl Query {
                             .get_fk_by_txid_tip(&inp.prev_txid)?
                             .unwrap_or(Fk::NULL)
                     } else {
-                        inp.create_fk()
+                        self.store
+                            .connected_row(inp.create_fk(), item.height.0)?
+                            .ok_or(StoreError::Corrupt(
+                                "invariant: spend annotate parent not connected",
+                            ))?
                     };
                     if create_fk.is_null() {
                         continue;
