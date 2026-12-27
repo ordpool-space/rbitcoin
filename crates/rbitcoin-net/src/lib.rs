@@ -96,6 +96,9 @@ pub mod versionbits_warn;
 #[doc(hidden)]
 pub mod write_deadline;
 
+#[doc(hidden)]
+pub mod zmq_sequence;
+
 pub use asmap::{
     AsMap, ASMAP_EIGHT_TRAILING_ZEROS, ASMAP_JUMP_OFF_END, ASMAP_JUMP_PAST_FILE,
     ASMAP_JUMP_SHORT_TAIL, ASMAP_MATCH_PAST_END, ASMAP_SECOND_DEFAULT, ASMAP_TRAILING_ONE,
