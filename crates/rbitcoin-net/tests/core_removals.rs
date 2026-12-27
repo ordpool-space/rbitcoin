@@ -172,6 +172,35 @@ fn own_txs_still_being_broadcast_stay() {
     assert_eq!(removed(&mp), [(isolated.compute_txid(), "peerdropped")]);
 }
 
+/// A removal decides under the pool write lock whether a tx is still being
+/// broadcast. A mark from another thread waits for that lock, so it cannot
+/// land between the decision and the removal and be dropped with the tx.
+#[test]
+fn an_unbroadcast_mark_waits_for_a_removal_in_progress() {
+    let (dir, hub, coins) = coin_hub("core-removal-mark", 1);
+    let tx = pool_tx(coins[0]);
+    let txid = tx.compute_txid();
+    let mp = loaded_pool(&dir, &hub, &[&tx]);
+    std::thread::scope(|s| {
+        let removal = mp.lock_write();
+        let (started, start) = std::sync::mpsc::channel();
+        let mark = s.spawn({
+            let mp = &mp;
+            move || {
+                started.send(()).unwrap();
+                mp.note_unbroadcast(txid);
+            }
+        });
+        start.recv().unwrap();
+        std::thread::sleep(Duration::from_millis(100));
+        assert!(!mp.is_unbroadcast(&txid), "the mark waits");
+        drop(removal);
+        mark.join().unwrap();
+    });
+    assert!(mp.is_unbroadcast(&txid));
+    assert_eq!(mp.remove_core_dropped(&txid), 0);
+}
+
 /// Core's `sequence` body for `txid` with `label`, at mempool sequence 1.
 fn sequence_body(txid: Txid, label: u8) -> Vec<u8> {
     let mut b = txid.to_byte_array().to_vec();
@@ -238,6 +267,19 @@ async fn a_tx_core_took_again_is_asked_for() {
     assert_eq!(asked, [again.to_byte_array()]);
     assert!(other.mempool_sync.backlog().is_empty());
     follower.abort();
+}
+
+/// A mark that comes after the removal is not recorded: nothing would clear it
+/// again, and it would keep a later copy of the tx in the pool.
+#[test]
+fn a_tx_that_left_the_pool_is_not_marked_unbroadcast() {
+    let (dir, hub, coins) = coin_hub("core-removal-late-mark", 1);
+    let tx = pool_tx(coins[0]);
+    let txid = tx.compute_txid();
+    let mp = loaded_pool(&dir, &hub, &[&tx]);
+    assert_eq!(mp.remove_core_dropped(&txid), 1);
+    mp.note_unbroadcast(txid);
+    assert!(!mp.is_unbroadcast(&txid));
 }
 
 /// The follower applies each reported removal, ignores an added tx, and
