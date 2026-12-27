@@ -210,7 +210,10 @@ impl CoreReports {
         }
         let mut waiting = self.unreported();
         waiting.insert(txid, now);
-        self.set_due(&waiting);
+        // Later txs are due later: only the first one sets the second.
+        if self.unreported_due.load(Ordering::Acquire) == 0 {
+            self.set_due(&waiting);
+        }
     }
 
     /// Core reported `txid`, or it left the pool.
@@ -244,12 +247,10 @@ impl CoreReports {
         due
     }
 
-    /// A comparison covered every tx taken up to `at`.
-    fn note_compared(&self, at: u64, now: u64) {
+    /// A reply was compared. It says nothing about the unreported txs: the
+    /// comparison leaves out what this node is still broadcasting.
+    fn note_compared(&self, now: u64) {
         self.compared_at.store(now, Ordering::Release);
-        let mut waiting = self.unreported();
-        waiting.retain(|_, taken| *taken >= at);
-        self.set_due(&waiting);
     }
 
     /// Steady second a new session may start its first comparison at.
@@ -903,15 +904,13 @@ impl Liveness {
             return;
         }
         let Some(Listing {
-            at,
-            wall,
-            gaps,
-            seen,
+            wall, gaps, seen, ..
         }) = self.listing.take()
         else {
             return;
         };
         self.covers = None;
+        mp.core_reports.note_compared(now);
         self.compared_before = mp.mempool_len_and_sequence().1;
         let (comparable, found) = mp.liveness_candidates(
             wall.saturating_sub(1),
@@ -920,7 +919,6 @@ impl Liveness {
             s.sent_feefilter_sat_kvb(),
         );
         if reply_is_partial(comparable, found.len()) {
-            mp.core_reports.compared_at.store(now, Ordering::Release);
             rbitcoin_log::info!(
                 "p2p: mempool reply of peer={} listed {} txs and leaves out {} of {comparable} pooled ones: taken as partial, nothing asked",
                 s.id,
@@ -935,7 +933,6 @@ impl Liveness {
             seen.len(),
             found.len()
         );
-        mp.core_reports.note_compared(at, now);
         self.covers = Some(gaps);
         self.candidates = found.into();
         self.settling = true;

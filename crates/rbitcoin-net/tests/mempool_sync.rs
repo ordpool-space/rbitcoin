@@ -2935,6 +2935,50 @@ async fn client_tx_core_never_reported_is_asked_and_leaves() {
     assert_eq!(mempool_requests(&msgs), 0, "no comparison for it");
 }
 
+/// A comparison leaves out a tx this node is still broadcasting. The tx keeps
+/// waiting for a report: Core may refuse it once it is sent.
+#[tokio::test]
+async fn tx_broadcast_across_a_comparison_is_still_asked_for() {
+    use rbitcoin_net::mempool_sync::{
+        LIVENESS_RECHECK_SECS, LIVENESS_REPLY_WAIT_SECS, UNREPORTED_ASK_SECS,
+    };
+    let mut now = POOL_T0;
+    let (dir, hub, coins) = coin_hub("mempool-reports-broadcast", 1);
+    let own = client_tx(coins[0]);
+    let txid = own.compute_txid();
+    load_pool(&dir, &hub, &[], now);
+    let mp = Arc::clone(hub.mempool().unwrap());
+    mp.core_reports.follow();
+    mp.core_reports.set_live(true);
+    mp.broadcast_client_async(own.clone()).await.unwrap();
+    mp.unbroadcast.lock().unwrap().live.insert(txid);
+    let peers = PeerHub::new();
+    peers.set_mock_now(now);
+    let p = connect_peer(&peers, 1);
+    p.mark_handshake_complete();
+    let mut follow = PeerFollowState::new();
+    let (out_tx, mut rx) = rbitcoin_net::send_queue::peer_out_channel();
+    for wait in [1, LIVENESS_REPLY_WAIT_SECS, 1] {
+        now += wait;
+        set_now(&mp, now);
+        heartbeat(&hub, &out_tx, &mut follow, &p).await;
+    }
+    assert!(!hub.mempool_peer_check_pending(), "compared");
+    assert!(asked(&drain(&mut rx)).is_empty(), "still broadcasting");
+
+    mp.unbroadcast.lock().unwrap().live.remove(&txid);
+    now = POOL_T0 + UNREPORTED_ASK_SECS;
+    set_now(&mp, now);
+    for round in ["first", "second"] {
+        heartbeat(&hub, &out_tx, &mut follow, &p).await;
+        assert_eq!(asked(&drain(&mut rx)), vec![wtx(&own)], "{round} ask");
+        rbitcoin_net::peer::on_notfound(&hub, Some(&p), &inv(&[wtx(&own)]));
+        now += LIVENESS_RECHECK_SECS;
+        set_now(&mp, now);
+    }
+    assert!(!mp.contains(&txid));
+}
+
 /// Only a tx that did not come from a peer waits for a report, and only
 /// while it is pooled.
 #[tokio::test]
