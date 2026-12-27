@@ -663,6 +663,9 @@ pub struct NodeConfig {
     /// (`--peer-mempool-sync`, default off). The peer needs Core's
     /// `whitelist=mempool@<addr>` for this node.
     pub peer_mempool_sync: bool,
+    /// A Core node's `-zmqpubsequence` address (`--core-zmq-sequence`, off
+    /// when unset). Txs it reports removed leave this pool too.
+    pub core_zmq_sequence: Option<SocketAddr>,
     /// The peers' Core `-maxmempool` in MB (`--peer-mempool-max-mb`, default
     /// 300). Bounds the entries of a `mempool` reply one session keeps.
     pub peer_mempool_max_mb: u64,
@@ -800,6 +803,7 @@ impl Default for NodeConfig {
             block_min_tx_fee_btc: None,
             prefill_compact: true,
             peer_mempool_sync: false,
+            core_zmq_sequence: None,
             peer_mempool_max_mb: rbitcoin_net::mempool_sync::CORE_DEFAULT_MAX_MEMPOOL_MB,
             check_blocks: None,
             connect_redial: rbitcoin_net::REDIAL_INTERVAL,
@@ -2221,6 +2225,9 @@ impl NodeConfig {
             "blocks_only" => self.mempool.blocksonly = conf_bool("blocks_only", val)?,
             "prefill_compact" => self.prefill_compact = conf_bool("prefill_compact", val)?,
             "peer_mempool_sync" => self.peer_mempool_sync = conf_bool("peer_mempool_sync", val)?,
+            "core_zmq_sequence" => {
+                self.core_zmq_sequence = Some(parse_required_socket(val, "core_zmq_sequence")?)
+            }
             "peer_mempool_max_mb" => {
                 let mb: u64 = val
                     .parse()

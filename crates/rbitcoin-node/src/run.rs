@@ -160,6 +160,9 @@ impl Shutdown {
     }
 }
 
+/// Pause before connecting again to an unreachable `--core-zmq-sequence`.
+const CORE_ZMQ_RETRY: Duration = Duration::from_secs(5);
+
 /// Clearnet follow handshake bound. Overlay STREAM CONNECT is slower; see
 /// [`follow_connect_timeout`].
 #[doc(hidden)]
@@ -872,6 +875,13 @@ pub async fn run_p2p(config: NodeConfig) -> Result<(), NodeError> {
         node.peers.set_mock_clocks(&mempool, t.max(0) as u64);
     }
     status.attach_mempool(&mempool);
+    let core_removals = config.core_zmq_sequence.map(|addr| {
+        tokio::spawn(rbitcoin_net::core_removals::follow_core_removals(
+            Arc::clone(&mempool),
+            addr,
+            CORE_ZMQ_RETRY,
+        ))
+    });
     // Proxy and onion are how the one trusted peer is reached. This node's
     // own txs stay on that session. Isolated broadcast dials other nodes.
     if proxy_or_onion_without_trust(&config) {
@@ -2020,6 +2030,10 @@ pub async fn run_p2p(config: NodeConfig) -> Result<(), NodeError> {
     // scripthash index is a full rebuild), the mempool (relay refills it),
     // then the address book.
     let tail_start = Instant::now();
+    if let Some(h) = core_removals {
+        h.abort();
+        let _ = h.await;
+    }
     for e in electrum_handles {
         e.shutdown().await;
     }
