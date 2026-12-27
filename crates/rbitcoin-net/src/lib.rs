@@ -15,6 +15,8 @@ pub mod codec;
 #[doc(hidden)]
 pub mod compact;
 #[doc(hidden)]
+pub mod core_removals;
+#[doc(hidden)]
 pub mod ephemeral;
 #[doc(hidden)]
 pub mod error;
