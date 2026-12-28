@@ -16,10 +16,13 @@ Fixed
   after a gap in them and once a day. A reply that leaves out more than 500 txs and more
   than half of the pool is taken as partial and removes nothing, so a
   Core that is still loading its own pool after a restart does not empty
-  this one.
+  this one. While a pool loaded from disk is unchecked, a reply that leaves
+  out more than 500 txs is requested again at once as long as the replies
+  keep getting longer.
   Neither does a `notfound` from any other peer, one received once a second
   tx source is connected, or one received while the peer's best header is
   not on this node's active chain. A pool loaded from disk keeps `/readyz`
   at `not ready: mempool not yet checked against the peer` until the first
-  comparison settles, for at most 15 minutes from the first health query
+  comparison has asked for each missing tx once and at most 500 of them wait
+  for their second ask, for at most 15 minutes from the first health query
   after initial block download.

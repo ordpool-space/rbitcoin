@@ -26,6 +26,10 @@
 //!   sessions too. A tx taken from elsewhere than a peer that Core has not
 //!   reported after [`UNREPORTED_ASK_SECS`] is asked for on its own.
 //!
+//! The first reply after a start with a saved pool can come from a Core that
+//! is still loading its own: one that leaves out many txs is requested again
+//! at once ([`LIVENESS_RELIST_FALL`]).
+//!
 //! A gap noted while a comparison runs is not covered by it and leads to
 //! another one ([`Liveness`] keeps the count its request went out with).
 //!
@@ -104,12 +108,27 @@ pub struct PeerMempoolSync {
     liveness: Mutex<Liveness>,
 }
 
-/// Wait after a `mempool` request before its reply is compared with the
-/// pool. Core queues the whole reply in one send pass
+/// Longest wait after a `mempool` request before its reply is compared with
+/// the pool ([`LIVENESS_QUIET_SECS`] ends it earlier). Core queues the whole reply in one send pass
 /// (`src/net_processing.cpp:5727-5753`, v30.2) but sends no end marker, so a
 /// reply still arriving only adds candidates, each of which is asked before
 /// anything is removed.
 pub const LIVENESS_REPLY_WAIT_SECS: u64 = 60;
+/// The reply counts as complete this long after the first `inv` since the
+/// request, or after a later one of more than [`REGULAR_INV_MAX`] txs.
+pub const LIVENESS_QUIET_SECS: u64 = 10;
+/// The most txs Core announces in one regular `inv` round
+/// (`INVENTORY_BROADCAST_MAX`, `src/net_processing.cpp:174`, v30.2). A longer
+/// `inv` is part of a `mempool` reply. Regular rounds keep coming while Core
+/// relays, so they do not extend the wait for the reply.
+pub const REGULAR_INV_MAX: usize = 1_000;
+/// While the loaded pool is unchecked, a reply that leaves out more than
+/// [`LIVENESS_BATCH`] txs is requested again at once, as long as each one
+/// leaves out at least this many fewer than the one before: the peer is still
+/// loading its own pool, and a new list is cheaper than an ask per tx.
+pub const LIVENESS_RELIST_FALL: usize = 500;
+/// The most such repeated requests in a row.
+pub const LIVENESS_RELIST_MAX: u32 = 10;
 /// Gap between the first `notfound` for a candidate and the second ask.
 /// Core serves `getdata` for a mempool tx only when it entered the pool
 /// before the last `inv` round to this peer (`FindTxForGetData`,
@@ -275,6 +294,44 @@ struct Listing {
     gaps: u64,
     /// The hashes announced since.
     seen: HashSet<[u8; 32]>,
+    /// Steady second of the last `inv` that may be part of the reply.
+    heard_at: Option<u64>,
+}
+
+impl Listing {
+    /// The reply is taken as complete ([`LIVENESS_QUIET_SECS`],
+    /// [`LIVENESS_REPLY_WAIT_SECS`]).
+    fn reply_in(&self, now: u64) -> bool {
+        now.saturating_sub(self.at) >= LIVENESS_REPLY_WAIT_SECS
+            || self
+                .heard_at
+                .is_some_and(|at| now.saturating_sub(at) >= LIVENESS_QUIET_SECS)
+    }
+}
+
+/// Repeated requests of a check whose replies leave out many txs.
+#[derive(Default)]
+struct Relist {
+    sent: u32,
+    /// Left out of the last reply.
+    missing: Option<usize>,
+}
+
+impl Relist {
+    /// Whether to request the list again after a reply that leaves out
+    /// `missing` txs.
+    fn again(&mut self, missing: usize) -> bool {
+        let falls = self
+            .missing
+            .is_none_or(|before| missing.saturating_add(LIVENESS_RELIST_FALL) <= before);
+        if missing <= LIVENESS_BATCH || !falls || self.sent >= LIVENESS_RELIST_MAX {
+            *self = Self::default();
+            return false;
+        }
+        self.sent += 1;
+        self.missing = Some(missing);
+        true
+    }
 }
 
 /// Per-session check of the pool against the peer it follows: the reply to
@@ -285,6 +342,7 @@ struct Listing {
 #[derive(Default)]
 pub struct Liveness {
     listing: Option<Listing>,
+    relist: Relist,
     /// Steady second the next `mempool` request may go out at.
     next_sweep_at: u64,
     /// The last comparison ran to its end and covers every report missed up
@@ -682,11 +740,14 @@ fn peer_ahead_of_tip(hub: &ChainHub, s: &LivePeer) -> bool {
 /// listing is open. A listing past `cap` entries ([`backlog_cap`]) is more
 /// than the peer's pool can hold: it is dropped without a comparison, and the
 /// next request decides again.
-pub(crate) fn note_listed(s: &LivePeer, items: &[Inventory], cap: usize) {
+pub(crate) fn note_listed(s: &LivePeer, items: &[Inventory], cap: usize, now: u64) {
     let mut l = s.mempool_sync.liveness();
-    let Some(Listing { seen, .. }) = l.listing.as_mut() else {
+    let Some(Listing { seen, heard_at, .. }) = l.listing.as_mut() else {
         return;
     };
+    if heard_at.is_none() || items.len() > REGULAR_INV_MAX {
+        *heard_at = Some(now);
+    }
     for item in items {
         match item {
             Inventory::WTx(w) => {
@@ -782,8 +843,9 @@ fn liveness_step(hub: &ChainHub, s: &LivePeer) -> Option<NetworkMessage> {
     if l.awaiting_reply(now) {
         return None;
     }
-    if s.mempool_sync.backlog().is_empty() {
-        l.compare_reply(mp, s, now, by_wtxid);
+    if s.mempool_sync.backlog().is_empty() && l.compare_reply(mp, s, now, by_wtxid) {
+        l.open_listing(now, mp.relay_now_secs(), reports.gaps());
+        return Some(NetworkMessage::MemPool);
     }
     l.settle_if_done(mp, s);
     if now < l.next_batch_at {
@@ -834,8 +896,8 @@ impl Liveness {
         if !self.outstanding.is_empty() {
             return now.saturating_sub(self.sent_at) >= LIVENESS_REPLY_TIMEOUT_SECS;
         }
-        if let Some(Listing { at, .. }) = &self.listing {
-            return backlog_empty && now.saturating_sub(*at) >= LIVENESS_REPLY_WAIT_SECS;
+        if let Some(listing) = &self.listing {
+            return backlog_empty && listing.reply_in(now);
         }
         if self.settling {
             let settled = self.candidates.is_empty() && self.strikes.is_empty();
@@ -870,6 +932,7 @@ impl Liveness {
             wall,
             gaps,
             seen: HashSet::new(),
+            heard_at: None,
         });
         self.next_sweep_at = now.saturating_add(LIVENESS_SWEEP_SECS);
     }
@@ -892,25 +955,18 @@ impl Liveness {
         false
     }
 
-    /// Once [`LIVENESS_REPLY_WAIT_SECS`] have passed since the request,
-    /// turn the pooled txs the reply did not list into candidates, unless
-    /// the reply is partial ([`reply_is_partial`]).
-    fn compare_reply(&mut self, mp: &MempoolHub, s: &LivePeer, now: u64, by_wtxid: bool) {
-        let reply_in = self
-            .listing
-            .as_ref()
-            .is_some_and(|l| now.saturating_sub(l.at) >= LIVENESS_REPLY_WAIT_SECS);
-        if !reply_in {
-            return;
-        }
+    /// Once the reply is in ([`Listing::reply_in`]), turn the pooled txs it
+    /// did not list into candidates, unless it is partial
+    /// ([`reply_is_partial`]). Returns whether to request the list again
+    /// instead ([`LIVENESS_RELIST_FALL`]).
+    fn compare_reply(&mut self, mp: &MempoolHub, s: &LivePeer, now: u64, by_wtxid: bool) -> bool {
         let Some(Listing {
             wall, gaps, seen, ..
-        }) = self.listing.take()
+        }) = self.listing.take_if(|l| l.reply_in(now))
         else {
-            return;
+            return false;
         };
         self.covers = None;
-        mp.core_reports.note_compared(now);
         self.compared_before = mp.mempool_len_and_sequence().1;
         let found = mp.liveness_candidates(
             wall.saturating_sub(1),
@@ -918,6 +974,17 @@ impl Liveness {
             by_wtxid,
             s.sent_feefilter_sat_kvb(),
         );
+        if mp.peer_check_open() && self.relist.again(found.missing) {
+            rbitcoin_log::info!(
+                "p2p: mempool reply of peer={} listed {} txs and leaves out {} of {} pooled ones: requested again",
+                s.id,
+                seen.len(),
+                found.missing,
+                found.comparable
+            );
+            return true;
+        }
+        mp.core_reports.note_compared(now);
         if reply_is_partial(found.comparable, found.missing) {
             rbitcoin_log::info!(
                 "p2p: mempool reply of peer={} listed {} txs and leaves out {} of {} pooled ones: taken as partial, nothing asked",
@@ -926,7 +993,7 @@ impl Liveness {
                 found.missing,
                 found.comparable
             );
-            return;
+            return false;
         }
         rbitcoin_log::info!(
             "p2p: mempool reply of peer={} listed {} txs; {} pooled txs not listed",
@@ -940,10 +1007,21 @@ impl Liveness {
         self.full = true;
         self.asked = 0;
         self.removed = 0;
+        false
     }
 
-    /// A comparison with nothing left to ask or answer is done.
+    /// A comparison with nothing left to ask or answer is done. The pool
+    /// counts as checked before that, once each tx the reply left out was
+    /// asked and at most [`LIVENESS_BATCH`] wait for their second ask. Runs
+    /// only with no ask open ([`Self::awaiting_reply`]).
     fn settle_if_done(&mut self, mp: &MempoolHub, s: &LivePeer) {
+        if self.settling
+            && self.full
+            && self.candidates.is_empty()
+            && self.strikes.len() <= LIVENESS_BATCH
+        {
+            mp.note_peer_check_done();
+        }
         if !self.settling
             || !self.candidates.is_empty()
             || !self.outstanding.is_empty()
@@ -958,9 +1036,6 @@ impl Liveness {
             self.asked,
             self.removed
         );
-        if self.full {
-            mp.note_peer_check_done();
-        }
     }
 
     /// The first ask for txs the peer did not send and Core has not reported

@@ -3875,6 +3875,12 @@ impl MempoolHub {
                 < Duration::from_secs(PEER_CHECK_MAX_SECS)
     }
 
+    /// The loaded pool has not been checked against the peer. Unlike
+    /// [`Self::peer_check_pending`] this has no time bound and starts no clock.
+    pub(crate) fn peer_check_open(&self) -> bool {
+        self.peer_check_pending.load(Ordering::Acquire)
+    }
+
     /// A full comparison with the followed peer finished.
     pub(crate) fn note_peer_check_done(&self) {
         self.peer_check_pending.store(false, Ordering::Release);

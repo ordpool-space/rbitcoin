@@ -6821,8 +6821,9 @@ pub async fn on_inv(
         misbehaving(&mut follow.ban_score, session);
         return Ok(());
     }
-    if let Some(s) = session {
-        crate::mempool_sync::note_listed(s, items, hub.peer_mempool_backlog_cap());
+    if let (Some(s), Some(mp)) = (session, hub.mempool()) {
+        let cap = hub.peer_mempool_backlog_cap();
+        crate::mempool_sync::note_listed(s, items, cap, mp.steady_now_secs());
     }
     let mut collected = collect_inv_items_job(hub, session, items).await?;
     if let Some(s) = session.filter(|_| !collected.deferred.is_empty()) {

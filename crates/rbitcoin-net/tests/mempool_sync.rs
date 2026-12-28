@@ -1183,7 +1183,7 @@ fn set_now(mp: &MempoolHub, now: u64) {
 /// the comparison settles.
 #[tokio::test]
 async fn loaded_tx_the_peer_no_longer_has_leaves_after_two_notfounds() {
-    use rbitcoin_net::mempool_sync::{LIVENESS_RECHECK_SECS, LIVENESS_REPLY_WAIT_SECS};
+    use rbitcoin_net::mempool_sync::{LIVENESS_QUIET_SECS, LIVENESS_RECHECK_SECS};
     let now0 = POOL_T0;
     let old = now0 - 10_000;
     let mut now = now0;
@@ -1228,7 +1228,7 @@ async fn loaded_tx_the_peer_no_longer_has_leaves_after_two_notfounds() {
         .await
         .unwrap();
 
-    now += LIVENESS_REPLY_WAIT_SECS - 1;
+    now += LIVENESS_QUIET_SECS - 1;
     set_now(&mp, now);
     heartbeat(&hub, &out_tx, &mut follow, &p).await;
     assert!(asked(&drain(&mut rx)).is_empty(), "the reply wait holds");
@@ -1247,6 +1247,8 @@ async fn loaded_tx_the_peer_no_longer_has_leaves_after_two_notfounds() {
         assert!(mp.contains(&tx.compute_txid()), "one notfound only strikes");
     }
 
+    assert!(hub.mempool_peer_check_pending(), "until the next heartbeat");
+
     now += LIVENESS_RECHECK_SECS - 1;
     set_now(&mp, now);
     heartbeat(&hub, &out_tx, &mut follow, &p).await;
@@ -1254,7 +1256,10 @@ async fn loaded_tx_the_peer_no_longer_has_leaves_after_two_notfounds() {
         asked(&drain(&mut rx)).is_empty(),
         "no second ask before the gap"
     );
-    assert!(hub.mempool_peer_check_pending(), "strikes still open");
+    assert!(
+        !hub.mempool_peer_check_pending(),
+        "each was asked once and few wait for the second ask"
+    );
 
     now += 1;
     set_now(&mp, now);
@@ -1306,10 +1311,8 @@ async fn loaded_tx_the_peer_no_longer_has_leaves_after_two_notfounds() {
     now += 1;
     set_now(&mp, now);
     heartbeat(&hub, &out_tx, &mut follow, &p).await;
-    assert!(
-        !hub.mempool_peer_check_pending(),
-        "the comparison and its strikes settled"
-    );
+    let l = p.mempool_sync.liveness();
+    assert_eq!((l.outstanding(), l.strikes()), (0, 0), "settled");
 }
 
 /// A loaded pool that is never checked holds readiness from the first time it
@@ -1541,6 +1544,7 @@ async fn busy_connect_list_pauses_the_check_and_drops_nothing() {
     heartbeat(&hub, &out_tx, &mut follow, &p).await;
     release();
     assert_eq!(open(), (0, 1), "the strike survives");
+    assert!(hub.mempool_peer_check_pending(), "nothing is known");
     now += LIVENESS_RECHECK_SECS;
     set_now(&mp, now);
     heartbeat(&hub, &out_tx, &mut follow, &p).await;
@@ -1551,7 +1555,7 @@ async fn busy_connect_list_pauses_the_check_and_drops_nothing() {
     answer();
     release();
     assert!(mp.contains(&gone.compute_txid()), "nothing removed");
-    assert!(hub.mempool_peer_check_pending());
+    assert_eq!(open(), (1, 1), "the ask and the strike stay");
     answer();
     assert!(!mp.contains(&gone.compute_txid()), "removed");
     assert!(mp.contains(&kept.compute_txid()));
@@ -2351,7 +2355,11 @@ async fn peer_that_answers_no_ask_removes_nothing() {
     f.list(0..listed).await;
     let mut seen = Vec::new();
     for _ in 0..40 {
-        for m in f.beat(30).await {
+        let msgs = f.beat(30).await;
+        if mempool_requests(&msgs) > 0 {
+            f.list(0..listed).await;
+        }
+        for m in msgs {
             let batch = asked(&[m]);
             assert!(batch.len() <= LIVENESS_BATCH, "batch of {}", batch.len());
             seen.extend(batch);
@@ -2369,8 +2377,8 @@ async fn peer_that_answers_no_ask_removes_nothing() {
 /// it has loaded of its saved pool so far: nothing at first, then a part.
 /// Such a reply leaves out more than half of this node's pool. Nothing is
 /// asked, so its `notfound`s cannot empty the pool, the loaded pool stays
-/// unchecked, and the next sweep decides again: once the peer lists its pool,
-/// the one tx it really dropped is asked and leaves.
+/// unchecked, and when a repeated request brings no more, the next sweep
+/// decides again: once the peer lists its pool, the one tx it really dropped is asked and leaves.
 #[tokio::test]
 async fn peer_still_loading_its_pool_removes_nothing() {
     use rbitcoin_net::mempool_sync::{
@@ -2380,11 +2388,15 @@ async fn peer_still_loading_its_pool_removes_nothing() {
     let mut f = Fan::new("mempool-liveness-loading", n).await;
     // Nothing loaded yet, then one tx short of half of the pool.
     for listed in [0, n / 2 - 1] {
-        if listed > 0 {
-            f.list(0..listed).await;
+        // The second reply lists no more, so the third request waits.
+        for again in [1, 0] {
+            if listed > 0 {
+                f.list(0..listed).await;
+            }
+            let msgs = f.beat(LIVENESS_REPLY_WAIT_SECS).await;
+            assert!(asked(&msgs).is_empty(), "{listed} of {n} listed: no ask");
+            assert_eq!(mempool_requests(&msgs), again, "{listed} of {n} listed");
         }
-        let msgs = f.beat(LIVENESS_REPLY_WAIT_SECS).await;
-        assert!(asked(&msgs).is_empty(), "{listed} of {n} listed: no ask");
         assert!(f.hub.mempool_peer_check_pending(), "still unchecked");
         let msgs = f.beat(LIVENESS_SWEEP_SECS - LIVENESS_REPLY_WAIT_SECS).await;
         assert_eq!(mempool_requests(&msgs), 1, "asked for the list again");
@@ -2403,6 +2415,180 @@ async fn peer_still_loading_its_pool_removes_nothing() {
     assert!(!f.hub.mempool_peer_check_pending(), "checked");
 }
 
+/// The reply is compared a short while after its last long `inv`. Regular
+/// `inv` rounds keep coming while the peer relays and do not extend the wait,
+/// and long ones extend it only up to [`LIVENESS_REPLY_WAIT_SECS`].
+///
+/// [`LIVENESS_REPLY_WAIT_SECS`]: rbitcoin_net::mempool_sync::LIVENESS_REPLY_WAIT_SECS
+#[tokio::test]
+async fn reply_is_compared_once_its_long_invs_stop() {
+    use rbitcoin_net::mempool_sync::{
+        LIVENESS_QUIET_SECS, LIVENESS_REPLY_WAIT_SECS, REGULAR_INV_MAX,
+    };
+    let long = REGULAR_INV_MAX + 1;
+    let regular = REGULAR_INV_MAX;
+    /// Second and length of an `inv`.
+    type Sent = (u64, usize);
+    let every_9s: Vec<Sent> = (0..7).map(|i| (i * 9, long)).collect();
+    // With the second of the comparison.
+    let cases: [(&str, &[Sent], u64); 5] = [
+        ("no-inv", &[], LIVENESS_REPLY_WAIT_SECS),
+        ("one", &[(3, long)], 3 + LIVENESS_QUIET_SECS),
+        ("two-long", &[(3, long), (9, long)], 9 + LIVENESS_QUIET_SECS),
+        (
+            "then-regular",
+            &[(3, long), (6, regular), (9, regular), (12, regular)],
+            3 + LIVENESS_QUIET_SECS,
+        ),
+        ("endless", &every_9s, LIVENESS_REPLY_WAIT_SECS),
+    ];
+    for (label, invs, due) in cases {
+        let n = long + 1;
+        let mut f = Fan::new(&format!("mempool-liveness-quiet-{label}"), n).await;
+        for sec in 0..due {
+            assert!(f.beat(u64::from(sec > 0)).await.is_empty(), "{label} {sec}");
+            for (_, len) in invs.iter().filter(|(at, _)| *at == sec) {
+                f.list(0..*len).await;
+            }
+        }
+        let msgs = f.beat(1).await;
+        if invs.is_empty() {
+            assert_eq!(mempool_requests(&msgs), 1, "{label}: nothing listed");
+        } else {
+            assert_eq!(asked(&msgs), vec![f.hashes[n - 1]], "{label}");
+        }
+    }
+}
+
+/// While the loaded pool is unchecked, a reply that leaves out more than one
+/// `getdata` asks for is requested again at once, whether it lists more or
+/// less than half of the pool, as long as each one leaves out
+/// [`LIVENESS_RELIST_FALL`] fewer than the one before. The full list then
+/// leaves only the tx the peer really dropped to ask.
+///
+/// [`LIVENESS_RELIST_FALL`]: rbitcoin_net::mempool_sync::LIVENESS_RELIST_FALL
+#[tokio::test]
+async fn list_of_a_peer_loading_its_pool_is_requested_again() {
+    use rbitcoin_net::mempool_sync::{
+        LIVENESS_BATCH, LIVENESS_QUIET_SECS, LIVENESS_RECHECK_SECS, LIVENESS_RELIST_FALL,
+    };
+    let n = LIVENESS_BATCH + 3 * LIVENESS_RELIST_FALL;
+    let mut f = Fan::new("mempool-relist-loading", n).await;
+    let first = LIVENESS_BATCH - 1;
+    for listed in [first, first + LIVENESS_RELIST_FALL] {
+        f.list(0..listed).await;
+        let msgs = f.beat(LIVENESS_QUIET_SECS).await;
+        assert_eq!(mempool_requests(&msgs), 1, "{listed} of {n} listed");
+        assert!(asked(&msgs).is_empty(), "{listed} of {n} listed");
+        assert!(f.hub.mempool_peer_check_pending());
+    }
+    f.list(0..n - 1).await;
+    let gone = vec![f.hashes[n - 1]];
+    assert_eq!(asked(&f.beat(LIVENESS_QUIET_SECS).await), gone);
+    rbitcoin_net::peer::on_notfound(&f.hub, Some(&f.p), &inv(&gone));
+    assert!(f.beat(1).await.is_empty());
+    assert!(!f.hub.mempool_peer_check_pending(), "asked once each");
+    assert_eq!(f.mp.live_count(), n, "one notfound removes nothing");
+    assert_eq!(asked(&f.beat(LIVENESS_RECHECK_SECS).await), gone);
+    rbitcoin_net::peer::on_notfound(&f.hub, Some(&f.p), &inv(&gone));
+    assert_eq!(f.mp.live_count(), n - 1, "the second one does");
+}
+
+/// The repeated requests end when a reply leaves out hardly fewer txs than
+/// the one before, and after [`LIVENESS_RELIST_MAX`] of them in any case.
+/// The last reply is then compared as it is. A checked pool does not repeat
+/// a request at all.
+///
+/// [`LIVENESS_RELIST_MAX`]: rbitcoin_net::mempool_sync::LIVENESS_RELIST_MAX
+#[tokio::test]
+async fn repeated_list_requests_end() {
+    use rbitcoin_net::mempool_sync::{
+        LIVENESS_BATCH, LIVENESS_QUIET_SECS, LIVENESS_RELIST_FALL, LIVENESS_RELIST_MAX,
+        LIVENESS_SWEEP_SECS,
+    };
+    let max = LIVENESS_RELIST_MAX as usize;
+    let more = 2 * LIVENESS_BATCH;
+    let n = more + (max + 1) * LIVENESS_RELIST_FALL + LIVENESS_BATCH;
+    let mut f = Fan::new("mempool-relist-end", n).await;
+    for round in 0..max {
+        f.list(0..more + round * LIVENESS_RELIST_FALL).await;
+        let msgs = f.beat(LIVENESS_QUIET_SECS).await;
+        assert_eq!(mempool_requests(&msgs), 1, "round {round}");
+    }
+    f.list(0..more + max * LIVENESS_RELIST_FALL).await;
+    let msgs = f.beat(LIVENESS_QUIET_SECS).await;
+    assert_eq!(mempool_requests(&msgs), 0, "the bound");
+    assert_eq!(asked(&msgs).len(), LIVENESS_BATCH, "compared as it is");
+
+    let n = 4 * LIVENESS_BATCH;
+    let half = n / 2;
+    let mut f = Fan::new("mempool-relist-still", n).await;
+    f.list(0..half).await;
+    let msgs = f.beat(LIVENESS_QUIET_SECS).await;
+    assert_eq!(mempool_requests(&msgs), 1);
+    f.list(0..half + LIVENESS_RELIST_FALL - 1).await;
+    let msgs = f.beat(LIVENESS_QUIET_SECS).await;
+    assert_eq!(mempool_requests(&msgs), 0, "one short of the fall");
+    assert_eq!(asked(&msgs).len(), LIVENESS_BATCH);
+
+    let mut f = Fan::new("mempool-relist-checked", n).await;
+    f.compare_whole().await;
+    assert_eq!(mempool_requests(&f.beat(LIVENESS_SWEEP_SECS).await), 1);
+    f.list(0..half).await;
+    let msgs = f.beat(LIVENESS_QUIET_SECS).await;
+    assert_eq!(mempool_requests(&msgs), 0, "a checked pool");
+    assert_eq!(asked(&msgs).len(), LIVENESS_BATCH);
+}
+
+/// Readiness waits until every tx the reply left out was asked once and at
+/// most [`LIVENESS_BATCH`] of them wait for their second ask.
+///
+/// [`LIVENESS_BATCH`]: rbitcoin_net::mempool_sync::LIVENESS_BATCH
+#[tokio::test]
+async fn readiness_waits_for_the_first_asks_and_all_but_500_second_ones() {
+    use rbitcoin_net::mempool_sync::{LIVENESS_BATCH, LIVENESS_QUIET_SECS, LIVENESS_RECHECK_SECS};
+    for missing in [LIVENESS_BATCH, LIVENESS_BATCH + 1] {
+        let over = missing > LIVENESS_BATCH;
+        let listed = LIVENESS_BATCH + 2;
+        let n = listed + missing;
+        let mut f = Fan::new(&format!("mempool-ready-{missing}"), n).await;
+        f.list(0..listed).await;
+        let mut msgs = f.beat(LIVENESS_QUIET_SECS).await;
+        if over {
+            assert_eq!(mempool_requests(&msgs), 1);
+            f.list(0..listed).await;
+            msgs = f.beat(LIVENESS_QUIET_SECS).await;
+        }
+        let first = asked(&msgs);
+        assert_eq!(first.len(), LIVENESS_BATCH);
+        assert!(f.hub.mempool_peer_check_pending(), "asked, not answered");
+        rbitcoin_net::peer::on_notfound(&f.hub, Some(&f.p), &inv(&first));
+        let next = asked(&f.beat(1).await);
+        assert_eq!(f.p.mempool_sync.liveness().strikes(), LIVENESS_BATCH);
+        if !over {
+            assert!(next.is_empty());
+            assert!(!f.hub.mempool_peer_check_pending(), "500 wait");
+            continue;
+        }
+        assert_eq!(next.len(), 1);
+        assert!(f.hub.mempool_peer_check_pending(), "one never asked");
+        rbitcoin_net::peer::on_notfound(&f.hub, Some(&f.p), &inv(&next));
+        assert!(f.beat(1).await.is_empty());
+        assert_eq!(f.p.mempool_sync.liveness().strikes(), missing);
+        assert!(f.hub.mempool_peer_check_pending(), "501 wait");
+
+        let second = asked(&f.beat(LIVENESS_RECHECK_SECS).await);
+        assert_eq!(second.len(), LIVENESS_BATCH);
+        rbitcoin_net::peer::on_notfound(&f.hub, Some(&f.p), &inv(&second));
+        assert_eq!(f.mp.live_count(), n - LIVENESS_BATCH);
+        f.beat(1).await;
+        rbitcoin_net::peer::on_notfound(&f.hub, Some(&f.p), &inv(&f.hashes[listed..]));
+        f.beat(1).await;
+        assert!(!f.hub.mempool_peer_check_pending(), "settled");
+        assert_eq!(f.mp.live_count(), listed);
+    }
+}
+
 /// Exactly half of the pool missing is still compared: the bound is more
 /// than half. Txs below the feefilter count on neither side, because no
 /// reply lists them.
@@ -2413,10 +2599,16 @@ async fn reply_listing_half_of_the_pool_is_compared() {
     };
     let n = 2 * LIVENESS_BATCH + 2;
     let mut f = Fan::with_low("mempool-liveness-half", n, 10).await;
-    f.list(0..n / 2 - 1).await;
-    let msgs = f.beat(LIVENESS_REPLY_WAIT_SECS).await;
-    assert!(asked(&msgs).is_empty(), "one short of half");
+    for again in [1, 0] {
+        f.list(0..n / 2 - 1).await;
+        let msgs = f.beat(LIVENESS_REPLY_WAIT_SECS).await;
+        assert!(asked(&msgs).is_empty(), "one short of half");
+        assert_eq!(mempool_requests(&msgs), again);
+    }
     let msgs = f.beat(LIVENESS_SWEEP_SECS - LIVENESS_REPLY_WAIT_SECS).await;
+    assert_eq!(mempool_requests(&msgs), 1);
+    f.list(0..n / 2).await;
+    let msgs = f.beat(LIVENESS_REPLY_WAIT_SECS).await;
     assert_eq!(mempool_requests(&msgs), 1);
     f.list(0..n / 2).await;
     assert_eq!(
@@ -2667,6 +2859,9 @@ async fn candidate_resubmitted_before_its_ask_is_not_asked() {
     let listed = missing + 2;
     let mut f = Fan::new("mempool-liveness-again-queued", listed + missing).await;
     f.list(0..listed).await;
+    let msgs = f.beat(LIVENESS_REPLY_WAIT_SECS).await;
+    assert_eq!(mempool_requests(&msgs), 1, "more than one getdata");
+    f.list(0..listed).await;
     let first = asked(&f.beat(LIVENESS_REPLY_WAIT_SECS).await);
     assert_eq!(first.len(), LIVENESS_BATCH);
     let queued: Vec<[u8; 32]> = f.hashes[listed..]
@@ -2855,6 +3050,8 @@ async fn unfinished_comparison_is_repeated_while_reports_arrive() {
     let n = 2 * LIVENESS_BATCH + 2;
     let mut f = Fan::new("mempool-reports-unfinished", n).await;
     f.reports_arrive();
+    let msgs = f.beat(LIVENESS_REPLY_WAIT_SECS).await;
+    assert_eq!(mempool_requests(&msgs), 1, "once more at once");
     assert!(f.beat(LIVENESS_REPLY_WAIT_SECS).await.is_empty(), "partial");
     let left = LIVENESS_SWEEP_SECS - LIVENESS_REPLY_WAIT_SECS;
     assert_eq!(mempool_requests(&f.beat(left).await), 1, "after a part");
@@ -2899,6 +3096,28 @@ async fn reconnecting_peer_does_not_repeat_the_comparison() {
     f.list(1..3).await;
     let msgs = f.beat(LIVENESS_REPLY_WAIT_SECS).await;
     assert_eq!(asked(&msgs), vec![f.hashes[0]]);
+}
+
+/// A session that ends while the list is requested again has compared
+/// nothing: the next one goes on at once, also with a follower.
+#[tokio::test]
+async fn reconnect_between_repeated_list_requests_goes_on_at_once() {
+    use rbitcoin_net::mempool_sync::{LIVENESS_BATCH, LIVENESS_QUIET_SECS};
+    let listed = LIVENESS_BATCH + 2;
+    let n = listed + LIVENESS_BATCH + 1;
+    let mut f = Fan::new("mempool-relist-reconnect", n).await;
+    f.reports_arrive();
+    f.list(0..listed).await;
+    assert_eq!(mempool_requests(&f.beat(LIVENESS_QUIET_SECS).await), 1);
+    f._peers = PeerHub::new();
+    f._peers.set_mock_now(f.now);
+    f.p = connect_peer(&f._peers, 1);
+    f.p.mark_handshake_complete();
+    f.follow = PeerFollowState::new();
+    assert_eq!(mempool_requests(&f.beat(0).await), 1);
+    f.list(0..n - 1).await;
+    let msgs = f.beat(LIVENESS_QUIET_SECS).await;
+    assert_eq!(asked(&msgs), vec![f.hashes[n - 1]]);
 }
 
 /// Core may refuse a tx this node's client sent, and reports nothing then.
@@ -3044,7 +3263,7 @@ async fn only_a_pooled_tx_from_this_node_waits_for_a_report() {
 }
 
 /// The asks for unreported txs are no comparison: a loaded pool the peer
-/// answered only in part stays unchecked after them.
+/// answered only in part, twice, stays unchecked after them.
 #[tokio::test]
 async fn asks_for_unreported_txs_do_not_end_the_wait_for_a_comparison() {
     use rbitcoin_net::mempool_sync::{
@@ -3055,6 +3274,8 @@ async fn asks_for_unreported_txs_do_not_end_the_wait_for_a_comparison() {
     let own = f.mp.list_live_wtxids()[0];
     f.mp.core_reports
         .note_taken(own.0, POOL_T0 - LIVENESS_SWEEP_SECS);
+    let msgs = f.beat(LIVENESS_REPLY_WAIT_SECS).await;
+    assert_eq!(mempool_requests(&msgs), 1);
     let msgs = f.beat(LIVENESS_REPLY_WAIT_SECS).await;
     assert_eq!(asked(&msgs), vec![own.1.to_byte_array()], "partial reply");
     rbitcoin_net::peer::on_tx(
