@@ -6,7 +6,9 @@ Fixed
   its only peer had dropped and show their coins as spent. While a
   `--connect` or `--trust-peer` peer is the node's only tx source, its
   reply to `mempool` is compared with the pool: a pooled tx older than the
-  request that the reply did not list is asked for with `getdata`, and two
+  request that the reply did not list is asked for with `getdata`, also one
+  below the feefilter, which no reply lists (a parent its child pays for,
+  which Core does not reload after a restart), and two
   `notfound` answers 120 s apart remove it with its descendants
   (`/mempool/removed` reason `peerdropped`) and tell the Electrum
   subscribers of their scripthashes and outpoints. The request repeats

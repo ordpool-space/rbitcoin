@@ -532,6 +532,17 @@ impl FeeSnapshot {
     }
 }
 
+/// What [`MempoolHub::liveness_candidates`] found.
+#[derive(Default)]
+pub(crate) struct Unlisted {
+    /// Pooled txs the reply would list if the peer had them.
+    pub(crate) comparable: usize,
+    /// Those of them it did not list.
+    pub(crate) missing: usize,
+    /// Every pooled tx it did not list, also those it never lists.
+    pub(crate) ask: Vec<(Txid, Wtxid)>,
+}
+
 /// One live tx in [`MempoolHub::relay_rows_in_mining_order`].
 pub(crate) struct RelayRow {
     pub(crate) txid: Txid,
@@ -3781,14 +3792,17 @@ impl MempoolHub {
         })
     }
 
-    /// The pooled txs a peer's `mempool` reply can be compared with, as a
-    /// count, and those of them the reply did not list. Comparable is a row
-    /// this node may show a peer ([`Self::relay_rows_in_mining_order`], so
-    /// never a tx in isolated broadcast), accepted at or before `max_at`, at
-    /// or above the feefilter the peer was sent (Core leaves a tx below it
-    /// out of the reply, `src/net_processing.cpp:5742-5745`, v30.2), and not
-    /// in the unbroadcast set, which no peer has asked for yet. A single tx
-    /// from an Esplora or Electrum client is comparable: it is not in that
+    /// The pooled txs to ask a peer for after its `mempool` reply: those the
+    /// reply did not list. A row counts when this node may show it to a peer
+    /// ([`Self::relay_rows_in_mining_order`], so never a tx in isolated
+    /// broadcast), it was accepted at or before `max_at`, and it is not in
+    /// the unbroadcast set, which no peer has asked for yet. Core leaves a tx
+    /// below the feefilter it was sent out of the reply
+    /// (`src/net_processing.cpp:5742-5745`, v30.2) but serves it on
+    /// `getdata` (`FindTxForGetData`, lines 2361-2382). So a tx below
+    /// `filter_sat_kvb`, as a parent its child pays for, is asked for too,
+    /// and only [`Unlisted::missing`] leaves it out. A single tx
+    /// from an Esplora or Electrum client counts: it is not in that
     /// set, so nothing offers it again, and one the only peer does not hold
     /// would keep its coins out of `/utxo` until it expires. `listed` holds
     /// wtxids when `by_wtxid`, else txids.
@@ -3798,31 +3812,32 @@ impl MempoolHub {
         listed: &HashSet<[u8; 32]>,
         by_wtxid: bool,
         filter_sat_kvb: i64,
-    ) -> (usize, Vec<(Txid, Wtxid)>) {
+    ) -> Unlisted {
         let filter = u64::try_from(filter_sat_kvb).unwrap_or(0);
         let (mut rows, _) = self.relay_rows_in_mining_order();
         let unbroadcast = self.unbroadcast.lock().unwrap().live.clone();
         {
             let ix = self.relay_index.lock().unwrap();
             rows.retain(|row| {
-                row.rate_sat_kvb >= filter
-                    && !unbroadcast.contains(&row.txid)
+                !unbroadcast.contains(&row.txid)
                     && ix.accept_at.get(&row.wtxid).is_some_and(|at| *at <= max_at)
             });
         }
-        let missing = rows
-            .iter()
-            .filter(|row| {
-                let key = if by_wtxid {
-                    row.wtxid.to_byte_array()
-                } else {
-                    row.txid.to_byte_array()
-                };
-                !listed.contains(&key)
-            })
-            .map(|row| (row.txid, row.wtxid))
-            .collect();
-        (rows.len(), missing)
+        let mut out = Unlisted::default();
+        for row in rows {
+            let key = if by_wtxid {
+                row.wtxid.to_byte_array()
+            } else {
+                row.txid.to_byte_array()
+            };
+            let comparable = row.rate_sat_kvb >= filter;
+            out.comparable += usize::from(comparable);
+            if !listed.contains(&key) {
+                out.missing += usize::from(comparable);
+                out.ask.push((row.txid, row.wtxid));
+            }
+        }
+        out
     }
 
     /// The pooled `txid` is still the entry [`Self::liveness_candidates`]
