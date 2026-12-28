@@ -1209,10 +1209,6 @@ async fn loaded_tx_the_peer_no_longer_has_leaves_after_two_notfounds() {
         now,
     );
     let mp = Arc::clone(hub.mempool().unwrap());
-    assert!(
-        hub.mempool_peer_check_pending(),
-        "a loaded pool starts unchecked"
-    );
     let peers = PeerHub::new();
     peers.set_mock_now(now);
     let p = connect_peer(&peers, 1);
@@ -1254,7 +1250,7 @@ async fn loaded_tx_the_peer_no_longer_has_leaves_after_two_notfounds() {
         asked(&drain(&mut rx)).is_empty(),
         "no second ask before the gap"
     );
-    assert!(hub.mempool_peer_check_pending(), "strikes still open");
+    assert!(!p.mempool_sync.liveness().compared(), "strikes still open");
 
     now += 1;
     set_now(&mp, now);
@@ -1307,61 +1303,9 @@ async fn loaded_tx_the_peer_no_longer_has_leaves_after_two_notfounds() {
     set_now(&mp, now);
     heartbeat(&hub, &out_tx, &mut follow, &p).await;
     assert!(
-        !hub.mempool_peer_check_pending(),
+        p.mempool_sync.liveness().compared(),
         "the comparison and its strikes settled"
     );
-}
-
-/// A loaded pool that is never checked holds readiness from the first time it
-/// is asked, for [`PEER_CHECK_MAX_SECS`] to the second. A pool with nothing
-/// loaded holds nothing.
-///
-/// [`PEER_CHECK_MAX_SECS`]: rbitcoin_net::tx_relay::PEER_CHECK_MAX_SECS
-#[test]
-fn unchecked_pool_holds_readiness_for_a_bounded_time() {
-    use rbitcoin_net::tx_relay::PEER_CHECK_MAX_SECS;
-    let (_dir, empty) = sync_hub("mempool-hold-empty", true);
-    assert!(!empty.mempool_peer_check_pending(), "nothing was loaded");
-    let (dir, hub, coins) = coin_hub("mempool-hold-clock", 1);
-    let tx = pool_tx(coins[0]);
-    load_pool(&dir, &hub, &[(&tx, POOL_T0 - 10_000)], POOL_T0);
-    let mp = Arc::clone(hub.mempool().unwrap());
-    let asked = std::time::Instant::now();
-    let at = |secs| mp.peer_check_pending_at(asked + std::time::Duration::from_secs(secs));
-    assert!(at(0), "held once asked");
-    assert!(at(PEER_CHECK_MAX_SECS - 1), "held to the last second");
-    set_now(&mp, POOL_T0 - 3_600);
-    assert!(
-        !at(PEER_CHECK_MAX_SECS),
-        "released at the bound, also after the node clock was set back"
-    );
-    assert!(hub.mempool_peer_check_pending(), "still in the bound");
-    hub.set_peer_mempool_sync(false);
-    assert!(!hub.mempool_peer_check_pending(), "only with the flag");
-}
-
-/// The bound on the readiness hold starts after IBD: tx relay is off until
-/// then, so no check can run. A poll during IBD does not start it.
-#[test]
-fn ibd_does_not_use_up_the_readiness_hold() {
-    use rbitcoin_net::tx_relay::PEER_CHECK_MAX_SECS;
-    let (dir, hub, coins) = coin_hub("mempool-hold-ibd", 1);
-    let tip = i64::from(hub.tip_header().unwrap().time);
-    hub.clock.set_mock(tip + 365 * 24 * 60 * 60);
-    let tx = pool_tx(coins[0]);
-    load_pool(&dir, &hub, &[(&tx, POOL_T0 - 10_000)], POOL_T0);
-    let mp = Arc::clone(hub.mempool().unwrap());
-    assert!(hub.in_ibd());
-    let polled = std::time::Instant::now();
-    assert!(!hub.mempool_peer_check_pending(), "not asked during IBD");
-    let after_ibd = polled + Duration::from_secs(PEER_CHECK_MAX_SECS + 60);
-    assert!(
-        mp.peer_check_pending_at(after_ibd),
-        "the bound starts with the first poll after IBD"
-    );
-    hub.clock.set_mock(tip + 1);
-    assert!(!hub.in_ibd());
-    assert!(hub.mempool_peer_check_pending(), "held once IBD is over");
 }
 
 /// With a second peer that can send transactions, a `notfound` from one says
@@ -1394,7 +1338,7 @@ async fn no_liveness_asks_with_a_second_tx_source() {
         set_now(&mp, now);
         heartbeat(&hub, &out_tx, &mut follow, &p).await;
         assert_eq!(!asked(&drain(&mut rx)).is_empty(), asks, "{label}");
-        assert!(hub.mempool_peer_check_pending(), "{label}");
+        assert!(!p.mempool_sync.liveness().compared(), "{label}");
         assert!(mp.contains(&tx.compute_txid()), "{label}");
     }
 }
@@ -1455,7 +1399,10 @@ async fn second_tx_source_restarts_the_check_with_a_new_request() {
         }
         assert_eq!(mempool_requests(&msgs), 1, "{joins}: a request of its own");
         assert!(asked(&msgs).is_empty(), "{joins}: nothing asked before it");
-        assert!(hub.mempool_peer_check_pending(), "{joins}: still unchecked");
+        assert!(
+            !p.mempool_sync.liveness().compared(),
+            "{joins}: still unchecked"
+        );
 
         // The new reply lists the tx, so the check settles without an ask.
         on_inv(&hub, &out_tx, &mut follow, Some(&p), &inv(&[wtx(&tx)]))
@@ -1465,7 +1412,7 @@ async fn second_tx_source_restarts_the_check_with_a_new_request() {
         set_now(&mp, now);
         heartbeat(&hub, &out_tx, &mut follow, &p).await;
         assert!(asked(&drain(&mut rx)).is_empty(), "{joins}");
-        assert!(!hub.mempool_peer_check_pending(), "{joins}: checked");
+        assert!(p.mempool_sync.liveness().compared(), "{joins}: checked");
         assert!(mp.contains(&tx.compute_txid()), "{joins}");
     }
 }
@@ -1551,12 +1498,12 @@ async fn busy_connect_list_pauses_the_check_and_drops_nothing() {
     answer();
     release();
     assert!(mp.contains(&gone.compute_txid()), "nothing removed");
-    assert!(hub.mempool_peer_check_pending());
+    assert!(!p.mempool_sync.liveness().compared());
     answer();
     assert!(!mp.contains(&gone.compute_txid()), "removed");
     assert!(mp.contains(&kept.compute_txid()));
     heartbeat(&hub, &out_tx, &mut follow, &p).await;
-    assert!(!hub.mempool_peer_check_pending(), "checked");
+    assert!(p.mempool_sync.liveness().compared(), "checked");
 }
 
 /// Feed one decoded message to the session dispatcher, as a live session
@@ -1748,7 +1695,7 @@ fn heartbeat_with_nothing_due_starts_no_blocking_job() {
         now += 1;
         set_now(&mp, now);
         heartbeat(&hub, &out_tx, &mut follow, &p).await;
-        assert!(!hub.mempool_peer_check_pending(), "settled");
+        assert!(p.mempool_sync.liveness().compared(), "settled");
 
         now = POOL_T0 + LIVENESS_SWEEP_SECS - 1;
         set_now(&mp, now);
@@ -2385,7 +2332,7 @@ async fn peer_still_loading_its_pool_removes_nothing() {
         }
         let msgs = f.beat(LIVENESS_REPLY_WAIT_SECS).await;
         assert!(asked(&msgs).is_empty(), "{listed} of {n} listed: no ask");
-        assert!(f.hub.mempool_peer_check_pending(), "still unchecked");
+        assert!(!f.p.mempool_sync.liveness().compared(), "still unchecked");
         let msgs = f.beat(LIVENESS_SWEEP_SECS - LIVENESS_REPLY_WAIT_SECS).await;
         assert_eq!(mempool_requests(&msgs), 1, "asked for the list again");
         assert!(asked(&msgs).is_empty());
@@ -2400,7 +2347,7 @@ async fn peer_still_loading_its_pool_removes_nothing() {
     rbitcoin_net::peer::on_notfound(&f.hub, Some(&f.p), &inv(&gone));
     assert_eq!(f.mp.live_count(), n - 1, "only the dropped tx leaves");
     f.beat(1).await;
-    assert!(!f.hub.mempool_peer_check_pending(), "checked");
+    assert!(f.p.mempool_sync.liveness().compared(), "checked");
 }
 
 /// Exactly half of the pool missing is still compared: the bound is more
@@ -2790,7 +2737,7 @@ impl Fan {
         self.list(0..self.hashes.len()).await;
         assert!(self.beat(LIVENESS_REPLY_WAIT_SECS).await.is_empty());
         assert!(self.beat(1).await.is_empty());
-        assert!(!self.hub.mempool_peer_check_pending(), "checked");
+        assert!(self.p.mempool_sync.liveness().compared(), "checked");
     }
 }
 
@@ -3000,7 +2947,7 @@ async fn tx_broadcast_across_a_comparison_is_still_asked_for() {
         set_now(&mp, now);
         heartbeat(&hub, &out_tx, &mut follow, &p).await;
     }
-    assert!(!hub.mempool_peer_check_pending(), "compared");
+    assert!(p.mempool_sync.liveness().compared(), "compared");
     assert!(asked(&drain(&mut rx)).is_empty(), "still broadcasting");
 
     mp.unbroadcast.lock().unwrap().live.remove(&txid);
@@ -3069,5 +3016,5 @@ async fn asks_for_unreported_txs_do_not_end_the_wait_for_a_comparison() {
     f.beat(1).await;
     f.beat(1).await;
     assert_eq!(f.p.mempool_sync.liveness().outstanding(), 0);
-    assert!(f.hub.mempool_peer_check_pending(), "still unchecked");
+    assert!(!f.p.mempool_sync.liveness().compared(), "still unchecked");
 }

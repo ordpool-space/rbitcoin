@@ -19,7 +19,4 @@ Fixed
   this one.
   Neither does a `notfound` from any other peer, one received once a second
   tx source is connected, or one received while the peer's best header is
-  not on this node's active chain. A pool loaded from disk keeps `/readyz`
-  at `not ready: mempool not yet checked against the peer` until the first
-  comparison settles, for at most 15 minutes from the first health query
-  after initial block download.
+  not on this node's active chain.

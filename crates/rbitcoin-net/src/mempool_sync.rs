@@ -305,8 +305,6 @@ pub struct Liveness {
     strikes: HashMap<Txid, u64>,
     /// A compared reply still has candidates, asks or strikes open.
     settling: bool,
-    /// The open check is a comparison, not an ask for unreported txs alone.
-    full: bool,
     asked: u64,
     removed: u64,
 }
@@ -318,6 +316,11 @@ impl Liveness {
 
     pub fn strikes(&self) -> usize {
         self.strikes.len()
+    }
+
+    /// The last comparison ran to its end.
+    pub fn compared(&self) -> bool {
+        self.covers.is_some() && !self.settling
     }
 }
 
@@ -785,7 +788,7 @@ fn liveness_step(hub: &ChainHub, s: &LivePeer) -> Option<NetworkMessage> {
     if s.mempool_sync.backlog().is_empty() {
         l.compare_reply(mp, s, now, by_wtxid);
     }
-    l.settle_if_done(mp, s);
+    l.settle_if_done(s);
     if now < l.next_batch_at {
         return None;
     }
@@ -937,13 +940,12 @@ impl Liveness {
         self.covers = Some(gaps);
         self.candidates = found.ask.into();
         self.settling = true;
-        self.full = true;
         self.asked = 0;
         self.removed = 0;
     }
 
     /// A comparison with nothing left to ask or answer is done.
-    fn settle_if_done(&mut self, mp: &MempoolHub, s: &LivePeer) {
+    fn settle_if_done(&mut self, s: &LivePeer) {
         if !self.settling
             || !self.candidates.is_empty()
             || !self.outstanding.is_empty()
@@ -958,9 +960,6 @@ impl Liveness {
             self.asked,
             self.removed
         );
-        if self.full {
-            mp.note_peer_check_done();
-        }
     }
 
     /// The first ask for txs the peer did not send and Core has not reported
@@ -992,7 +991,6 @@ impl Liveness {
             return Vec::new();
         }
         self.settling = true;
-        self.full = false;
         self.asked = 0;
         self.removed = 0;
         self.next_batch(mp, now)
