@@ -912,18 +912,19 @@ impl Liveness {
         self.covers = None;
         mp.core_reports.note_compared(now);
         self.compared_before = mp.mempool_len_and_sequence().1;
-        let (comparable, found) = mp.liveness_candidates(
+        let found = mp.liveness_candidates(
             wall.saturating_sub(1),
             &seen,
             by_wtxid,
             s.sent_feefilter_sat_kvb(),
         );
-        if reply_is_partial(comparable, found.len()) {
+        if reply_is_partial(found.comparable, found.missing) {
             rbitcoin_log::info!(
-                "p2p: mempool reply of peer={} listed {} txs and leaves out {} of {comparable} pooled ones: taken as partial, nothing asked",
+                "p2p: mempool reply of peer={} listed {} txs and leaves out {} of {} pooled ones: taken as partial, nothing asked",
                 s.id,
                 seen.len(),
-                found.len()
+                found.missing,
+                found.comparable
             );
             return;
         }
@@ -931,10 +932,10 @@ impl Liveness {
             "p2p: mempool reply of peer={} listed {} txs; {} pooled txs not listed",
             s.id,
             seen.len(),
-            found.len()
+            found.ask.len()
         );
         self.covers = Some(gaps);
-        self.candidates = found.into();
+        self.candidates = found.ask.into();
         self.settling = true;
         self.full = true;
         self.asked = 0;

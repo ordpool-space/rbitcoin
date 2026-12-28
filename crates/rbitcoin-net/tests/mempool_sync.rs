@@ -1095,15 +1095,27 @@ fn coin_hub(
 
 /// Write `txs` as the saved pool of `hub`, each with its accept second,
 /// then open and attach it as a restart does, with the pool clock at `now`.
+/// Each pays 1,000 sat.
 fn load_pool(
     dir: &rbitcoin_query::testutil::TempDir,
     hub: &ChainHub,
     txs: &[(&bitcoin::Transaction, u64)],
     now: u64,
 ) {
+    let paying: Vec<_> = txs.iter().map(|(tx, at)| (*tx, *at, 1_000)).collect();
+    load_paying_pool(dir, hub, &paying, now);
+}
+
+/// [`load_pool`] with the fee of each tx in sat.
+fn load_paying_pool(
+    dir: &rbitcoin_query::testutil::TempDir,
+    hub: &ChainHub,
+    txs: &[(&bitcoin::Transaction, u64, u64)],
+    now: u64,
+) {
     {
         let mut pool = rbitcoin_mempool::Mempool::open_or_create(dir.join("mp")).unwrap();
-        for (tx, at) in txs {
+        for (tx, at, fee) in txs {
             let vins: Vec<rbitcoin_mempool::VinAux> = tx
                 .input
                 .iter()
@@ -1118,7 +1130,7 @@ fn load_pool(
                 tx,
                 &tx.compute_txid(),
                 &tx.compute_wtxid(),
-                1_000,
+                *fee,
                 tx.weight().to_wu(),
                 0,
                 *at,
@@ -1133,7 +1145,7 @@ fn load_pool(
     mp.set_relay_enabled(true);
     assert!(hub.attach_mempool(mp).is_ok());
     let mp = hub.mempool().unwrap();
-    for (tx, _) in txs {
+    for (tx, _, _) in txs {
         assert!(
             mp.contains(&tx.compute_txid()),
             "loaded from disk; removed {:?}",
@@ -2097,24 +2109,27 @@ async fn notfound_while_the_peer_is_a_block_ahead_removes_nothing() {
 }
 
 /// Core leaves a tx below the feefilter it was sent out of its `mempool`
-/// reply (`src/net_processing.cpp:5742-5744`, v30.2). Such a tx is never
-/// asked and stays, through every sweep; a tx above the filter that the
-/// reply left out is asked and leaves on two `notfound`s.
+/// reply (`src/net_processing.cpp:5742-5744`, v30.2) but serves it on
+/// `getdata`. A parent that pays nothing and the child that pays for it:
+///
+/// - The peer holds both and lists the child. The parent is asked for, and
+///   the peer's answer keeps both, also when a `notfound` came first.
+/// - The peer restarted and did not load the pair again, as Core refuses the
+///   parent on its own. Both are asked for and leave on two `notfound`s.
 #[tokio::test]
-async fn tx_below_the_feefilter_missing_from_the_reply_stays() {
-    use rbitcoin_net::mempool_sync::{LIVENESS_RECHECK_SECS, LIVENESS_SWEEP_SECS};
+async fn parent_below_the_feefilter_stays_only_while_the_peer_has_it() {
+    use rbitcoin_net::mempool_sync::{
+        LIVENESS_RECHECK_SECS, LIVENESS_REPLY_WAIT_SECS, LIVENESS_SWEEP_SECS,
+    };
     let mut now = POOL_T0;
-    let (dir, hub, coins) = coin_hub("mempool-liveness-feefilter", 2);
-    let high = pool_tx(coins[0]);
-    // The same 1,000 sat fee over a much larger tx: below the filter.
-    let mut low = pool_tx(coins[1]);
-    low.output[0].script_pubkey = bitcoin::ScriptBuf::from_bytes(vec![0x51; 2_000]);
-    load_pool(
-        &dir,
-        &hub,
-        &[(&high, POOL_T0 - 10_000), (&low, POOL_T0 - 10_000)],
-        now,
-    );
+    let (dir, hub, coins) = coin_hub("mempool-liveness-feefilter", 1);
+    let parent = pool_tx(coins[0]);
+    let child = pool_tx(bitcoin::OutPoint {
+        txid: parent.compute_txid(),
+        vout: 0,
+    });
+    let at = POOL_T0 - 10_000;
+    load_paying_pool(&dir, &hub, &[(&parent, at, 0), (&child, at, 1_000)], now);
     let mp = Arc::clone(hub.mempool().unwrap());
     // The heartbeat sends the node's floor to the peer as its feefilter.
     mp.set_min_relay_sat_kvb(1_000);
@@ -2124,42 +2139,47 @@ async fn tx_below_the_feefilter_missing_from_the_reply_stays() {
     p.mark_handshake_complete();
     let mut follow = PeerFollowState::new();
     let (out_tx, mut rx) = ask_unlisted(&hub, &mp, &mut now, &p, &mut follow).await;
-    let filter = p.sent_feefilter_sat_kvb();
-    let feerate = |tx: &bitcoin::Transaction| 1_000 * 1_000 / tx.vsize() as i64;
-    assert!(
-        feerate(&high) >= filter && feerate(&low) < filter,
-        "feefilter {filter} sent, between the two feerates"
-    );
-    assert!(mp.contains(&low.compute_txid()));
+    assert_eq!(p.sent_feefilter_sat_kvb(), 1_000, "above the parent");
+    on_inv(&hub, &out_tx, &mut follow, Some(&p), &inv(&[wtx(&child)]))
+        .await
+        .unwrap();
     heartbeat(&hub, &out_tx, &mut follow, &p).await;
-    assert_eq!(
-        asked(&drain(&mut rx)),
-        vec![wtx(&high)],
-        "only above the filter"
-    );
-    let nf = inv(&[wtx(&high)]);
-    rbitcoin_net::peer::on_notfound(&hub, Some(&p), &nf);
+    assert_eq!(asked(&drain(&mut rx)), vec![wtx(&parent)], "not listed");
+    rbitcoin_net::peer::on_notfound(&hub, Some(&p), &inv(&[wtx(&parent)]));
     now += LIVENESS_RECHECK_SECS;
     set_now(&mp, now);
     heartbeat(&hub, &out_tx, &mut follow, &p).await;
-    assert_eq!(asked(&drain(&mut rx)), vec![wtx(&high)]);
-    rbitcoin_net::peer::on_notfound(&hub, Some(&p), &nf);
-    assert!(!mp.contains(&high.compute_txid()));
-    assert!(mp.contains(&low.compute_txid()));
+    assert_eq!(asked(&drain(&mut rx)), vec![wtx(&parent)], "second ask");
+    let answer = NetworkMessage::Tx(parent.clone());
+    deliver(&hub, &out_tx, &mut follow, &p, answer).await;
+    heartbeat(&hub, &out_tx, &mut follow, &p).await;
+    drain(&mut rx);
+    {
+        let l = p.mempool_sync.liveness();
+        assert_eq!((l.outstanding(), l.strikes()), (0, 0), "answered");
+    }
+    assert!(mp.contains(&parent.compute_txid()));
+    assert!(mp.contains(&child.compute_txid()));
 
-    // The next sweep: its reply leaves the low tx out again.
+    // The next sweep: the peer's reply is empty.
     now += LIVENESS_SWEEP_SECS;
     set_now(&mp, now);
     heartbeat(&hub, &out_tx, &mut follow, &p).await;
     assert_eq!(mempool_requests(&drain(&mut rx)), 1, "next sweep");
-    now += rbitcoin_net::mempool_sync::LIVENESS_REPLY_WAIT_SECS;
-    set_now(&mp, now);
-    heartbeat(&hub, &out_tx, &mut follow, &p).await;
-    assert!(
-        asked(&drain(&mut rx)).is_empty(),
-        "the low tx is never asked"
-    );
-    assert!(mp.contains(&low.compute_txid()));
+    let pair = [wtx(&parent), wtx(&child)];
+    for wait in [LIVENESS_REPLY_WAIT_SECS, LIVENESS_RECHECK_SECS] {
+        assert!(mp.contains(&parent.compute_txid()));
+        assert!(mp.contains(&child.compute_txid()));
+        now += wait;
+        set_now(&mp, now);
+        heartbeat(&hub, &out_tx, &mut follow, &p).await;
+        let mut got = asked(&drain(&mut rx));
+        got.sort_by_key(|h| *h != pair[0]);
+        assert_eq!(got, pair, "both asked");
+        rbitcoin_net::peer::on_notfound(&hub, Some(&p), &inv(&pair));
+    }
+    assert!(!mp.contains(&parent.compute_txid()));
+    assert!(!mp.contains(&child.compute_txid()));
 }
 
 /// A regtest hub whose tip holds one tx paying `n` `OP_TRUE` outputs, and
@@ -2253,11 +2273,20 @@ struct Fan {
 impl Fan {
     /// `n` pooled txs, the `mempool` request sent.
     async fn new(label: &str, n: usize) -> Self {
-        let (dir, hub, txs) = fanout_hub(label, n);
+        Self::with_low(label, n, 0).await
+    }
+
+    /// [`Self::new`], and `low` more txs below the feefilter the peer is sent.
+    async fn with_low(label: &str, n: usize, low: usize) -> Self {
+        let (dir, hub, mut txs) = fanout_hub(label, n + low);
+        for tx in &mut txs[n..] {
+            tx.output[0].script_pubkey = bitcoin::ScriptBuf::from_bytes(vec![0x51; 2_000]);
+        }
         let loaded: Vec<(&bitcoin::Transaction, u64)> =
             txs.iter().map(|t| (t, POOL_T0 - 10_000)).collect();
         load_pool(&dir, &hub, &loaded, POOL_T0);
         let mp = Arc::clone(hub.mempool().unwrap());
+        mp.set_min_relay_sat_kvb(1_000);
         let peers = PeerHub::new();
         peers.set_mock_now(POOL_T0);
         let p = connect_peer(&peers, 1);
@@ -2375,12 +2404,20 @@ async fn peer_still_loading_its_pool_removes_nothing() {
 }
 
 /// Exactly half of the pool missing is still compared: the bound is more
-/// than half.
+/// than half. Txs below the feefilter count on neither side, because no
+/// reply lists them.
 #[tokio::test]
 async fn reply_listing_half_of_the_pool_is_compared() {
-    use rbitcoin_net::mempool_sync::{LIVENESS_BATCH, LIVENESS_REPLY_WAIT_SECS};
+    use rbitcoin_net::mempool_sync::{
+        LIVENESS_BATCH, LIVENESS_REPLY_WAIT_SECS, LIVENESS_SWEEP_SECS,
+    };
     let n = 2 * LIVENESS_BATCH + 2;
-    let mut f = Fan::new("mempool-liveness-half", n).await;
+    let mut f = Fan::with_low("mempool-liveness-half", n, 10).await;
+    f.list(0..n / 2 - 1).await;
+    let msgs = f.beat(LIVENESS_REPLY_WAIT_SECS).await;
+    assert!(asked(&msgs).is_empty(), "one short of half");
+    let msgs = f.beat(LIVENESS_SWEEP_SECS - LIVENESS_REPLY_WAIT_SECS).await;
+    assert_eq!(mempool_requests(&msgs), 1);
     f.list(0..n / 2).await;
     assert_eq!(
         asked(&f.beat(LIVENESS_REPLY_WAIT_SECS).await).len(),
