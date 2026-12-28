@@ -22,7 +22,6 @@ fn following() -> ReadySnapshot {
         max_tip_age_secs: 24 * 60 * 60,
         sh: ShStatus::Off,
         electrum_listen: rbitcoin_electrum::LISTEN_OFF,
-        mempool_unchecked: false,
     }
 }
 
@@ -110,21 +109,6 @@ fn readiness_reports_the_first_failing_gate() {
             ..following()
         },
         Ok(()),
-    ));
-    let unchecked = |sh: ShStatus| ReadySnapshot {
-        mempool_unchecked: true,
-        sh,
-        ..following()
-    };
-    for sh in [ShStatus::Off, ShStatus::Lag(0)] {
-        cases.push((
-            unchecked(sh),
-            Err("mempool not yet checked against the peer".into()),
-        ));
-    }
-    cases.push((
-        unchecked(ShStatus::Degraded),
-        Err("scripthash index degraded".into()),
     ));
     for (snap, want) in cases {
         assert_eq!(readiness(&snap), want, "{snap:?}");
@@ -564,15 +548,62 @@ async fn listener_cap_readyz_reports_electrum_down() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// Attach a pool with one saved tx, as a restart does, with
+/// `--peer-mempool-sync` on and no peer to compare it with.
+fn attach_unchecked_pool(dir: &std::path::Path, hub: &rbitcoin_net::ChainHub) {
+    let params = ChainParams::regtest();
+    let genesis = bitcoin::blockdata::constants::genesis_block(bitcoin::Network::Regtest);
+    let (_, _, coins) = rbitcoin_query::pad_empty_from(
+        &hub.query,
+        &params,
+        genesis.block_hash(),
+        genesis.header.time,
+        1,
+        1 + params.coinbase_maturity(),
+        1,
+    );
+    let tx = bitcoin::Transaction {
+        version: bitcoin::transaction::Version::TWO,
+        lock_time: bitcoin::absolute::LockTime::ZERO,
+        input: vec![bitcoin::TxIn {
+            previous_output: bitcoin::OutPoint::new(coins[0], 0),
+            ..Default::default()
+        }],
+        output: vec![bitcoin::TxOut {
+            value: bitcoin::Amount::from_sat(1_000),
+            script_pubkey: bitcoin::ScriptBuf::from_bytes(vec![0x51]),
+        }],
+    };
+    let mut pool = rbitcoin_mempool::Mempool::open_or_create(dir.join("mp")).unwrap();
+    let vin = rbitcoin_mempool::VinAux {
+        prev_txid: coins[0],
+        vout: 0,
+        script_hash: None,
+        create_fk: None,
+    };
+    let (txid, wtxid) = (tx.compute_txid(), tx.compute_wtxid());
+    pool.append_live_tx(&tx, &txid, &wtxid, 1_000, tx.weight().to_wu(), 0, 1, &[vin])
+        .unwrap();
+    pool.flush().unwrap();
+    drop(pool);
+    let mp = rbitcoin_net::MempoolHub::open(dir.join("mp"), Arc::clone(&hub.query)).unwrap();
+    mp.set_relay_enabled(true);
+    assert!(mp.contains(&txid), "loaded");
+    assert!(hub.attach_mempool(mp).is_ok());
+    hub.set_peer_mempool_sync(true);
+}
+
 /// `/readyz` and `rbitcoin_ready` flip to 503 / 0 as soon as a `--sh-index`
 /// node's scripthash index degrades, even at lag 0. Nodes without `--sh-index`
-/// remain 200.
+/// remain 200. A loaded pool not yet compared with the followed peer
+/// (`--peer-mempool-sync`) holds neither back.
 #[tokio::test(flavor = "multi_thread")]
 async fn readyz_reports_degraded_scripthash_index() {
     let (dir, hub) = tokio::task::spawn_blocking(|| {
         let _blocking = rbitcoin_net::reactor::BlockingRegion::enter();
         let (dir, hub) = rbitcoin_net::chain::tiny_regtest_hub_labeled("health-sh-degraded");
         hub.ensure_genesis().unwrap();
+        attach_unchecked_pool(&dir, &hub);
         (dir, hub)
     })
     .await

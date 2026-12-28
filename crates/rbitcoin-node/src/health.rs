@@ -161,7 +161,6 @@ impl NodeStatus {
             max_tip_age_secs: 0,
             sh: ShStatus::Off,
             electrum_listen: self.electrum_listen.load(Ordering::Acquire),
-            mempool_unchecked: false,
         };
         if phase != Phase::Following {
             return snap;
@@ -181,7 +180,6 @@ impl NodeStatus {
             } else {
                 ShStatus::Lag(chain.query.sh_lag_heights())
             };
-            snap.mempool_unchecked = chain.mempool_peer_check_pending();
         }
         snap
     }
@@ -213,10 +211,6 @@ pub struct ReadySnapshot {
     pub sh: ShStatus,
     /// Electrum accept task: off, up, or down.
     pub electrum_listen: u8,
-    /// The pool loaded from disk waits for its first check against the
-    /// followed peer (`--peer-mempool-sync`), at most
-    /// `rbitcoin_net::tx_relay::PEER_CHECK_MAX_SECS`.
-    pub mempool_unchecked: bool,
 }
 
 /// `Ok` when ready; otherwise the first failing gate, in check order.
@@ -244,9 +238,6 @@ pub fn readiness(s: &ReadySnapshot) -> Result<(), String> {
         ShStatus::Degraded => Err("scripthash index degraded".into()),
         ShStatus::Lag(lag) if lag > READY_LAG_BLOCKS => {
             Err(format!("scripthash index {lag} blocks behind tip"))
-        }
-        ShStatus::Off | ShStatus::Lag(_) if s.mempool_unchecked => {
-            Err("mempool not yet checked against the peer".into())
         }
         ShStatus::Off | ShStatus::Lag(_) => Ok(()),
     }

@@ -32,7 +32,7 @@ use std::path::{Path, PathBuf};
 #[cfg(all(debug_assertions, feature = "testutil"))]
 use std::sync::atomic::AtomicUsize;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use tokio::sync::{broadcast, Notify};
 
@@ -1505,12 +1505,6 @@ pub struct MempoolPerfSample {
     pub get_coin_create_mtp: u64,
 }
 
-/// How long a pool loaded from disk holds `/readyz` while it waits for its
-/// first check against the followed peer (`--peer-mempool-sync`), counted
-/// from the first time readiness asks. A peer that never completes the check
-/// does not keep the node unready.
-pub const PEER_CHECK_MAX_SECS: u64 = 15 * 60;
-
 /// Core default `-mempoolexpiry` (336 hours) in seconds.
 #[doc(hidden)]
 pub const DEFAULT_MEMPOOL_EXPIRY_SECS: u64 = 336 * 3600;
@@ -2160,16 +2154,11 @@ pub struct MempoolHub {
     /// Local txs not yet requested by a peer. Taken under the pool lock, so
     /// never held across the file write.
     pub unbroadcast: Mutex<Unbroadcast>,
-    /// The pool loaded txs from disk and no check against the followed peer
-    /// has finished since (`--peer-mempool-sync`).
-    peer_check_pending: AtomicBool,
     /// What the followed Core node reported (`--core-zmq-sequence`).
     #[doc(hidden)]
     pub core_reports: crate::mempool_sync::CoreReports,
     /// Start of [`Self::steady_now_secs`]: an instant and its node second.
     steady_start: (Instant, u64),
-    /// When readiness first asked for a pending check.
-    peer_check_since: OnceLock<Instant>,
     /// Serializes the writes of the `unbroadcast` file.
     unbroadcast_file: Mutex<()>,
     /// Core `ReattemptInitialBroadcast`: node second of the next pass. `0`
@@ -3018,10 +3007,8 @@ impl MempoolHub {
             meter_get_coin_create_mtp: AtomicU64::new(0),
             sh_index: Mutex::new(MempoolShIndex::new()),
             unbroadcast: Mutex::new(Unbroadcast { live: unbroadcast }),
-            peer_check_pending: AtomicBool::new(false),
             core_reports: crate::mempool_sync::CoreReports::default(),
             steady_start: (Instant::now(), unix_now_secs()),
-            peer_check_since: OnceLock::new(),
             unbroadcast_file: Mutex::new(()),
             unbroadcast_reattempt_at: AtomicU64::new(0),
             local_origin: Mutex::new(local_origin),
@@ -3080,8 +3067,6 @@ impl MempoolHub {
         // tx is not queued for INV. Like Core's load, it takes a fresh entry
         // sequence, so a peer cannot getdata it before an INV. Its size is
         // kept for a rebroadcast, or for the end of a private broadcast.
-        hub.peer_check_pending
-            .store(!loaded.is_empty(), Ordering::Release);
         for (txid, wtxid, at) in loaded {
             let size = hub.lock_read().get_tx(&txid).map(Transaction::total_size);
             if let Some(size) = size {
@@ -3851,26 +3836,6 @@ impl MempoolHub {
             && g.graph
                 .descendant_set(txid)
                 .is_some_and(|set| !set.iter().any(|d| self.is_own_broadcast(d)))
-    }
-
-    /// The loaded pool has not been checked against the followed peer yet,
-    /// and [`PEER_CHECK_MAX_SECS`] since the first call have not passed.
-    pub fn peer_check_pending(&self) -> bool {
-        self.peer_check_pending_at(Instant::now())
-    }
-
-    /// [`Self::peer_check_pending`] asked at `now`. A monotonic clock keeps
-    /// the bound when the node clock is set back.
-    #[doc(hidden)]
-    pub fn peer_check_pending_at(&self, now: Instant) -> bool {
-        self.peer_check_pending.load(Ordering::Acquire)
-            && now.saturating_duration_since(*self.peer_check_since.get_or_init(|| now))
-                < Duration::from_secs(PEER_CHECK_MAX_SECS)
-    }
-
-    /// A full comparison with the followed peer finished.
-    pub(crate) fn note_peer_check_done(&self) {
-        self.peer_check_pending.store(false, Ordering::Release);
     }
 
     /// Remove `roots` that `still` confirms under the write guard, with their
