@@ -1659,10 +1659,23 @@ async fn the_byte_limit_of_txs_counts_its_mempool_rows() {
     } = tracked_address("esplora-pool-bytes", &spk, 28, 14);
     // Scripts this long are over the read budget of a page above the cap.
     q.set_max_sh_creates(0);
-    // Coinbase maturity for the mempool tx.
+    let long_pay = |tag: u32| {
+        let mut tx = fixture_pay(tag, spk.as_bytes());
+        let mut long = tx.outputs[0].clone();
+        long.script = vec![0x61; 16_250];
+        tx.outputs.push(long);
+        tx.tx.output_count = 2;
+        tx
+    };
+    // Coinbase maturity for the mempool tx. The last of these blocks holds
+    // four more long rows, which only the page without a limit reaches.
     for h in tip + 1..=tip + 100 {
         let (header, cb) = coinbase(h, prev, Some(parent));
-        prev = q.connect_block(Height(h), &header, &[cb]).unwrap();
+        let mut txs = vec![cb];
+        if h == tip + 100 {
+            txs.extend((0..4).map(|i| long_pay(i + 6_000)));
+        }
+        prev = q.connect_block(Height(h), &header, &txs).unwrap();
         parent = header.hash;
     }
     // The newest block holds the 26 confirmed rows of the page. An `OP_NOP`
@@ -1670,14 +1683,7 @@ async fn the_byte_limit_of_txs_counts_its_mempool_rows() {
     // The mempool tx has 1,500 outputs of over 200 bytes each.
     let (header, cb) = coinbase(tip + 101, prev, Some(parent));
     let mut txs = vec![cb];
-    for i in 0..26u32 {
-        let mut tx = fixture_pay(i + 5_000, spk.as_bytes());
-        let mut long = tx.outputs[0].clone();
-        long.script = vec![0x61; 16_250];
-        tx.outputs.push(long);
-        tx.tx.output_count = 2;
-        txs.push(tx);
-    }
+    txs.extend((0..26).map(|i| long_pay(i + 5_000)));
     q.connect_block(Height(tip + 101), &header, &txs).unwrap();
     let q = Arc::new(q);
     let mp_dir = dir.join("mp");
@@ -1708,6 +1714,9 @@ async fn the_byte_limit_of_txs_counts_its_mempool_rows() {
     assert_eq!(st, 200, "a page without a limit");
     let ids = page_txids(&default);
     assert_eq!((ids.len(), &ids[0]), (50, &pending));
+    let rows: Vec<Value> = serde_json::from_str(&default).unwrap();
+    let confirmed = serde_json::to_string(&rows[1..]).unwrap();
+    assert!(confirmed.len() > max, "{} bytes confirmed", confirmed.len());
     handle.shutdown().await;
     let _ = std::fs::remove_dir_all(&dir);
 }

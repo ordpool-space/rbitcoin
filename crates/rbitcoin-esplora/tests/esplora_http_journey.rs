@@ -4019,6 +4019,18 @@ async fn txs_page_is_fifty_rows_in_all_as_electrs() {
     let (st, posted) = http_post(pad.addr, "/scripthashes/txs", &one).await;
     assert_eq!(st, 200, "{posted}");
     assert_eq!(confirmed(&posted), (50, 0), "POST: 50 mempool rows fill the page");
+
+    // Under a cap that refuses this script's chain, the full page is still
+    // answered: its mempool rows need no chain read.
+    pad.q.set_max_sh_creates(1);
+    let (st, body) = http_get(pad.addr, &format!("/scripthash/{sh}/txs/chain")).await;
+    assert_eq!(st, 503, "{body}");
+    let (st, body) = http_get(pad.addr, &format!("/scripthash/{sh}/txs")).await;
+    assert_eq!(st, 200, "{body}");
+    assert_eq!(confirmed(&body), (50, 0), "a full page reads no chain");
+    let (st, posted) = http_post(pad.addr, "/scripthashes/txs", &one).await;
+    assert_eq!(st, 200, "{posted}");
+    assert_eq!(confirmed(&posted), (50, 0), "POST: a full page reads no chain");
     handle.shutdown().await;
     let _ = std::fs::remove_dir_all(&dir);
 }
