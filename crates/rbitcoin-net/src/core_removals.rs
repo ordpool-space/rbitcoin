@@ -12,6 +12,7 @@ use bitcoin::Txid;
 use std::collections::hash_map::Entry;
 use std::collections::{HashMap, VecDeque};
 use std::net::SocketAddr;
+use std::ops::Range;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
@@ -27,17 +28,22 @@ const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 pub struct FollowTiming {
     /// Pause before connecting again.
     pub retry: Duration,
-    /// How long a report waits before it is acted on. Core reports a change
+    /// Longest wait of a report before it is acted on. Core reports a change
     /// at once but sends us the tx with a later `inv` round, 5 s apart on
     /// average. A replacement has to arrive first, to be recorded as one, and
-    /// most added txs arrive without being asked for.
+    /// most added txs arrive without being asked for. [`take_followed`] ends
+    /// the wait of a removal earlier.
     pub settle: Duration,
+    /// Core reports the txs of one change right after each other. Those it
+    /// added within this time after a removal can belong to it.
+    pub burst: Duration,
 }
 
 impl FollowTiming {
     pub const DEFAULT: Self = Self {
         retry: Duration::from_secs(5),
         settle: Duration::from_secs(60),
+        burst: Duration::from_secs(1),
     };
 }
 
@@ -51,10 +57,25 @@ pub enum Report {
     Removed,
 }
 
+struct Queued {
+    at: Instant,
+    number: u64,
+    txid: Txid,
+    report: Report,
+}
+
+/// A waiting removal, and where the txs Core added right after it stand in
+/// the list of added ones.
+struct Followed {
+    number: u64,
+    txid: Txid,
+    added: Range<usize>,
+}
+
 /// Reports waiting for their time. The last one about a tx counts.
 #[derive(Default)]
 pub struct Reports {
-    queue: VecDeque<(Instant, u64, Txid)>,
+    queue: VecDeque<Queued>,
     last: HashMap<Txid, (u64, Report)>,
     next: u64,
 }
@@ -68,7 +89,12 @@ impl Reports {
             self.last.remove(&txid);
             return false;
         }
-        self.queue.push_back((at, self.next, txid));
+        self.queue.push_back(Queued {
+            at,
+            number: self.next,
+            txid,
+            report,
+        });
         self.last.insert(txid, (self.next, report));
         self.next += 1;
         true
@@ -76,17 +102,92 @@ impl Reports {
 
     /// Take the reports made up to `until`, oldest first.
     pub fn take_until(&mut self, until: Instant) -> Vec<(Txid, Report)> {
-        let n = self.queue.partition_point(|(at, _, _)| *at <= until);
+        let n = self.queue.partition_point(|q| q.at <= until);
         let mut due = Vec::new();
-        for (_, number, txid) in self.queue.drain(..n) {
-            if let Entry::Occupied(last) = self.last.entry(txid) {
-                if last.get().0 == number {
-                    due.push((txid, last.remove().1));
-                }
-            }
+        for q in self.queue.drain(..n) {
+            due.extend(take_last(&mut self.last, q.number, q.txid));
         }
         due
     }
+
+    /// The added txs, and the removals older than `burst` that still count.
+    /// Each comes with the tx added next and all others added within `burst`.
+    fn followed(&self, now: Instant, burst: Duration) -> (Vec<Txid>, Vec<Followed>) {
+        let mut added = Vec::new();
+        let mut times = Vec::new();
+        let mut removed = Vec::new();
+        for q in &self.queue {
+            match q.report {
+                Report::Added => {
+                    added.push(q.txid);
+                    times.push(q.at);
+                }
+                Report::Removed if self.last.get(&q.txid).is_some_and(|l| l.0 == q.number) => {
+                    removed.push((q, added.len()));
+                }
+                Report::Removed => {}
+            }
+        }
+        let followed = removed
+            .into_iter()
+            .take_while(|(q, _)| q.at + burst < now)
+            .filter(|(_, next)| *next < added.len())
+            .map(|(q, next)| Followed {
+                number: q.number,
+                txid: q.txid,
+                added: next..times
+                    .partition_point(|at| *at <= q.at + burst)
+                    .max(next + 1),
+            })
+            .collect();
+        (added, followed)
+    }
+}
+
+/// Take the report `number` about `txid`, unless a later one counts.
+fn take_last(
+    last: &mut HashMap<Txid, (u64, Report)>,
+    number: u64,
+    txid: Txid,
+) -> Option<(Txid, Report)> {
+    match last.entry(txid) {
+        Entry::Occupied(l) if l.get().0 == number => Some((txid, l.remove().1)),
+        _ => None,
+    }
+}
+
+/// Take the removals that need not wait any longer. What replaces a tx is
+/// added right after it: one tx, or a package with its parent first
+/// (`SubmitPackage`, `src/validation.cpp`, v30.2). Once all of those are in
+/// the pool and the reported tx still is too, it was not replaced: Core
+/// dropped it. A reported tx that is not here may still arrive, so its report
+/// stays.
+///
+/// The pool is read without the lock on `reports`, which the subscriber takes
+/// on the reactor.
+#[doc(hidden)]
+pub fn take_followed(
+    mp: &MempoolHub,
+    reports: &Mutex<Reports>,
+    now: Instant,
+    burst: Duration,
+) -> Vec<(Txid, Report)> {
+    let (added, mut followed) = lock(reports).followed(now, burst);
+    followed.retain(|f| mp.contains(&f.txid));
+    let Some(end) = followed.last().map(|f| f.added.end) else {
+        return Vec::new();
+    };
+    // How many of the added txs before each one are not here.
+    let mut absent = vec![0_usize];
+    for txid in &added[..end] {
+        absent.push(absent[absent.len() - 1] + usize::from(!mp.contains(txid)));
+    }
+    followed.retain(|f| absent[f.added.start] == absent[f.added.end]);
+    let mut reports = lock(reports);
+    followed
+        .iter()
+        .filter_map(|f| take_last(&mut reports.last, f.number, f.txid))
+        .collect()
 }
 
 /// Most blocking jobs at once: a due batch, and a removal that found no room.
@@ -181,10 +282,10 @@ async fn follow_core_removals(
     let Some(mp) = hub.mempool().map(Arc::clone) else {
         return;
     };
-    let reports = Mutex::default();
+    let reports = Arc::default();
     tokio::join!(
         follow(&mp, addr, timing.retry, &reports, &work),
-        act_on_settled(&hub, &peers, timing.settle, &reports, &work),
+        act_on_settled(&hub, &peers, timing, &reports, &work),
     );
 }
 
@@ -216,22 +317,27 @@ async fn follow(
 async fn act_on_settled(
     hub: &Arc<ChainHub>,
     peers: &Arc<PeerHub>,
-    settle: Duration,
-    reports: &Mutex<Reports>,
+    FollowTiming { settle, burst, .. }: FollowTiming,
+    reports: &Arc<Mutex<Reports>>,
     work: &Arc<Work>,
 ) {
     let mut tick = tokio::time::interval(settle.min(Duration::from_secs(1)));
     loop {
         tick.tick().await;
-        let Some(until) = Instant::now().checked_sub(settle) else {
-            continue;
-        };
-        let due = lock(reports).take_until(until);
-        if due.is_empty() {
+        let mut due = Instant::now()
+            .checked_sub(settle)
+            .map(|until| lock(reports).take_until(until))
+            .unwrap_or_default();
+        if due.is_empty() && lock(reports).queue.is_empty() {
             continue;
         }
-        let (hub, peers) = (Arc::clone(hub), Arc::clone(peers));
-        let job = work.run(move |stop| act_on(&hub, &peers, &due, stop));
+        let (hub, peers, reports) = (Arc::clone(hub), Arc::clone(peers), Arc::clone(reports));
+        let job = work.run(move |stop| {
+            if let Some(mp) = hub.mempool() {
+                due.extend(take_followed(mp, &reports, Instant::now(), burst));
+            }
+            act_on(&hub, &peers, &due, stop);
+        });
         if job.await.is_err() {
             rbitcoin_log::warn!("core removals: applying reports failed");
         }
