@@ -420,7 +420,8 @@ fn a_removal_is_due_once_the_next_added_tx_is_here() {
 
 /// Core reports a package that replaces a tx with its parent first. The old tx
 /// waits for the child too, which is the one that replaces it. A tx added
-/// later than `BURST` does not belong to the removal and holds nothing up.
+/// later than `BURST` does not belong to the removal: it holds nothing up, and
+/// its arrival alone does not end the wait either.
 #[test]
 fn a_removal_waits_for_the_whole_package_that_may_replace_it() {
     let (dir, hub, coins) = coin_hub("core-removal-package", 2);
@@ -428,22 +429,23 @@ fn a_removal_waits_for_the_whole_package_that_may_replace_it() {
     let mp = loaded_pool(&dir, &hub, &[&old, &parent]);
     let absent = |n: u8| Txid::from_byte_array([n; 32]);
     let t0 = Instant::now();
-    let after = |child: Instant| {
+    let after = |parent_at: Instant, child_at: Instant| {
         let reports = std::sync::Mutex::new(Reports::default());
         for (at, txid, report) in [
             (t0, old.compute_txid(), Report::Removed),
-            (t0, parent.compute_txid(), Report::Added),
-            (child, absent(1), Report::Added),
+            (parent_at, parent.compute_txid(), Report::Added),
+            (child_at, absent(1), Report::Added),
         ] {
             assert!(reports.lock().unwrap().note(at, txid, report));
         }
         take_followed(&mp, &reports, t0 + BURST * 3, BURST)
     };
-    assert_eq!(after(t0 + BURST), []);
+    assert_eq!(after(t0, t0 + BURST), []);
     assert_eq!(
-        after(t0 + BURST * 2),
+        after(t0, t0 + BURST * 2),
         [(old.compute_txid(), Report::Removed)]
     );
+    assert_eq!(after(t0 + BURST * 2, t0 + BURST * 2), []);
 }
 
 /// A tx Core dropped and took again is not removed: only its last report
@@ -482,6 +484,7 @@ async fn follower_applies_a_followed_removal_before_the_wait_ends() {
         core.local_addr().unwrap(),
         FollowTiming {
             settle: Duration::from_secs(3600),
+            burst: Duration::from_millis(500),
             ..FAST
         },
     );
