@@ -4918,7 +4918,9 @@ async fn esplora_api_log_records_peer_and_caps_long_path() {
     let tcp_handle = run_esplora(cfg, Arc::clone(&q), None).await.unwrap();
 
     #[cfg(unix)]
-    let sock_path = dir.path().join("esplora.sock");
+    let sock_dir = rbitcoin_query::testutil::TempDir::for_socket().unwrap();
+    #[cfg(unix)]
+    let sock_path = sock_dir.path().join("esplora.sock");
     #[cfg(unix)]
     let unix_handle = run_esplora(
         EsploraConfig {
