@@ -19,8 +19,8 @@ pub enum RemovalReason {
     Conflict,
     /// A conflicting admit took its place.
     Replaced { by: Txid },
-    /// The Core node this pool follows reported it removed. Its `sequence`
-    /// message does not carry the reason there.
+    /// The Core node this pool follows reported it removed, or answered
+    /// `notfound` for it twice. Neither carries the reason there.
     PeerDropped,
 }
 

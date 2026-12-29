@@ -777,3 +777,102 @@ fn a_busy_connect_table_does_not_lose_an_added_tx() {
     });
     assert_eq!(p.mempool_sync.backlog().len(), 1);
 }
+
+/// The pool counts as reported from the first message on, not from the
+/// subscription: a publisher of other topics accepts one too. A new
+/// subscription and lost messages are gaps, consecutive messages are not, and
+/// a closed connection ends the reports.
+#[tokio::test]
+async fn a_gap_is_noted_for_a_new_subscription_and_lost_messages() {
+    use crate::zmq_sequence::{message, publisher};
+    use tokio::io::AsyncWriteExt;
+    let (dir, hub, coins) = coin_hub("core-removal-gaps", 1);
+    let mp = loaded_pool(&dir, &hub, &[&pool_tx(coins[0])]);
+    let core = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let follower = CoreRemovals::spawn(
+        Arc::new(hub),
+        PeerHub::new(),
+        core.local_addr().unwrap(),
+        FAST,
+    );
+    let state = || {
+        let r = &mp.core_reports;
+        (r.live(), r.gaps(), r.waiting())
+    };
+    let reach = |want: (bool, u64, usize), what: &'static str| async move {
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while state() != want {
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+        })
+        .await
+        .unwrap_or_else(|_| panic!("{what}: {:?}", state()));
+    };
+    let ghost = |n: u8| Txid::from_byte_array([n; 32]);
+    let (mut conn, _) = core.accept().await.unwrap();
+    publisher(&mut conn, Vec::new()).await;
+    reach((false, 1, 0), "subscribed, nothing received").await;
+    for (n, number, gaps) in [(1, 7, 1), (2, 8, 1), (3, 10, 2)] {
+        mp.core_reports.note_taken(ghost(n), POOL_T0);
+        conn.write_all(&message(&sequence_body(ghost(n), b'A'), number))
+            .await
+            .unwrap();
+        reach((true, gaps, 0), "reported").await;
+    }
+    drop(conn);
+    let (mut conn, _) = core.accept().await.unwrap();
+    publisher(&mut conn, Vec::new()).await;
+    reach((false, 3, 0), "subscribed again").await;
+    drop(follower);
+}
+
+/// A reported tx the pool has takes no place in the queue of txs to ask for,
+/// which later announcements of the peer would wait behind.
+#[test]
+fn a_reported_tx_the_pool_has_is_not_queued() {
+    let (dir, hub, coins) = coin_hub("core-removal-held", 1);
+    let held = pool_tx(coins[0]);
+    loaded_pool(&dir, &hub, &[&held]);
+    let peers = PeerHub::new();
+    let p = crate::mempool_sync::connect_peer(&peers, 1);
+    let lacking = Txid::from_byte_array([9; 32]);
+    act_on(
+        &hub,
+        &peers,
+        &[
+            (held.compute_txid(), Report::Added),
+            (lacking, Report::Added),
+        ],
+        &GOING,
+    );
+    assert_eq!(p.mempool_sync.backlog().len(), 1);
+}
+
+/// A report that finds the buffer full may be of a tx the pool lacks: a gap.
+#[tokio::test]
+async fn a_report_that_cannot_be_kept_is_a_gap() {
+    use crate::zmq_sequence::{message, publisher};
+    let (dir, hub, coins) = coin_hub("core-removal-full", 1);
+    let mp = loaded_pool(&dir, &hub, &[&pool_tx(coins[0])]);
+    let core = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let follower = CoreRemovals::spawn(
+        Arc::new(hub),
+        PeerHub::new(),
+        core.local_addr().unwrap(),
+        FollowTiming::DEFAULT,
+    );
+    let (mut conn, _) = core.accept().await.unwrap();
+    let body = sequence_body(Txid::from_byte_array([1; 32]), b'A');
+    let stream = (0..=MAX_REPORTS as u32)
+        .flat_map(|n| message(&body, n))
+        .collect();
+    publisher(&mut conn, stream).await;
+    tokio::time::timeout(Duration::from_secs(20), async {
+        while mp.core_reports.gaps() < 2 {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("the report over the bound is a gap");
+    drop(follower);
+}
