@@ -851,7 +851,7 @@ in
       peerMempoolSync = mkOption {
         type = types.bool;
         default = false;
-        description = "Pass `--peer-mempool-sync`: ask each `--connect` or `--trust-peer` peer that relays transactions for its mempool after tx relay turns on and after a relay pause, repeated five times at doubling distances from 1 minute on, each once the reply before is worked off. Addrman, addnode-only, block-relay-only, feeler and inbound peers are never asked. The peer must grant `whitelist=mempool@<this node>` (rbitcoin: `--net-permission mempool@<this node>`).";
+        description = "Pass `--peer-mempool-sync`: ask each `--connect` or `--trust-peer` peer that relays transactions for its mempool after tx relay turns on and after a relay pause, repeated five times at doubling distances from 1 minute on, each once the reply before is worked off. Addrman, addnode-only, block-relay-only, feeler and inbound peers are never asked. The peer must grant `whitelist=mempool@<this node>` (rbitcoin: `--net-permission mempool@<this node>`). While it is the only tx source, a pooled tx it answers `notfound` for twice, 120 s apart, is removed, so name only a peer you control. For that the request also goes out every 10 minutes; with a working `coreZmqSequence` only after a gap in its reports and once a day.";
       };
 
       peerMempoolMaxMb = mkOption {
