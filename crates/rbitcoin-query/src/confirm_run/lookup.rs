@@ -1108,6 +1108,9 @@ pub fn lookup_bind_archive_plan(
 ) -> Result<(Option<crate::ArchiveWritePlan>, u64, u64), ConfirmError> {
     let t_filter = Instant::now();
     let header_fks: Vec<rbitcoin_primitives::Fk> = metas.iter().map(|m| m.header_fk).collect();
+    query
+        .clear_stale_archived_bodies(&header_fks)
+        .map_err(ConfirmError::from)?;
     if query.prune_seqsigwit() {
         for (meta, block) in metas.iter().zip(wire_blocks.iter()) {
             query

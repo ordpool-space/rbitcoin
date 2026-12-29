@@ -650,14 +650,27 @@ impl HeaderTable {
     }
 
     /// Rows `1..=through`, and not a row appended after the caller sampled `through`.
-    pub fn for_each_record_through<F>(&self, through: u64, mut f: F) -> Result<(), StoreError>
+    pub fn for_each_record_through<F>(&self, through: u64, f: F) -> Result<(), StoreError>
+    where
+        F: FnMut(Fk, HeaderRecord) -> Result<(), StoreError>,
+    {
+        self.for_each_record_from(1, through, f)
+    }
+
+    /// Rows `from..=through` in chunked reads, stopping at `self.count()`.
+    pub(crate) fn for_each_record_from<F>(
+        &self,
+        from: u64,
+        through: u64,
+        mut f: F,
+    ) -> Result<(), StoreError>
     where
         F: FnMut(Fk, HeaderRecord) -> Result<(), StoreError>,
     {
         let n = self.count().min(through);
         const CHUNK: u64 = 1024;
         let mut buf = vec![0u8; CHUNK as usize * HEADER_RECORD_LEN];
-        let mut id = 1u64;
+        let mut id = from.max(1);
         while id <= n {
             let take = (n - id + 1).min(CHUNK);
             let nbytes = take as usize * HEADER_RECORD_LEN;

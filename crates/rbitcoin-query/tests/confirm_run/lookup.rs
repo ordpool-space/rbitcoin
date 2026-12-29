@@ -168,6 +168,86 @@ fn stamp_uses_caller_pres() {
 }
 
 #[test]
+fn stamp_clears_stale_archived_child_and_replans() {
+    use rbitcoin_consensus::mine_empty_regtest;
+    use rbitcoin_primitives::Fk;
+    use rbitcoin_query::testutil::FixtureChain;
+    use rbitcoin_query::{accept_and_connect_block, TxApply, TxPrecompute};
+    use rbitcoin_store::{HeaderRecord, InputParent, InputRecord, OutputRecord, TxRecord};
+
+    let (_path, q) = tmp_query();
+    let params = ChainParams::regtest();
+    let genesis = rbitcoin_consensus::testutil::regtest_genesis();
+    accept_and_connect_block(&q, &params, Height::GENESIS, &genesis, Milestone::NONE).unwrap();
+    let b1 = mine_empty_regtest(genesis.block_hash(), genesis.header.time + 600, 1);
+    let b2 = mine_empty_regtest(b1.block_hash(), b1.header.time + 600, 2);
+    let (g_fk, _) = q
+        .get_header_by_hash(&genesis.block_hash().to_byte_array())
+        .unwrap()
+        .unwrap();
+    let hdr_of = |blk: &bitcoin::Block, prev_fk: Fk| HeaderRecord {
+        prev_fk,
+        version: blk.header.version.to_consensus(),
+        timestamp: blk.header.time,
+        bits: blk.header.bits.to_consensus(),
+        nonce: blk.header.nonce,
+        merkle_root: blk.header.merkle_root.to_byte_array(),
+        hash: blk.block_hash().to_byte_array(),
+        size: 0,
+        weight: 0,
+    };
+    let fk1 = q.commit_class_a_only(&hdr_of(&b1, g_fk), &[]).unwrap();
+    let dummy_cb = TxApply {
+        tx: TxRecord {
+            txid: b2.txdata[0].compute_txid().to_byte_array(),
+            version: 1,
+            locktime: 0,
+            input_count: 1,
+            output_count: 1,
+        },
+        inputs: vec![InputRecord {
+            prev_txid: [0u8; 32],
+            parent: InputParent::Coinbase,
+            sequence: u32::MAX,
+            script_sig: vec![2],
+            witness: vec![],
+        }],
+        outputs: vec![OutputRecord::unspent(50_0000_0000, vec![0x51])],
+    };
+    let fk2 = q
+        .commit_class_a_only(&hdr_of(&b2, fk1), &[dummy_cb])
+        .unwrap();
+    assert!(q.store().header_txs.has_body(fk2).unwrap());
+
+    let pres1: Arc<[TxPrecompute]> = b1
+        .txdata
+        .iter()
+        .map(TxPrecompute::from_tx)
+        .collect::<Vec<_>>()
+        .into();
+    let pres2: Arc<[TxPrecompute]> = b2
+        .txdata
+        .iter()
+        .map(TxPrecompute::from_tx)
+        .collect::<Vec<_>>()
+        .into();
+    let items = [
+        (Height(1), Arc::new(b1), Some(pres1)),
+        (Height(2), Arc::new(b2), Some(pres2)),
+    ];
+    let stamped = confirm_wire_lookup_stamp(&q, &params, Milestone::NONE, &items, None)
+        .expect("lookup clears stale child under bodiless parent and replans");
+    assert!(
+        !q.store().header_txs.has_body(fk2).unwrap(),
+        "stale child body must be cleared before planning"
+    );
+    assert!(
+        stamped.plan.is_some(),
+        "cleared child must produce a fresh archive plan"
+    );
+}
+
+#[test]
 fn stamp_skips_header_ensure_when_pipeline_carries_fk() {
     use rbitcoin_consensus::mine_empty_regtest;
     use rbitcoin_query::accept_and_connect_block;

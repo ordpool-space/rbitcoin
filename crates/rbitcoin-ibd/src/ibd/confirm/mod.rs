@@ -2323,10 +2323,69 @@ pub fn drain_script_ok_write_queue(
     (batch, parts, None, None)
 }
 
+fn handle_lookup_wave_err(
+    e: &rbitcoin_query::ConfirmError,
+    lookup_faults: &mut LookupFaultPolicy,
+    hub: &Arc<ChainHub>,
+    feed: &Arc<ConfirmFeed>,
+    event_tx: &std::sync::mpsc::Sender<ConfirmEvent>,
+    wave_h: &[u32],
+    path_lo: u32,
+) -> bool {
+    if e.is_uring_session_fault() {
+        hub.query.uring_recover_or_abort("ibd-confirm-lookup");
+        lookup_faults.on_success();
+        warn!("ibd: bq resolve wave uring recover: {e}");
+        return false;
+    }
+    match lookup_faults.on_err(e) {
+        LookupFaultAction::Stop => {
+            info!("ibd: confirm lookup cancelled mid-wave");
+            true
+        }
+        LookupFaultAction::Ignore => {
+            debug!(Ibd, "bq resolve wave: {e}");
+            false
+        }
+        LookupFaultAction::Warn => {
+            LOOKUP_WAVE_FAULTS.fetch_add(1, Ordering::Relaxed);
+            warn!("ibd: bq resolve wave: {e}");
+            false
+        }
+        LookupFaultAction::RejectEngineFault => {
+            LOOKUP_WAVE_FAULTS.fetch_add(1, Ordering::Relaxed);
+            warn!("ibd: bq resolve wave halt: {e}");
+            let height = wave_h.first().copied().unwrap_or(path_lo);
+            match lookup_ready_hash(feed, height) {
+                Some(hash) => {
+                    let _ = emit_confirm_reject(
+                        event_tx,
+                        feed,
+                        height,
+                        hash,
+                        ConfirmRejectClass::EngineFault,
+                        e.to_string(),
+                        1,
+                        None,
+                        RejectParent::from_lookup(hub, hash),
+                    );
+                }
+                None => {
+                    warn!("ibd: bq resolve wave halt skip emit @{height} (no ready hash)");
+                }
+            }
+            false
+        }
+    }
+}
+
 fn finish_archived_clear(query: &rbitcoin_query::Query, clear: ArchivedBodyClear) {
     let result = (|| {
+        let Some(suffix) = query.archived_body_suffix_of(&clear.hash)? else {
+            return Ok(false);
+        };
         let _commit = query.lock_tip_commit()?;
-        query.clear_archived_body_here(&clear.hash)
+        query.clear_archived_bodies_locked(&suffix)
     })();
     let _ = clear.reply.send(result);
 }
@@ -3622,8 +3681,7 @@ pub fn spawn_confirm_engine(
                 } else {
                     tip.unwrap_or(0).saturating_add(1)
                 };
-                let remaining = load_queue_cap()
-                    .saturating_sub(queues_lookup.snap().0);
+                let remaining = load_queue_cap().saturating_sub(queues_lookup.snap().0);
                 if remaining == 0 {
                     let t_wait = Instant::now();
                     let g = feed.inner.lock().unwrap();
@@ -3713,8 +3771,6 @@ pub fn spawn_confirm_engine(
                             feed.release_unclaimed(wave_h.iter().copied(), claim_epoch);
                         }
                         Ok(wave) => {
-                            lookup_faults.on_success();
-                            did = true;
                             if let Some((h, hash)) = wave.undecodable {
                                 warn!("ibd: body queue wire @{h} does not decode; dropped");
                                 if emit_confirm_reject(
@@ -3738,30 +3794,56 @@ pub fn spawn_confirm_engine(
                                 }
                                 feed.release_unclaimed([h], claim_epoch);
                             }
-                            let counts: Vec<u32> = wave
-                                .items
-                                .iter()
-                                .map(|(_, _, w)| w.n_inputs)
-                                .collect();
+                            let counts: Vec<u32> =
+                                wave.items.iter().map(|(_, _, w)| w.n_inputs).collect();
                             let t_kind = Instant::now();
-                            let kinds: Vec<bool> = match wave
-                                .items
-                                .iter()
-                                .map(|(_, _, w)| hub.query.header_has_class_a_body(w.header_fk))
-                                .collect::<Result<Vec<_>, _>>()
-                            {
-                                Ok(k) => k,
+                            let probe = || {
+                                wave.items
+                                    .iter()
+                                    .map(|(_, _, w)| hub.query.header_has_class_a_body(w.header_fk))
+                                    .collect::<Result<Vec<_>, _>>()
+                            };
+                            let kinds: Vec<bool> = match probe().and_then(|k| {
+                                if !k.iter().any(|&has_body| has_body) {
+                                    return Ok(k);
+                                }
+                                let fks: Vec<rbitcoin_primitives::Fk> = wave
+                                    .items
+                                    .iter()
+                                    .filter_map(|(_, _, w)| {
+                                        rbitcoin_primitives::Fk::new(w.header_fk)
+                                    })
+                                    .collect();
+                                hub.query.clear_stale_archived_bodies(&fks)?;
+                                probe()
+                            }) {
+                                Ok(k) => {
+                                    lookup_faults.on_success();
+                                    k
+                                }
                                 Err(e) => {
-                                    warn!("ibd: load-batch has_body probe: {e}");
                                     confirm_thr_stats::add_lookup_other(&stats, t_kind.elapsed());
+                                    let stop = handle_lookup_wave_err(
+                                        &rbitcoin_query::ConfirmError::from(e),
+                                        &mut lookup_faults,
+                                        &hub,
+                                        &feed,
+                                        &event_tx_lookup,
+                                        &wave_h,
+                                        path_lo,
+                                    );
                                     let undecoded = wave.undecodable.map(|(h, _)| h);
                                     feed.release_unclaimed(
                                         wave_h.iter().copied().filter(|&h| Some(h) != undecoded),
                                         claim_epoch,
                                     );
+                                    if stop {
+                                        break;
+                                    }
                                     continue;
                                 }
                             };
+                            did = true;
                             confirm_thr_stats::add_lookup_other(&stats, t_kind.elapsed());
                             if kinds.iter().any(|&has_body| has_body) {
                                 let archived: Vec<u32> = wave
@@ -3816,10 +3898,7 @@ pub fn spawn_confirm_engine(
                                     ),
                                     Ok(true)
                                 ) {
-                                    feed.release_unclaimed(
-                                        claim_heights,
-                                        claim_epoch,
-                                    );
+                                    feed.release_unclaimed(claim_heights, claim_epoch);
                                     for rest in batches {
                                         feed.release_unclaimed(
                                             rest.items.iter().map(|(h, _, _)| *h),
@@ -3832,10 +3911,7 @@ pub fn spawn_confirm_engine(
                                     .send_load(n, wire, || load_tx.send(batch).map_err(drop))
                                     .is_err()
                                 {
-                                    feed.release_unclaimed(
-                                        claim_heights,
-                                        claim_epoch,
-                                    );
+                                    feed.release_unclaimed(claim_heights, claim_epoch);
                                     for rest in batches {
                                         feed.release_unclaimed(
                                             rest.items.iter().map(|(h, _, _)| *h),
@@ -3849,52 +3925,19 @@ pub fn spawn_confirm_engine(
                             feed.notify();
                         }
                         Err(e) => {
-                            if e.is_uring_session_fault() {
-                                hub.query.uring_recover_or_abort("ibd-confirm-lookup");
-                                lookup_faults.on_success();
-                                warn!("ibd: bq resolve wave uring recover: {e}");
-                            } else {
-                                match lookup_faults.on_err(&e) {
-                                    LookupFaultAction::Stop => {
-                                        info!("ibd: confirm lookup cancelled mid-wave");
-                                        feed.release_unclaimed(wave_h.iter().copied(), claim_epoch);
-                                        break;
-                                    }
-                                    LookupFaultAction::Ignore => {
-                                        debug!(Ibd, "bq resolve wave: {e}");
-                                    }
-                                    LookupFaultAction::Warn => {
-                                        LOOKUP_WAVE_FAULTS.fetch_add(1, Ordering::Relaxed);
-                                        warn!("ibd: bq resolve wave: {e}");
-                                    }
-                                    LookupFaultAction::RejectEngineFault => {
-                                        LOOKUP_WAVE_FAULTS.fetch_add(1, Ordering::Relaxed);
-                                        warn!("ibd: bq resolve wave halt: {e}");
-                                        let height = wave_h.first().copied().unwrap_or(path_lo);
-                                        match lookup_ready_hash(&feed, height) {
-                                            Some(hash) => {
-                                                let _ = emit_confirm_reject(
-                                                    &event_tx_lookup,
-                                                    &feed,
-                                                    height,
-                                                    hash,
-                                                    ConfirmRejectClass::EngineFault,
-                                                    e.to_string(),
-                                                    1,
-                                                    None,
-                                                    RejectParent::from_lookup(&hub, hash),
-                                                );
-                                            }
-                                            None => {
-                                                warn!(
-                                                    "ibd: bq resolve wave halt skip emit @{height} (no ready hash)"
-                                                );
-                                            }
-                                        }
-                                    }
-                                }
-                            }
+                            let stop = handle_lookup_wave_err(
+                                &e,
+                                &mut lookup_faults,
+                                &hub,
+                                &feed,
+                                &event_tx_lookup,
+                                &wave_h,
+                                path_lo,
+                            );
                             feed.release_unclaimed(wave_h.iter().copied(), claim_epoch);
+                            if stop {
+                                break;
+                            }
                         }
                     }
                     confirm_thr_stats::add_lookup_stamp(&stats, t_wave.elapsed());

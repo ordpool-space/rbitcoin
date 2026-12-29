@@ -946,6 +946,56 @@ impl Query {
         Ok(None)
     }
 
+    /// Pending or stored create range for `header_fk`.
+    fn header_range_with_pending(
+        &self,
+        header_fk: Fk,
+        header_ranges: &[(Fk, Fk, u32)],
+    ) -> Result<Option<(Fk, u32)>, QueryError> {
+        if let Some((_, first, n)) = header_ranges
+            .iter()
+            .rev()
+            .find(|(hfk, first, n)| *hfk == header_fk && *n > 0 && !first.is_null())
+        {
+            return Ok(Some((*first, *n)));
+        }
+        self.store.header_txs.get_range(header_fk)
+    }
+
+    /// Reject a confirm run whose first create fk is not strictly above its
+    /// parent's last create fk, before any Class C mutation.
+    fn check_confirmed_fks_monotonic(
+        &self,
+        durable_before: Option<Height>,
+        items: &[ConfirmPrepared],
+        header_ranges: &[(Fk, Fk, u32)],
+    ) -> Result<(), QueryError> {
+        let mut parent_header = match durable_before {
+            Some(tip) => self.store.confirmed.get(tip)?,
+            None => None,
+        };
+        for item in items {
+            if let Some(parent) = parent_header {
+                let (pfirst, pn) = self
+                    .header_range_with_pending(parent, header_ranges)?
+                    .ok_or(StoreError::Corrupt(
+                        "confirmed block parent missing header_txs range",
+                    ))?;
+                let prev_last = pfirst.0.saturating_add(u64::from(pn - 1));
+                let (first, _n) = self
+                    .header_range_with_pending(item.header_fk, header_ranges)?
+                    .ok_or(StoreError::Corrupt(
+                        "confirmed block missing header_txs range",
+                    ))?;
+                if first.0 <= prev_last {
+                    return Err(StoreError::Corrupt("confirmed block fk not above parent"));
+                }
+            }
+            parent_header = Some(item.header_fk);
+        }
+        Ok(())
+    }
+
     /// Like [`Self::confirm_blocks_run`], with optional write-batch create pins.
     ///
     /// `create_pins` is `create_fk → CreatePin` for creates committed on this write
@@ -970,6 +1020,10 @@ impl Query {
             self.seal_missing_pruned_spills(items)?;
             return Ok(vec![fk]);
         }
+
+        // A new confirm's first fk must be strictly above its parent's last fk.
+        // Checked before sealing spills or mutating Class C state.
+        self.check_confirmed_fks_monotonic(durable_before, items, header_ranges)?;
 
         // The spill is the witness. Write it before any tip publish, so a
         // failed write leaves the old tip in place and the append cache intact.

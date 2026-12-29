@@ -1055,6 +1055,215 @@ fn sh_writebehind_recover_requeue_holes_and_clear_archived_body() {
     check_clear_archived_body_sync_and_write_channel();
 }
 
+/// Clearing one archived body drops every later header chaining from it while
+/// leaving its parent intact.
+#[test]
+fn clear_archived_body_drops_the_later_suffix() {
+    let (_dir, q) = temp_query("clear-archived-suffix");
+    let (h0, t0) = coinbase_block(0, Fk::NULL, None);
+    let hash0 = h0.hash;
+    let fk0 = q.connect_block(Height(0), &h0, &[t0]).unwrap();
+    let (h1, t1) = coinbase_block(1, fk0, Some(hash0));
+    let hash1 = h1.hash;
+    let fk1 = q.commit_class_a_only(&h1, &[t1]).unwrap();
+    let (h2, t2) = coinbase_block(2, fk1, Some(hash1));
+    let fk2 = q.commit_class_a_only(&h2, &[t2]).unwrap();
+    assert!(q.store().header_txs.has_body(fk0).unwrap());
+    assert!(q.store().header_txs.has_body(fk1).unwrap());
+    assert!(q.store().header_txs.has_body(fk2).unwrap());
+
+    assert!(q.clear_archived_body(&hash1).unwrap());
+    assert!(q.store().header_txs.has_body(fk0).unwrap());
+    assert!(!q.store().header_txs.has_body(fk1).unwrap());
+    assert!(!q.store().header_txs.has_body(fk2).unwrap());
+    assert!(!q.clear_archived_body(&hash1).unwrap());
+
+    // A bodiless named header still clears any surviving descendant body.
+    let (h3, t3) = coinbase_block(3, fk2, Some(h2.hash));
+    let fk3 = q.commit_class_a_only(&h3, &[t3]).unwrap();
+    assert!(!q.store().header_txs.has_body(fk2).unwrap());
+    assert!(q.store().header_txs.has_body(fk3).unwrap());
+    assert!(q.clear_archived_body(&h2.hash).unwrap());
+    assert!(!q.store().header_txs.has_body(fk3).unwrap());
+}
+
+/// A child archived before its parent keeps a lower create fk. Planning that
+/// pair clears the child before confirm. The parent body stays.
+#[test]
+fn stale_child_body_clears_before_confirm() {
+    let (_dir, q) = temp_query("stale-child-body");
+    let (h0, t0) = coinbase_block(0, Fk::NULL, None);
+    let hash0 = h0.hash;
+    let fk0 = q.connect_block(Height(0), &h0, &[t0]).unwrap();
+    let (h1, t1) = coinbase_block(1, fk0, Some(hash0));
+    let hash1 = h1.hash;
+    let fk1 = q.commit_class_a_only(&h1, &[]).unwrap();
+    let (h2, t2) = coinbase_block(2, fk1, Some(hash1));
+    let fk2 = q.commit_class_a_only(&h2, &[t2]).unwrap();
+    let early = q.store().header_txs.get_range(fk2).unwrap().unwrap().0;
+    q.connect_block(Height(1), &h1, &[t1]).unwrap();
+    let (parent_first, parent_n) = q.store().header_txs.get_range(fk1).unwrap().unwrap();
+    let parent_last = parent_first.0 + u64::from(parent_n) - 1;
+    assert!(
+        early.0 <= parent_last,
+        "the child was archived below the parent"
+    );
+    assert!(q.store().header_txs.has_body(fk2).unwrap());
+    // Stale first item whose parent is outside the batch clears too.
+    assert!(q.clear_stale_archived_bodies(&[fk2]).unwrap());
+    assert!(
+        q.store().header_txs.has_body(fk1).unwrap(),
+        "the parent body is the one confirm keeps"
+    );
+    assert!(
+        !q.store().header_txs.has_body(fk2).unwrap(),
+        "the stale child is cleared before it is planned"
+    );
+    // Duplicate header_fk in one batch is the same block, not a child.
+    assert!(!q.clear_stale_archived_bodies(&[fk1, fk1]).unwrap());
+    assert!(q.store().header_txs.has_body(fk1).unwrap());
+}
+
+/// A parent with no stored body cannot prove the next archive. That child
+/// is cleared before confirm plans the pair.
+#[test]
+fn missing_parent_body_clears_the_following_child() {
+    let (_dir, q) = temp_query("missing-parent-body");
+    let (h0, t0) = coinbase_block(0, Fk::NULL, None);
+    let hash0 = h0.hash;
+    let fk0 = q.connect_block(Height(0), &h0, &[t0]).unwrap();
+    let (h1, _) = coinbase_block(1, fk0, Some(hash0));
+    let hash1 = h1.hash;
+    let fk1 = q.commit_class_a_only(&h1, &[]).unwrap();
+    let (h2, t2) = coinbase_block(2, fk1, Some(hash1));
+    let fk2 = q.commit_class_a_only(&h2, &[t2]).unwrap();
+    assert!(
+        q.store().header_txs.get_range(fk1).unwrap().is_none(),
+        "the parent has no archived body"
+    );
+    let (child_first, _) = q.store().header_txs.get_range(fk2).unwrap().unwrap();
+    let (parent0, n0) = q.store().header_txs.get_range(fk0).unwrap().unwrap();
+    assert!(
+        child_first.0 > parent0.0 + u64::from(n0) - 1,
+        "the child sits above the grandparent, so only the missing parent makes it stale"
+    );
+    assert!(q.clear_stale_archived_bodies(&[fk1, fk2]).unwrap());
+    assert!(!q.store().header_txs.has_body(fk2).unwrap());
+    assert!(q.store().header_txs.has_body(fk0).unwrap());
+}
+
+/// Confirm rejects a block whose first create fk is not strictly above its
+/// parent's last create fk, leaving tip and strong_tx untouched.
+#[test]
+fn confirm_rejects_block_fk_not_above_parent() {
+    let (_dir, q) = temp_query("confirm-fk-monotonic");
+    let (h0, t0) = coinbase_block(0, Fk::NULL, None);
+    let hash0 = h0.hash;
+    let fk0 = q.connect_block(Height(0), &h0, &[t0]).unwrap();
+    let (h1, t1) = coinbase_block(1, fk0, Some(hash0));
+    let fk1 = q.commit_class_a_only(&h1, &[]).unwrap();
+    let (h2, t2) = coinbase_block(2, fk1, Some(h1.hash));
+    let fk2 = q.commit_class_a_only(&h2, &[t2]).unwrap();
+    let (child_first, child_n) = q.store().header_txs.get_range(fk2).unwrap().unwrap();
+    q.connect_block(Height(1), &h1, &[t1]).unwrap();
+    let item = rbitcoin_query::ConfirmPrepared {
+        height: Height(2),
+        header_fk: fk2,
+        hash: h2.hash,
+        tx_fks: (0..child_n)
+            .map(|i| Fk(child_first.0 + u64::from(i)))
+            .collect(),
+    };
+    let err = q
+        .confirm_blocks_run_with_create_pins(&[item], None, &[])
+        .unwrap_err();
+    assert!(
+        matches!(err, rbitcoin_store::StoreError::Corrupt(m) if m.contains("not above parent")),
+        "expected non-monotonic reject, got {err:?}"
+    );
+    assert_eq!(q.tip_height(), Some(Height(1)));
+    assert_eq!(q.store().confirmed.get(Height(2)).unwrap(), None);
+    assert!(
+        !q.store().strong_tx.is_strong(child_first).unwrap(),
+        "strong_tx must stay untouched on reject"
+    );
+
+    // Pending `header_ranges` inside the same run also trigger the gate
+    // without mutating tip or strong_tx.
+    let (h3, t3) = coinbase_block(3, fk2, Some(h2.hash));
+    let fk3 = q.commit_class_a_only(&h3, &[t3]).unwrap();
+    let (h3_first, h3_n) = q.store().header_txs.get_range(fk3).unwrap().unwrap();
+    let err = q
+        .confirm_blocks_run_with_create_pins(
+            &[
+                rbitcoin_query::ConfirmPrepared {
+                    height: Height(2),
+                    header_fk: fk2,
+                    hash: h2.hash,
+                    tx_fks: (0..h3_n).map(|i| Fk(h3_first.0 + u64::from(i))).collect(),
+                },
+                rbitcoin_query::ConfirmPrepared {
+                    height: Height(3),
+                    header_fk: fk3,
+                    hash: h3.hash,
+                    tx_fks: (0..child_n)
+                        .map(|i| Fk(child_first.0 + u64::from(i)))
+                        .collect(),
+                },
+            ],
+            None,
+            &[(fk2, h3_first, h3_n), (fk3, child_first, child_n)],
+        )
+        .unwrap_err();
+    assert!(
+        matches!(err, rbitcoin_store::StoreError::Corrupt(m) if m.contains("not above parent")),
+        "expected in-batch non-monotonic reject, got {err:?}"
+    );
+    assert_eq!(q.tip_height(), Some(Height(1)));
+    assert!(!q.store().strong_tx.is_strong(h3_first).unwrap());
+
+    // Equality edge (`first.0 == prev_last`) must also reject.
+    let (p_first, p_n) = q.store().header_txs.get_range(fk1).unwrap().unwrap();
+    let p_last = Fk(p_first.0 + u64::from(p_n - 1));
+    let err = q
+        .confirm_blocks_run_with_create_pins(
+            &[rbitcoin_query::ConfirmPrepared {
+                height: Height(2),
+                header_fk: fk2,
+                hash: h2.hash,
+                tx_fks: vec![p_last],
+            }],
+            None,
+            &[(fk2, p_last, 1)],
+        )
+        .unwrap_err();
+    assert!(
+        matches!(err, rbitcoin_store::StoreError::Corrupt(m) if m.contains("not above parent")),
+        "expected equality-edge reject, got {err:?}"
+    );
+    assert_eq!(q.tip_height(), Some(Height(1)));
+
+    // Missing header_txs range keeps "header_txs" in the error string.
+    let (h_empty, _) = coinbase_block(99, fk1, Some(h1.hash));
+    let fk_empty = q.commit_class_a_only(&h_empty, &[]).unwrap();
+    let err = q
+        .confirm_blocks_run_with_create_pins(
+            &[rbitcoin_query::ConfirmPrepared {
+                height: Height(2),
+                header_fk: fk_empty,
+                hash: h_empty.hash,
+                tx_fks: vec![],
+            }],
+            None,
+            &[],
+        )
+        .unwrap_err();
+    assert!(
+        err.to_string().contains("header_txs"),
+        "expected header_txs message, got {err}"
+    );
+}
+
 /// A head with no include mark and no SEAL proves nothing. Recovery must
 /// not walk the chain from height 0. Tip entry deletes that head and
 /// materializes from Class A. A mark written with the head still names the
@@ -2803,7 +3012,27 @@ fn sh_disconnect_and_recovery_handle_out_of_order_archived_blocks() {
     q.commit_class_a_only(&h_a, &[t_a]).unwrap();
     q.commit_class_a_only(&h_p, &[t_p]).unwrap();
     q.confirm_block(Height(1), &h_p.hash).unwrap();
-    q.confirm_block(Height(2), &h_a.hash).unwrap();
+    // Live confirm rejects a child whose create fk is not above its parent.
+    let err = q.confirm_block(Height(2), &h_a.hash).unwrap_err();
+    assert!(
+        matches!(err, rbitcoin_store::StoreError::Corrupt(m) if m.contains("not above parent")),
+        "expected non-monotonic reject, got {err:?}"
+    );
+    // Seed a pre-upgrade legacy inversion directly into Class C and reopen so
+    // the fence loads the on-disk out-of-order block.
+    let (hfk_a, _) = q.get_header_by_hash(&h_a.hash).unwrap().unwrap();
+    let seed_legacy_h2 = |q: &Query| {
+        let (first, n) = q.store().header_txs.get_range(hfk_a).unwrap().unwrap();
+        let write = rbitcoin_store::ClassCWrite::new();
+        q.store()
+            .strong_tx
+            .set_strong_range(&write, first, n, hfk_a)
+            .unwrap();
+        q.store().confirmed.set(&write, Height(2), hfk_a).unwrap();
+        q.store().flush_class_c_tip().unwrap();
+    };
+    seed_legacy_h2(&q);
+    let q = reopen_after_shutdown(dir.path(), q);
     let fk_p = q.block_tx_fks(Height(1)).unwrap()[0];
     let fk_a = q.block_tx_fks(Height(2)).unwrap()[0];
     assert!(
@@ -2832,8 +3061,9 @@ fn sh_disconnect_and_recovery_handle_out_of_order_archived_blocks() {
         q.sh_run.sealed_max_create_fk()
     );
 
-    // Reconnect A and shut down before write-behind applies it.
-    q.confirm_block(Height(2), &h_a.hash).unwrap();
+    // Re-seed the legacy out-of-order block and shut down before write-behind
+    // applies it.
+    seed_legacy_h2(&q);
 
     // Part B + C: reopen must requeue P and A; applying P alone while A is
     // queued must not advance include_hwm past fk_a-1.

@@ -564,6 +564,59 @@ fn revalidate_empty_zero_window_clean_report_and_body_clear_persist() {
         .unwrap());
 }
 
+/// A bad body drops that header and every later header on its prev chain.
+/// A header that does not chain from it keeps its body. The walk stops at
+/// the first bad height, so the suffix has to clear in that same call.
+#[test]
+fn bad_body_clears_the_archived_suffix() {
+    let (_dir, s) = int_store();
+    let write = rbitcoin_store::ClassCWrite::new();
+    let genesis = hdr(Fk::NULL, [0u8; 32], 0);
+    let g_fk = s.put_header(&genesis).unwrap();
+    s.confirmed.set(&write, Height(0), g_fk).unwrap();
+    let parent_tx = put_coinbase(&s, 9);
+    s.header_txs.put_range(&write, g_fk, parent_tx, 1).unwrap();
+
+    let child = hdr(g_fk, genesis.hash, 1);
+    let c_fk = s.put_header(&child).unwrap();
+    s.confirmed.set(&write, Height(1), c_fk).unwrap();
+    let child_tx = put_coinbase(&s, 8);
+    s.header_txs.put_range(&write, c_fk, child_tx, 1).unwrap();
+
+    let grand = hdr(c_fk, child.hash, 2);
+    let grand_fk = s.put_header(&grand).unwrap();
+    let grand_tx = put_coinbase(&s, 7);
+    s.header_txs
+        .put_range(&write, grand_fk, grand_tx, 1)
+        .unwrap();
+
+    // Forked child of `g_fk`: both branches must clear together.
+    let fork_child = hdr(g_fk, genesis.hash, 3);
+    let fork_fk = s.put_header(&fork_child).unwrap();
+    let fork_tx = put_coinbase(&s, 5);
+    s.header_txs.put_range(&write, fork_fk, fork_tx, 1).unwrap();
+
+    let other = hdr(Fk::NULL, [0u8; 32], 4);
+    let other_fk = s.put_header(&other).unwrap();
+    let other_tx = put_coinbase(&s, 6);
+    s.header_txs
+        .put_range(&write, other_fk, other_tx, 1)
+        .unwrap();
+
+    s.flush_class_c_tip().unwrap();
+    s.headers.flush().unwrap();
+    s.header_txs.flush().unwrap();
+    s.txs.flush().unwrap();
+
+    let r = s.revalidate_tip_window_n(6).unwrap();
+    assert_eq!(r.bodies_cleared, 4);
+    assert!(!s.header_txs.has_body(g_fk).unwrap());
+    assert!(!s.header_txs.has_body(c_fk).unwrap());
+    assert!(!s.header_txs.has_body(grand_fk).unwrap());
+    assert!(!s.header_txs.has_body(fork_fk).unwrap());
+    assert!(s.header_txs.has_body(other_fk).unwrap());
+}
+
 #[test]
 fn genesis_nonzero_prev_fk_and_header_txs_oob_shrink() {
     let (_dir, s) = int_store();
