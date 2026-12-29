@@ -453,7 +453,9 @@ Open revalidation runs in `Query::open_or_create` **before** P2P can extend tip.
 - Disconnect tip: **one unlink per scripthash**. A megakey drops that block's
   creates from the tail pages. The page the head names is updated before
   any earlier page is rewritten, then the head moves. Old pages are freed
-  only after that. A failed unlink marks the index degraded, and the
+  only after that. Keys that only lose rows of the page their head names keep
+  that head and free nothing, so a disconnect writes all those pages with one
+  sync per body. A failed unlink marks the index degraded, and the
   disconnect goes on to make the tip shrink durable. The durable tip decides
   whether the chain disconnect runs again: only a crash before the tip
   shrink is durable leaves that block as the tip.

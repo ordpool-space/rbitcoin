@@ -5420,3 +5420,71 @@ fn sh_ovf_l1_handles_colliding_mix_key16_scripts() {
     assert!(create_fks(&t, &o3).is_empty());
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// Extents that only lose rows of their last page share one body sync, however
+/// many a block touched. A key that drops a page in the same batch still moves
+/// its head, and a failed sync is the caller's error.
+#[test]
+fn extent_last_page_unlinks_of_one_batch_share_one_sync() {
+    const KEYS: u64 = 20;
+    const PER: u64 = 300;
+    let (dir, t) = sh_tiny();
+    let keys: Vec<_> = (0..KEYS).map(|k| script_hash(&[0x71, k as u8])).collect();
+    // Row `r` of key `k` is tx `r * KEYS + k + 1`, so each last row is newest.
+    let fk = |r: u64, k: u64| Fk(r * KEYS + k + 1);
+    let recs: Vec<_> = (0..PER)
+        .flat_map(|r| (0..KEYS).map(move |k| (r, k)))
+        .map(|(r, k)| rec(keys[k as usize], fk(r, k).0, 0))
+        .collect();
+    put_create_batch(&t, &recs);
+    let last_rows = |r: u64| -> Vec<_> {
+        (0..KEYS)
+            .map(|k| (keys[k as usize], vec![fk(r, k)]))
+            .collect()
+    };
+    let heads: Vec<_> = keys.iter().map(|k| t.head_value(k).unwrap()).collect();
+    assert!(heads
+        .iter()
+        .all(|h| matches!(h, Some(ShHeadValue::Extent { .. }))));
+
+    rbitcoin_store::file::arm_sync_barrier_trace(&[]);
+    t.unlink_creates_batch(&last_rows(PER - 1)).unwrap();
+    assert_eq!(rbitcoin_store::file::take_sync_barrier_trace().len(), 1);
+    for (k, key) in keys.iter().enumerate() {
+        let want: Vec<u64> = (0..PER - 1).map(|r| fk(r, k as u64).0).collect();
+        assert_eq!(create_fks(&t, key), want, "key {k}");
+        assert_eq!(
+            t.head_value(key).unwrap(),
+            heads[k],
+            "key {k} keeps its head"
+        );
+    }
+
+    // Two pages: dropping the newest page moves the head, beside the others.
+    let long = script_hash(&[0x72]);
+    let base = PER * KEYS + 1;
+    let rows = SH_PAGE_STREAM_MAX as u64 * 2;
+    let long_recs: Vec<_> = (0..rows).map(|i| rec(long, base + i, 0)).collect();
+    put_create_batch(&t, &long_recs);
+    let long_head = t.head_value(&long).unwrap();
+    let keep = 100;
+    let mut mixed = last_rows(PER - 2);
+    mixed.push((long, (keep..rows).map(|i| Fk(base + i)).collect()));
+    t.unlink_creates_batch(&mixed).unwrap();
+    assert_ne!(t.head_value(&long).unwrap(), long_head);
+    t.flush().unwrap();
+    drop(t);
+
+    let t = ScriptHashTable::open_tiny(&dir).unwrap();
+    let want_long: Vec<u64> = (0..keep).map(|i| base + i).collect();
+    assert_eq!(create_fks(&t, &long), want_long);
+    for (k, key) in keys.iter().enumerate() {
+        let want: Vec<u64> = (0..PER - 2).map(|r| fk(r, k as u64).0).collect();
+        assert_eq!(create_fks(&t, key), want, "key {k} after reopen");
+    }
+
+    let body = t.ovf_file().io_handle();
+    let _disarm = rbitcoin_store::io_handle::FaultGuard::handle(body);
+    rbitcoin_store::io_handle::arm_fail_sync_after(body, 0, 1);
+    assert!(t.unlink_creates_batch(&last_rows(PER - 3)).is_err());
+}

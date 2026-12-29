@@ -67,6 +67,7 @@ pub struct UndoRec {
 #[doc(hidden)]
 pub struct UnlinkBatch {
     pub rewrites: Vec<DeferredRewrite>,
+    pub tails: Vec<DeferredTail>,
     pub main_shards: Vec<usize>,
     pub ovf: bool,
 }
@@ -80,6 +81,16 @@ pub struct DeferredRewrite {
     pub removed: u64,
     pub staged: StagedSlabs,
     pub popped: bool,
+}
+
+/// A shorter last page for an extent whose head keeps naming that page.
+#[doc(hidden)]
+pub struct DeferredTail {
+    pub scripthash: [u8; 32],
+    pub home: LocatedHome,
+    pub at: u64,
+    pub bytes: Box<[u8; SH_PAGE_SIZE]>,
+    pub removed: u64,
 }
 
 /// A full-list unlink. The empty head and the page free wait until the
@@ -200,7 +211,7 @@ impl ScriptHashTable {
         match plan_extent_suffix(body, last_page, &remove)? {
             SuffixPlan::Absent => Ok(false),
             SuffixPlan::NotSuffix => self.unlink_by_rewrite(scripthash, home, &val, &remove, batch),
-            plan => self.apply_suffix_plan(mark, scripthash, home, &val, plan),
+            plan => self.apply_suffix_plan(mark, scripthash, home, &val, plan, batch),
         }
     }
 
@@ -315,10 +326,44 @@ impl ScriptHashTable {
         mark: &ShMarked<'_>,
         batch: UnlinkBatch,
     ) -> Result<(), StoreError> {
+        self.land_unlink_tails(mark, &batch.tails)?;
         if batch.rewrites.is_empty() {
             return Ok(());
         }
         self.land_unlink_rewrites(mark, &batch)
+    }
+
+    /// Write the shorter last pages with one sync per body. No head changes and
+    /// no page is freed, so nothing here waits for another key. A crash before
+    /// the sync leaves `mark`, and the next open refuses the index.
+    fn land_unlink_tails(
+        &self,
+        mark: &ShMarked<'_>,
+        tails: &[DeferredTail],
+    ) -> Result<(), StoreError> {
+        let mut by_body: BTreeMap<usize, Vec<&DeferredTail>> = BTreeMap::new();
+        for tail in tails {
+            let body = self.body_for(&tail.scripthash, super::KeyHome::from(tail.home));
+            by_body
+                .entry(std::ptr::from_ref(body) as usize)
+                .or_default()
+                .push(tail);
+        }
+        for group in by_body.values() {
+            let home = super::KeyHome::from(group[0].home);
+            let body = self.body_for(&group[0].scripthash, home);
+            let mut alloc = self.alloc_for(&group[0].scripthash, home).lock().unwrap();
+            let mut pages = body.batch();
+            for tail in group {
+                pages.overwrite(mark, tail.at, &tail.bytes[..])?;
+                note_readable(body, tail.at);
+            }
+            let pages = pages.sync()?;
+            let removed = group.iter().map(|tail| tail.removed).sum();
+            alloc.live_count = alloc.live_count.saturating_sub(removed);
+            write_alloc_header(&pages, &alloc)?;
+        }
+        Ok(())
     }
 
     fn land_unlink_rewrites(
@@ -700,6 +745,7 @@ impl ScriptHashTable {
         home: LocatedHome,
         old: &ShHeadValue,
         plan: SuffixPlan,
+        batch: &mut UnlinkBatch,
     ) -> Result<bool, StoreError> {
         match plan {
             SuffixPlan::DropAll { removed } => {
@@ -732,11 +778,17 @@ impl ScriptHashTable {
                 };
                 let mut gaps = Vec::new();
                 let prepared = prepare_boundary(self, body, &mut alloc, &pack, &keep, &mut gaps)?;
-                let new_head = if prepared.new_last == old_last && drop_pages.is_empty() {
-                    None
-                } else {
-                    Some(ShHeadValue::extent(prepared.new_last))
-                };
+                if prepared.new_last == old_last && drop_pages.is_empty() {
+                    batch.tails.push(DeferredTail {
+                        scripthash: *scripthash,
+                        home,
+                        at: prepared.at,
+                        bytes: Box::new(prepared.bytes),
+                        removed,
+                    });
+                    return Ok(true);
+                }
+                let new_head = Some(ShHeadValue::extent(prepared.new_last));
                 super::publish_bump(body, &alloc)?;
                 if boundary != old_last {
                     let page = retired_head_page(&pack)?;
