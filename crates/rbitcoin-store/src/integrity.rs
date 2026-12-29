@@ -556,8 +556,9 @@ impl Store {
         Ok(())
     }
 
-    /// A stored mismatch drops the block's body association. A failed read
-    /// leaves it.
+    /// A stored mismatch drops this header's body and every later header on
+    /// its prev chain. Their create fks were assigned against the old tail.
+    /// A failed suffix read returns `TipFault::Read` without clearing.
     fn drop_body_on_bad(
         &self,
         write: &crate::array_table::ClassCWrite,
@@ -566,10 +567,39 @@ impl Store {
         fault: TipFault,
     ) -> TipFault {
         if let TipFault::Bad(_) = fault {
-            let _ = self.header_txs.clear_body(write, header_fk);
-            report.bodies_cleared = report.bodies_cleared.saturating_add(1);
+            let suffix = match self.header_body_suffix(header_fk) {
+                Ok(s) => s,
+                Err(e) => return TipFault::Read(e),
+            };
+            for fk in suffix {
+                if self.header_txs.clear_body(write, fk).unwrap_or(false) {
+                    report.bodies_cleared = report.bodies_cleared.saturating_add(1);
+                }
+            }
         }
         fault
+    }
+
+    /// `start` and every header whose prev chain reaches it.
+    ///
+    /// `HeaderTable::ensure_rows` requires a parent row to exist before any
+    /// child is appended, so `prev_fk < child_fk` and one chunked forward pass
+    /// from `start + 1` finds the entire descendant tree.
+    #[doc(hidden)]
+    pub fn header_body_suffix(&self, start: Fk) -> Result<Vec<Fk>, StoreError> {
+        let n = self.headers.count();
+        let mut suffix = std::collections::HashSet::new();
+        suffix.insert(start.0);
+        let mut out = vec![start];
+        self.headers
+            .for_each_record_from(start.0.saturating_add(1), n, |fk, rec| {
+                if !rec.prev_fk.is_null() && suffix.contains(&rec.prev_fk.0) {
+                    suffix.insert(fk.0);
+                    out.push(fk);
+                }
+                Ok(())
+            })?;
+        Ok(out)
     }
 
     /// Parent edges for one confirmed block. The first tx is the coinbase.

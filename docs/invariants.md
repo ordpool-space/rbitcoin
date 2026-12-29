@@ -129,7 +129,7 @@ repair (`scripts/repair-idx-double-append.py`) does not apply to schema 22.
 | State | Class A for tip+1 | Headers | Parent head | Handler (lookup cleans) |
 |-------|-------------------|---------|-------------|-------------------------|
 | **S0 fresh tip+1** | absent | present | parents on head | plan=Some: plan_batch stamps fk+txout/spent range+txid + parent vouts; load `txout` by range, copies spent_range |
-| **S1 already-archived** | body present (plan=None) | present | parents on head | lookup still stamps parent fk+ranges+txid (idx/head); load `txout` only |
+| **S1 already-archived** | body present (plan=None) | present | parents on head | lookup clears any body whose parent lacks a body or overlaps (`clear_stale_archived_bodies`) before planning; surviving bodies still stamp parent fk+ranges+txid (idx/head); load `txout` only |
 | **S2 tip-ahead pack** | prior pack uncommitted | — | parents in in_flight | plan uses in_flight create_fk; **must** also stamp ranges (idx) when body exists, or use offline CreatePin |
 | **S3 short catch-up** | mixed need-body / already-bodied over a height-ordered prefix | present | mostly cold | two (or more) homogeneous batches: lookup splits loadq at `header_txs.has_body`; write drain stops on `archive_plan` polarity. Load/scripts are not splitters. Mixed stamp is `Corrupt("invariant: confirm batch mixed archived")`. Write vs tip is all-old no-op, all-new fill, or `Corrupt("invariant: write batch spans tip")` — no prefix strip |
 | **S4 cascade fail** | tip+1 unconfirmable or write failed | — | — | tip-ahead write may hit `fk mismatch` / `connect height not tip+1` → **Cascade requeue**, not blacklist. Only a consensus-invalid block is blacklisted. Store invariant → **EngineFault** (requeue once, then halt). |

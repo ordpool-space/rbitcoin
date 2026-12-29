@@ -4916,6 +4916,34 @@ impl Query {
         }
     }
 
+    /// A stored body whose first create fk is not above its parent's last fk
+    /// (or whose parent has no stored body) is cleared, with every later body
+    /// on that prefix, before confirm plans it.
+    ///
+    /// Headers with no stored body are skipped without reading `header.body`.
+    /// Returns whether any body was cleared.
+    #[doc(hidden)]
+    pub fn clear_stale_archived_bodies(&self, header_fks: &[Fk]) -> Result<bool, QueryError> {
+        let mut cleared = false;
+        for &hfk in header_fks {
+            let Some((first, _n)) = self.store.header_txs.get_range(hfk)? else {
+                continue;
+            };
+            let rec = self.store.headers.get(hfk)?;
+            if rec.prev_fk.is_null() {
+                continue;
+            }
+            let stale = match self.store.header_txs.get_range(rec.prev_fk)? {
+                None => true,
+                Some((pfirst, pn)) => first.0 <= pfirst.0.saturating_add(u64::from(pn - 1)),
+            };
+            if stale && self.clear_archived_body(&rec.hash)? {
+                cleared = true;
+            }
+        }
+        Ok(cleared)
+    }
+
     /// Drop Class A body association for `hash` (header row kept; txs not freed).
     ///
     /// Use when reconstruct fails header checks (merkle mismatch): peer re-getdata
@@ -4944,22 +4972,50 @@ impl Query {
         self.clear_archived_body_here(hash)
     }
 
-    /// Clear on the calling thread. The confirm-write thread calls this after
-    /// it joins the tip flush. With no sender installed (unit tests, before
-    /// the engine) [`Self::clear_archived_body`] calls it inline.
+    /// Descendant header suffix of `hash` (including `hash` itself), without
+    /// taking `tip_commit`. `None` when `hash` is not in `header.body`.
     #[doc(hidden)]
-    pub fn clear_archived_body_here(&self, hash: &[u8; 32]) -> Result<bool, QueryError> {
+    pub fn archived_body_suffix_of(&self, hash: &[u8; 32]) -> Result<Option<Vec<Fk>>, QueryError> {
         let Some((fk, _)) = self.get_header_by_hash(hash)? else {
-            return Ok(false);
+            return Ok(None);
         };
+        Ok(Some(self.store.header_body_suffix(fk)?))
+    }
+
+    /// Clear every stored body in `suffix` and flush if any changed.
+    /// Caller holds `tip_commit` when running on the confirm-write thread.
+    #[doc(hidden)]
+    pub fn clear_archived_bodies_locked(&self, suffix: &[Fk]) -> Result<bool, QueryError> {
         let write = rbitcoin_store::ClassCWrite::new();
-        let cleared = self.store.header_txs.clear_body(&write, fk)?;
+        let mut cleared = false;
+        for &header_fk in suffix {
+            if self.store.header_txs.clear_body(&write, header_fk)? {
+                cleared = true;
+            }
+        }
         if cleared {
             // The flush writes every dirty range, not just this one: sync
             // the creates they name first.
             self.store.flush_header_archive()?;
         }
         Ok(cleared)
+    }
+
+    /// Clear on the calling thread. The confirm-write thread calls
+    /// [`Self::archived_body_suffix_of`] outside `tip_commit` and then
+    /// [`Self::clear_archived_bodies_locked`] inside it. With no sender
+    /// installed (unit tests, before the engine) [`Self::clear_archived_body`]
+    /// calls this inline.
+    ///
+    /// The named header and every later header on that prefix lose their
+    /// body in this call, including when the named header's own range is
+    /// already gone.
+    #[doc(hidden)]
+    pub fn clear_archived_body_here(&self, hash: &[u8; 32]) -> Result<bool, QueryError> {
+        let Some(suffix) = self.archived_body_suffix_of(hash)? else {
+            return Ok(false);
+        };
+        self.clear_archived_bodies_locked(&suffix)
     }
 
     /// Total headers with a Class A body on disk (durable, any prior run).

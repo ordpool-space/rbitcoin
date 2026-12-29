@@ -3474,6 +3474,103 @@ fn load_engine_fault_near_the_tip_retakes_the_wave() {
     rig.finish();
 }
 
+/// A child block archived before its parent has a stale lower create fk.
+/// When lookup splits the wave holding parent, child, and a later spender,
+/// the stale child is cleared before splitting and all three blocks connect
+/// with no rejects.
+#[test]
+fn lookup_clears_stale_archived_child_and_confirms() {
+    use rbitcoin_query::testutil::FixtureChain;
+    use rbitcoin_query::TxApply;
+    use rbitcoin_store::{HeaderRecord, InputParent, InputRecord, OutputRecord, TxRecord};
+
+    let mut rig = WireRig::new("lookup-stale-child", 1);
+    let cbs = rig.cbs.clone();
+    let b1 = rig.mine_next(vec![WireRig::spend(cbs[0])]);
+    let b2_tx = WireRig::spend(b1.txdata[1].compute_txid());
+    let b2 = rig.mine_on(b1.block_hash(), 2, vec![b2_tx]);
+    let b3 = rig.mine_on(
+        b2.block_hash(),
+        3,
+        vec![WireRig::spend(b2.txdata[1].compute_txid())],
+    );
+    let (h1, h2, h3) = (b1.block_hash(), b2.block_hash(), b3.block_hash());
+    let (tip_fk, _) = rig
+        .hub
+        .query
+        .get_header_by_hash(&rig.tip.to_byte_array())
+        .unwrap()
+        .unwrap();
+    let hdr_of = |blk: &bitcoin::Block, prev_fk: rbitcoin_primitives::Fk| HeaderRecord {
+        prev_fk,
+        version: blk.header.version.to_consensus(),
+        timestamp: blk.header.time,
+        bits: blk.header.bits.to_consensus(),
+        nonce: blk.header.nonce,
+        merkle_root: blk.header.merkle_root.to_byte_array(),
+        hash: blk.block_hash().to_byte_array(),
+        size: 0,
+        weight: 0,
+    };
+    let fk1 = rig
+        .hub
+        .query
+        .commit_class_a_only(&hdr_of(&b1, tip_fk), &[])
+        .unwrap();
+    let dummy_cb = TxApply {
+        tx: TxRecord {
+            txid: b2.txdata[0].compute_txid().to_byte_array(),
+            version: 1,
+            locktime: 0,
+            input_count: 1,
+            output_count: 1,
+        },
+        inputs: vec![InputRecord {
+            prev_txid: [0u8; 32],
+            parent: InputParent::Coinbase,
+            sequence: u32::MAX,
+            script_sig: vec![2],
+            witness: vec![],
+        }],
+        outputs: vec![OutputRecord::unspent(50_0000_0000, vec![0x51])],
+    };
+    let fk2 = rig
+        .hub
+        .query
+        .commit_class_a_only(&hdr_of(&b2, fk1), &[dummy_cb])
+        .unwrap();
+    assert!(!rig.hub.query.store().header_txs.has_body(fk1).unwrap());
+    assert!(rig.hub.query.store().header_txs.has_body(fk2).unwrap());
+
+    rig.plant(&[&b1, &b2, &b3]);
+    for body in [&b1, &b2, &b3] {
+        let hash = body.block_hash();
+        rig.st.slots[0].in_flight.insert(hash);
+        rig.st.inflight.insert(hash, InflightReq::new(1));
+        rig.deliver(1, body);
+    }
+    rig.start_engine();
+    let rejects = rig.pump(
+        |_, hash| {
+            if hash == h1 {
+                b1.clone()
+            } else if hash == h2 {
+                b2.clone()
+            } else {
+                b3.clone()
+            }
+        },
+        |_, hub, _| hub.tip_hash() == Some(h3),
+    );
+    assert!(
+        rejects.is_empty(),
+        "expected no rejects, got {rejects:?} (last: {:?})",
+        rig.last_reject_err
+    );
+    assert_eq!(rig.hub.tip_hash(), Some(h3));
+    rig.finish();
+}
+
 /// tip+1 and tip+2 load in one wave, and pin cannot read the coinbase
 /// outputs they spend. A pin-stage engine fault can be a stale-plan race,
 /// so the retry runs one block at a time and names tip+1 alone. Once the
