@@ -1,0 +1,99 @@
+# Builds the rbitcoin that runs on our server: the static x86_64 binary of the
+# commit named in SOURCE_SHA, as an artifact of the run. Nothing is published
+# and nothing is deployed.
+#
+# This branch holds only this file, SOURCE_SHA and a README. It shares no
+# history with the source, so it can never end up in a pull request against
+# upstream, and rebasing our patches onto a new master does not touch it.
+
+name: build-prod
+
+on:
+  push:
+    branches: [stage_prod]
+    paths: [SOURCE_SHA]
+
+concurrency:
+  group: build-prod
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+  # To read the result of the consensus-spec run.
+  actions: read
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: "0"
+
+jobs:
+  musl-x86_64:
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Read SOURCE_SHA
+        id: source
+        run: |
+          set -euo pipefail
+          sha="$(cat SOURCE_SHA)"
+          if [[ ! "$sha" =~ ^[0-9a-f]{40}$ ]]; then
+            echo "SOURCE_SHA must be one full commit sha, got '$sha'" >&2
+            exit 1
+          fi
+          echo "sha=$sha" >> "$GITHUB_OUTPUT"
+          echo "short=${sha:0:12}" >> "$GITHUB_OUTPUT"
+
+      # The node decides which chain it follows, so no binary is built from a
+      # commit that has not passed the comparison with Bitcoin Core.
+      - name: The commit passed consensus-spec
+        env:
+          GH_TOKEN: ${{ github.token }}
+          SHA: ${{ steps.source.outputs.sha }}
+        run: |
+          set -euo pipefail
+          passed="$(gh api "repos/$GITHUB_REPOSITORY/actions/workflows/consensus-spec.yml/runs?head_sha=$SHA&event=workflow_dispatch&status=success" --jq .total_count)"
+          if [[ "$passed" -lt 1 ]]; then
+            echo "no successful consensus-spec run on $SHA" >&2
+            exit 1
+          fi
+
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ steps.source.outputs.sha }}
+          path: src
+          persist-credentials: false
+
+      - name: Install Nix
+        uses: cachix/install-nix-action@f0447bf06aa65bf41cbcb8dc59be1676534b620c # v32.1.1
+        with:
+          github_access_token: ${{ secrets.GITHUB_TOKEN }}
+          extra_nix_config: |
+            max-jobs = auto
+
+      # No build cache: cached objects must not feed the shipped binary.
+      - name: Build musl (flake)
+        working-directory: src
+        run: ./scripts/repro-build.sh musl ./result
+
+      - name: Stage artifacts
+        working-directory: src
+        run: ./scripts/stage-musl-artifacts.sh ./result ./dist
+
+      - name: SBOM
+        working-directory: src
+        run: ./scripts/sbom.sh ./dist/rbitcoin.cdx.json
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: rbitcoin-musl-x86_64-linux-${{ steps.source.outputs.short }}
+          path: |
+            src/dist/rbitcoin-node
+            src/dist/rbitcoin-cli
+            src/dist/SHA256SUMS
+            src/dist/rbitcoin.cdx.json
+          if-no-files-found: error
+          retention-days: 90
