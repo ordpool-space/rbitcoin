@@ -8,7 +8,7 @@ use bitcoin::{OutPoint, Transaction, Txid};
 use rbitcoin_mempool::RemovalReason;
 use rbitcoin_net::chain::ChainHub;
 use rbitcoin_net::core_removals::{
-    act_on, CoreRemovals, FollowTiming, Report, Reports, MAX_REPORTS,
+    act_on, take_followed, CoreRemovals, FollowTiming, Report, Reports, MAX_REPORTS,
 };
 use rbitcoin_net::peers::PeerHub;
 use rbitcoin_net::tx_relay::MempoolHub;
@@ -223,6 +223,7 @@ fn sequence_body(txid: Txid, label: u8) -> Vec<u8> {
 const FAST: FollowTiming = FollowTiming {
     retry: Duration::from_millis(1),
     settle: Duration::from_millis(1),
+    burst: Duration::from_millis(1),
 };
 
 /// Core takes a dropped tx again and does not announce it to a peer it
@@ -365,6 +366,139 @@ fn a_replacement_reported_ahead_is_recorded_as_one() {
         }
     );
     assert!(mp.contains(&new.compute_txid()));
+}
+
+const BURST: Duration = Duration::from_secs(1);
+
+/// The next tx Core added after a removal is the replacement, if there is one.
+/// Once that one is here and the reported tx is still pooled, nothing is left
+/// to wait for. A removal waits on while the next added tx has not arrived,
+/// while none was added, and while the reported tx itself is not here: it may
+/// still be on its way.
+#[test]
+fn a_removal_is_due_once_the_next_added_tx_is_here() {
+    let (dir, hub, coins) = coin_hub("core-removal-next", 4);
+    let txs = [0, 1, 2, 3].map(|i| pool_tx(coins[i]));
+    let [first, second, last, here] = txs.each_ref().map(|t| t.compute_txid());
+    let mp = loaded_pool(&dir, &hub, &txs.each_ref());
+    let absent = |n: u8| Txid::from_byte_array([n; 32]);
+    let t0 = Instant::now();
+    let reports = std::sync::Mutex::new(Reports::default());
+    let (second_at, last_at) = (t0 + BURST * 10, t0 + BURST * 20);
+    let note = |at, txid, report| assert!(reports.lock().unwrap().note(at, txid, report));
+    note(t0, first, Report::Removed);
+    note(t0, absent(1), Report::Removed);
+    note(t0, here, Report::Added);
+    note(second_at, second, Report::Removed);
+    note(second_at, here, Report::Added);
+    note(second_at, absent(2), Report::Added);
+    note(last_at, here, Report::Added);
+    note(last_at, last, Report::Removed);
+    let end = last_at + BURST * 2;
+
+    assert_eq!(
+        take_followed(&mp, &reports, t0 + BURST, BURST),
+        [],
+        "more of the same change may follow"
+    );
+    assert_eq!(
+        take_followed(&mp, &reports, end, BURST),
+        [(first, Report::Removed)]
+    );
+    assert_eq!(take_followed(&mp, &reports, end, BURST), [], "taken once");
+    assert_eq!(
+        reports.lock().unwrap().take_until(end),
+        [
+            (absent(1), Report::Removed),
+            (second, Report::Removed),
+            (absent(2), Report::Added),
+            (here, Report::Added),
+            (last, Report::Removed),
+        ]
+    );
+}
+
+/// Core reports a package that replaces a tx with its parent first. The old tx
+/// waits for the child too, which is the one that replaces it. A tx added
+/// later than `BURST` does not belong to the removal and holds nothing up.
+#[test]
+fn a_removal_waits_for_the_whole_package_that_may_replace_it() {
+    let (dir, hub, coins) = coin_hub("core-removal-package", 2);
+    let [old, parent] = [0, 1].map(|i| pool_tx(coins[i]));
+    let mp = loaded_pool(&dir, &hub, &[&old, &parent]);
+    let absent = |n: u8| Txid::from_byte_array([n; 32]);
+    let t0 = Instant::now();
+    let after = |child: Instant| {
+        let reports = std::sync::Mutex::new(Reports::default());
+        for (at, txid, report) in [
+            (t0, old.compute_txid(), Report::Removed),
+            (t0, parent.compute_txid(), Report::Added),
+            (child, absent(1), Report::Added),
+        ] {
+            assert!(reports.lock().unwrap().note(at, txid, report));
+        }
+        take_followed(&mp, &reports, t0 + BURST * 3, BURST)
+    };
+    assert_eq!(after(t0 + BURST), []);
+    assert_eq!(
+        after(t0 + BURST * 2),
+        [(old.compute_txid(), Report::Removed)]
+    );
+}
+
+/// A tx Core dropped and took again is not removed: only its last report
+/// counts, also when the tx added in between is here.
+#[test]
+fn a_tx_core_took_again_is_not_removed_early() {
+    let (dir, hub, coins) = coin_hub("core-removal-next-again", 2);
+    let txs = [0, 1].map(|i| pool_tx(coins[i]));
+    let [again, here] = txs.each_ref().map(|t| t.compute_txid());
+    let mp = loaded_pool(&dir, &hub, &txs.each_ref());
+    let reports = std::sync::Mutex::new(Reports::default());
+    let t0 = Instant::now();
+    for (txid, report) in [
+        (again, Report::Removed),
+        (here, Report::Added),
+        (again, Report::Added),
+    ] {
+        assert!(reports.lock().unwrap().note(t0, txid, report));
+    }
+    assert_eq!(take_followed(&mp, &reports, t0 + BURST * 2, BURST), []);
+}
+
+/// The follower does not sit out the wait when the next added tx is here.
+#[tokio::test]
+async fn follower_applies_a_followed_removal_before_the_wait_ends() {
+    use crate::zmq_sequence::{message, publisher};
+    let (dir, hub, coins) = coin_hub("core-removal-follow-next", 2);
+    let txs = [0, 1].map(|i| pool_tx(coins[i]));
+    let [gone, added] = txs.each_ref().map(|t| t.compute_txid());
+    let mp = loaded_pool(&dir, &hub, &txs.each_ref());
+    let mut announces = mp.subscribe_announces();
+    let core = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let follower = CoreRemovals::spawn(
+        Arc::new(hub),
+        PeerHub::new(),
+        core.local_addr().unwrap(),
+        FollowTiming {
+            settle: Duration::from_secs(3600),
+            ..FAST
+        },
+    );
+    let (conn, _) = core.accept().await.unwrap();
+    let stream = [
+        message(&sequence_body(gone, b'R'), 0),
+        message(&sequence_body(added, b'A'), 1),
+    ]
+    .concat();
+    publisher(conn, stream).await;
+    let ann = tokio::time::timeout(Duration::from_secs(10), announces.recv())
+        .await
+        .expect("the removal is applied")
+        .unwrap();
+    assert_eq!(ann.txid, gone);
+    assert!(!mp.contains(&gone) && mp.contains(&added));
+    drop(follower);
 }
 
 /// A tx reported removed while it was still on its way here leaves once its
