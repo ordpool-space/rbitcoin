@@ -9977,6 +9977,20 @@ async fn repeat_orphan_inv_from_existing_announcer_skips_parent_rescan_and_write
     assert_eq!(due_g[0].hash, exp_parent.to_byte_array());
 }
 
+/// Hand one decoded message to the session dispatch, as the reader does.
+async fn deliver_decoded(
+    hub: &ChainHub,
+    out_tx: &PeerOutTx,
+    follow: &mut PeerFollowState,
+    peer: &rbitcoin_net::peers::LivePeer,
+    msg: NetworkMessage,
+) {
+    let raw = RawNetworkMessage::new(bitcoin::p2p::Magic::REGTEST, msg);
+    handle_decoded_peer_msg(raw, hub, out_tx, follow, Some(peer))
+        .await
+        .unwrap();
+}
+
 /// A notfound for the in-flight wtxid makes the waiting announcer due now.
 #[tokio::test]
 async fn notfound_makes_the_waiting_wtxid_peer_due() {
@@ -10010,14 +10024,14 @@ async fn notfound_makes_the_waiting_wtxid_peer_due() {
         rx1.try_recv().unwrap().expect_msg(),
         NetworkMessage::GetData(_)
     ));
-    handle_peer_inventory_msg(
-        &NetworkMessage::NotFound(vec![Inventory::WTx(wtxid)]),
+    deliver_decoded(
         &hub,
         &tx1,
         &mut follow,
-        Some(&peer1),
+        &peer1,
+        NetworkMessage::NotFound(vec![Inventory::WTx(wtxid)]),
     )
-    .unwrap();
+    .await;
     let mp = hub.mempool().unwrap();
     let due = mp.take_due_parent_getdata(peer2.id, noted);
     assert_eq!(
@@ -10060,14 +10074,14 @@ async fn tx_inv_inflight_wait_and_txid_notfound_wakeup() {
             rx1.try_recv().unwrap().expect_msg(),
             NetworkMessage::GetData(_)
         ));
-        handle_peer_inventory_msg(
-            &NetworkMessage::NotFound(vec![item]),
+        deliver_decoded(
             &hub,
             &tx1,
             &mut follow,
-            Some(&peer1),
+            &peer1,
+            NetworkMessage::NotFound(vec![item]),
         )
-        .unwrap();
+        .await;
         let due = mp.take_due_parent_getdata(peer2.id, noted);
         assert_eq!(due.len(), 1, "txid notfound makes the waiter due");
         assert!(!due[0].wtxid);
@@ -10135,14 +10149,14 @@ async fn notfound_deduplicates_repeats_and_skips_when_peer_has_nothing_inflight(
     flood.resize(MAX_INV_SIZE / 2, Inventory::WTx(w1));
     flood.resize(MAX_INV_SIZE, Inventory::WTx(w_other));
     mp.parent_req.lock().unwrap().by_hash.take_steps();
-    handle_peer_inventory_msg(
-        &NetworkMessage::NotFound(flood),
+    deliver_decoded(
         &hub,
         &out_tx,
         &mut follow,
-        Some(&live[0]),
+        &live[0],
+        NetworkMessage::NotFound(flood),
     )
-    .unwrap();
+    .await;
     let steps = mp.parent_req.lock().unwrap().by_hash.take_steps();
     assert!(
         steps <= 4 * u64::from(peer_count),
@@ -10163,14 +10177,14 @@ async fn notfound_deduplicates_repeats_and_skips_when_peer_has_nothing_inflight(
 
     // Repeating peer 0's last in-flight hash 50,000 times clears it once and breaks early.
     mp.parent_req.lock().unwrap().by_hash.take_steps();
-    handle_peer_inventory_msg(
-        &NetworkMessage::NotFound(vec![Inventory::WTx(w2); MAX_INV_SIZE]),
+    deliver_decoded(
         &hub,
         &out_tx,
         &mut follow,
-        Some(&live[0]),
+        &live[0],
+        NetworkMessage::NotFound(vec![Inventory::WTx(w2); MAX_INV_SIZE]),
     )
-    .unwrap();
+    .await;
     let steps = mp.parent_req.lock().unwrap().by_hash.take_steps();
     assert!(
         steps <= 4 * u64::from(peer_count),
@@ -10183,14 +10197,14 @@ async fn notfound_deduplicates_repeats_and_skips_when_peer_has_nothing_inflight(
 
     // Peer 0 now has zero in-flight requests: a 50,000-entry notfound reads zero slots.
     mp.parent_req.lock().unwrap().by_hash.take_steps();
-    handle_peer_inventory_msg(
-        &NetworkMessage::NotFound(vec![Inventory::WTx(w_other); MAX_INV_SIZE]),
+    deliver_decoded(
         &hub,
         &out_tx,
         &mut follow,
-        Some(&live[0]),
+        &live[0],
+        NetworkMessage::NotFound(vec![Inventory::WTx(w_other); MAX_INV_SIZE]),
     )
-    .unwrap();
+    .await;
     assert_eq!(
         mp.parent_req.lock().unwrap().by_hash.take_steps(),
         0,
@@ -10218,18 +10232,18 @@ async fn notfound_deduplicates_repeats_and_skips_when_peer_has_nothing_inflight(
         ],
     )
     .await;
-    handle_peer_inventory_msg(
-        &NetworkMessage::NotFound(vec![
+    deliver_decoded(
+        &hub,
+        &out_tx,
+        &mut follow,
+        &live[2],
+        NetworkMessage::NotFound(vec![
             Inventory::Block(BlockHash::from_byte_array([0x99; 32])),
             Inventory::Transaction(txid_a),
             Inventory::WTx(wtxid_b),
         ]),
-        &hub,
-        &out_tx,
-        &mut follow,
-        Some(&live[2]),
     )
-    .unwrap();
+    .await;
     let mut due_3: Vec<([u8; 32], bool)> = mp
         .take_due_parent_getdata(live[3].id, noted)
         .into_iter()
@@ -10248,17 +10262,17 @@ async fn notfound_deduplicates_repeats_and_skips_when_peer_has_nothing_inflight(
     // in-flight transactions; trailing block entries after the peer's last
     // in-flight match also do not touch ParentTracker.
     mp.parent_req.lock().unwrap().by_hash.take_steps();
-    handle_peer_inventory_msg(
-        &NetworkMessage::NotFound(vec![
-            Inventory::Block(BlockHash::from_byte_array([0x88; 32]));
-            100
-        ]),
+    deliver_decoded(
         &hub,
         &out_tx,
         &mut follow,
-        Some(&live[1]),
+        &live[1],
+        NetworkMessage::NotFound(vec![
+            Inventory::Block(BlockHash::from_byte_array([0x88; 32]));
+            100
+        ]),
     )
-    .unwrap();
+    .await;
     assert_eq!(mp.parent_req.lock().unwrap().by_hash.take_steps(), 0);
 
     // Same peer holding both txid and wtxid in flight for identical bytes releases
@@ -10284,14 +10298,14 @@ async fn notfound_deduplicates_repeats_and_skips_when_peer_has_nothing_inflight(
         MAX_INV_SIZE,
         Inventory::Block(BlockHash::from_byte_array([0x77; 32])),
     );
-    handle_peer_inventory_msg(
-        &NetworkMessage::NotFound(single_plus_blocks),
+    deliver_decoded(
         &hub,
         &out_tx,
         &mut follow,
-        Some(&live[4]),
+        &live[4],
+        NetworkMessage::NotFound(single_plus_blocks),
     )
-    .unwrap();
+    .await;
     let steps = mp.parent_req.lock().unwrap().by_hash.take_steps();
     assert!(
         steps <= 4 * 6,
@@ -10301,14 +10315,14 @@ async fn notfound_deduplicates_repeats_and_skips_when_peer_has_nothing_inflight(
     assert_eq!(due_5.len(), 1);
     assert_eq!(due_5[0].hash, same);
     assert!(!due_5[0].wtxid);
-    handle_peer_inventory_msg(
-        &NetworkMessage::NotFound(vec![Inventory::WitnessTransaction(same_txid)]),
+    deliver_decoded(
         &hub,
         &out_tx,
         &mut follow,
-        Some(&live[5]),
+        &live[5],
+        NetworkMessage::NotFound(vec![Inventory::WitnessTransaction(same_txid)]),
     )
-    .unwrap();
+    .await;
     let due_6 = mp.take_due_parent_getdata(live[6].id, noted);
     assert_eq!(due_6.len(), 1);
     assert_eq!(due_6[0].hash, same);
