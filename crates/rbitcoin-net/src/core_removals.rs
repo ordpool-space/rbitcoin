@@ -111,7 +111,8 @@ impl Reports {
     }
 
     /// The added txs, and the removals older than `burst` that still count.
-    /// Each comes with the tx added next and all others added within `burst`.
+    /// Each comes with the txs added within `burst` after it. One with none is
+    /// left out: a tx added later says nothing about what replaced it.
     fn followed(&self, now: Instant, burst: Duration) -> (Vec<Txid>, Vec<Followed>) {
         let mut added = Vec::new();
         let mut times = Vec::new();
@@ -131,14 +132,12 @@ impl Reports {
         let followed = removed
             .into_iter()
             .take_while(|(q, _)| q.at + burst < now)
-            .filter(|(_, next)| *next < added.len())
             .map(|(q, next)| Followed {
                 number: q.number,
                 txid: q.txid,
-                added: next..times
-                    .partition_point(|at| *at <= q.at + burst)
-                    .max(next + 1),
+                added: next..times.partition_point(|at| *at <= q.at + burst),
             })
+            .filter(|f| !f.added.is_empty())
             .collect();
         (added, followed)
     }
