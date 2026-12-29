@@ -1604,7 +1604,7 @@ impl ChainHub {
         self.prefill_compact.load(Ordering::Relaxed)
     }
 
-    /// Send BIP35 `mempool` once to each `--connect` or `--trust-peer` peer
+    /// Send BIP35 `mempool` to each `--connect` or `--trust-peer` peer
     /// that relays transactions, after tx relay turns on and again after a
     /// relay pause (`--peer-mempool-sync`). Off by default: Core
     /// disconnects a requester that has neither the `mempool` permission
