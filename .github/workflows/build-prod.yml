@@ -1,6 +1,7 @@
-# Builds the rbitcoin that runs on our server: the static x86_64 binary of the
-# commit named in SOURCE_SHA, as an artifact of the run. Nothing is published
-# and nothing is deployed.
+# Builds the rbitcoin that runs on our server: the static binaries of the
+# commit named in SOURCE_SHA, as artifacts of the run. x86_64 is for the
+# server, aarch64 for the regtest suites on ARM machines, which run against
+# the same commit. Nothing is published and nothing is deployed.
 #
 # This branch holds only this file, SOURCE_SHA and a README. It shares no
 # history with the source, so it can never end up in a pull request against
@@ -27,9 +28,19 @@ env:
   CARGO_INCREMENTAL: "0"
 
 jobs:
-  musl-x86_64:
-    runs-on: ubuntu-latest
+  musl:
+    name: musl-${{ matrix.arch }}
+    runs-on: ${{ matrix.runner }}
     timeout-minutes: 120
+    strategy:
+      # A failed aarch64 build does not cancel the one for the server.
+      fail-fast: false
+      matrix:
+        include:
+          - arch: x86_64
+            runner: ubuntu-latest
+          - arch: aarch64
+            runner: ubuntu-24.04-arm
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -89,7 +100,7 @@ jobs:
 
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: rbitcoin-musl-x86_64-linux-${{ steps.source.outputs.short }}
+          name: rbitcoin-musl-${{ matrix.arch }}-linux-${{ steps.source.outputs.short }}
           path: |
             src/dist/rbitcoin-node
             src/dist/rbitcoin-cli
