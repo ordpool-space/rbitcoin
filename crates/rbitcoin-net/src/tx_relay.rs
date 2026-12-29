@@ -532,6 +532,17 @@ impl FeeSnapshot {
     }
 }
 
+/// What [`MempoolHub::liveness_candidates`] found.
+#[derive(Default)]
+pub(crate) struct Unlisted {
+    /// Pooled txs the reply would list if the peer had them.
+    pub(crate) comparable: usize,
+    /// Those of them it did not list.
+    pub(crate) missing: usize,
+    /// Every pooled tx it did not list, also those it never lists.
+    pub(crate) ask: Vec<(Txid, Wtxid)>,
+}
+
 /// One live tx in [`MempoolHub::relay_rows_in_mining_order`].
 pub(crate) struct RelayRow {
     pub(crate) txid: Txid,
@@ -1354,6 +1365,12 @@ impl TxOrigin {
     }
 }
 
+fn unix_now_secs() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs())
+}
+
 /// Whether committing a transaction records it in the unbroadcast set under
 /// the commit write lock.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -2155,6 +2172,11 @@ pub struct MempoolHub {
     /// Local txs not yet requested by a peer. Taken under the pool lock, so
     /// never held across the file write.
     pub unbroadcast: Mutex<Unbroadcast>,
+    /// What the followed Core node reported (`--core-zmq-sequence`).
+    #[doc(hidden)]
+    pub core_reports: crate::mempool_sync::CoreReports,
+    /// Start of [`Self::steady_now_secs`]: an instant and its node second.
+    steady_start: (Instant, u64),
     /// Serializes the writes of the `unbroadcast` file.
     unbroadcast_file: Mutex<()>,
     /// Core `ReattemptInitialBroadcast`: node second of the next pass. `0`
@@ -3003,6 +3025,8 @@ impl MempoolHub {
             meter_get_coin_create_mtp: AtomicU64::new(0),
             sh_index: Mutex::new(MempoolShIndex::new()),
             unbroadcast: Mutex::new(Unbroadcast { live: unbroadcast }),
+            core_reports: crate::mempool_sync::CoreReports::default(),
+            steady_start: (Instant::now(), unix_now_secs()),
             unbroadcast_file: Mutex::new(()),
             unbroadcast_reattempt_at: AtomicU64::new(0),
             local_origin: Mutex::new(local_origin),
@@ -3336,15 +3360,24 @@ impl MempoolHub {
         self.meter_unbroadcast_drops.fetch_add(1, Ordering::Relaxed);
     }
 
+    /// Node seconds for waits: like [`Self::relay_now_secs`] at the start, but
+    /// a clock that is set back or forward does not move it. Follows the
+    /// mocked clock.
+    pub fn steady_now_secs(&self) -> u64 {
+        let mock = self.mock_now.load(Ordering::Relaxed);
+        if mock != 0 {
+            return mock;
+        }
+        let (since, at) = self.steady_start;
+        at.saturating_add(since.elapsed().as_secs())
+    }
+
     pub fn relay_now_secs(&self) -> u64 {
         let mock = self.mock_now.load(Ordering::Relaxed);
         if mock != 0 {
             return mock;
         }
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|d| d.as_secs())
-            .unwrap_or(0)
+        unix_now_secs()
     }
 
     /// Index a live tx accepted at `at` (node seconds). The global INV
@@ -3379,6 +3412,7 @@ impl MempoolHub {
 
     #[doc(hidden)]
     pub fn remove_relay_maps(&self, txid: &Txid) {
+        self.core_reports.note_reported(txid);
         let removed = {
             let mut ix = self.relay_index.lock().unwrap();
             let ix = &mut *ix;
@@ -3749,6 +3783,77 @@ impl MempoolHub {
         self.unbroadcast.lock().unwrap().live.contains(txid)
             || (self.isolated_broadcast()
                 && self.local_origin.lock().unwrap().txs.contains_key(txid))
+    }
+
+    /// Drop txs the followed peer no longer has, with their in-mempool
+    /// descendants, as Core's removals there take descendants along. A root
+    /// that came back as a new entry since the comparison stays
+    /// ([`Self::peer_may_drop`] with `before`).
+    pub(crate) fn remove_peer_dropped(&self, roots: &[Txid], before: u64) -> usize {
+        self.remove_roots_with(roots, RemovalReason::PeerDropped, |g, t| {
+            self.peer_may_drop(g, t, before)
+        })
+    }
+
+    /// The pooled txs to ask a peer for after its `mempool` reply: those the
+    /// reply did not list. A row counts when this node may show it to a peer
+    /// ([`Self::relay_rows_in_mining_order`], so never a tx in isolated
+    /// broadcast), it was accepted at or before `max_at`, and it is not in
+    /// the unbroadcast set, which no peer has asked for yet. Core leaves a tx
+    /// below the feefilter it was sent out of the reply
+    /// (`src/net_processing.cpp:5742-5745`, v30.2) but serves it on
+    /// `getdata` (`FindTxForGetData`, lines 2361-2382). So a tx below
+    /// `filter_sat_kvb`, as a parent its child pays for, is asked for too,
+    /// and only [`Unlisted::missing`] leaves it out. A single tx
+    /// from an Esplora or Electrum client counts: it is not in that
+    /// set, so nothing offers it again, and one the only peer does not hold
+    /// would keep its coins out of `/utxo` until it expires. `listed` holds
+    /// wtxids when `by_wtxid`, else txids.
+    pub(crate) fn liveness_candidates(
+        &self,
+        max_at: u64,
+        listed: &HashSet<[u8; 32]>,
+        by_wtxid: bool,
+        filter_sat_kvb: i64,
+    ) -> Unlisted {
+        let filter = u64::try_from(filter_sat_kvb).unwrap_or(0);
+        let (mut rows, _) = self.relay_rows_in_mining_order();
+        let unbroadcast = self.unbroadcast.lock().unwrap().live.clone();
+        {
+            let ix = self.relay_index.lock().unwrap();
+            rows.retain(|row| {
+                !unbroadcast.contains(&row.txid)
+                    && ix.accept_at.get(&row.wtxid).is_some_and(|at| *at <= max_at)
+            });
+        }
+        let mut out = Unlisted::default();
+        for row in rows {
+            let key = if by_wtxid {
+                row.wtxid.to_byte_array()
+            } else {
+                row.txid.to_byte_array()
+            };
+            let comparable = row.rate_sat_kvb >= filter;
+            out.comparable += usize::from(comparable);
+            if !listed.contains(&key) {
+                out.missing += usize::from(comparable);
+                out.ask.push((row.txid, row.wtxid));
+            }
+        }
+        out
+    }
+
+    /// The pooled `txid` is still the entry [`Self::liveness_candidates`]
+    /// compared: its insert took a `mempool_sequence` below `before`, the
+    /// next one at the comparison, and it is neither unbroadcast nor in
+    /// isolated broadcast. The accept time does not tell: `importmempool`
+    /// can admit a tx under the time its dump saved. A removal asks under
+    /// its write guard `g`.
+    pub(crate) fn peer_may_drop(&self, g: &ActiveMempool, txid: &Txid, before: u64) -> bool {
+        g.graph.get(txid).is_some_and(|e| e.seq < before)
+            && g.graph
+                .descendant_set(txid)
+                .is_some_and(|set| !set.iter().any(|d| self.is_own_broadcast(d)))
     }
 
     /// Remove `roots` that `still` confirms under the write guard, with their
@@ -4982,6 +5087,9 @@ impl MempoolHub {
                     }
                 }
             }
+        }
+        if !matches!(origin, TxOrigin::Relay(Some(_))) {
+            self.core_reports.note_taken(r.txid, self.steady_now_secs());
         }
         let mut u = self.unbroadcast.lock().unwrap();
         match mark {
