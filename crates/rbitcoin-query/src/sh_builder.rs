@@ -7,7 +7,9 @@
 
 use super::run_builder_core::{clear_runs_dir, on_disk_run_count, runs_dir_io, RunControl};
 use rbitcoin_log::info;
-use rbitcoin_store::{materialize_sh_unsorted_from_class_a, ColdProgress, Store, StoreError};
+use rbitcoin_store::{
+    materialize_sh_unsorted_from_class_a_with_v3, ColdProgress, ShBulkV3Config, Store, StoreError,
+};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -172,10 +174,13 @@ impl ShRunBuilder {
         Ok(())
     }
 
-    /// One Class A pass into unsorted shard files, then in-place unique-sort + seal.
-    pub fn finalize_and_unsorted_materialize_cancellable(
+    /// One Class A pass into unsorted shard files, then in-place unique-sort +
+    /// seal, building `ver=3` history extents and optional UTXO checkpoints
+    /// inline when `v3_cfg` is `Some`.
+    pub fn finalize_and_unsorted_materialize_with_v3_cancellable(
         &self,
         store: &Store,
+        v3_cfg: Option<ShBulkV3Config>,
         cancel: Option<&AtomicBool>,
     ) -> Result<u64, StoreError> {
         let n_existing = store.scripthash.entry_count();
@@ -211,8 +216,9 @@ impl ShRunBuilder {
             unsealed.len(),
         );
         let t0 = Instant::now();
-        let mat = match materialize_sh_unsorted_from_class_a(
+        let mat = match materialize_sh_unsorted_from_class_a_with_v3(
             store,
+            v3_cfg,
             collect_workers,
             pack_workers,
             cancel,

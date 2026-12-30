@@ -3785,6 +3785,12 @@ pub fn enter_tip_mode(
             Ok(_) => {}
             Err(e) => warn!("node: scripthash leftover-run discard: {e}"),
         }
+        if !run_sh_v3_upgrade_if_needed(query, cancel.as_deref()) {
+            return TipModeGates {
+                tip_follow_ready: true,
+                sh_tip_ready: false,
+            };
+        }
         info!(
             "node: scripthash write-behind — skip collect; rows={}",
             query.scripthash_entry_count()
@@ -3844,11 +3850,49 @@ pub fn enter_tip_mode(
         };
     }
 
+    // A cold build resumed from a partial schema <= 31 index skips
+    // `reinit_empty_for_cold_materialize` and leaves `scripthash.v3_upgrade` set.
+    if !run_sh_v3_upgrade_if_needed(query, cancel_ref) {
+        return TipModeGates {
+            tip_follow_ready: true,
+            sh_tip_ready: false,
+        };
+    }
+
     info!(
         "node: scripthash rows={} (thin creates from Class A collect; spentness = confirmed-strong annotations)",
         query.scripthash_entry_count()
     );
     sh_tip_ready_gates(query)
+}
+
+fn run_sh_v3_upgrade_if_needed(query: &Query, cancel: Option<&AtomicBool>) -> bool {
+    match rbitcoin_store::sh_v3_upgrade_needed(query.store().path()) {
+        Ok(false) => return true,
+        Ok(true) => {}
+        Err(e) => {
+            warn!("node: scripthash v3 upgrade marker read failed: {e}");
+            return false;
+        }
+    }
+    info!("node: scripthash postings-only v2 -> v3 megakey upgrade start");
+    match query.upgrade_sh_megakeys_to_v3_cancellable(cancel) {
+        Ok(report) => {
+            info!(
+                "node: scripthash v3 upgrade done candidates={} upgraded={} disordered_skipped={}",
+                report.candidates, report.upgraded, report.disordered_skipped
+            );
+            true
+        }
+        Err(StoreError::Cancelled(msg)) => {
+            warn!("node: scripthash v3 upgrade cancelled ({msg}); restart resumes remaining keys");
+            false
+        }
+        Err(e) => {
+            warn!("node: scripthash v3 upgrade failed: {e}");
+            false
+        }
+    }
 }
 
 /// A catch-up that ends unfinished, with no stop requested, fails the

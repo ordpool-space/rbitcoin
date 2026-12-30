@@ -146,15 +146,15 @@ fn torn_head_disconnect_degrades_instead_of_wedging_and_rebuild_restores() {
     assert!(n >= HEAVY, "rebuilt key holds the history, got {n}");
     q.store().scripthash.entries(&key).expect("key readable");
 
-    // Appends flow again after the rebuild. The cold-pack rebuild stores the
-    // 265 creates (260 confirmed + 5 unstrong from the 2 disconnected blocks)
-    // as a Slab; the next block spills it to an Extent and auto-promotes to
-    // ver=3, keeping only the 260 confirmed creates plus the 4 new ones (264).
+    // Appends flow again after the rebuild. The cold-pack rebuild packs the
+    // 260 confirmed creates directly as `ver=3` (no 5 unstrong rows from the
+    // disconnected blocks); the next two blocks append 4 creates each.
+    assert!(q.store().scripthash.history_stats(&key).unwrap().is_some());
     c.block(&q, 4, 9);
     assert!(q.store().scripthash.history_stats(&key).unwrap().is_some());
-    assert_eq!(q.scripthash_create_count(&key).unwrap(), n - 5 + 4);
+    assert_eq!(q.scripthash_create_count(&key).unwrap(), n + 4);
     c.block(&q, 4, 10);
-    assert_eq!(q.scripthash_create_count(&key).unwrap(), n - 5 + 8);
+    assert_eq!(q.scripthash_create_count(&key).unwrap(), n + 8);
     assert!(!q.rebuild_sh_if_degraded(None).unwrap(), "nothing to do");
 }
 
@@ -337,7 +337,7 @@ fn orphan_creates_from_degraded_disconnect_are_invisible_and_reconnect_is_exact(
     assert!(q.sh_degraded());
     assert!(q.rebuild_sh_if_degraded(None).unwrap());
 
-    // Orphans: stored in the rebuilt index, invisible to every reader.
+    // Orphans: filtered out of inline `ver=3` rebuilds and invisible to every reader.
     let after = history_txids(&q, &key);
     assert_eq!(after.len(), base - 3, "orphans leaked into history");
     for t in txids(&txs2) {
@@ -725,7 +725,7 @@ fn read_of_a_torn_key_latches_degraded_and_keeps_the_503_until_rebuilt() {
         ("create_count", |q, k| q.scripthash_create_count(k).is_err()),
     ];
     for (name, read_fails) in reads {
-        // A cold pack stores the rebuilt key as a slab, so each read tears a fresh extent.
+        // `heavy_chain` builds an extent key so each read tears a fresh extent.
         let (_dir, q, _c, key) = heavy_chain(&format!("sh-degraded-read-latch-{name}"));
         let healthy = history_txids(&q, &key).len();
         tear_extent_head(&q, &key);

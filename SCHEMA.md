@@ -1,7 +1,7 @@
 # On-disk schema (current)
 
 **Version:** `SCHEMA_VERSION = 32` (`rbitcoin_primitives`).
-**Status:** 32 adds `ver=3` scripthash history pages (88 B header with chain stats and a UTXO checkpoint) and the `scripthash.utxo` side file (SHAL v3, slab classes `8..=24`). Opening a 22–31 datadir rewrites `meta` to 32 with no table rewrite; a 31 (v0.11) binary refuses 32. Existing megakeys (`>= 257` creates) upgrade automatically in the background on first startup with `--sh-index`. 31 adds page-guard marks under `store/guard/` and changes no table. Opening a 22–30 datadir rewrites `meta` to 32, so a 30 or 31 binary refuses it. 30 replaces the `spend.pages` image log with a schema-30 spend delta that records every spend slot. `spent.body` keeps its layout but is sparse: Class A writes none of its bytes, and only a fold writes its pages. `store/spent.delta/` holds page records in capped segments, a page directory written as a base plus a log of one batch per generation, and the commit that names the snapshot. Old segments fold into `spent.body`. A 29 binary would read stale `spent.body` and miss the delta, so it refuses 30 `meta`. Opening any 22–29 datadir here rewrites `meta` to 29, publishes its dense `spent.body` as the delta's first generation, rewrites `meta` to 32, and then removes the 29 files. A 29 binary then refuses the directory. No release wrote a `spend.pages` log; a committed leftover from a development build is refused, because it may hold spends the body does not. Open that datadir once with 0.10 to adopt it. Uncommitted images name no spends and are removed. 28 rewrites `meta` only. `--prune-seqsigwit` can leave `seqsigwit` at a header while creates remain. A 26 binary treats that empty locator as damage and truncates the chain. A 27 binary refuses 28 `meta`. A 0.9.0 binary refuses it too. 26 is `header.body` 88 B (consensus fields only). Occupied 24/25
+**Status:** 32 adds `ver=3` scripthash history pages (88 B header with chain stats and a UTXO checkpoint) and the `scripthash.utxo` side file (SHAL v3, slab classes `8..=24`). Opening a 22–31 datadir rewrites `meta` to 32 with no table rewrite; a 31 (v0.11) binary refuses 32. Existing megakeys (`>= 257` creates) run a postings-only upgrade on first startup with `--sh-index` inside `Phase::Indexing` before Electrum/Esplora bind (`/readyz` stays `503`). 31 adds page-guard marks under `store/guard/` and changes no table. Opening a 22–30 datadir rewrites `meta` to 32, so a 30 or 31 binary refuses it. 30 replaces the `spend.pages` image log with a schema-30 spend delta that records every spend slot. `spent.body` keeps its layout but is sparse: Class A writes none of its bytes, and only a fold writes its pages. `store/spent.delta/` holds page records in capped segments, a page directory written as a base plus a log of one batch per generation, and the commit that names the snapshot. Old segments fold into `spent.body`. A 29 binary would read stale `spent.body` and miss the delta, so it refuses 30 `meta`. Opening any 22–29 datadir here rewrites `meta` to 29, publishes its dense `spent.body` as the delta's first generation, rewrites `meta` to 32, and then removes the 29 files. A 29 binary then refuses the directory. No release wrote a `spend.pages` log; a committed leftover from a development build is refused, because it may hold spends the body does not. Open that datadir once with 0.10 to adopt it. Uncommitted images name no spends and are removed. 28 rewrites `meta` only. `--prune-seqsigwit` can leave `seqsigwit` at a header while creates remain. A 26 binary treats that empty locator as damage and truncates the chain. A 27 binary refuses 28 `meta`. A 0.9.0 binary refuses it too. 26 is `header.body` 88 B (consensus fields only). Occupied 24/25
 rewrites each 96 B row down to 88 B (`header.body.grow` then rename), dropping
 the trailing `size:u32` + `weight:u32`. Block size and weight are summed from
 `txstat` for that header's create range. A 25 binary refuses 26 `meta`.
@@ -273,7 +273,10 @@ itself changed.
     scripthash.runs              # leftover catalog (key_len=40); discarded at tip
     scripthash.include_hwm       # max create_fk fully in the durable SH index
     scripthash.cold_progress     # SHCOLDP1 cold-materialize resume marker
-    scripthash.unsorted/keys/NN/  # pass 1 dir of SHKSP01 spills (000000…); merge keyed-map fold + one walk to head+multi fuse, unlinks; DONE.keys=SHKEYS02 last_fk marker
+    scripthash.unsorted/keys/NN/  # pass 1 dir of SHKSP02 spills (000000…); merge keyed-map fold + one walk to head+multi fuse+mega keys, unlinks; DONE.keys=SHKEYS02 last_fk marker
+    scripthash.unsorted/mega/NN.keys   # sorted key16s with >=257 non-skipped creates (SHMGK01\0)
+    scripthash.unsorted/mega/NN.stats  # merged megakey scalar stats + scanned (through_height, last_fk, reorg_lag) header (SHMST01\0)
+    scripthash.unsorted/mega_post/NN/  # pass 2 dir of SHMGA01 megakey posting+flag spills (000000…)
     scripthash.unsorted/multi/NN.fuse8  # throwaway fuse8 of 0xFFFF keys for pass 2
     scripthash.unsorted/post/NN/  # pass 2 dir of SHPST01 spills (000000…); pack folds to one map then slot_for_key16 + 2+ body; DONE.post=SHPOST02 last_fk; unlinked after pack
     # previous DONE / 24 B NN (SHUNSRT3) with no SHKEYS02 is wiped and pass 1 restarts; no SCHEMA_VERSION bump
@@ -907,12 +910,12 @@ compact still merges **heads only** — all ovf keys share
 
 Heights, value, spentness, vouts: expand from Class A outputs (match full scripthash) + spend annotations + Class C.  
 IBD may stage creates in **two Class A `txout` scans** under `scripthash.unsorted/`:
-workers write `SHKSP01` spill files under `keys/NN/`
-(n_multi key16s already `0`, then first-fk-sorted uleb(delta)‖key16 singles),
+workers write `SHKSP02` spill files under `keys/NN/`
+(n_multi `(key16, u16 count)` pairs saturating at 257, then first-fk-sorted uleb(delta)‖key16 singles),
 then one map-fold walk per shard into pack8 `scripthash.head/NN` and
 `multi/NN.fuse8` (`DONE.keys` = `SHKEYS02` last_fk marker). A previous
 `DONE` / 24 B `NN` layout with no valid `DONE.keys` is deleted and pass 1
-restarts. A spill whose magic is not `SHKSP01` is Corrupt — wipe
+restarts. A spill whose magic is not `SHKSP02` is Corrupt — wipe
 `scripthash.unsorted` and rematerialize. Fuse-hit `SHPST01` post spills
 under `post/NN/` (`DONE.post` = `SHPOST02` last_fk). A `post/NN` file, or a
 spill whose magic is not `SHPST01`, is Corrupt. Pack folds those spills, then

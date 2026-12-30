@@ -2,14 +2,14 @@
 //!
 //! Pass 1 (`collect_keys_from_txs`): each worker owns a contiguous create-fk
 //! span and `n_shards` unsized per-process keyed SipHash-2-4 maps
-//! (`key16 → pack8 word`; `0` = multi). Cap is
+//! (`key16 → pack8 word`; bit 63 = multi with saturating count capped at 257). Cap is
 //! [`SH_EXTRACT_WORKER_RAM_BYTES`] (1.5 GiB estimate, 64 B/key). After each
 //! 64 k-fk loc/body batch, spill the largest shard map while over budget
-//! (`SHKSP01` under `keys/NN/`, one writer, 1-slot queue). Status is
+//! (`SHKSP02` under `keys/NN/`, one writer, 1-slot queue). Status is
 //! `scanned=` finished fks. Merge folds those spill files into one map,
-//! one walk to `scripthash.head/NN` and `multi/NN.fuse8`, then unlinks
+//! one walk to `scripthash.head/NN`, `multi/NN.fuse8`, and `mega/NN.keys`, then unlinks
 //! `keys/NN/`. A `keys/NN` file with no valid `DONE.keys` is wiped with the
-//! previous layout. A spill whose magic is not `SHKSP01` refuses.
+//! previous layout. A spill whose magic is not `SHKSP02` refuses.
 //! Pass 2 keeps fuse8 only (no BDZ): same static spans, and each worker holds
 //! one fixed buffer of `(key16, fk)` per shard ([`PostBufs`],
 //! [`SH_POST_BUF_BYTES`] in all). A full one is sorted and spilled as
@@ -22,6 +22,14 @@ use crate::scripthash::{sorted_main_shard_path, ColdProgress, ScriptHashTable, S
 use crate::scripthash_head::prefix_shard_of;
 use crate::scripthash_layout::{head_key_from_full, ShHeadKey, SH_HEAD_KEY_LEN};
 use crate::scripthash_mphf::{mphf_path, val_path, MixKey, MphfHead};
+use crate::scripthash_slabs::SH_MEGAKEY_MIN_FKS;
+use crate::scripthash_v3_upgrade::{
+    build_v3_history_payload, clear_mega_dirs, clear_mega_posts_and_stats, load_mega_keys,
+    load_mega_post_shard, load_mega_stats, mega_spill_writer, merge_and_write_mega_stats,
+    note_megakey_output, send_mega_spill, sh_history_script_pays, sync_mega_post_dirs,
+    unlink_mega_shard, write_mega_keys, BuildV3Outcome, MegaKeyStats, MegaOutputRow, MegaPostBufs,
+    MegaStatsLoaded, ShBulkV3Config, MEGA_POST_SUBDIR,
+};
 use crate::store::Store;
 use crate::tx_table::{ClassASynced, TxTable};
 use crate::txid_body::chunk_ranges;
@@ -64,7 +72,11 @@ pub const LEGACY_DONE_NAME: &str = "DONE";
 pub const KEY16_LEN: usize = SH_HEAD_KEY_LEN;
 /// One keys-body codec. Anything else is leftover (refuse, do not open).
 #[doc(hidden)]
-pub const KEYS_SPILL_MAGIC: &[u8; 8] = b"SHKSP01\0";
+pub const KEYS_SPILL_MAGIC: &[u8; 8] = b"SHKSP02\0";
+/// Bit 63 in `Key16PackMap` marks a multi key whose low bits hold a saturating
+/// count of non-skipped creates capped at `SH_MEGAKEY_MIN_FKS` (257).
+#[doc(hidden)]
+pub const MULTI_COUNT_BIT: u64 = 1u64 << 63;
 #[doc(hidden)]
 pub const KEYS_SPILL_HDR: usize = 16;
 /// Collect-map estimate: `64 × n_keys` (HashMap overhead, not a prefault).
@@ -479,19 +491,93 @@ pub fn refuse_keys_leftover() -> StoreError {
     StoreError::Corrupt(INDEX_REFUSE_KEYS_LEFTOVER)
 }
 
-/// Vacant stores `word`; occupied nonzero becomes `0` (multi) unless `word` matches.
+/// True when a `Key16PackMap` word represents a multi-occurrence key.
+#[inline]
+#[doc(hidden)]
+pub fn is_multi_word(word: u64) -> bool {
+    word == 0 || (word & MULTI_COUNT_BIT) != 0
+}
+
+/// Saturating non-skipped create count encoded in a multi `Key16PackMap` word.
+#[inline]
+#[doc(hidden)]
+pub fn multi_word_count(word: u64) -> u32 {
+    if word == 0 {
+        2
+    } else if word & MULTI_COUNT_BIT != 0 {
+        (word & !MULTI_COUNT_BIT).min(u64::from(SH_MEGAKEY_MIN_FKS)) as u32
+    } else {
+        1
+    }
+}
+
+fn encode_multi_word(count: u32) -> u64 {
+    MULTI_COUNT_BIT | u64::from(count.min(SH_MEGAKEY_MIN_FKS))
+}
+
+/// Vacant stores `word`; occupied merges singles into `MULTI_COUNT_BIT | count`
+/// (saturating at `SH_MEGAKEY_MIN_FKS`). Passing `word == 0` encodes multi with
+/// count 2 for callers without a per-key count.
 #[doc(hidden)]
 pub fn insert_key_word(map: &mut Key16PackMap, key: ShHeadKey, word: u64) {
+    let incoming = if word == 0 {
+        encode_multi_word(2)
+    } else {
+        word
+    };
+    insert_key_encoded(map, key, incoming, true);
+}
+
+fn insert_key_encoded(map: &mut Key16PackMap, key: ShHeadKey, word: u64, counts_for_mega: bool) {
     match map.entry(key) {
         Entry::Vacant(v) => {
             v.insert(word);
         }
         Entry::Occupied(mut o) => {
-            if *o.get() != 0 && (*o.get() != word || word == 0) {
-                o.insert(0);
+            let cur = *o.get();
+            let merged = merge_key_words(cur, word, counts_for_mega);
+            if merged != cur {
+                o.insert(merged);
             }
         }
     }
+}
+
+fn merge_key_words(cur: u64, incoming: u64, counts_for_mega: bool) -> u64 {
+    let cur_multi = is_multi_word(cur);
+    let inc_multi = is_multi_word(incoming);
+    match (cur_multi, inc_multi) {
+        (false, false) => {
+            if cur == incoming {
+                cur
+            } else if counts_for_mega {
+                encode_multi_word(2)
+            } else {
+                encode_multi_word(0)
+            }
+        }
+        (false, true) => {
+            let base = multi_word_count(incoming);
+            encode_multi_word(base.saturating_add(u32::from(counts_for_mega)))
+        }
+        (true, false) => {
+            let base = multi_word_count(cur);
+            encode_multi_word(base.saturating_add(u32::from(counts_for_mega)))
+        }
+        (true, true) => {
+            encode_multi_word(multi_word_count(cur).saturating_add(multi_word_count(incoming)))
+        }
+    }
+}
+
+/// Insert one create into `Key16PackMap`, tracking saturating count for
+/// megakey detection only when `counts_for_mega` is true.
+#[doc(hidden)]
+pub fn insert_key_pack_v3(map: &mut Key16PackMap, key: ShHeadKey, fk: Fk, counts_for_mega: bool) {
+    if fk.is_null() {
+        return;
+    }
+    insert_key_encoded(map, key, fk.0, counts_for_mega);
 }
 
 #[doc(hidden)]
@@ -553,21 +639,24 @@ pub fn encode_keys_spill(map: &Key16PackMap) -> Vec<u8> {
     let mut multis = Vec::new();
     let mut singles = Vec::new();
     for (k, w) in map {
-        if *w == 0 {
-            multis.push(*k);
+        if is_multi_word(*w) {
+            multis.push((*k, multi_word_count(*w) as u16));
         } else {
             singles.push((*w, *k));
         }
     }
     singles.sort_unstable_by_key(|a| a.0);
     let mut bytes = Vec::with_capacity(
-        KEYS_SPILL_HDR + (multis.len() + singles.len()).saturating_mul(KEY16_LEN + 8),
+        KEYS_SPILL_HDR
+            + multis.len().saturating_mul(KEY16_LEN + 2)
+            + singles.len().saturating_mul(KEY16_LEN + 8),
     );
     bytes.extend_from_slice(KEYS_SPILL_MAGIC);
     bytes.extend_from_slice(&(multis.len() as u32).to_le_bytes());
     bytes.extend_from_slice(&(singles.len() as u32).to_le_bytes());
-    for k in &multis {
+    for (k, count) in &multis {
         bytes.extend_from_slice(k);
+        bytes.extend_from_slice(&count.to_le_bytes());
     }
     let mut prev = 0u64;
     for &(fk, k) in &singles {
@@ -590,13 +679,15 @@ pub fn fold_keys_spill_bytes(map: &mut Key16PackMap, bytes: &[u8]) -> Result<(),
     let n_single = le_u32!(head, 12) as usize;
     let mut i = KEYS_SPILL_HDR;
     for _ in 0..n_multi {
-        if bytes.len().saturating_sub(i) < KEY16_LEN {
+        if bytes.len().saturating_sub(i) < KEY16_LEN + 2 {
             return Err(StoreError::Corrupt("scripthash keys spill truncated"));
         }
         let mut k = [0u8; KEY16_LEN];
         k.copy_from_slice(&bytes[i..i + KEY16_LEN]);
         i += KEY16_LEN;
-        insert_key_word(map, k, 0);
+        let count = u16::from_le_bytes([bytes[i], bytes[i + 1]]);
+        i += 2;
+        insert_key_encoded(map, k, encode_multi_word(u32::from(count)), true);
     }
     let mut prev = 0u64;
     for _ in 0..n_single {
@@ -1270,10 +1361,16 @@ pub fn collect_keys_from_txs(
                     if err.lock().unwrap().is_some() {
                         break;
                     }
-                    let r = txs.for_each_script_hashes_in_fk_span(lo, hi, |fk, sh| {
+                    let r = txs.for_each_outputs_in_fk_span(lo, hi, |fk, _vout, _val, script| {
+                        let sh = crate::scripthash::script_hash(script);
                         let si = prefix_shard_of(&sh, n_shards);
                         tally.recs = tally.recs.saturating_add(1);
-                        insert_key_pack(&mut locals[si], head_key_from_full(&sh), fk);
+                        insert_key_pack_v3(
+                            &mut locals[si],
+                            head_key_from_full(&sh),
+                            fk,
+                            sh_history_script_pays(script),
+                        );
                         Ok(())
                     });
                     flush_collect_tally(&mut tally, recs, None, None);
@@ -1469,8 +1566,35 @@ pub fn collect_unsorted_covering_txs(
     any_sealed_shards: bool,
     cancel: Option<&AtomicBool>,
 ) -> Result<UnsortedCollect, StoreError> {
+    collect_unsorted_covering_txs_capped(
+        txs,
+        table,
+        dir,
+        n_shards,
+        workers,
+        any_sealed_shards,
+        None,
+        cancel,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn collect_unsorted_covering_txs_capped(
+    txs: &TxTable,
+    table: &ScriptHashTable,
+    dir: &Path,
+    n_shards: usize,
+    workers: usize,
+    any_sealed_shards: bool,
+    max_fk: Option<u64>,
+    cancel: Option<&AtomicBool>,
+) -> Result<UnsortedCollect, StoreError> {
     let any_sealed_shards = any_sealed_shards && !discard_overrun_build(table, dir, n_shards)?;
-    let last = txs.settled_count();
+    let settled = txs.settled_count();
+    let last = match max_fk {
+        Some(cap) => settled.min(cap),
+        None => settled,
+    };
     // `DONE.keys` names creates through `last`; they reach the device first.
     let named = txs.sync_class_a_named(last)?;
     if leftover_legacy_unsorted(dir)
@@ -1480,12 +1604,17 @@ pub fn collect_unsorted_covering_txs(
     }
     let done = read_phase_done(dir, KEYS_DONE_NAME, KEYS_DONE_MAGIC, n_shards);
     let keys_present = any_unsorted_keys(dir, n_shards);
-    let action = plan_unsorted_collect(
+    let mut action = plan_unsorted_collect(
         done.as_ref().map(|d| d.last_fk),
         last,
         any_sealed_shards,
         keys_present,
     );
+    // Keep Pass 1 and Pass 2 aligned when capping Pass 1 for inline `ver=3`:
+    // wider stale `DONE.keys` would mark keys multi that Pass 2 sees once.
+    if max_fk.is_some() && !any_sealed_shards && done.as_ref().is_some_and(|d| d.last_fk > last) {
+        action = UnsortedCollectAction::Full;
+    }
     check_cancel(cancel, "scripthash keys collect")?;
     match action {
         UnsortedCollectAction::Skip => {
@@ -1538,20 +1667,27 @@ pub fn seal_pack_map_to_head_and_fuse(
     let n = map.len();
     let mut recs = Vec::with_capacity(n);
     let mut dupes = Vec::new();
+    let mut megas = Vec::new();
     let mut n_singles = 0u64;
     // Consuming the map drops its buckets before fuse8 and BDZ.
     for (k, w) in map {
-        if w == 0 {
+        if is_multi_word(w) {
             dupes.push(k);
+            if multi_word_count(w) >= SH_MEGAKEY_MIN_FKS {
+                megas.push(k);
+            }
+            recs.push((k, 0));
         } else {
             n_singles += 1;
+            recs.push((k, w));
         }
-        recs.push((k, w));
     }
     dupes.sort_unstable();
     dupes.dedup();
     let _n_fuse = write_multi_fuse_keys(dir, si, &dupes)?;
     drop(dupes);
+    write_mega_keys(dir, si, &megas)?;
+    drop(megas);
     let fold_ns = t_fold.elapsed().as_nanos() as u64;
     let t_bdz = Instant::now();
     let head = sorted_main_shard_path(table.store_dir(), si, n_shards);
@@ -1688,14 +1824,15 @@ pub fn leftover_post_file(dir: &Path) -> bool {
     (0..256).any(|i| unsorted_post_path(dir, i).is_file())
 }
 
-#[doc(hidden)]
-pub fn collect_posts_from_txs(
+#[allow(clippy::too_many_arguments)]
+fn collect_posts_from_txs_with_v3(
     txs: &TxTable,
     table: &ScriptHashTable,
     dir: &Path,
     first: u64,
     named: &ClassASynced,
     workers: usize,
+    v3: Option<(&Store, ShBulkV3Config)>,
     cancel: Option<&AtomicBool>,
 ) -> Result<UnsortedCollect, StoreError> {
     let last = named.through();
@@ -1712,14 +1849,29 @@ pub fn collect_posts_from_txs(
     }
     fs::create_dir_all(dir.join(POST_SUBDIR)).map_err(|e| StoreError::io(dir, e))?;
     let fuses = Arc::new(open_multi_fuses(dir, n_shards)?);
-    let budget = SH_POST_BUF_BYTES;
-    let seqs: Vec<AtomicU32> = {
+    let mega_sets: Arc<Vec<HashSet<ShHeadKey>>> = Arc::new(if v3.is_some() {
         let mut v = Vec::with_capacity(n_shards);
         for si in 0..n_shards {
-            v.push(AtomicU32::new(next_post_spill_seq(dir, si)?));
+            v.push(load_mega_keys(dir, si)?);
         }
         v
+    } else {
+        Vec::new()
+    });
+    let v3_active = v3.filter(|_| mega_sets.iter().any(|s| !s.is_empty()));
+    let mega_dir_ready = if v3_active.is_some() {
+        let p = dir.join(MEGA_POST_SUBDIR);
+        let _ = fs::remove_dir_all(&p);
+        fs::create_dir_all(&p).map_err(|e| StoreError::io(&p, e))?;
+        true
+    } else {
+        false
     };
+    let budget = SH_POST_BUF_BYTES;
+    let seqs: Vec<AtomicU32> = (0..n_shards)
+        .map(|si| next_post_spill_seq(dir, si).map(AtomicU32::new))
+        .collect::<Result<_, _>>()?;
+    let mega_seqs: Vec<AtomicU32> = (0..n_shards).map(|_| AtomicU32::new(0)).collect();
     let recs = AtomicU64::new(0);
     let hits = AtomicU64::new(0);
     let scanned = AtomicU64::new(0);
@@ -1730,17 +1882,25 @@ pub fn collect_posts_from_txs(
     let last_status = Mutex::new(t0);
     let spans = worker_fk_spans(first, last, workers);
     let live = rbitcoin_log::progress::begin("scripthash postings collect", span_fks);
-    std::thread::scope(|scope| {
+    let worker_stats = std::thread::scope(|scope| {
         let n_workers = spans.len().max(1);
         rbitcoin_log::info!(
-            "store: scripthash postings collect start workers={n_workers} budget_MiB={} fk={first}..{last}",
+            "store: scripthash postings collect start workers={n_workers} budget_MiB={} fk={first}..{last} v3={mega_dir_ready}",
             budget / (1 << 20)
         );
         let (tx, rx) = spill_channel::<Vec<u8>>();
         scope.spawn(|| spill_writer(SpillKind::Posts, rx, dir, &seqs, &err));
+        let mega_tx = v3_active.map(|_| {
+            let (mtx, mrx) = mpsc::sync_channel::<(usize, Vec<u8>)>(1);
+            scope.spawn(|| mega_spill_writer(mrx, dir, &mega_seqs, &err));
+            mtx
+        });
+        let mut handles = Vec::with_capacity(spans.len());
         for &(span_lo, span_hi) in &spans {
             let tx = tx.clone();
+            let mtx = mega_tx.clone();
             let fuses = Arc::clone(&fuses);
+            let mega_sets = Arc::clone(&mega_sets);
             let recs = &recs;
             let hits = &hits;
             let scanned = &scanned;
@@ -1748,8 +1908,15 @@ pub fn collect_posts_from_txs(
             let per = &per;
             let err = &err;
             let last_status = &last_status;
-            scope.spawn(move || {
-                let mut bufs = PostBufs::new(n_shards, budget);
+            handles.push(scope.spawn(move || {
+                let post_budget = if mtx.is_some() { budget / 2 } else { budget };
+                let mut bufs = PostBufs::new(n_shards, post_budget);
+                let mut mega_bufs = mtx.as_ref().map(|_| MegaPostBufs::new(n_shards, post_budget));
+                let mut stats_maps: Vec<HashMap<ShHeadKey, MegaKeyStats>> = if mtx.is_some() {
+                    (0..n_shards).map(|_| HashMap::new()).collect()
+                } else {
+                    Vec::new()
+                };
                 let mut tally = CollectTally::new(n_shards);
                 for (lo, hi) in chunk_ranges(span_lo, span_hi, CLASS_A_CHUNK_FKS) {
                     if check_cancel(cancel, "scripthash postings collect").is_err() {
@@ -1762,23 +1929,20 @@ pub fn collect_posts_from_txs(
                     if err.lock().unwrap().is_some() {
                         break;
                     }
-                    let r = txs.for_each_script_hashes_in_fk_span(lo, hi, |fk, sh| {
-                        tally.recs = tally.recs.saturating_add(1);
-                        let si = prefix_shard_of(&sh, n_shards);
-                        let Some((fuse, mix)) = fuses[si].as_ref() else {
-                            return Ok(());
-                        };
-                        let key = head_key_from_full(&sh);
-                        if !fuse.contains(mix.mix(&key)) {
-                            return Ok(());
-                        }
-                        bufs.push(si, (key, fk.0), |bytes| {
-                            send_spill(SpillKind::Posts, &tx, si, bytes)
-                        })?;
-                        tally.hits = tally.hits.saturating_add(1);
-                        tally.per[si] = tally.per[si].saturating_add(1);
-                        Ok(())
-                    });
+                    let r = scan_posts_chunk(
+                        txs,
+                        lo,
+                        hi,
+                        &fuses,
+                        &mega_sets,
+                        v3_active,
+                        &mut bufs,
+                        mega_bufs.as_mut(),
+                        &mut stats_maps,
+                        &tx,
+                        mtx.as_ref(),
+                        &mut tally,
+                    );
                     flush_collect_tally(&mut tally, recs, Some(hits), Some(per));
                     if let Err(e) = r {
                         *err.lock().unwrap() = Some(e);
@@ -1810,13 +1974,40 @@ pub fn collect_posts_from_txs(
                             *g = Some(e);
                         }
                     }
+                    if let (Some(mb), Some(mtx)) = (mega_bufs, mtx.as_ref()) {
+                        if let Err(e) = mb.finish(|si, bytes| send_mega_spill(mtx, si, bytes)) {
+                            let mut g = err.lock().unwrap();
+                            if g.is_none() {
+                                *g = Some(e);
+                            }
+                        }
+                    }
                 }
-            });
+                stats_maps
+            }));
         }
         drop(tx);
+        drop(mega_tx);
+        let mut all_stats = Vec::with_capacity(handles.len());
+        for h in handles {
+            match h.join() {
+                Ok(s) => all_stats.push(s),
+                Err(_) => {
+                    let mut g = err.lock().unwrap();
+                    if g.is_none() {
+                        *g = Some(StoreError::Corrupt("scripthash postings worker panicked"));
+                    }
+                }
+            }
+        }
+        all_stats
     });
     if let Some(e) = err.lock().unwrap().take() {
         return Err(e);
+    }
+    if let Some((_, cfg)) = v3_active {
+        sync_mega_post_dirs(dir, n_shards)?;
+        merge_and_write_mega_stats(dir, n_shards, &cfg, worker_stats)?;
     }
     let per_shard: Vec<u64> = per.iter().map(|a| a.load(Ordering::Relaxed)).collect();
     write_phase_done(dir, POST_DONE_NAME, POST_DONE_MAGIC, last, &per_shard)?;
@@ -1824,6 +2015,85 @@ pub fn collect_posts_from_txs(
         recs: recs.load(Ordering::Relaxed),
         last_fk: last,
         per_shard,
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+fn scan_posts_chunk(
+    txs: &TxTable,
+    lo: u64,
+    hi: u64,
+    fuses: &[Option<(SealedFuse8, MixKey)>],
+    mega_sets: &[HashSet<ShHeadKey>],
+    v3_active: Option<(&Store, ShBulkV3Config)>,
+    bufs: &mut PostBufs,
+    mut mega_bufs: Option<&mut MegaPostBufs>,
+    stats_maps: &mut [HashMap<ShHeadKey, MegaKeyStats>],
+    tx: &SyncSender<(usize, Vec<u8>)>,
+    mtx: Option<&SyncSender<(usize, Vec<u8>)>>,
+    tally: &mut CollectTally,
+) -> Result<(), StoreError> {
+    let n_shards = fuses.len();
+    let spenders = match v3_active {
+        Some((store, cfg)) => {
+            Some(store.read_active_spenders_in_fk_span(lo, hi, cfg.through_height, cfg.last_fk)?)
+        }
+        None => None,
+    };
+    txs.for_each_outputs_in_fk_span(lo, hi, |fk, vout, val, script| {
+        tally.recs = tally.recs.saturating_add(1);
+        let sh = crate::scripthash::script_hash(script);
+        let si = prefix_shard_of(&sh, n_shards);
+        let Some((fuse, mix)) = fuses[si].as_ref() else {
+            return Ok(());
+        };
+        let key = head_key_from_full(&sh);
+        if !fuse.contains(mix.mix(&key)) {
+            return Ok(());
+        }
+        bufs.push(si, (key, fk.0), |bytes| {
+            send_spill(SpillKind::Posts, tx, si, bytes)
+        })?;
+        tally.hits = tally.hits.saturating_add(1);
+        tally.per[si] = tally.per[si].saturating_add(1);
+        let (Some((store, cfg)), Some(mb), Some(mtx), Some(sp_rows)) =
+            (v3_active, mega_bufs.as_deref_mut(), mtx, spenders.as_ref())
+        else {
+            return Ok(());
+        };
+        if !mega_sets[si].contains(&key)
+            || fk.0 > cfg.last_fk
+            || Some(fk) == cfg.genesis_fk
+            || !sh_history_script_pays(script)
+        {
+            return Ok(());
+        }
+        let Some(c_h) = store
+            .fence()
+            .height_of(fk)
+            .filter(|&h| h <= cfg.through_height)
+        else {
+            return Ok(());
+        };
+        let sp = sp_rows
+            .get(fk.0.saturating_sub(lo) as usize)
+            .and_then(|v| v.get(vout as usize))
+            .copied()
+            .flatten();
+        note_megakey_output(
+            mb,
+            stats_maps,
+            MegaOutputRow {
+                si,
+                key,
+                fk,
+                c_h,
+                val,
+                spender: sp,
+            },
+            &cfg,
+            mtx,
+        )
     })
 }
 
@@ -1838,21 +2108,41 @@ pub fn collect_posts_covering(
     any_sealed_shards: bool,
     cancel: Option<&AtomicBool>,
 ) -> Result<UnsortedCollect, StoreError> {
+    collect_posts_covering_with_v3(txs, table, dir, workers, any_sealed_shards, None, cancel)
+}
+
+fn collect_posts_covering_with_v3(
+    txs: &TxTable,
+    table: &ScriptHashTable,
+    dir: &Path,
+    workers: usize,
+    any_sealed_shards: bool,
+    v3: Option<(&Store, ShBulkV3Config)>,
+    cancel: Option<&AtomicBool>,
+) -> Result<UnsortedCollect, StoreError> {
     if leftover_post_file(dir) {
         return Err(refuse_posts_leftover());
     }
     let n_shards = table.head_shard_count().max(1);
     let settled = txs.settled_count();
-    let last = unsorted_done_last_fk(dir, n_shards).map_or(settled, |keys| keys.min(settled));
+    let mut last = unsorted_done_last_fk(dir, n_shards).map_or(settled, |keys| keys.min(settled));
+    let v3_clamped = v3.map(|(store, mut cfg)| {
+        cfg.last_fk = cfg.last_fk.min(last);
+        last = cfg.last_fk;
+        (store, cfg)
+    });
     // `DONE.post` names creates through `last`; they reach the device first.
     let named = txs.sync_class_a_named(last)?;
     let done = read_phase_done(dir, POST_DONE_NAME, POST_DONE_MAGIC, n_shards);
-    let action = plan_unsorted_collect(
+    let mut action = plan_unsorted_collect(
         done.as_ref().map(|d| d.last_fk),
         last,
         any_sealed_shards,
         true,
     );
+    if v3_clamped.is_some() && matches!(action, UnsortedCollectAction::Append { .. }) {
+        action = UnsortedCollectAction::Full;
+    }
     check_cancel(cancel, "scripthash postings collect")?;
     match action {
         UnsortedCollectAction::Skip => {
@@ -1866,10 +2156,14 @@ pub fn collect_posts_covering(
         UnsortedCollectAction::Full => {
             let post_dir = dir.join(POST_SUBDIR);
             let _ = fs::remove_dir_all(&post_dir);
-            collect_posts_from_txs(txs, table, dir, 1, &named, workers, cancel)
+            if v3_clamped.is_some() {
+                let _ = fs::remove_file(dir.join(POST_DONE_NAME));
+                clear_mega_posts_and_stats(dir);
+            }
+            collect_posts_from_txs_with_v3(txs, table, dir, 1, &named, workers, v3_clamped, cancel)
         }
         UnsortedCollectAction::Append { first, .. } => {
-            collect_posts_from_txs(txs, table, dir, first, &named, workers, cancel)
+            collect_posts_from_txs_with_v3(txs, table, dir, first, &named, workers, None, cancel)
         }
     }
 }
@@ -1881,12 +2175,51 @@ pub fn pack_post_shard(
     shard: usize,
     cancel: Option<&AtomicBool>,
 ) -> Result<ShShardPack, StoreError> {
+    pack_post_shard_with_v3(table, unsorted_dir, shard, None, cancel)
+}
+
+fn pack_post_shard_with_v3(
+    table: &ScriptHashTable,
+    unsorted_dir: &Path,
+    shard: usize,
+    v3_store: Option<(&Store, u32)>,
+    cancel: Option<&AtomicBool>,
+) -> Result<ShShardPack, StoreError> {
     check_cancel(cancel, "scripthash unsorted shard pack")?;
     let mut session = table.pack_shard_session(shard)?;
     let map = load_post_shard_map(unsorted_dir, shard)?;
     if map.map.is_empty() {
         return session.finish_pack();
     }
+    let mega_stats = if v3_store.is_some() {
+        load_mega_stats(unsorted_dir, shard)?
+    } else {
+        None
+    };
+    let done_post_last = read_phase_done(
+        unsorted_dir,
+        POST_DONE_NAME,
+        POST_DONE_MAGIC,
+        table.head_shard_count().max(1),
+    )
+    .map(|d| d.last_fk);
+    let mega_stats = match (mega_stats, done_post_last) {
+        (Some((hdr, map)), Some(post_last)) if hdr.last_fk == post_last => Some((hdr, map)),
+        (Some((hdr, _)), post_last) => {
+            rbitcoin_log::warn!(
+                "store: scripthash mega stats last_fk={} does not match DONE.post={post_last:?}; packing shard {shard:02x} as ver=2",
+                hdr.last_fk
+            );
+            None
+        }
+        (None, _) => None,
+    };
+    let mega_posts = if mega_stats.is_some() {
+        table.ensure_utxo_side()?;
+        load_mega_post_shard(unsorted_dir, shard)?
+    } else {
+        HashMap::new()
+    };
     let n_shards = table.head_shard_count().max(1);
     let mphf = MphfHead::open(sorted_main_shard_path(table.store_dir(), shard, n_shards))?;
     session.reserve_pack_recs(map.n_fks);
@@ -1901,6 +2234,16 @@ pub fn pack_post_shard(
             continue;
         }
         let slot = mphf.slot_for_key16(&k)?;
+        if try_push_mega_v3_slot(
+            &mut session,
+            slot,
+            &k,
+            v3_store,
+            mega_stats.as_ref(),
+            &mega_posts,
+        )? {
+            continue;
+        }
         for fk in fks {
             session.push_sorted_slot_fk(slot, Fk(fk))?;
         }
@@ -1908,6 +2251,40 @@ pub fn pack_post_shard(
     let mut pack = session.finish_pack()?;
     pack.fp_singles = fp_singles;
     Ok(pack)
+}
+
+fn try_push_mega_v3_slot(
+    session: &mut crate::scripthash::ScriptHashBulkSession<'_>,
+    slot: u32,
+    key: &ShHeadKey,
+    v3_store: Option<(&Store, u32)>,
+    mega_stats: Option<&MegaStatsLoaded>,
+    mega_posts: &HashMap<ShHeadKey, Vec<(u64, u8)>>,
+) -> Result<bool, StoreError> {
+    let (Some((store, utxo_track_max)), Some((header, stats_map))) = (v3_store, mega_stats) else {
+        return Ok(false);
+    };
+    let (Some(rows), Some(key_stats)) = (mega_posts.get(key), stats_map.get(key)) else {
+        return Ok(false);
+    };
+    let BuildV3Outcome::Ready(payload) =
+        build_v3_history_payload(store, *header, utxo_track_max, rows, key_stats)?
+    else {
+        return Ok(false);
+    };
+    if let Err(e) = session.push_history_slot(
+        slot,
+        &payload.fks,
+        payload.creates,
+        &payload.stats,
+        payload.ckpt.as_ref(),
+    ) {
+        if let Some((class, off)) = payload.side_pack {
+            store.scripthash.free_unreferenced_utxo_slab(class, off);
+        }
+        return Err(e);
+    }
+    Ok(true)
 }
 
 #[doc(hidden)]
@@ -1973,10 +2350,23 @@ pub fn pack_and_seal_unsorted_shard(
     progress: &MaterializeProgress,
     max_fk: &AtomicU64,
 ) -> Result<PackShardDone, StoreError> {
+    pack_and_seal_unsorted_shard_with_v3(table, unsorted_dir, shard, None, cancel, progress, max_fk)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn pack_and_seal_unsorted_shard_with_v3(
+    table: &ScriptHashTable,
+    unsorted_dir: &Path,
+    shard: usize,
+    v3_store: Option<(&Store, u32)>,
+    cancel: Option<&AtomicBool>,
+    progress: &MaterializeProgress,
+    max_fk: &AtomicU64,
+) -> Result<PackShardDone, StoreError> {
     check_cancel(cancel, "scripthash unsorted shard pack")?;
     let t0 = Instant::now();
     let t_merge = Instant::now();
-    let pack = pack_post_shard(table, unsorted_dir, shard, cancel)?;
+    let pack = pack_post_shard_with_v3(table, unsorted_dir, shard, v3_store, cancel)?;
     progress
         .merge_ns
         .fetch_add(t_merge.elapsed().as_nanos() as u64, Ordering::Relaxed);
@@ -1994,6 +2384,7 @@ pub fn pack_and_seal_unsorted_shard(
     };
     seal_shard(table, shard, pack, max_fk, progress)?;
     unlink_post_shard(unsorted_dir, shard);
+    unlink_mega_shard(unsorted_dir, shard);
     Ok(done)
 }
 
@@ -2014,6 +2405,16 @@ pub fn pack_one_extract_shard(
 pub fn materialize_sh_from_unsorted(
     table: &ScriptHashTable,
     unsorted_dir: &Path,
+    pack_workers: usize,
+    cancel: Option<&AtomicBool>,
+) -> Result<ShShardMaterialize, StoreError> {
+    materialize_sh_from_unsorted_with_v3(table, unsorted_dir, None, pack_workers, cancel)
+}
+
+fn materialize_sh_from_unsorted_with_v3(
+    table: &ScriptHashTable,
+    unsorted_dir: &Path,
+    v3_store: Option<(&Store, u32)>,
     pack_workers: usize,
     cancel: Option<&AtomicBool>,
 ) -> Result<ShShardMaterialize, StoreError> {
@@ -2058,10 +2459,11 @@ pub fn materialize_sh_from_unsorted(
         let live = &live;
         if workers <= 1 {
             for shard in jobs {
-                let d = pack_and_seal_unsorted_shard(
+                let d = pack_and_seal_unsorted_shard_with_v3(
                     table,
                     unsorted_dir,
                     shard,
+                    v3_store,
                     cancel,
                     progress,
                     max_fk,
@@ -2093,10 +2495,11 @@ pub fn materialize_sh_from_unsorted(
                     let Some(shard) = shard else {
                         break;
                     };
-                    match pack_and_seal_unsorted_shard(
+                    match pack_and_seal_unsorted_shard_with_v3(
                         table,
                         unsorted_dir,
                         shard,
+                        v3_store,
                         cancel,
                         progress,
                         max_fk,
@@ -2152,6 +2555,19 @@ pub fn materialize_sh_unsorted_from_class_a(
     pack_workers: usize,
     cancel: Option<&AtomicBool>,
 ) -> Result<ShShardMaterialize, StoreError> {
+    materialize_sh_unsorted_from_class_a_with_v3(store, None, collect_workers, pack_workers, cancel)
+}
+
+/// Like [`materialize_sh_unsorted_from_class_a`], building `ver=3` history
+/// extents and optional UTXO checkpoints directly during Pass 2 + Pack when
+/// `v3_cfg` is `Some`.
+pub fn materialize_sh_unsorted_from_class_a_with_v3(
+    store: &Store,
+    v3_cfg: Option<ShBulkV3Config>,
+    collect_workers: usize,
+    pack_workers: usize,
+    cancel: Option<&AtomicBool>,
+) -> Result<ShShardMaterialize, StoreError> {
     let table = &store.scripthash;
     let n_shards = table.head_shard_count().max(1);
     let dir = unsorted_shard_dir(store.path());
@@ -2190,19 +2606,72 @@ pub fn materialize_sh_unsorted_from_class_a(
     }
 
     let any_sealed = unsealed.len() < n_shards;
-    collect_unsorted_covering_class_a(store, &dir, n_shards, collect_workers, any_sealed, cancel)?;
-    let mat = materialize_sh_from_unsorted_from_txs(
-        table,
+    collect_unsorted_covering_txs_capped(
         &store.txs,
+        table,
         &dir,
+        n_shards,
+        collect_workers,
+        any_sealed,
+        v3_cfg.map(|c| c.last_fk),
+        cancel,
+    )?;
+    let mat = materialize_sh_from_unsorted_from_store(
+        store,
+        &dir,
+        v3_cfg,
         collect_workers,
         pack_workers,
         cancel,
     )?;
     if table.unsealed_main_shards().is_empty() {
+        clear_mega_dirs(&dir);
         clear_unsorted_shard_dir(&dir);
         ColdProgress::clear(store.path());
     }
+    Ok(mat)
+}
+
+fn materialize_sh_from_unsorted_from_store(
+    store: &Store,
+    unsorted_dir: &Path,
+    v3_cfg: Option<ShBulkV3Config>,
+    collect_workers: usize,
+    pack_workers: usize,
+    cancel: Option<&AtomicBool>,
+) -> Result<ShShardMaterialize, StoreError> {
+    let table = &store.scripthash;
+    let n_shards = table.head_shard_count().max(1);
+    seal_mphf_from_keys(table, unsorted_dir, n_shards, cancel)?;
+    let any_sealed = table.unsealed_main_shards().len() < n_shards;
+    let settled = store.txs.settled_count();
+    let keys_last =
+        unsorted_done_last_fk(unsorted_dir, n_shards).map_or(settled, |k| k.min(settled));
+    let effective_v3 = v3_cfg.filter(|cfg| {
+        if any_sealed && keys_last > cfg.last_fk {
+            rbitcoin_log::warn!(
+                "store: scripthash resume has DONE.keys={keys_last} past v3 last_fk={}; \
+                 packing remaining shards as ver=2",
+                cfg.last_fk
+            );
+            return false;
+        }
+        true
+    });
+    let v3_pair = effective_v3.map(|cfg| (store, cfg));
+    let posts = collect_posts_covering_with_v3(
+        &store.txs,
+        table,
+        unsorted_dir,
+        collect_workers,
+        any_sealed,
+        v3_pair,
+        cancel,
+    )?;
+    let v3_pack = effective_v3.map(|cfg| (store, cfg.utxo_track_max));
+    let mut mat =
+        materialize_sh_from_unsorted_with_v3(table, unsorted_dir, v3_pack, pack_workers, cancel)?;
+    mat.max_fk = posts.last_fk;
     Ok(mat)
 }
 

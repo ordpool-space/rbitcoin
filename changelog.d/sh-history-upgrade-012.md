@@ -1,0 +1,4 @@
+Added
+
+- Build `ver=3` scripthash history extents and optional `scripthash.utxo` checkpoints inline during the initial cold SH index pass (`materialize_sh_unsorted_from_class_a_with_v3`) using fixed-RAM `MegaPostBufs` (`SHMGA01\0`) and `SHKSP02\0` saturating megakey counts, keeping peak worker RAM bounded and falling back losslessly to `ver=2` when keys have `< 257` rows or out-of-order FKs.
+- Run a crash-resumable, postings-only schema `<= 31 -> 32` upgrade (`upgrade_sh_megakeys_to_v3`) inside `Phase::Indexing` before Electrum/Esplora bind (keeping `/readyz` at `503` and reporting live progress via `/progress`), leaving `scripthash.head/NN` (BDZ MPHF) and `< 257`-create keys untouched and skipping pre-0.12 out-of-order keys on `ver=2` with a warning (replaces the post-IBD background `sh_promote` pass).

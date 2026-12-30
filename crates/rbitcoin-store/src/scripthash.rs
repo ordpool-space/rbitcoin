@@ -1045,6 +1045,64 @@ pub struct PackedExtent {
     pub history: bool,
 }
 
+/// Candidate `ver=2` megakey (`Slab` with `used >= SH_MEGAKEY_MIN_FKS` or
+/// non-history `Extent`) discovered during postings-only upgrade.
+pub struct UpgradeCandidate {
+    /// `std::ptr::from_ref` of the body file storing this slab or extent tail.
+    pub body: usize,
+    pub val: ShHeadValue,
+    pub last_fk: Fk,
+    /// FK count for a slab, or byte-20 create count for an extent (`0` = recount).
+    pub creates: u32,
+}
+
+fn note_v2_megakey_candidate(
+    body: &TableFile,
+    val: ShHeadValue,
+    f: &mut impl FnMut(UpgradeCandidate) -> Result<(), StoreError>,
+) -> Result<(), StoreError> {
+    match val {
+        ShHeadValue::Extent { last_page } => {
+            let mut buf = [0u8; SH_PAGE_SIZE];
+            body.read_at(last_page, &mut buf)?;
+            let page = sh_page_as_array(&buf)?;
+            if sh_page_history_stats(page).is_some() {
+                return Ok(());
+            }
+            let creates = sh_page_extent_creates(page);
+            if creates > 0 && creates < SH_MEGAKEY_MIN_FKS {
+                return Ok(());
+            }
+            let Some(last_fk) = sh_page_last_fk(page)? else {
+                return Ok(());
+            };
+            f(UpgradeCandidate {
+                body: std::ptr::from_ref(body) as usize,
+                val,
+                last_fk,
+                creates,
+            })
+        }
+        ShHeadValue::Slab { class, used, off } if u32::from(used) >= SH_MEGAKEY_MIN_FKS => {
+            let need = slab_bytes(class) as usize;
+            let mut buf = vec![0u8; need];
+            body.read_at(off, &mut buf)?;
+            let mut fks = Vec::with_capacity(usize::from(used));
+            decode_slab_payload_into(&buf, &mut fks)?;
+            let Some(&last_fk) = fks.last() else {
+                return Ok(());
+            };
+            f(UpgradeCandidate {
+                body: std::ptr::from_ref(body) as usize,
+                val,
+                last_fk,
+                creates: u32::from(used),
+            })
+        }
+        _ => Ok(()),
+    }
+}
+
 fn note_packed_extent(
     body: &TableFile,
     val: ShHeadValue,
@@ -2915,7 +2973,7 @@ impl ScriptHashTable {
 
     /// Create and durably sync `scripthash.utxo` before any `ver=3` page is
     /// written.
-    fn ensure_utxo_side(&self) -> Result<(), StoreError> {
+    pub(crate) fn ensure_utxo_side(&self) -> Result<(), StoreError> {
         let mut slot = self.utxo_side.lock().unwrap();
         if slot.is_some() {
             return Ok(());
@@ -3044,6 +3102,61 @@ impl ScriptHashTable {
             }
         }
         Ok(())
+    }
+
+    /// All `ver=2` megakey candidates (`Extent` with `!history` and `Slab`
+    /// with `used >= SH_MEGAKEY_MIN_FKS`) across main shards, L1, L0, and ingest.
+    pub fn for_each_v2_megakey_candidates(
+        &self,
+        mut f: impl FnMut(UpgradeCandidate) -> Result<(), StoreError>,
+    ) -> Result<(), StoreError> {
+        for (si, slot) in self.sorted_main.iter().enumerate() {
+            let g = slot.read().unwrap();
+            let Some(h) = g.as_ref() else {
+                continue;
+            };
+            let body = &self.bodies[si];
+            h.for_each_occupied(|_key, val| note_v2_megakey_candidate(body, val, &mut f))?;
+        }
+        let ovf_body = self.ovf_file();
+        {
+            let g = self.ovf_l1.lock().unwrap();
+            if let Some(l1) = g.as_ref() {
+                l1.head.for_each_occupied(|_key, val| {
+                    note_v2_megakey_candidate(ovf_body, val, &mut f)
+                })?;
+            }
+        }
+        {
+            let g = self.ingest.lock().unwrap();
+            if let Some(h) = g.as_ref() {
+                h.for_each_occupied(|_key, val| note_v2_megakey_candidate(ovf_body, val, &mut f))?;
+            }
+        }
+        {
+            let g = self.sealed_ovf.lock().unwrap();
+            for h in g.iter() {
+                h.for_each_occupied(|_key, val| note_v2_megakey_candidate(ovf_body, val, &mut f))?;
+            }
+        }
+        Ok(())
+    }
+
+    /// True when `key`'s winning head entry matches `cand` (filters out
+    /// shadowed older overflow/main entries).
+    pub fn same_upgrade_candidate(
+        &self,
+        key: &[u8; 32],
+        cand: &UpgradeCandidate,
+    ) -> Result<bool, StoreError> {
+        let Some((val, home)) = self.locate_head(key)? else {
+            return Ok(false);
+        };
+        if val != cand.val {
+            return Ok(false);
+        }
+        let body = self.body_for(key, KeyHome::from(home));
+        Ok(std::ptr::from_ref(body) as usize == cand.body)
     }
 
     /// True when `key` names this packed extent's tail on the same body file.
@@ -5519,6 +5632,18 @@ impl ScriptHashTable {
             });
         }
         self.clear_published(slot.dirty_gen)
+    }
+
+    /// Immediately reclaim a freshly allocated `scripthash.utxo` slab that no
+    /// durable head ever named (e.g. a failed chunked upgrade batch).
+    pub(crate) fn free_unreferenced_utxo_slab(&self, class: u8, off: u64) {
+        let _ = self.free_retired_utxo(&RetiredUtxoSlab {
+            class,
+            off,
+            side_file: true,
+            body: 0,
+            epoch: None,
+        });
     }
 
     fn mark_dirty_gen(&self) -> Result<u64, StoreError> {

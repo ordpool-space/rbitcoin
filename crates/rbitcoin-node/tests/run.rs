@@ -2581,6 +2581,39 @@ fn enter_tip_mode_does_not_ready_electrum_when_inclusion_lags() {
     );
 }
 
+#[test]
+fn enter_tip_mode_cold_resume_clears_v3_upgrade_marker() {
+    use rbitcoin_query::testutil::{fixture_header, fixture_pay, FixtureChain, SH_HEAVY_SCRIPT};
+    let dir = scratch("tip-cold-v3-resume");
+    let q = Query::open_or_create_tiny(dir.path()).unwrap();
+    q.enter_direct_index_mode_sh(true).unwrap();
+    let txs = vec![fixture_pay(1000, SH_HEAVY_SCRIPT)];
+    let hdr = fixture_header(0, 0, Fk::NULL, None, &txs);
+    q.connect_block(Height(0), &hdr, &txs).unwrap();
+    // Simulate a partial schema <= 31 index: one live create prevents
+    // `reinit_empty_for_cold_materialize` from clearing the marker, while
+    // unpacked shard 0 keeps `enter_tip_mode` on the cold branch.
+    q.store()
+        .scripthash
+        .put_create_batch_append(&[rbitcoin_store::ScriptHashRecord::from_fk(
+            rbitcoin_store::script_hash(SH_HEAVY_SCRIPT),
+            Fk(1),
+        )])
+        .unwrap();
+    rbitcoin_store::scripthash::mark_sh_v3_upgrade(dir.path()).unwrap();
+    assert!(rbitcoin_store::sh_v3_upgrade_needed(dir.path()).unwrap());
+    assert!(!q.store().scripthash.has_durable_index());
+    assert!(q.store().scripthash.entry_count() > 0);
+
+    let gates = enter_tip_mode(&q, None, true);
+    assert!(gates.tip_follow_ready);
+    assert!(
+        gates.sh_tip_ready,
+        "cold resume must run v3 upgrade check before reporting tip-ready"
+    );
+    assert!(!rbitcoin_store::sh_v3_upgrade_needed(dir.path()).unwrap());
+}
+
 /// A tip-mode query whose heavy key was torn and then degraded by an append.
 fn degraded_heavy_query(label: &str) -> (rbitcoin_query::testutil::TempDir, Arc<Query>, [u8; 32]) {
     let (dir, q, key) = rbitcoin_query::testutil::heavy_sh_extent_query(label, 0);
