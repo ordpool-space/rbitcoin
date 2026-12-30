@@ -875,6 +875,7 @@ With a `limit`, a page of more than 25 confirmed full transactions holds at most
 Rows of one block follow their position in the block, as in mempool/electrs (`TxHistoryKey.tx_position`): last first with `desc`, on the `POST` routes too.
 With `order=asc` a txid confirmed twice (BIP30, two on mainnet) has a row for each; as a cursor it stands for the later one, so a walk ends, and a page that ends at the first passes over the rows between the two. The same applies to `/utxo?after_txid=&after_vout=`.
 Anything else is **400** `limit must be an integer from 1 to <max>` or `order must be asc or desc`.
+`?offset=N` (an extension; not in Esplora) on `/txs/chain` without a cursor starts the page after the first N rows of its order; past the end the page is empty. A script with a stored history list skips by list page, without loading the skipped transactions; any other script reads its whole history, so its page takes `--max-sh-creates` whatever its `limit`. Rows move when a block adds one, so a walk that must not repeat or miss a row uses the cursor. Anything but an integer from 0 to 4294967295 is **400**, and so are `offset` beside a cursor and `offset` on `/txs` and `/txs/summary`.
 On `/txs`, `order=asc` pages the confirmed history only (the mempool rows are on `/txs/mempool`), and with `order=desc` `limit` sets the confirmed part; the mempool part stays up to 50.
 A longer `limit` does not lift `--max-sh-creates`.
 `POST /addresses/txs` and `POST /scripthashes/txs` (and `/txs/summary`) take a JSON array (max **300**; over → **422** `body too long`).

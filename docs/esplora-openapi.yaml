@@ -680,6 +680,7 @@ paths:
         - { $ref: "#/components/parameters/AsOf" }
         - { $ref: "#/components/parameters/LimitTxs" }
         - { $ref: "#/components/parameters/Order" }
+        - { $ref: "#/components/parameters/Offset" }
       responses:
         "200": { $ref: "#/components/responses/TxList" }
         "400": { $ref: "#/components/responses/BadRequest" }
@@ -712,6 +713,7 @@ paths:
         - { $ref: "#/components/parameters/AsOf" }
         - { $ref: "#/components/parameters/LimitTxs" }
         - { $ref: "#/components/parameters/Order" }
+        - { $ref: "#/components/parameters/Offset" }
       responses:
         "200": { $ref: "#/components/responses/TxList" }
         "400": { $ref: "#/components/responses/BadRequest" }
@@ -1393,6 +1395,12 @@ components:
       required: false
       description: "`desc` is newest first; `asc` is oldest first, its exact reverse (rbitcoin extension). Rows of one block follow their position in the block. A cursor gives the rows after that tx in this order. With `asc` a txid confirmed twice (BIP30) has a row for each; as a cursor it stands for the later one, so a page that ends at the first passes over the rows between the two. Anything else is 400."
       schema: { type: string, enum: [asc, desc], default: desc }
+    Offset:
+      name: offset
+      in: query
+      required: false
+      description: Rows of the page's order to skip before it (rbitcoin extension). Past the end the page is empty. Not with a cursor, and only on `/txs/chain`; both are 400.
+      schema: { type: integer, minimum: 0, maximum: 4294967295, default: 0 }
     MaxTxs:
       name: max_txs
       in: query

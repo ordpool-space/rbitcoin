@@ -2035,7 +2035,7 @@ pub async fn scripthash_txs_chain(
     AxumQuery(pq): AxumQuery<PageParams>,
     JoinClient(client): JoinClient,
 ) -> Response {
-    let spec = match parse_chain_params(&pq, &q) {
+    let spec = match parse_chain_params(&pq, &q, false) {
         Ok(v) => v,
         Err(r) => return r,
     };
@@ -2050,7 +2050,7 @@ pub async fn scripthash_txs_chain_cursor(
     AxumQuery(pq): AxumQuery<PageParams>,
     JoinClient(client): JoinClient,
 ) -> Response {
-    let spec = match parse_chain_params(&pq, &q) {
+    let spec = match parse_chain_params(&pq, &q, true) {
         Ok(v) => v,
         Err(r) => return r,
     };
@@ -2072,7 +2072,7 @@ pub async fn address_txs_chain(
     AxumQuery(pq): AxumQuery<PageParams>,
     JoinClient(client): JoinClient,
 ) -> Response {
-    let spec = match parse_chain_params(&pq, &q) {
+    let spec = match parse_chain_params(&pq, &q, false) {
         Ok(v) => v,
         Err(r) => return r,
     };
@@ -2092,7 +2092,7 @@ pub async fn address_txs_chain_cursor(
     AxumQuery(pq): AxumQuery<PageParams>,
     JoinClient(client): JoinClient,
 ) -> Response {
-    let spec = match parse_chain_params(&pq, &q) {
+    let spec = match parse_chain_params(&pq, &q, true) {
         Ok(v) => v,
         Err(r) => return r,
     };
@@ -2374,21 +2374,21 @@ pub fn chain_page_sh(
     asof: Option<[u8; 32]>,
     client: Option<&str>,
 ) -> Response {
-    confirmed_page(st, sh, &spec.filter(after), spec.limit, asof, client)
+    confirmed_page(st, sh, &spec.filter(after), spec, asof, client)
 }
 
-/// The script's confirmed page of `filter`, no mempool rows. `limit` is the
+/// The script's confirmed page of `filter`, no mempool rows. `spec` is the
 /// client's own.
 fn confirmed_page(
     st: &AppState,
     sh: &[u8; 32],
     filter: &HistoryFilter,
-    limit: Option<usize>,
+    spec: PageSpec,
     asof: Option<[u8; 32]>,
     client: Option<&str>,
 ) -> Response {
     let read = joined_with(st, None, ChainViewKind::ScriptHash, asof, |read| {
-        history_page(st, read, sh, filter, limit, &[], client)
+        history_page(st, read, sh, filter, spec, &[], client)
     });
     history_reply(read)
 }
@@ -2417,10 +2417,11 @@ fn history_page(
     read: &JoinedRead<'_>,
     sh: &[u8; 32],
     filter: &HistoryFilter,
-    limit: Option<usize>,
+    spec: PageSpec,
     pooled: &[([u8; 32], i64)],
     client: Option<&str>,
 ) -> Result<HistoryPage, rbitcoin_query::QueryError> {
+    let limit = spec.limit;
     // Rendered on the pinned view, so a row that a block confirmed since the
     // pool was read is only on the chain page.
     let view = read.pin(ChainViewKind::ScriptHash)?;
@@ -2440,8 +2441,16 @@ fn history_page(
         read,
         sh,
         client,
-        |q, view| q.scripthash_history_filtered_in(sh, filter, view),
-        |q, slot, view| q.scripthash_history_filtered_slot_in(sh, filter, slot, view),
+        |q, view| {
+            offset_page(q, sh, filter, spec.offset, view, |filter| {
+                q.scripthash_history_filtered_in(sh, filter, view)
+            })
+        },
+        |q, slot, view| {
+            offset_page(q, sh, filter, spec.offset, view, |filter| {
+                q.scripthash_history_filtered_slot_in(sh, filter, slot, view)
+            })
+        },
         cursor_page(filter.after_txid),
     )?;
     let Some(mut items) = rows_or_cursor_missing(page) else {
@@ -2462,6 +2471,43 @@ fn history_page(
         }
         None => HistoryPage::TooLarge,
     })
+}
+
+/// The page of `filter` that starts at row `offset` of its order. A key with a
+/// history list seeks it, any other key reads its whole history through `read`
+/// and so takes `--max-sh-creates`.
+fn offset_page(
+    q: &Query,
+    sh: &[u8; 32],
+    filter: &HistoryFilter,
+    offset: usize,
+    view: &ChainView,
+    read: impl FnOnce(
+        &HistoryFilter,
+    ) -> Result<
+        rbitcoin_query::FilteredHistory<rbitcoin_query::ScriptHashHistoryItem>,
+        rbitcoin_query::QueryError,
+    >,
+) -> Result<
+    rbitcoin_query::FilteredHistory<rbitcoin_query::ScriptHashHistoryItem>,
+    rbitcoin_query::QueryError,
+> {
+    if offset == 0 {
+        return read(filter);
+    }
+    if let Some(rows) = q.scripthash_history_offset_in(sh, filter, offset, view)? {
+        return Ok(rbitcoin_query::FilteredHistory {
+            rows,
+            cursor_missing: false,
+        });
+    }
+    let mut page = read(&HistoryFilter {
+        limit: None,
+        ..filter.clone()
+    })?;
+    page.rows.drain(..offset.min(page.rows.len()));
+    page.rows.truncate(filter.limit.unwrap_or(usize::MAX));
+    Ok(page)
 }
 
 enum HistoryPage {
@@ -2494,7 +2540,7 @@ pub fn combined_txs(
     if spec.asc {
         let mut filter = spec.filter(after);
         filter.limit = Some(spec.limit.unwrap_or(TXS_PAGE));
-        return confirmed_page(st, sh, &filter, spec.limit, asof, client);
+        return confirmed_page(st, sh, &filter, spec, asof, client);
     }
     let read = joined(st, ChainViewKind::ScriptHash, asof, |read| {
         if !cursor_is_known(read, after)? {
@@ -2504,7 +2550,7 @@ pub fn combined_txs(
         let mempool = mempool_page(read, &[*sh], after)?;
         let mut filter = spec.filter(mempool.chain_after);
         filter.limit = Some(spec.limit.unwrap_or(TXS_PAGE));
-        history_page(st, read, sh, &filter, spec.limit, &mempool.entries, client)
+        history_page(st, read, sh, &filter, spec, &mempool.entries, client)
     });
     history_reply(read)
 }
@@ -3584,6 +3630,7 @@ pub fn mempool_txs_for_sh(st: &AppState, sh: &[u8; 32]) -> Response {
 pub struct PageParams {
     pub limit: Option<String>,
     pub order: Option<String>,
+    pub offset: Option<String>,
 }
 
 /// Largest `limit` of the full-transaction pages (`/txs`, `/txs/chain`):
@@ -3622,6 +3669,8 @@ pub struct PageSpec {
     /// Oldest first (height, then position in the block): the exact reverse of
     /// the default newest first.
     pub asc: bool,
+    /// Rows before the page in its order, on `/txs/chain` without a cursor.
+    pub offset: usize,
 }
 
 impl PageSpec {
@@ -3639,10 +3688,14 @@ impl PageSpec {
 }
 
 /// 400 for a `limit` outside 1 to `max` or not a decimal integer, and for
-/// an `order` other than `asc` or `desc`.
+/// an `order` other than `asc` or `desc`, and for an `offset`, which only
+/// `/txs/chain` takes.
 #[allow(clippy::result_large_err)] // axum Response
 #[doc(hidden)]
 pub fn parse_page_params(q: &PageParams, max: usize) -> Result<PageSpec, Response> {
+    if q.offset.is_some() {
+        return Err(bad_request("offset is supported on /txs/chain only"));
+    }
     let limit = match q.limit.as_deref() {
         None => None,
         Some(s) => match s.parse::<usize>() {
@@ -3661,21 +3714,44 @@ pub fn parse_page_params(q: &PageParams, max: usize) -> Result<PageSpec, Respons
         Some("asc") => true,
         Some(_) => return Err(bad_request("order must be asc or desc")),
     };
-    Ok(PageSpec { limit, asc })
+    Ok(PageSpec {
+        limit,
+        asc,
+        offset: 0,
+    })
 }
 
 /// [`parse_page_params`] of `/txs/chain`. Its cursor is in the path:
 /// `after_txid`, the cursor of `/txs` and `/txs/summary`, is a 400 here, as
 /// every page of a walk that sends it would otherwise be the first one. An
-/// empty value is omitted, as on those routes.
+/// empty value is omitted, as on those routes. `offset` starts the page at a
+/// row number, so it is a 400 beside a `cursor`.
 #[allow(clippy::result_large_err)] // axum Response
-fn parse_chain_params(q: &PageParams, after: &AfterTxidQuery) -> Result<PageSpec, Response> {
+fn parse_chain_params(
+    q: &PageParams,
+    after: &AfterTxidQuery,
+    cursor: bool,
+) -> Result<PageSpec, Response> {
     if after.after_txid.as_deref().is_some_and(|s| !s.is_empty()) {
         return Err(bad_request(
             "after_txid is not a parameter of /txs/chain; use /txs/chain/:last_seen_txid",
         ));
     }
-    parse_page_params(q, HISTORY_TXS_MAX_LIMIT)
+    let mut q = q.clone();
+    let offset = match q.offset.take().as_deref() {
+        None => 0,
+        Some(_) if cursor => return Err(bad_request("offset does not combine with a cursor")),
+        Some(s) => match s.parse::<u32>() {
+            Ok(n) if s.bytes().all(|b| b.is_ascii_digit()) => n as usize,
+            _ => {
+                return Err(bad_request(
+                    "offset must be an integer from 0 to 4294967295",
+                ))
+            }
+        },
+    };
+    let spec = parse_page_params(&q, HISTORY_TXS_MAX_LIMIT)?;
+    Ok(PageSpec { offset, ..spec })
 }
 
 #[derive(Deserialize, Default, Clone)]
