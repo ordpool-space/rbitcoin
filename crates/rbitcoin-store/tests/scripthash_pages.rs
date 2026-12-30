@@ -332,6 +332,241 @@ fn sh_page_corrupt_order_null_and_flagged_fks() {
     assert_eq!((next, ents), (0, vec![Fk(42)]));
 }
 
+fn sample_stats() -> ShHistoryStats {
+    ShHistoryStats {
+        tx_count: 400,
+        funded_txo_count: 250,
+        funded_txo_sum: 9_000_000,
+        spent_txo_count: 240,
+        spent_txo_sum: 8_000_000,
+    }
+}
+
+#[test]
+fn sh_page_ver3_history_roundtrip_keeps_ver2() {
+    assert_eq!(SH_PAGE_HISTORY_VER, 3);
+    assert_eq!(SH_PAGE_HISTORY_HEADER_LEN, 88);
+    assert_eq!(SH_PAGE_HISTORY_STREAM_MAX, SH_PAGE_SIZE - 88);
+
+    let ents: Vec<_> = (1u64..=3).map(Fk).collect();
+    let stats = sample_stats();
+    let mut page = [0u8; SH_PAGE_SIZE];
+    sh_page_pack_history_last_fks(&mut page, &raw(&ents), 4096, 2, 0, &stats).unwrap();
+    assert_eq!(page[SH_PAGE_OFF_VER], SH_PAGE_HISTORY_VER);
+    assert_eq!(sh_page_stream_off(&page), SH_PAGE_HISTORY_HEADER_LEN);
+    assert!(sh_page_checkpoint_is_none(&page));
+    assert_eq!(sh_page_extent(&page).unwrap(), Some((4096, 2)));
+    assert_eq!(sh_page_entries(&page).unwrap(), ents);
+    assert_eq!(sh_page_history_stats(&page), Some(stats));
+    assert_eq!(sh_page_next(&page).unwrap(), 0);
+    assert_eq!(sh_page_first_off(&page).unwrap(), 4096);
+    // The create counter stays in the ver=2 prefix. Stats do not replace it.
+    sh_page_set_extent_creates(&mut page, 17);
+    assert_eq!(page[SH_PAGE_OFF_VER], SH_PAGE_HISTORY_VER);
+    assert_eq!(sh_page_extent_creates(&page), 17);
+    assert_eq!(sh_page_history_stats(&page), Some(stats));
+
+    let mut tailed = [0u8; SH_PAGE_SIZE];
+    sh_page_pack_history_last_fks(&mut tailed, &raw(&ents), 4096, 2, 12288, &stats).unwrap();
+    assert_eq!(sh_page_next(&tailed).unwrap(), 12288);
+    assert_eq!(sh_page_history_stats(&tailed), Some(stats));
+    assert!(sh_page_checkpoint_is_none(&tailed));
+
+    let mut plain = [0u8; SH_PAGE_SIZE];
+    sh_page_pack_extent_last_fks(&mut plain, &raw(&ents), 4096, 1, 0).unwrap();
+    assert_eq!(sh_page_history_stats(&plain), None);
+    sh_page_set_extent_creates(&mut plain, 9);
+    assert_eq!(plain[SH_PAGE_OFF_VER], SH_PAGE_EXTENT_VER);
+    assert_eq!(sh_page_extent_creates(&plain), 9);
+}
+
+#[test]
+fn sh_page_carry_checkpoint_names_the_old_last_page() {
+    let stats = sample_stats();
+    let ents: Vec<_> = (1u64..=2).map(Fk).collect();
+    let mut from = [0u8; SH_PAGE_SIZE];
+    sh_page_pack_history_last_fks(&mut from, &raw(&ents), 4096, 1, 0, &stats).unwrap();
+    let mut none_dest = [0u8; SH_PAGE_SIZE];
+    sh_page_carry_checkpoint(&mut none_dest, &from, 4096);
+    assert!(sh_page_checkpoint_is_none(&none_dest));
+
+    from[SH_PAGE_OFF_UTXO_CKPT_HEIGHT..SH_PAGE_OFF_UTXO_CKPT_HEIGHT + 4]
+        .copy_from_slice(&7u32.to_le_bytes());
+    from[SH_PAGE_OFF_UTXO_CKPT_FK..SH_PAGE_OFF_UTXO_CKPT_FK + 8]
+        .copy_from_slice(&99u64.to_le_bytes());
+    let mut spilled = [0u8; SH_PAGE_SIZE];
+    sh_page_pack_history_last_fks(&mut spilled, &raw(&ents), 8192, 2, 0, &stats).unwrap();
+    sh_page_carry_checkpoint(&mut spilled, &from, 4096);
+    assert_eq!(
+        u64::from_le_bytes(spilled[80..88].try_into().unwrap()),
+        4096
+    );
+    assert_eq!(u64::from_le_bytes(spilled[60..68].try_into().unwrap()), 99);
+    assert_eq!(u32::from_le_bytes(spilled[68..72].try_into().unwrap()), 7);
+    assert_eq!(sh_page_entries(&spilled).unwrap(), ents);
+}
+
+#[test]
+fn sh_page_ver3_relocates_ver2_stream_and_refuses_a_tight_page() {
+    let ents: Vec<_> = (1u64..=3).map(Fk).collect();
+    let stats = sample_stats();
+    let mut extent = [0u8; SH_PAGE_SIZE];
+    sh_page_pack_extent_last_fks(&mut extent, &raw(&ents), 8192, 4, 0).unwrap();
+    assert_eq!(sh_page_stream_off(&extent), SH_PAGE_EXTENT_HEADER_LEN);
+    let before = extent;
+    sh_page_set_history(&mut extent, &stats).unwrap();
+    assert_eq!(extent[SH_PAGE_OFF_VER], SH_PAGE_HISTORY_VER);
+    assert_eq!(sh_page_entries(&extent).unwrap(), ents);
+    assert_eq!(sh_page_history_stats(&extent), Some(stats));
+    assert!(sh_page_checkpoint_is_none(&extent));
+    assert_eq!(sh_page_extent(&extent).unwrap(), Some((8192, 4)));
+    assert_ne!(extent, before);
+
+    let mut replaced = stats;
+    replaced.funded_txo_sum = 1;
+    replaced.tx_count = 7;
+    sh_page_set_history(&mut extent, &replaced).unwrap();
+    assert_eq!(sh_page_entries(&extent).unwrap(), ents);
+    assert_eq!(sh_page_history_stats(&extent).unwrap().tx_count, 7);
+    assert_eq!(sh_page_history_stats(&extent).unwrap().funded_txo_sum, 1);
+
+    sh_page_set_extent(&mut extent, 12288, 5).unwrap();
+    assert_eq!(extent[SH_PAGE_OFF_VER], SH_PAGE_HISTORY_VER);
+    assert_eq!(sh_page_extent(&extent).unwrap(), Some((12288, 5)));
+    assert_eq!(sh_page_history_stats(&extent).unwrap().funded_txo_sum, 1);
+
+    let mut delta = [0u8; SH_PAGE_SIZE];
+    sh_page_pack_fks(&mut delta, &raw(&ents), 0).unwrap();
+    assert!(sh_page_set_history(&mut delta, &stats).is_err());
+    assert_eq!(delta[SH_PAGE_OFF_VER], SH_PAGE_DELTA_VER);
+    assert_eq!(sh_page_entries(&delta).unwrap(), ents);
+
+    let fat: Vec<u64> = (1..=(SH_PAGE_HISTORY_STREAM_MAX as u64 + 8)).collect();
+    let mut fat_page = [0u8; SH_PAGE_SIZE];
+    sh_page_pack_extent_last_fks(&mut fat_page, &fat, 4096, 1, 0).unwrap();
+    let fat_before = fat_page;
+    match sh_page_set_history(&mut fat_page, &stats) {
+        Err(StoreError::Corrupt(m)) => assert!(m.contains("exceed page capacity"), "{m}"),
+        other => panic!("expected capacity Corrupt, got {other:?}"),
+    }
+    assert_eq!(fat_page, fat_before);
+    match sh_page_pack_history_last_fks(&mut fat_page, &fat, 4096, 1, 0, &stats) {
+        Err(StoreError::Corrupt(m)) => assert!(m.contains("exceed page capacity"), "{m}"),
+        other => panic!("expected capacity Corrupt, got {other:?}"),
+    }
+    assert_eq!(fat_page, fat_before);
+}
+
+#[test]
+fn sh_page_ver3_append_bumps_tx_count_and_add_stats_skips_it() {
+    let ents: Vec<_> = (1u64..=3).map(Fk).collect();
+    let stats = sample_stats();
+    let mut grew = [0u8; SH_PAGE_SIZE];
+    sh_page_pack_history_last_fks(&mut grew, &raw(&ents), 4096, 1, 0, &stats).unwrap();
+    assert!(sh_page_try_append(&mut grew, Fk(4)).unwrap());
+    assert_eq!(grew[SH_PAGE_OFF_VER], SH_PAGE_HISTORY_VER);
+    assert_eq!(
+        sh_page_entries(&grew).unwrap(),
+        vec![Fk(1), Fk(2), Fk(3), Fk(4)]
+    );
+    let after = sh_page_history_stats(&grew).unwrap();
+    assert_eq!(after.tx_count, stats.tx_count + 1);
+    assert_eq!(after.funded_txo_sum, stats.funded_txo_sum);
+    assert_eq!(after.spent_txo_sum, stats.spent_txo_sum);
+
+    let mut full = [0u8; SH_PAGE_SIZE];
+    sh_page_init_empty(&mut full);
+    sh_page_set_extent(&mut full, 4096, 1).unwrap();
+    sh_page_set_history(&mut full, &stats).unwrap();
+    let mut n = 1u64;
+    while sh_page_try_append(&mut full, Fk(n)).unwrap() {
+        n += 1;
+    }
+    let frozen = sh_page_history_stats(&full).unwrap();
+    let frozen_n = sh_page_n_fks(&full).unwrap();
+    assert!(!sh_page_try_append(&mut full, Fk(n)).unwrap());
+    assert_eq!(sh_page_history_stats(&full).unwrap(), frozen);
+    assert_eq!(sh_page_n_fks(&full).unwrap(), frozen_n);
+    assert!(frozen.tx_count > stats.tx_count);
+
+    let delta = ShHistoryStats {
+        tx_count: 99,
+        funded_txo_count: 2,
+        funded_txo_sum: 50,
+        spent_txo_count: 1,
+        spent_txo_sum: -10,
+    };
+    sh_page_add_stats(&mut full, &delta).unwrap();
+    let summed = sh_page_history_stats(&full).unwrap();
+    assert_eq!(summed.tx_count, frozen.tx_count);
+    assert_eq!(summed.funded_txo_count, frozen.funded_txo_count + 2);
+    assert_eq!(summed.funded_txo_sum, frozen.funded_txo_sum + 50);
+    assert_eq!(summed.spent_txo_count, frozen.spent_txo_count + 1);
+    assert_eq!(summed.spent_txo_sum, frozen.spent_txo_sum - 10);
+    let mut plain_add = [0u8; SH_PAGE_SIZE];
+    sh_page_pack_extent_last_fks(&mut plain_add, &[1], 4096, 1, 0).unwrap();
+    assert!(sh_page_add_stats(&mut plain_add, &delta).is_err());
+    assert_eq!(plain_add[SH_PAGE_OFF_VER], SH_PAGE_EXTENT_VER);
+
+    let overflow = ShHistoryStats {
+        tx_count: 1,
+        funded_txo_count: u32::MAX,
+        funded_txo_sum: i64::MAX,
+        spent_txo_count: 0,
+        spent_txo_sum: i64::MIN,
+    };
+    sh_page_set_history(&mut full, &overflow).unwrap();
+    let bump = ShHistoryStats {
+        tx_count: 0,
+        funded_txo_count: 1,
+        funded_txo_sum: 0,
+        spent_txo_count: 0,
+        spent_txo_sum: 0,
+    };
+    match sh_page_add_stats(&mut full, &bump) {
+        Err(StoreError::Corrupt(m)) => assert!(m.contains("stat overflow"), "{m}"),
+        other => panic!("expected stat overflow, got {other:?}"),
+    }
+    assert_eq!(sh_page_history_stats(&full).unwrap(), overflow);
+}
+
+#[test]
+fn sh_page_ver3_chunk_ranges_fit_the_shorter_stream() {
+    let stats = sample_stats();
+    let n_hist = SH_PAGE_HISTORY_STREAM_MAX + 8;
+    let hist_fks: Vec<Fk> = (1..=n_hist as u64).map(Fk).collect();
+    let hist_chunks = sh_page_chunk_ranges_history(&hist_fks).unwrap();
+    assert!(hist_chunks.len() >= 2, "{hist_chunks:?}");
+    let (start, end) = *hist_chunks.last().unwrap();
+    assert!(end - start <= SH_PAGE_HISTORY_STREAM_MAX);
+    let ext_chunks = sh_page_chunk_ranges(&hist_fks).unwrap();
+    let (ext_start, ext_end) = *ext_chunks.last().unwrap();
+    assert!(ext_end - ext_start <= SH_PAGE_EXTENT_STREAM_MAX);
+    assert!(end - start < ext_end - ext_start || hist_chunks.len() > ext_chunks.len());
+    let mut packed = Vec::new();
+    let n_pages = hist_chunks.len() as u32;
+    for (pi, &(s, e)) in hist_chunks.iter().enumerate() {
+        let mut chunk = [0u8; SH_PAGE_SIZE];
+        if pi + 1 == hist_chunks.len() {
+            sh_page_pack_history_last_fks(
+                &mut chunk,
+                &raw(&hist_fks[s..e]),
+                4096,
+                n_pages,
+                0,
+                &stats,
+            )
+            .unwrap();
+            assert_eq!(chunk[SH_PAGE_OFF_VER], SH_PAGE_HISTORY_VER);
+        } else {
+            let next = 4096 + ((pi as u64) + 1) * (SH_PAGE_SIZE as u64);
+            sh_page_pack_fks(&mut chunk, &raw(&hist_fks[s..e]), next).unwrap();
+        }
+        packed.extend(sh_page_entries(&chunk).unwrap());
+    }
+    assert_eq!(packed, hist_fks);
+}
+
 fn five_slab(
     tag: u8,
 ) -> (

@@ -1,7 +1,7 @@
 # Schema history
 
 Historic on-disk layouts for the rbitcoin chain store.  
-**Current layout:** [`SCHEMA.md`](./SCHEMA.md) (`SCHEMA_VERSION = 31`).
+**Current layout:** [`SCHEMA.md`](./SCHEMA.md) (`SCHEMA_VERSION = 32`).
 
 Until 1.0 there is **no in-place migration**: a new major layout generally means wipe the store and redo IBD. This file is for archaeology, code archaeology, and understanding why the current design looks the way it does.
 
@@ -13,7 +13,8 @@ Versions below are listed **newest → oldest** after the summary table.
 
 | Version | Headline change | Still in current tree as… |
 |--------:|-----------------|---------------------------|
-| **31** | A page-guard mark may exist under `store/guard/`. No table rewrite; new sealed SH `.mphf` and ingest `ScriptHashHead` files append an optional 24 B `SHMX` SipHash footer, and new `SortedHead` / `multi/NN.fuse8` filters write `BF8R` v3 with the `SHMX` footer inside `body_len` (legacy files soft-open with a `warn!`). Open rewrites 22–30 `meta` to 31. A 30 binary refuses 31 `meta`. | **Current** |
+| **32** | `ver=3` scripthash history pages (88 B header with `utxo_ckpt_page` at bytes 80..88, 4008 B stream cap) and `scripthash.utxo` side-file slabs (classes `8..=24`) for UTXO checkpoints. No Class A rewrite; existing `ver=2` megakeys promote in background under `--sh-index`. Open rewrites 22–31 `meta` to 32. A 31 binary refuses 32 `meta`. | **Current** |
+| **31** | A page-guard mark may exist under `store/guard/`. No table rewrite; new sealed SH `.mphf` and ingest `ScriptHashHead` files append an optional 24 B `SHMX` SipHash footer, and new `SortedHead` / `multi/NN.fuse8` filters write `BF8R` v3 with the `SHMX` footer inside `body_len` (legacy files soft-open with a `warn!`). Open rewrites 22–30 `meta` to 31. A 30 binary refuses 31 `meta`. | superseded by 32 |
 | **30** | `spent.delta/` records every spend: segments of page records, a directory base plus a log, and a commit. `spent.body` is sparse; only a fold writes it. Open adopts a 29 `spent.body` as the first delta generation; no release wrote a page log, and a committed leftover is refused rather than dropped. A 29 binary refuses 30 `meta`. | superseded by 31 |
 | **29** | Each `spend.pages` record names the generation file that holds that image. An unchanged page stays in the older file. A 28 binary would read every offset as the newest file, so it refuses 29 `meta`. Open rewrites 22–28 `meta` to 29. | superseded by 30 |
 | **28** | `meta` only. A 27 binary does not read `spend.pages` and would hide spends it wrote into `spent.body` under a live log, so it refuses 28 `meta`. A 28 binary rewrote 22–27 `meta` to 28. | Prior |
@@ -44,6 +45,10 @@ Versions below are listed **newest → oldest** after the summary table.
 | **≤3** | Early mmap store; fat heads; mixed prev encoding | Mostly gone |
 
 ---
+
+## v32 (scripthash `ver=3` history pages and `scripthash.utxo` side file)
+
+Adds `ver=3` scripthash history extent pages (88 B header with `utxo_ckpt_page` at bytes 80..88 and 4008 B stream cap) and `store/scripthash.utxo` side-file slabs (classes `8..=24`) for large UTXO checkpoints. Open rewrites 22–31 `meta` to 32 with no Class A rewrite; a new store is created at 32. Existing `ver=2` megakeys remain readable and are promoted in the background under `--sh-index`. A 31 binary refuses 32 `meta`, so it never opens a store that may contain `ver=3` pages or `scripthash.utxo`.
 
 ## v31 (page-guard marks)
 

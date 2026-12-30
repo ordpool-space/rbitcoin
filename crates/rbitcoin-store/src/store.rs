@@ -2362,6 +2362,144 @@ impl Store {
         Ok(out)
     }
 
+    /// Read the active confirmed spender (at or below `through_h`, with
+    /// `spending_fk <= last_fk`) for every output in a contiguous create-FK
+    /// span `first..=last`. Checks `spend_pages` delta first, then coalesces
+    /// `spent.body` reads via `with_bytes_at_pread` only for `None` slots (so a
+    /// concurrent spend-sync fold cannot hide a spend), and falls back to
+    /// `spenders_create` only for `MULTI_SPENDER` slots.
+    pub fn read_active_spenders_in_fk_span(
+        &self,
+        first: u64,
+        last: u64,
+        through_h: u32,
+        last_fk: u64,
+    ) -> Result<ActiveSpendersSpan, StoreError> {
+        if last < first {
+            return Ok(Vec::new());
+        }
+        let fks: Vec<Fk> = (first..=last).map(Fk).collect();
+        let locs = self.txs.create_loc_range_batch(&fks)?;
+        let mut out: ActiveSpendersSpan = Vec::with_capacity(locs.len());
+        let mut ranges: Vec<(u64, u64, u32)> = Vec::with_capacity(locs.len());
+        for loc in locs {
+            let loc = loc.ok_or(StoreError::Corrupt(
+                "invariant: create.loc missing in spender span",
+            ))?;
+            out.push(vec![None; loc.n_out as usize]);
+            ranges.push((loc.spent.0, loc.spent.1, loc.n_out));
+        }
+        const MAX_SPENT_SPAN: u64 = 16 << 20;
+        let mut i = 0usize;
+        while i < ranges.len() {
+            if ranges[i].1 == 0 {
+                i += 1;
+                continue;
+            }
+            let (j, span_lo, span_hi) = coalesce_spent_span(&ranges, i, MAX_SPENT_SPAN);
+            let span_len = span_hi.saturating_sub(span_lo);
+            let (coords, abs_list) = collect_span_slots(&ranges, i, j);
+            let logged = self.txs.spend_pages_slots_at(&abs_list)?;
+            let raws = self.read_span_slot_raws(span_lo, span_len, &abs_list, logged)?;
+            let mut multi_hits: Vec<(usize, u32)> = Vec::new();
+            for (&(k, vout), raw) in coords.iter().zip(raws.iter()) {
+                match self.classify_active_spender_slot(raw, through_h, last_fk)? {
+                    ActiveSpenderSlot::None => {}
+                    ActiveSpenderSlot::Multi => multi_hits.push((k, vout)),
+                    ActiveSpenderSlot::Active(fk, sh) => out[k][vout as usize] = Some((fk, sh)),
+                }
+            }
+            for (k, vout) in multi_hits {
+                let c_fk = Fk(first.saturating_add(k as u64));
+                out[k][vout as usize] =
+                    self.resolve_multi_spender(c_fk, vout, through_h, last_fk)?;
+            }
+            i = j;
+        }
+        Ok(out)
+    }
+
+    fn read_span_slot_raws(
+        &self,
+        span_lo: u64,
+        span_len: u64,
+        abs_list: &[u64],
+        logged: Vec<Option<[u8; OutputRecord::SPENT_SLOT_LEN]>>,
+    ) -> Result<Vec<[u8; OutputRecord::SPENT_SLOT_LEN]>, StoreError> {
+        let mut out = vec![[0u8; OutputRecord::SPENT_SLOT_LEN]; logged.len()];
+        let need_body = logged.iter().any(Option::is_none);
+        if !need_body {
+            for (dst, raw) in out.iter_mut().zip(logged) {
+                if let Some(arr) = raw {
+                    *dst = arr;
+                }
+            }
+            return Ok(out);
+        }
+        self.txs
+            .spent
+            .with_bytes_at_pread(span_lo, span_len, |buf| {
+                for ((dst, &abs), raw) in out.iter_mut().zip(abs_list).zip(logged) {
+                    if let Some(arr) = raw {
+                        *dst = arr;
+                        continue;
+                    }
+                    let rel = abs.saturating_sub(span_lo) as usize;
+                    let end = rel.saturating_add(OutputRecord::SPENT_SLOT_LEN);
+                    let Some(slice) = buf.get(rel..end) else {
+                        return Err(StoreError::Corrupt("spent span short for fk range"));
+                    };
+                    dst.copy_from_slice(slice);
+                }
+                Ok(())
+            })?;
+        Ok(out)
+    }
+
+    fn classify_active_spender_slot(
+        &self,
+        raw: &[u8; OutputRecord::SPENT_SLOT_LEN],
+        through_h: u32,
+        last_fk: u64,
+    ) -> Result<ActiveSpenderSlot, StoreError> {
+        let (flags, field, _vin) = crate::tx_table::decode_spent_slot(raw)?;
+        if field.is_null() {
+            return Ok(ActiveSpenderSlot::None);
+        }
+        if flags & crate::compact::output_flags::MULTI_SPENDER != 0 {
+            return Ok(ActiveSpenderSlot::Multi);
+        }
+        if field.0 > last_fk || !self.is_confirmed_strong_at(field, Some(through_h))? {
+            return Ok(ActiveSpenderSlot::None);
+        }
+        match self.fence().height_of(field) {
+            Some(sh) if sh <= through_h => Ok(ActiveSpenderSlot::Active(field, sh)),
+            _ => Ok(ActiveSpenderSlot::None),
+        }
+    }
+
+    fn resolve_multi_spender(
+        &self,
+        c_fk: Fk,
+        vout: u32,
+        through_h: u32,
+        last_fk: u64,
+    ) -> Result<Option<(Fk, u32)>, StoreError> {
+        let mut best: Option<(Fk, u32)> = None;
+        for s_fk in self.spenders_create(c_fk, vout)? {
+            if s_fk.0 > last_fk || !self.is_confirmed_strong_at(s_fk, Some(through_h))? {
+                continue;
+            }
+            let Some(sh) = self.fence().height_of(s_fk) else {
+                continue;
+            };
+            if sh <= through_h && best.is_none_or(|(_, bh)| sh < bh) {
+                best = Some((s_fk, sh));
+            }
+        }
+        Ok(best)
+    }
+
     /// Spender tx fks for a create outpoint (no `tx.head`; includes non-strong).
     pub fn spenders_create(&self, create_tx_fk: Fk, out_index: u32) -> Result<Vec<Fk>, StoreError> {
         let mut out = Vec::new();
@@ -3560,6 +3698,68 @@ pub fn drop_leftover_tx_height(path: &Path) {
 /// the old `spent.body` ([`open_layout_rewrite_current`]).
 const SCHEMA_BEFORE_SPEND_DELTA: u16 = 29;
 
+/// Per-tx, per-vout active confirmed spender `(spending_fk, height)` returned
+/// by [`Store::read_active_spenders_in_fk_span`].
+pub type ActiveSpendersSpan = Vec<Vec<Option<(Fk, u32)>>>;
+
+enum ActiveSpenderSlot {
+    None,
+    Multi,
+    Active(Fk, u32),
+}
+
+fn collect_span_slots(
+    ranges: &[(u64, u64, u32)],
+    start: usize,
+    end: usize,
+) -> (Vec<(usize, u32)>, Vec<u64>) {
+    let mut coords = Vec::new();
+    let mut abs_list = Vec::new();
+    for (k, &(off, len, n_out)) in ranges.iter().enumerate().take(end).skip(start) {
+        if len == 0 {
+            continue;
+        }
+        for vout in 0..n_out {
+            coords.push((k, vout));
+            abs_list.push(crate::tx_table::spent_abs(off, vout));
+        }
+    }
+    (coords, abs_list)
+}
+
+fn coalesce_spent_span(
+    ranges: &[(u64, u64, u32)],
+    start: usize,
+    max_span: u64,
+) -> (usize, u64, u64) {
+    let span_lo = ranges[start].0;
+    let mut span_hi = span_lo.saturating_add(ranges[start].1);
+    let mut j = start + 1;
+    while j < ranges.len() {
+        let (off, len, _) = ranges[j];
+        if len == 0 {
+            j += 1;
+            continue;
+        }
+        if off != span_hi || span_hi.saturating_sub(span_lo).saturating_add(len) > max_span {
+            break;
+        }
+        span_hi = span_hi.saturating_add(len);
+        j += 1;
+    }
+    (j, span_lo, span_hi)
+}
+
+fn maybe_mark_sh_v3_upgrade(path: &Path, meta_ver: u16) -> Result<(), StoreError> {
+    if meta_ver < 32
+        && !crate::scripthash::sh_rebuild_marked(path)
+        && crate::scripthash::has_durable_index_on_disk(path)?
+    {
+        crate::scripthash::mark_sh_v3_upgrade(path)?;
+    }
+    Ok(())
+}
+
 /// `meta` 30 to [`SCHEMA_VERSION`] before open writes anything else. A 30
 /// store already has its spend delta, so nothing waits on an adoption, and
 /// no page-guard mark is ever on disk beside a `meta` a 30 binary opens.
@@ -3567,6 +3767,7 @@ const SCHEMA_BEFORE_SPEND_DELTA: u16 = 29;
 /// ([`open_layout_rewrite_current`]); open arms no mark before that.
 fn open_layout_rewrite_spend_delta(path: &Path, meta_ver: u16) -> Result<(), StoreError> {
     if meta_ver == 30 {
+        maybe_mark_sh_v3_upgrade(path, meta_ver)?;
         write_meta(path)?;
     }
     Ok(())
@@ -3589,6 +3790,7 @@ pub fn open_layout_rewrite_before_spend_delta(
 #[doc(hidden)]
 pub fn open_layout_rewrite_current(path: &Path, meta_ver: u16) -> Result<(), StoreError> {
     if meta_ver < SCHEMA_VERSION {
+        maybe_mark_sh_v3_upgrade(path, meta_ver)?;
         write_meta(path)?;
     }
     Ok(())

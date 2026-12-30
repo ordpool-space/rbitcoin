@@ -10,7 +10,7 @@ use crate::scripthash::{sh_dirty_marked, SH_DIRTY_NAME};
 /// Sync the directories whose files index writes and wipes create or
 /// remove (ingest seal, sealed and packed heads, compaction), so those
 /// entries are durable before [`SH_DIRTY_NAME`] goes.
-fn fsync_sh_dirs(store_dir: &Path) -> Result<(), StoreError> {
+pub(crate) fn fsync_sh_dirs(store_dir: &Path) -> Result<(), StoreError> {
     for d in [
         store_dir.join("scripthash.body"),
         store_dir.join("scripthash.head"),
