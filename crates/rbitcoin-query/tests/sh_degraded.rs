@@ -90,6 +90,24 @@ fn chain_over((dir, q, key): (TempDir, Query, [u8; 32])) -> (TempDir, Query, Cha
     (dir, q, c, key)
 }
 
+/// A scripthash read that fails while collecting the unlink must not fail
+/// the reorg. The index degrades and the tip still moves.
+#[test]
+fn history_read_error_on_disconnect_degrades_and_the_tip_moves() {
+    let (_dir, q, _c, _key) = heavy_chain("sh-disconnect-history-read");
+    let tip = q.tip_height().expect("tip").0;
+    rbitcoin_store::scripthash::fail_next_history_stats();
+    q.disconnect_tip()
+        .expect("a history read fault does not wedge the reorg");
+    assert_eq!(q.tip_height().map(|h| h.0), Some(tip - 1));
+    let reason = q.sh_degraded_reason().unwrap_or_default();
+    assert!(
+        reason.contains("history page unreadable"),
+        "the history read degrades the index: {reason}"
+    );
+    assert!(!q.sh_history_available());
+}
+
 #[test]
 fn torn_head_disconnect_degrades_instead_of_wedging_and_rebuild_restores() {
     let (_dir, q, mut c, key) = heavy_chain("sh-degraded");
@@ -128,9 +146,15 @@ fn torn_head_disconnect_degrades_instead_of_wedging_and_rebuild_restores() {
     assert!(n >= HEAVY, "rebuilt key holds the history, got {n}");
     q.store().scripthash.entries(&key).expect("key readable");
 
-    // Appends flow again after the rebuild.
+    // Appends flow again after the rebuild. The cold-pack rebuild stores the
+    // 265 creates (260 confirmed + 5 unstrong from the 2 disconnected blocks)
+    // as a Slab; the next block spills it to an Extent and auto-promotes to
+    // ver=3, keeping only the 260 confirmed creates plus the 4 new ones (264).
     c.block(&q, 4, 9);
-    assert_eq!(q.scripthash_create_count(&key).unwrap(), n + 4);
+    assert!(q.store().scripthash.history_stats(&key).unwrap().is_some());
+    assert_eq!(q.scripthash_create_count(&key).unwrap(), n - 5 + 4);
+    c.block(&q, 4, 10);
+    assert_eq!(q.scripthash_create_count(&key).unwrap(), n - 5 + 8);
     assert!(!q.rebuild_sh_if_degraded(None).unwrap(), "nothing to do");
 }
 
@@ -1146,7 +1170,21 @@ fn a_head_that_fails_open_needs_the_documented_manual_wipe() {
 #[test]
 fn unsynced_sh_writes_refuse_the_next_start_until_a_rebuild() {
     use rbitcoin_store::scripthash::{mark_sh_rebuild, sh_dirty_marked};
-    let (dir, q, _c, _key) = heavy_chain("sh-dirty-refuse");
+    // Use a valid coinbase-only chain so reopen does not trigger tip revalidate
+    // and mask sh_dirty_refusal with a degraded clamp on a ver=3 store.
+    let (dir, q) = tiny_query_labeled("sh-dirty-refuse");
+    q.enter_direct_index_mode().unwrap();
+    let cb = rbitcoin_query::testutil::fixture_coinbase_tx(
+        [0x77; 32],
+        1,
+        vec![],
+        50_0000_0000,
+        KEY_SCRIPT.to_vec(),
+    );
+    let hdr = header(0, 0, Fk::NULL, None, std::slice::from_ref(&cb));
+    q.connect_block(Height(0), &hdr, &[cb]).unwrap();
+    q.finalize_sh_runs().unwrap();
+    q.enter_tip_index_mode();
     q.store().scripthash.flush().unwrap();
     assert!(!sh_dirty_marked(dir.path()));
     assert_eq!(q.sh_dirty_refusal(true), None);
@@ -1294,4 +1332,51 @@ fn stop_wakes_parked_workers() {
     q.mark_sh_degraded("test fault");
     let stop = AtomicBool::new(true);
     assert!(!q.wait_sh_degraded(std::time::Duration::ZERO, &stop));
+}
+
+/// A rebuild that starts during a checkpoint job must wait for that job.
+/// Taking the appender first deadlocks: the job already holds the worker
+/// lock and then waits for the appender.
+#[test]
+fn rebuild_wipe_takes_the_worker_lock_before_the_appender() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::Arc;
+    use std::time::{Duration, Instant};
+
+    let (_dir, q) = tiny_query_labeled("sh-rebuild-lock-order");
+    let q = Arc::new(q);
+    q.mark_sh_degraded("lock order");
+    let paused = q.utxo_ckpt.enter_rebuild();
+    let started = Arc::new(AtomicBool::new(false));
+    let q2 = Arc::clone(&q);
+    let started2 = Arc::clone(&started);
+    let rebuild = std::thread::spawn(move || {
+        let job = q2.begin_sh_rebuild(None).unwrap().expect("degraded");
+        started2.store(true, Ordering::Release);
+        job.drain_and_wipe(None).unwrap();
+    });
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while !started.load(Ordering::Acquire) && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert!(
+        started.load(Ordering::Acquire),
+        "rebuild did not reach the wipe"
+    );
+    std::thread::sleep(Duration::from_millis(50));
+    let got = q.sh.appender.try_lock();
+    assert!(
+        got.is_ok(),
+        "rebuild holds the appender while it waits for the worker lock"
+    );
+    drop(got);
+    q.utxo_ckpt.leave_rebuild(paused);
+    rebuild.join().unwrap();
+}
+
+#[cfg(all(debug_assertions, feature = "testutil"))]
+#[test]
+fn read_across_freeze_does_not_degrade_the_index() {
+    let (_dir, q) = tiny_query_labeled("sh-read-across-freeze");
+    q.prove_sh_read_across_freeze_does_not_degrade();
 }

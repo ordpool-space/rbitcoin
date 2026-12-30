@@ -36,6 +36,11 @@ const REBUILD_BACKOFF_MAX: Duration = Duration::from_secs(300);
 /// Pause when degraded but there is nothing the supervisor may do.
 const IDLE_WAIT: Duration = Duration::from_millis(250);
 
+struct EpochSlot {
+    id: u64,
+    n: usize,
+}
+
 /// Reader bookkeeping shared by the guards and the rebuild.
 #[derive(Default)]
 struct ShReaders {
@@ -44,12 +49,41 @@ struct ShReaders {
     /// Bumped whenever the index changes under readers: degrade, rebuild end,
     /// each unlink batch's start and end.
     generation: AtomicU64,
+    /// Current pack epoch. A publish advances it after the new header is visible.
+    epoch: AtomicU64,
+    /// Readers registered in each epoch that still has one.
+    epoch_slots: Mutex<Vec<EpochSlot>>,
     /// Unlink batches in progress: readers are refused while it is not 0.
     frozen: AtomicUsize,
     /// True while a rebuild is parked waiting for in-flight readers to drain.
     draining: AtomicBool,
     m: Mutex<()>,
     cv: Condvar,
+}
+
+fn enter_epoch(readers: &ShReaders) -> u64 {
+    let mut slots = readers
+        .epoch_slots
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    let id = readers.epoch.load(Ordering::SeqCst);
+    if let Some(slot) = slots.iter_mut().rev().find(|slot| slot.id == id) {
+        slot.n += 1;
+    } else {
+        slots.push(EpochSlot { id, n: 1 });
+    }
+    id
+}
+
+fn leave_epoch(readers: &ShReaders, id: u64) {
+    let mut slots = readers
+        .epoch_slots
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    if let Some(slot) = slots.iter_mut().find(|slot| slot.id == id) {
+        slot.n = slot.n.saturating_sub(1);
+    }
+    slots.retain(|slot| slot.n > 0);
 }
 
 /// Held for the whole SH read of one request. The rebuild's wipe waits for
@@ -60,6 +94,7 @@ struct ShReaders {
 pub struct ShReadGuard {
     readers: Arc<ShReaders>,
     seen: u64,
+    epoch: u64,
 }
 
 impl ShReadGuard {
@@ -69,10 +104,16 @@ impl ShReadGuard {
     pub fn still_valid(&self) -> bool {
         self.readers.generation.load(Ordering::SeqCst) == self.seen
     }
+
+    /// Epoch this guard registered in.
+    pub fn epoch(&self) -> u64 {
+        self.epoch
+    }
 }
 
 impl Drop for ShReadGuard {
     fn drop(&mut self) {
+        leave_epoch(&self.readers, self.epoch);
         if self.readers.n.fetch_sub(1, Ordering::SeqCst) == 1 {
             let _g = self.readers.m.lock().unwrap_or_else(|e| e.into_inner());
             self.readers.cv.notify_all();
@@ -251,8 +292,48 @@ impl Query {
         let readers = Arc::clone(&self.sh_degraded.readers);
         readers.n.fetch_add(1, Ordering::SeqCst);
         let seen = readers.generation.load(Ordering::SeqCst);
-        let g = ShReadGuard { readers, seen };
+        let epoch = enter_epoch(&readers);
+        let g = ShReadGuard {
+            readers,
+            seen,
+            epoch,
+        };
         self.sh_history_available().then_some(g)
+    }
+
+    /// Epoch a pack reader registers in. A publish advances this after the
+    /// header that stopped naming the old slab is visible.
+    #[doc(hidden)]
+    pub fn sh_current_epoch(&self) -> u64 {
+        self.sh_degraded.readers.epoch.load(Ordering::SeqCst)
+    }
+
+    /// Tag every untagged retired slab with the epoch readers are in now, then
+    /// advance that epoch. The slot lock is the same one [`enter_epoch`] holds,
+    /// so a reader cannot enter a newer epoch between the sample and the advance.
+    #[doc(hidden)]
+    pub fn pin_retired_epoch(&self) {
+        let readers = &self.sh_degraded.readers;
+        let _slots = readers
+            .epoch_slots
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let epoch = readers.epoch.load(Ordering::SeqCst);
+        if self.store.scripthash.tag_retired_utxo(epoch) > 0 {
+            readers.epoch.fetch_add(1, Ordering::SeqCst);
+        }
+    }
+
+    /// True when no guard remains in `tag` or any earlier epoch.
+    #[doc(hidden)]
+    pub fn sh_epochs_through_empty(&self, tag: u64) -> bool {
+        let slots = self
+            .sh_degraded
+            .readers
+            .epoch_slots
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        !slots.iter().any(|slot| slot.id <= tag && slot.n > 0)
     }
 
     /// Freeze readers for one unlink batch. The count and generation move
@@ -424,6 +505,10 @@ impl Query {
         &self,
         read: impl Fn() -> Result<T, StoreError>,
     ) -> Result<T, QueryError> {
+        // A freeze bumps the generation before it rewrites pages. A fault
+        // across that bump is the rewrite, and the caller's guard is stale.
+        // Degrading here would wipe a healthy index.
+        let seen = self.sh_degraded.readers.generation.load(Ordering::SeqCst);
         let first = read();
         if !first.as_ref().is_err_and(is_sh_fault) {
             return first;
@@ -431,7 +516,8 @@ impl Query {
         let _quiet = self.sh.appender.lock().unwrap();
         let second = read();
         if let Err(e) = &second {
-            if is_sh_fault(e) {
+            let gen = self.sh_degraded.readers.generation.load(Ordering::SeqCst);
+            if is_sh_fault(e) && gen == seen {
                 self.mark_sh_degraded(&format!("read: {e}"));
             }
         }
@@ -457,6 +543,34 @@ impl Query {
     /// [`Self::sh_create_fks`].
     pub(crate) fn sh_create_count(&self, scripthash: &[u8; 32]) -> Result<u32, QueryError> {
         self.sh_read_latching(|| self.store.scripthash.create_count(scripthash))
+    }
+
+    /// A fault that straddles a reader freeze is the rewrite, not a bad index.
+    #[cfg(all(debug_assertions, feature = "testutil"))]
+    #[doc(hidden)]
+    pub fn prove_sh_read_across_freeze_does_not_degrade(&self) {
+        let n = std::cell::Cell::new(0u32);
+        let this = self as *const Self;
+        let err: Result<(), StoreError> = self.sh_read_latching(|| {
+            if n.get() == 0 {
+                n.set(1);
+                // SAFETY: `this` is `self`. The closure runs on this thread
+                // before `self` is dropped, re-entering the shared borrow.
+                let q = unsafe { &*this };
+                let freeze = q.freeze_sh_readers();
+                freeze.release();
+            }
+            Err(StoreError::Corrupt("torn scripthash page"))
+        });
+        match err {
+            Err(StoreError::Corrupt(m)) if m.contains("torn") => {}
+            other => panic!("the torn read is returned: {other:?}"),
+        }
+        assert!(
+            !self.sh_degraded(),
+            "a freeze between the two reads is a rewrite, not a bad index: {}",
+            self.sh_degraded_reason().unwrap_or_default()
+        );
     }
 
     /// Settle one write-behind append. A scripthash `Corrupt` or I/O error
@@ -549,6 +663,13 @@ impl Query {
     }
 
     fn wipe_sh_for_rebuild(&self) -> Result<(), QueryError> {
+        let paused = self.utxo_ckpt.enter_rebuild();
+        let wiped = self.wipe_sh_tables();
+        self.utxo_ckpt.leave_rebuild(paused);
+        wiped
+    }
+
+    fn wipe_sh_tables(&self) -> Result<(), QueryError> {
         self.sh_run.prepare_force_full_rebuild(&self.store)?;
         self.store.scripthash.clear_dirty_after_wipe()?;
         rbitcoin_store::clear_unsorted_shard_dir(&rbitcoin_store::unsorted_shard_dir(
@@ -707,8 +828,14 @@ impl ShRebuild<'_> {
     #[doc(hidden)]
     pub fn drain_and_wipe(&self, cancel: Option<&AtomicBool>) -> Result<(), QueryError> {
         self.query.drain_sh_readers(cancel)?;
-        let _appender = self.query.sh.appender.lock().unwrap();
-        self.query.wipe_sh_for_rebuild()
+        // The worker holds `exec` and then takes the appender. Take `exec` first.
+        let paused = self.query.utxo_ckpt.enter_rebuild();
+        let wiped = {
+            let _appender = self.query.sh.appender.lock().unwrap();
+            self.query.wipe_sh_tables()
+        };
+        self.query.utxo_ckpt.leave_rebuild(paused);
+        wiped
     }
 
     /// Run the Class A collect and pack phase for this rebuild.

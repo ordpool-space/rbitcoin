@@ -1029,6 +1029,12 @@ pub async fn run_p2p(config: NodeConfig) -> Result<(), NodeError> {
             Arc::clone(&shutdown.flag),
         )
     });
+    let sh_utxo_ckpt = config.shindex.then(|| {
+        rbitcoin_query::utxo_ckpt::spawn_utxo_ckpt_worker(
+            Arc::clone(&node.hub.query),
+            Arc::clone(&shutdown.flag),
+        )
+    });
     let peers_path = config.datadir.path().join("peers");
     let mut addrman = match AddrMan::load(&peers_path) {
         Ok(am) => {
@@ -2039,6 +2045,9 @@ pub async fn run_p2p(config: NodeConfig) -> Result<(), NodeError> {
         step = Instant::now();
         took
     };
+    if let Some(h) = sh_utxo_ckpt {
+        let _ = h.join();
+    }
     if let Some(h) = sh_writebehind {
         let _ = h.join();
     }
