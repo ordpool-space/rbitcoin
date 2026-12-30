@@ -11,7 +11,7 @@ use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread::JoinHandle;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use rbitcoin_primitives::{Fk, Height};
 use rbitcoin_store::scripthash::{
@@ -28,6 +28,76 @@ use crate::{Query, QueryError};
 /// Bit 63 of an in-RAM row word: set when the tx created an output paying
 /// this script. Stripped before writing `ver=3` history pages.
 const PAYS_BIT: u64 = SH_FLAG_BIT;
+
+/// A key to promote and its creates.
+type PromoteCandidate = ([u8; 32], u32);
+
+/// Shortest time between two progress lines of a pass.
+const STATUS_INTERVAL: Duration = Duration::from_secs(10);
+
+/// `/progress` stage and log lines of one pass over the keys to promote. The
+/// unit is the create, since a key's work grows with its creates.
+struct PassProgress {
+    live: rbitcoin_log::progress::Stage,
+    keys: usize,
+    creates: u64,
+    keys_done: usize,
+    creates_done: u64,
+    started: Instant,
+    last_status: Instant,
+}
+
+impl PassProgress {
+    fn begin(candidates: &[PromoteCandidate]) -> Self {
+        let creates = candidates.iter().map(|(_, n)| u64::from(*n)).sum();
+        let keys = candidates.len();
+        rbitcoin_log::info!("scripthash history upgrade start keys={keys} creates={creates}");
+        let now = Instant::now();
+        Self {
+            live: rbitcoin_log::progress::begin("scripthash history upgrade", creates),
+            keys,
+            creates,
+            keys_done: 0,
+            creates_done: 0,
+            started: now,
+            last_status: now,
+        }
+    }
+
+    /// `creates` of the current key are read.
+    fn note_creates(&mut self, creates: usize) {
+        let done = self
+            .creates_done
+            .saturating_add(creates as u64)
+            .min(self.creates);
+        self.live.set_done(done);
+        if self.last_status.elapsed() >= STATUS_INTERVAL {
+            self.last_status = Instant::now();
+            rbitcoin_log::info!(
+                "scripthash history upgrade creates={done}/{} keys={}/{} elapsed={:?}",
+                self.creates,
+                self.keys_done,
+                self.keys,
+                self.started.elapsed()
+            );
+        }
+    }
+
+    fn note_key(&mut self, creates: u32) {
+        self.creates_done = self.creates_done.saturating_add(u64::from(creates));
+        self.keys_done += 1;
+        self.note_creates(0);
+    }
+
+    fn complete(self) {
+        rbitcoin_log::info!(
+            "scripthash history upgrade complete keys={} creates={} elapsed={:?}",
+            self.keys,
+            self.creates,
+            self.started.elapsed()
+        );
+    }
+}
 
 /// Result of one [`Query::index_sh_spends_until`] pass.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -333,48 +403,54 @@ impl Query {
         let Some(candidates) = self.discover_promote_candidates(stop)? else {
             return Ok(PromoteOutcome::Stopped);
         };
-        for key in candidates {
+        if candidates.is_empty() {
+            return Ok(PromoteOutcome::Complete);
+        }
+        let mut pass = PassProgress::begin(&candidates);
+        for (key, creates) in candidates {
             #[cfg(all(debug_assertions, feature = "testutil"))]
             run_history_row_hook();
             if self.sh_degraded() || stop.load(Ordering::Relaxed) {
                 return Ok(PromoteOutcome::Stopped);
             }
-            match self.promote_one_key(&key, stop)? {
-                PromoteOutcome::Complete => {}
+            match self.promote_one_key(&key, stop, &mut pass)? {
+                PromoteOutcome::Complete => pass.note_key(creates),
                 other => return Ok(other),
             }
         }
+        pass.complete();
         Ok(PromoteOutcome::Complete)
     }
 
+    /// The keys to promote, in key order.
     fn discover_promote_candidates(
         &self,
         stop: &AtomicBool,
-    ) -> Result<Option<Vec<[u8; 32]>>, QueryError> {
+    ) -> Result<Option<Vec<PromoteCandidate>>, QueryError> {
         let Some(keys) = self.collect_paged_head_keys(stop)? else {
             return Ok(None);
         };
         let Some(packed) = self.collect_packed_extents(stop)? else {
             return Ok(None);
         };
-        let mut by_prefix: HashMap<[u8; 16], [u8; 32]> = HashMap::new();
+        let mut by_prefix: HashMap<[u8; 16], PromoteCandidate> = HashMap::new();
         for key in keys {
             if stop.load(Ordering::Relaxed) {
                 return Ok(None);
             }
-            if self.head_key_needs_promote(&key)? {
-                by_prefix.insert(prefix_of(&key), key);
+            if let Some(creates) = self.head_key_needs_promote(&key)? {
+                by_prefix.insert(prefix_of(&key), (key, creates));
             }
         }
         for ext in packed {
             if stop.load(Ordering::Relaxed) {
                 return Ok(None);
             }
-            if let Some(key) = self.packed_extent_needs_promote(&ext)? {
-                by_prefix.entry(prefix_of(&key)).or_insert(key);
+            if let Some((key, creates)) = self.packed_extent_needs_promote(&ext)? {
+                by_prefix.entry(prefix_of(&key)).or_insert((key, creates));
             }
         }
-        let mut out: Vec<[u8; 32]> = by_prefix.into_values().collect();
+        let mut out: Vec<PromoteCandidate> = by_prefix.into_values().collect();
         out.sort();
         Ok(Some(out))
     }
@@ -423,29 +499,30 @@ impl Query {
         }
     }
 
-    fn head_key_needs_promote(&self, key: &[u8; 32]) -> Result<bool, QueryError> {
+    /// The key's creates when it needs promotion.
+    fn head_key_needs_promote(&self, key: &[u8; 32]) -> Result<Option<u32>, QueryError> {
         if self
             .sh_read_latching(|| self.store.scripthash.history_stats(key))?
             .is_some()
         {
-            return Ok(false);
+            return Ok(None);
         }
         let creates = self.sh_read_latching(|| self.store.scripthash.create_count(key))?;
         if creates < SH_MEGAKEY_MIN_FKS {
-            return Ok(false);
+            return Ok(None);
         }
         // Read `last_create_fk` under SH latching, but read Class A outputs
         // outside so a Class A error never degrades the scripthash index.
         let Some(fk) = self.sh_read_latching(|| self.store.scripthash.last_create_fk(key))? else {
-            return Ok(false);
+            return Ok(None);
         };
-        Ok(!electrs_key_at_fk(&self.store, key, fk)?)
+        Ok((!electrs_key_at_fk(&self.store, key, fk)?).then_some(creates))
     }
 
     fn packed_extent_needs_promote(
         &self,
         ext: &PackedExtent,
-    ) -> Result<Option<[u8; 32]>, QueryError> {
+    ) -> Result<Option<PromoteCandidate>, QueryError> {
         if ext.history {
             return Ok(None);
         }
@@ -464,7 +541,7 @@ impl Query {
         if creates < SH_MEGAKEY_MIN_FKS {
             return Ok(None);
         }
-        Ok(Some(key))
+        Ok(Some((key, creates)))
     }
 
     /// Collect, catch up, and install one candidate key. Retries only this key
@@ -473,9 +550,10 @@ impl Query {
         &self,
         key: &[u8; 32],
         stop: &AtomicBool,
+        pass: &mut PassProgress,
     ) -> Result<PromoteOutcome, QueryError> {
         loop {
-            match self.promote_one_key_step(key, stop)? {
+            match self.promote_one_key_step(key, stop, pass)? {
                 KeyStep::Done => return Ok(PromoteOutcome::Complete),
                 KeyStep::Retry => continue,
                 KeyStep::Deferred => return Ok(PromoteOutcome::Deferred),
@@ -530,6 +608,7 @@ impl Query {
         &self,
         key: &[u8; 32],
         stop: &AtomicBool,
+        pass: &mut PassProgress,
     ) -> Result<KeyStep, QueryError> {
         let gen = self.disconnect_gen.load(Ordering::Acquire);
         let anchor = match self.promote_key_ready(key, stop)? {
@@ -538,7 +617,7 @@ impl Query {
         };
         let tip = self.tip_height().map(|h| h.0).unwrap_or(anchor.height);
         let pin_h = tip.saturating_sub(SH_UTXO_REORG_LAG).min(anchor.height);
-        let Some(mut acc) = self.collect_key_history(key, anchor.height, pin_h, stop)? else {
+        let Some(mut acc) = self.collect_key_history(key, anchor.height, pin_h, stop, pass)? else {
             return Ok(KeyStep::Stopped);
         };
         if acc.disordered || acc.rows.len() < SH_MEGAKEY_MIN_FKS as usize {
@@ -562,6 +641,7 @@ impl Query {
         through_h: u32,
         pin_h: u32,
         stop: &AtomicBool,
+        pass: &mut PassProgress,
     ) -> Result<Option<KeyAcc>, QueryError> {
         let create_fks = self.sh_read_latching(|| self.store.scripthash.create_fks(key))?;
         let heights = self.store.tx_height_get_batch(&create_fks)?;
@@ -573,8 +653,11 @@ impl Query {
         let mut last_hook_h: Option<u32> = None;
 
         for (i, (fk, height)) in create_fks.into_iter().zip(heights).enumerate() {
-            if i & 63 == 0 && stop.load(Ordering::Relaxed) {
-                return Ok(None);
+            if i & 63 == 0 {
+                if stop.load(Ordering::Relaxed) {
+                    return Ok(None);
+                }
+                pass.note_creates(i);
             }
             let Some(c_height) = height else {
                 continue;

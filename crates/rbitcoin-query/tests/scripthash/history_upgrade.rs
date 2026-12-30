@@ -267,6 +267,56 @@ fn per_key_promotion_handles_multiple_megakeys_and_tracks_count() {
     }
 }
 
+/// A pass reports the creates of every key it promotes, as a `/progress` stage
+/// and in its first and last log line. A pass without a key reports nothing.
+#[test]
+fn promotion_reports_its_progress_in_creates() {
+    let (_dir, q) = rbitcoin_query::testutil::tiny_query_labeled("sh-promote-progress");
+    let scripts = vec![vec![0x51], vec![0x52]];
+    // Every second block spends into the sink script `0x61`: one more key.
+    seed_ver2_key_mode(&q, &scripts, SH_MEGAKEY_MIN_FKS, 2);
+    let creates: u32 = [&scripts[0][..], &scripts[1][..], &[0x61]]
+        .iter()
+        .map(|s| q.store.scripthash.create_count(&script_hash(s)).unwrap())
+        .filter(|n| *n >= SH_MEGAKEY_MIN_FKS)
+        .sum();
+    let pass = || {
+        rbitcoin_log::capture_logs(true);
+        rbitcoin_log::progress::capture_finished(true);
+        q.index_sh_spends().unwrap();
+        let stages = rbitcoin_log::progress::take_finished();
+        let lines = rbitcoin_log::take_logs();
+        rbitcoin_log::progress::capture_finished(false);
+        rbitcoin_log::capture_logs(false);
+        let lines: Vec<String> = lines
+            .into_iter()
+            .map(|(_, line)| line)
+            .filter(|line| line.contains("scripthash history upgrade"))
+            .collect();
+        (stages, lines)
+    };
+    let (stages, lines) = pass();
+    let keys = q.sh_promote_keys_promoted();
+    assert!(keys >= 2);
+    let [stage] = &stages[..] else {
+        panic!("{stages:?}");
+    };
+    assert_eq!(stage.stage, "scripthash history upgrade");
+    assert_eq!((stage.done, stage.total), (creates.into(), creates.into()));
+    let [start, end] = &lines[..] else {
+        panic!("{lines:?}");
+    };
+    assert!(
+        start.ends_with(&format!("start keys={keys} creates={creates}")),
+        "{start}"
+    );
+    assert!(
+        end.contains(&format!("complete keys={keys} creates={creates} elapsed=")),
+        "{end}"
+    );
+    assert_eq!(pass(), (Vec::new(), Vec::new()), "nothing left to promote");
+}
+
 #[test]
 fn promotion_resumes_cleanly_after_mid_pass_stop() {
     let (_dir, q) = rbitcoin_query::testutil::tiny_query_labeled("sh-promote-resume");
