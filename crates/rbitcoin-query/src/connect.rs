@@ -1667,6 +1667,86 @@ impl Query {
         self.advance_sh_include_hwm()
     }
 
+    /// Replay one confirmed block's creates and `ver=3` history rows (filtered
+    /// to `min_fk..=max_fk`) while the caller already holds `sh.appender`.
+    /// Used by Class A tail backfill after an inline cold `ver=3` build.
+    pub(crate) fn apply_sh_backfill_block_locked(
+        &self,
+        header_fk: Fk,
+        height: Height,
+        min_fk: u64,
+        max_fk: u64,
+    ) -> Result<u64, QueryError> {
+        let Some((blk_first, blk_n)) = self.store.header_txs.get_range(header_fk)? else {
+            return Ok(0);
+        };
+        if blk_n == 0 {
+            return Ok(0);
+        }
+        let lo = blk_first.0.max(min_fk);
+        let hi = blk_first.0.saturating_add(u64::from(blk_n - 1)).min(max_fk);
+        if lo > hi {
+            return Ok(0);
+        }
+        let has_history = self.store.scripthash.utxo_side_exists();
+        let mut plain = Vec::new();
+        let mut history = HashMap::new();
+        let mut scan_err = None;
+        self.store
+            .txs
+            .for_each_script_hashes_in_fk_span(lo, hi, |fk, sh| {
+                if has_history {
+                    match self.history_key(&mut history, &sh) {
+                        Ok(true) => return Ok(()),
+                        Ok(false) => {}
+                        Err(e) => {
+                            scan_err = Some(e);
+                            return Ok(());
+                        }
+                    }
+                }
+                plain.push(ScriptHashRecord::from_fk(sh, fk));
+                Ok(())
+            })?;
+        if let Some(e) = scan_err {
+            return Err(e);
+        }
+        let history_rows = if has_history {
+            self.collect_history_block_span(header_fk, lo, hi)?
+        } else {
+            HashMap::new()
+        };
+        let publish = ShPublishGuard::enter(&self.sh.publish_seq);
+        let mut added = 0u64;
+        let mut spilled = Vec::new();
+        if !plain.is_empty() {
+            let (n, _timing, got_spills) = self
+                .store
+                .scripthash
+                .put_create_batch_append_with_spills(&plain)?;
+            added = n as u64;
+            spilled = got_spills;
+        }
+        let mut updated_history = Vec::with_capacity(history_rows.len());
+        for (sh, row) in &history_rows {
+            if self.flush_history_block_write(sh, row)? {
+                updated_history.push(*sh);
+            }
+        }
+        if hi == blk_first.0.saturating_add(u64::from(blk_n - 1)) {
+            self.set_sh_indexed_through_height(Some(height.0));
+        }
+        drop(publish);
+        for sh in &updated_history {
+            self.note_utxo_reseed(sh)?;
+            self.note_utxo_compact(sh)?;
+            self.note_history_repack(sh)?;
+        }
+        self.promote_spilled_extents(&spilled, height.0)?;
+        self.sh.applied_max_fk.fetch_max(hi, Ordering::AcqRel);
+        Ok(added)
+    }
+
     /// Auto-promote keys that spilled from `Slab` (256) to `Extent` (257+) in
     /// this live block directly to `ver=3` history pages (leaving `ckpt = None`
     /// and queueing a background reseed if sparse).
@@ -1820,6 +1900,15 @@ impl Query {
         &self,
         header_fk: Fk,
     ) -> Result<HashMap<[u8; 32], HistoryBlock>, QueryError> {
+        self.collect_history_block_span(header_fk, 0, u64::MAX)
+    }
+
+    fn collect_history_block_span(
+        &self,
+        header_fk: Fk,
+        lo: u64,
+        hi: u64,
+    ) -> Result<HashMap<[u8; 32], HistoryBlock>, QueryError> {
         let mut rows: HashMap<[u8; 32], HistoryBlock> = HashMap::new();
         let Some((first, n)) = self.store.header_txs.get_range(header_fk)? else {
             return Ok(rows);
@@ -1829,7 +1918,7 @@ impl Query {
         let mut parent_cache: HashMap<Fk, Vec<rbitcoin_store::OutputRecord>> = HashMap::new();
         for i in 0..n {
             let tx_fk = Fk(first.0.saturating_add(u64::from(i)));
-            if Some(tx_fk) == genesis {
+            if tx_fk.0 < lo || tx_fk.0 > hi || Some(tx_fk) == genesis {
                 continue;
             }
             for (sh, pays, value) in self.tx_history_touches(tx_fk, &mut parent_cache)? {

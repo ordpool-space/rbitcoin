@@ -49,6 +49,7 @@ mod scripthash_page_guard;
 mod scripthash_pages;
 mod scripthash_slabs;
 mod scripthash_sorted_head;
+mod scripthash_v3_upgrade;
 mod seg_pair;
 mod segmented_head;
 mod sorted_run;

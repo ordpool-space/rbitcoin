@@ -99,6 +99,8 @@ pub mod scripthash_slabs;
 #[doc(hidden)]
 pub mod scripthash_sorted_head;
 #[doc(hidden)]
+pub mod scripthash_v3_upgrade;
+#[doc(hidden)]
 pub mod seg_pair;
 #[doc(hidden)]
 pub mod segmented_head;
@@ -187,8 +189,11 @@ pub use scripthash::{
 pub use scripthash_layout::ShHeadValue;
 pub use scripthash_materialize::{
     clear_unsorted_shard_dir, collect_unsorted_shard_files, materialize_sh_unsorted_from_class_a,
-    unsorted_collect_workers, unsorted_done_last_fk, unsorted_marks_last_fk, unsorted_pack_workers,
-    unsorted_shard_dir,
+    materialize_sh_unsorted_from_class_a_with_v3, unsorted_collect_workers, unsorted_done_last_fk,
+    unsorted_marks_last_fk, unsorted_pack_workers, unsorted_shard_dir,
+};
+pub use scripthash_v3_upgrade::{
+    sh_history_script_pays, upgrade_sh_megakeys_to_v3, ShBulkV3Config, ShV3UpgradeReport,
 };
 pub use sorted_run::free_gib_label;
 pub use sp_tweaks::{SpTweaksTable, TrimLast};

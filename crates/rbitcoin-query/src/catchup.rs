@@ -164,6 +164,10 @@ impl Query {
         !self.sh_degraded()
             && !self.sh_degraded_marker_present()
             && !rbitcoin_store::scripthash::sh_rebuild_marked(self.store.path())
+            && !matches!(
+                rbitcoin_store::sh_v3_upgrade_needed(self.store.path()),
+                Ok(true) | Err(_)
+            )
             && self.sh_covers_tip()
     }
 
@@ -171,23 +175,34 @@ impl Query {
     /// materialize / backfill loops ask this one.
     #[doc(hidden)]
     pub fn sh_covers_tip(&self) -> bool {
+        self.sample_sh_coverage().covers
+    }
+
+    fn sample_sh_coverage(&self) -> ShCoverage {
         use crate::sh_builder::durable_sh_inclusion_floor;
 
-        if !self.store.scripthash.has_durable_index() {
-            return false;
-        }
-        if self.sh_run.on_disk_run_count() > 0 {
-            return false;
-        }
+        let durable = self.store.scripthash.has_durable_index();
+        let no_runs = self.sh_run.on_disk_run_count() == 0;
         self.sh_run.refresh_seal();
         let seal = self.sh_run.sealed_max_create_fk();
-        let include_hwm = self.store.scripthash.include_hwm();
-        if include_hwm.max(seal) > self.store.txs.count() {
-            return false;
-        }
-        let floor = durable_sh_inclusion_floor(include_hwm, seal);
+        let hwm = self.store.scripthash.include_hwm();
         let tip_max = self.store.fence_max_connected_fk();
-        tip_max > 0 && floor >= tip_max
+        let settled = self.store.txs.settled_count();
+        let count = self.store.txs.count();
+        let target = if self.store.scripthash.utxo_side_exists() {
+            settled.min(tip_max)
+        } else {
+            settled
+        };
+        let floor = durable_sh_inclusion_floor(hwm, seal);
+        let covers =
+            durable && no_runs && hwm.max(seal) <= count && tip_max > 0 && floor >= tip_max;
+        ShCoverage {
+            durable,
+            hwm,
+            target,
+            covers,
+        }
     }
 
     /// Sync SEAL up to durable `include_hwm` when the head is ahead of the run
@@ -424,9 +439,10 @@ impl Query {
             ));
         }
         let tip_max = self.store.txs.count();
+        let v3_cfg = self.bulk_sh_v3_config()?;
         let n = self
             .sh_run
-            .finalize_and_unsorted_materialize_cancellable(&self.store, cancel)?;
+            .finalize_and_unsorted_materialize_with_v3_cancellable(&self.store, v3_cfg, cancel)?;
         if n == 0 && !self.store.scripthash.has_durable_index() && tip_max > 0 {
             return Err(StoreError::Corrupt(
                         "scripthash unsorted-shards materialize finished empty while Class A creates remain",
@@ -440,12 +456,14 @@ impl Query {
             const GAP: &str =
                 "scripthash unsorted-shards create gap remain after materialize drain \
                      (refuse tip-follow / Electrum)";
-            while !self.sh_covers_tip()
-                || self.store.scripthash.include_hwm() < self.store.txs.settled_count()
-            {
-                if !self.store.scripthash.has_durable_index()
-                    || self.store.scripthash.include_hwm() >= self.store.txs.settled_count()
-                {
+            loop {
+                // One consistent snapshot so neither a concurrent connect nor
+                // disconnect can split `covers` and `target` across two tips.
+                let cov = self.sample_sh_coverage();
+                if cov.covers && cov.hwm >= cov.target {
+                    break;
+                }
+                if !cov.durable || (!cov.covers && cov.hwm >= cov.target) {
                     return Err(StoreError::Corrupt(GAP));
                 }
                 rbitcoin_log::info!(
@@ -463,10 +481,11 @@ impl Query {
     /// now covers the tip, or `Continue(n)` when another pass is needed.
     fn sh_tail_backfill_step(&self, gap: &'static str) -> Result<ShBackfillStep, QueryError> {
         let n = self.backfill_sh_creates_from_class_a()?;
-        if self.sh_covers_tip() {
+        let cov = self.sample_sh_coverage();
+        if cov.covers {
             return Ok(ShBackfillStep::Done(n));
         }
-        if self.store.scripthash.include_hwm() >= self.store.txs.settled_count() {
+        if cov.hwm >= cov.target {
             return Err(StoreError::Corrupt(gap));
         }
         Ok(ShBackfillStep::Continue(n))
@@ -550,6 +569,17 @@ impl Query {
             return Ok(ShBackfillStep::Continue(0));
         }
         rbitcoin_log::info!("node: scripthash Class A tail backfill first={first} last={last}");
+        if self.store.scripthash.utxo_side_exists() {
+            let max_conn = self.store.fence_max_connected_fk();
+            let target = last.min(max_conn);
+            if target >= first {
+                added = self.backfill_v3_tail_by_height_locked(first, target)?;
+            }
+            if self.store.txs.settled_count() <= last || target < last {
+                return Ok(ShBackfillStep::Done(added));
+            }
+            return Ok(ShBackfillStep::Continue(added));
+        }
         let mut lo = first;
         while lo <= last {
             let hi = lo.saturating_add(chunk.saturating_sub(1)).min(last);
@@ -575,6 +605,39 @@ impl Query {
         } else {
             Ok(ShBackfillStep::Continue(added))
         }
+    }
+
+    fn backfill_v3_tail_by_height_locked(&self, first: u64, last: u64) -> Result<u64, QueryError> {
+        let mut h = self.store.fence().height_of(Fk(first)).unwrap_or(0);
+        let mut added = 0u64;
+        while let Some(hfk) = self.store.confirmed.get(Height(h))? {
+            let Some((blk_first, blk_n)) = self.store.header_txs.get_range(hfk)? else {
+                h = h.saturating_add(1);
+                continue;
+            };
+            if blk_first.0 > last {
+                break;
+            }
+            if blk_n > 0 {
+                let blk_hi = blk_first.0.saturating_add(u64::from(blk_n - 1)).min(last);
+                if blk_hi >= first {
+                    added = added.saturating_add(self.apply_sh_backfill_block_locked(
+                        hfk,
+                        Height(h),
+                        first,
+                        last,
+                    )?);
+                    self.store.scripthash.flush()?;
+                    self.store.scripthash.note_include_hwm(blk_hi)?;
+                    self.sh_run.publish_seal_watermark(blk_hi)?;
+                }
+            }
+            if h == u32::MAX {
+                break;
+            }
+            h += 1;
+        }
+        Ok(added)
     }
 
     /// Append Class A creates after the durable inclusion floor onto a live SH head.
@@ -607,6 +670,98 @@ impl Query {
         Ok(())
     }
 
+    fn last_connected_fk_at(&self, through_height: u32) -> Result<u64, QueryError> {
+        let mut h = through_height;
+        loop {
+            if let Some(hfk) = self.store.confirmed.get(Height(h))? {
+                if let Some((first, count)) = self.store.header_txs.get_range(hfk)? {
+                    if count > 0 {
+                        return Ok(first.0.saturating_add(u64::from(count - 1)));
+                    }
+                }
+            }
+            if h == 0 {
+                return Ok(0);
+            }
+            h -= 1;
+        }
+    }
+
+    fn bulk_sh_v3_config(&self) -> Result<Option<rbitcoin_store::ShBulkV3Config>, QueryError> {
+        if !self.spend_index_enabled() {
+            return Ok(None);
+        }
+        let Some(through_height) = self.tip_height().map(|h| h.0) else {
+            return Ok(None);
+        };
+        if self
+            .store
+            .spend_annotate_pending()
+            .is_some_and(|h| h <= through_height)
+        {
+            return Ok(None);
+        }
+        let last_fk = self.last_connected_fk_at(through_height)?;
+        if last_fk == 0 {
+            return Ok(None);
+        }
+        Ok(Some(rbitcoin_store::ShBulkV3Config {
+            through_height,
+            last_fk,
+            genesis_fk: self.genesis_coinbase_fk()?,
+            utxo_track_max: self.utxo_track_max(),
+            reorg_lag: crate::utxo_ckpt::SH_UTXO_REORG_LAG,
+        }))
+    }
+
+    /// Run the postings-only partial `ver=2 -> ver=3` megakey upgrade after a
+    /// schema `<= 31 -> 32` open. Keeps `scripthash.head/NN` MPHF and `< 257`
+    /// keys untouched. Leaves `scripthash.v3_upgrade` on disk if cancelled or
+    /// interrupted so the next start resumes with only remaining `ver=2` keys.
+    pub fn upgrade_sh_megakeys_to_v3_cancellable(
+        &self,
+        cancel: Option<&std::sync::atomic::AtomicBool>,
+    ) -> Result<rbitcoin_store::ShV3UpgradeReport, QueryError> {
+        if !self.spend_index_enabled() {
+            return Ok(rbitcoin_store::ShV3UpgradeReport::default());
+        }
+        let _appender = self.sh.appender.lock().unwrap();
+        if self.sh_indexed_through_height().is_none() {
+            let recovered = self.recover_sh_indexed_through()?;
+            self.set_sh_indexed_through_height(recovered);
+        }
+        let Some(through_height) = self.sh_indexed_through_height() else {
+            if !self.store.scripthash.has_durable_index()
+                && self.store.scripthash.entry_count() == 0
+            {
+                rbitcoin_store::clear_sh_v3_upgrade(self.store.path())?;
+                return Ok(rbitcoin_store::ShV3UpgradeReport::default());
+            }
+            return Err(StoreError::Corrupt(
+                "scripthash watermark missing for v3 upgrade",
+            ));
+        };
+        if self
+            .store
+            .spend_annotate_pending()
+            .is_some_and(|h| h <= through_height)
+        {
+            return Err(StoreError::Corrupt(
+                "spend annotations pending for scripthash v3 upgrade",
+            ));
+        }
+        let last_fk = self.last_connected_fk_at(through_height)?;
+        let cfg = rbitcoin_store::ShBulkV3Config {
+            through_height,
+            last_fk,
+            genesis_fk: self.genesis_coinbase_fk()?,
+            utxo_track_max: self.utxo_track_max(),
+            reorg_lag: crate::utxo_ckpt::SH_UTXO_REORG_LAG,
+        };
+        let workers = rbitcoin_store::unsorted_collect_workers();
+        rbitcoin_store::upgrade_sh_megakeys_to_v3(&self.store, &cfg, workers, cancel)
+    }
+
     /// On-disk scripthash sorted-run count (Direct IBD cache).
     pub fn scripthash_run_count(&self) -> usize {
         self.sh_run.on_disk_run_count()
@@ -616,6 +771,14 @@ impl Query {
     pub fn sh_run_enabled(&self) -> bool {
         self.sh_run.is_enabled()
     }
+}
+
+/// One consistent coverage snapshot for tail-backfill loops.
+struct ShCoverage {
+    durable: bool,
+    hwm: u64,
+    target: u64,
+    covers: bool,
 }
 
 /// Snapshot sampled before acquiring `sh.appender` for one tail-backfill pass.

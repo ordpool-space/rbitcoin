@@ -586,7 +586,7 @@ Two unsealed non-tail segments is **Corrupt** (`tx.head multiple unsealed non-ta
 
 ### Scripthash conditions
 
-**Ingest.** Direct IBD **defers** SH (no memtable, no confirm enqueue). After the horizon, two Class A `txout` scans run. Each worker owns a contiguous create-fk span and unsized maps (1.5 GiB estimate cap; spill the largest shard map while over budget; one writer, 1-slot queue) into `scripthash.unsorted/keys/NN/`. Those are `SHKSP01` files, first-fk delta singles. They are tmp+rename, not a kill-9 barrier: no `DONE.keys` still wipes unsorted.
+**Ingest.** Direct IBD **defers** SH (no memtable, no confirm enqueue). After the horizon, two Class A `txout` scans run. Each worker owns a contiguous create-fk span and unsized maps (1.5 GiB estimate cap; spill the largest shard map while over budget; one writer, 1-slot queue) into `scripthash.unsorted/keys/NN/`. Those are `SHKSP02` files, first-fk delta singles. They are tmp+rename, not a kill-9 barrier: no `DONE.keys` still wipes unsorted.
 
 Merge folds those spills into one map, one walk to `scripthash.head/NN` + `multi/NN.fuse8`, and unlinks `keys/NN/`. Then fuse-hit `post` (`SHPST01` spills under `post/NN/`), through the last create `DONE.keys` names. The tail indexes the creates after it. Pack folds those spills then 2+ bodies. It unlinks each shard's extract as it seals.
 
@@ -603,7 +603,7 @@ No valid `DONE.keys` deletes unsorted and restarts pass 1. That includes:
 - leftover `SHUNSRT3` / 24 B `NN`;
 - `keys/NN` / `post/NN` as a file.
 
-A spill whose first 8 B are not `SHKSP01` is **Corrupt** — wipe unsorted; do not parse or migrate. `DONE.keys` / `DONE.post` record the inclusive Class A `create_fk` scanned (`SHKEYS02` last_fk marker / `SHPOST02`). Missing current `keys/NN/` spills with unsealed shards finishes BDZ from those files.
+A spill whose first 8 B are not `SHKSP02` is **Corrupt** — wipe unsorted; do not parse or migrate. `DONE.keys` / `DONE.post` record the inclusive Class A `create_fk` scanned (`SHKEYS02` last_fk marker / `SHPOST02`). Missing current `keys/NN/` spills with unsealed shards finishes BDZ from those files.
 
 Head files present and no `DONE.post` restarts pass 2 from fk 1 (partial `post/` spills are deleted and recollected). Packing a shard soft-clears ingest keys that packed main now owns, so a tip append that landed on ingest while the shard was unsealed cannot hide that chain.
 
@@ -632,3 +632,5 @@ Zeros past the header are empty-create slack. A missing `meta` next to that payl
 **SH head open.** A **main** shard with `NN.packed` loads its BDZ `NN.mphf` (`g` in RAM; tags stay on disk) and opens `NN.val` (no fuse, no `.idx`). **L0** `SHSR` ovf loads `.idx` (one entry per 170-record page) + `.fuse8` (BF8R). **L1** promoted ovf (newest `NNNNNN.mphf`) loads `.mphf` + `.val` + `.fuse8`. Occupancy scan is not used on those files. A schema-14 page-era durable index is **refused** (wipe `store/scripthash*` and rematerialize). Ingest OA still uses `{ingest}.occ`.
 
 **Ingest file.** A missing ingest file is empty. Open deletes a large ingest whose sidecar is 0 and whose slots are empty, so a later start does not scan that hole.
+
+**Scripthash `ver=3` cold build and schema `<= 31 -> 32` upgrade.** Fresh cold builds emit `ver=3` history extents and optional `scripthash.utxo` checkpoints inline during Pass 2 + Pack (with `mega/NN.stats` recording the scanned `(through_height, last_fk, reorg_lag)` so a crash mid-Pack never mixes heights on resume). Upgrading a schema `<= 31` store with a durable index writes `store/scripthash.v3_upgrade` (`SHV3UPG1`) before bumping `meta` to 32. On first `--sh-index` startup inside `Phase::Indexing` (Electrum/Esplora stay unbound and `/readyz` stays `503`), the node runs a postings-only upgrade that keeps `scripthash.head/NN` (BDZ MPHF) and every `< 257`-create key untouched, scans only remaining `ver=2` megakeys into `store/scripthash.v3_upgrade.work/`, and installs them in chunked `install_history_batch` commits (up to 256 keys per sync). Cancel or crash at any point leaves `scripthash.v3_upgrade` on disk so restart discovers only the remaining `ver=2` megakeys and resumes; `discard_index_for_rebuild` and `reinit_empty_for_cold_materialize` clear the marker on full wipe/rebuild.

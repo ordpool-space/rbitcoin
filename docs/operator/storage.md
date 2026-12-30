@@ -164,17 +164,17 @@ Open **never silently wipes** a populated store (policy: [`SCHEMA.md`](../../SCH
 
 An older `store/meta` either rewrites `meta` (payload-only) or **refuses** with a one-line message that names the dirs. Corrupt files are **not** repaired in-process.
 
-Schema 32 adds `ver=3` scripthash history pages (88 B header with `utxo_ckpt_page`) and `store/scripthash.utxo` side-file slabs for large UTXO checkpoints. No Class A rewrite is needed; meta **31** is rewritten to 32 before anything else is written.
+Schema 32 adds `ver=3` scripthash history pages (88 B header with `utxo_ckpt_page`) and `store/scripthash.utxo` side-file slabs for large UTXO checkpoints. No Class A rewrite is needed; when a durable scripthash index exists on disk and no rebuild is marked, `store/scripthash.v3_upgrade` (`SHV3UPG1`) is written and synced before meta **31** is rewritten to 32.
 
-Schema 31 added page-guard marks under `store/guard/` and changed no table. Meta **30** is rewritten to 32 before anything else is written.
+Schema 31 added page-guard marks under `store/guard/` and changed no table. Meta **30** is rewritten to 32 (after writing `store/scripthash.v3_upgrade` when a durable scripthash index exists and no rebuild is marked) before anything else is written.
 
-Meta **below 29** is rewritten to 29 before the spend delta adopts `spent.body`, and to 32 only after that adoption. A kill before the second rewrite opens again and adopts again. After it, a 31 binary refuses the directory.
+Meta **below 29** is rewritten to 29 before the spend delta adopts `spent.body`, and (after writing `store/scripthash.v3_upgrade` when a durable scripthash index exists and no rebuild is marked) to 32 only after that adoption. A kill before the second rewrite opens again and adopts again. After it, a 31 binary refuses the directory.
 
 | Incoming `meta` | What this binary does |
 |-----------------|------------------------|
 | **32** | Open. `ver=3` scripthash history pages and `store/scripthash.utxo` may be present. No table change. |
-| **31** | Rewrite `meta` to 32 before anything else is written. No Class A rewrite. Existing `ver=2` megakeys promote in the background under `--sh-index`. A 31 binary then refuses the directory. |
-| **30** | Rewrite `meta` to 32 before anything else is written. No table change. `spent.delta/` already records every spend; `spent.body` holds only folded pages. A `spent.delta` from an earlier build of schema 30 refuses with `spent.delta is from an earlier schema-30 build; wipe datadir and redo IBD`. A 30 binary then refuses the directory. |
+| **31** | If a durable scripthash index exists and no rebuild is marked, write and sync `store/scripthash.v3_upgrade` (`SHV3UPG1`); then rewrite `meta` to 32. No Class A rewrite. On first `--sh-index` startup, existing `ver=2` megakeys run a postings-only upgrade before Electrum/Esplora bind — see [Upgrading to 0.12](#upgrading-to-012-schema-32-ver3-scripthash-history). A 31 binary then refuses the directory. |
+| **30** | If a durable scripthash index exists and no rebuild is marked, write and sync `store/scripthash.v3_upgrade` (`SHV3UPG1`); then rewrite `meta` to 32 (cleared automatically if `open_scripthash` wipes a dirty index). No table change. See [Upgrading to 0.12](#upgrading-to-012-schema-32-ver3-scripthash-history) for the first-startup `--sh-index` upgrade. `spent.delta/` already records every spend; `spent.body` holds only folded pages. A `spent.delta` from an earlier build of schema 30 refuses with `spent.delta is from an earlier schema-30 build; wipe datadir and redo IBD`. A 30 binary then refuses the directory. |
 | **29** | Read `spent.body` once to take its pages as folded and publish them as the first spend delta generation, then rewrite `meta` to 32 and remove the 29 files. A committed `spend.pages` log is refused; open once with 0.10 to adopt it. Uncommitted images are removed without being read. `spent.body` is not written. No Class A rewrite. A 29 binary then refuses the directory. |
 | **28** | Rewrite `meta` to 29 and sync the store directory, then read `spent.body` once to take its pages as folded and publish them as the first spend delta generation. No table rewrite. A committed `spend.pages` log is refused; open once with 0.10 to adopt it. Uncommitted images are removed without being read. Then rewrite `meta` to 32 and remove the 28 files. A schema-28 binary then refuses the directory. |
 | **27** | Rewrite `meta` to 29 and sync the store directory, then read `spent.body` once to take its pages as folded spend delta pages. No table rewrite. Then rewrite `meta` to 32. A 0.9.2 binary then refuses the directory. |
@@ -295,6 +295,7 @@ A waiting join holds no blocking-pool thread and no store-read permit: it waits 
 Order-of-magnitude costs (mainnet-class SSD; not a warranty):
 
 - **During IBD with sh_index=1:** modest extra work (run stream); after IBD, bulk materialize is typically **tens of minutes to a few hours**.
+- **Upgrading a healthy 0.11 (`--sh-index`) datadir to 0.12:** one-time first-startup postings-only megakey upgrade — typically **tens of minutes** on a mainnet-class SSD (shorter than a full scripthash rebuild). Electrum/Esplora stay down and `/readyz` stays `503` until it finishes; see [Upgrading to 0.12](#upgrading-to-012-schema-32-ver3-scripthash-history).
 - **Enable after tip already synced:** full recollect/materialize from Class A — **often multi-hour**; tip follow continues; Electrum waits until SH ready.
 - **Disable later:** tables are **left on disk** (no automatic purge). Re-enable may rematerialize.
 
@@ -318,15 +319,42 @@ To rebuild, start once with `--sh-index` and `RBITCOIN_SH_FORCE_REBUILD=1`, and 
 
 **Going back to 0.10.x:** it cannot open a file with a key. A rebuild, creating a new ingest file, or sealing/merging overflow files writes such files. 0.10.x then stops at start with `sh mphf: tag length`, `scripthash head slots not power of two`, or `tx.head fuse version` (the last comes from a keyed scripthash `.fuse8` file, not necessarily `tx.head`), with or without `--sh-index`. On 0.10.3 to 0.10.5, start once with `RBITCOIN_SH_FORCE_REBUILD=1`. On 0.10.0 to 0.10.2, stop the node, remove `store/scripthash*`, and start again. Either way the index is built again from the chain data.
 
+### Upgrading to 0.12 (schema 32, `ver=3` scripthash history)
+
+Expect **extra startup time the first time you start 0.12 on a healthy 0.11 (schema 31) datadir with `--sh-index` enabled**. Plan for Electrum and Esplora to stay unavailable until that one-time pass completes.
+
+What happens on first start:
+
+- **One-way schema bump:** store open writes and syncs `store/scripthash.v3_upgrade` (`SHV3UPG1`) when a durable scripthash index exists and no rebuild is marked, then rewrites `meta` to `32`. Class A is **not** rewritten. A 0.11 (schema 31) binary refuses schema `32`.
+- **Startup gate and progress:** inside `Phase::Indexing`, `/readyz` stays `503` and Electrum/Esplora stay unbound until the upgrade completes. Live progress is reported on `/progress` (`scripthash v3 upgrade scan` and `scripthash v3 upgrade install`) and in logs:
+  - `store: scripthash v3 partial upgrade start candidates=... through_h=... last_fk=...`
+  - `store: scripthash v3 upgrade scan=... elapsed=...`
+  - `store: scripthash v3 partial upgrade done upgraded=... disordered_skipped=... below_threshold=... missing_height=... clashed=...`
+- **Postings-only scope:** `scripthash.head/NN` (BDZ MPHF) and every `< 257`-create key are left untouched. The node performs one sequential scan of Class A plus `spent.body`/`spent.delta` for remaining `ver=2` megakeys (`>= 257` non-skipped creates) only, then installs `ver=3` history extents and sparse `scripthash.utxo` checkpoints in batches of up to 256 keys.
+- **Interrupt and resume:** stopping (`SIGINT`, checked between batches), or crashing during the scan or between batches, leaves `store/scripthash.v3_upgrade` on disk with already-installed batches durable; the next start discovers and upgrades only the remaining `ver=2` megakeys. A `kill -9` or power cut inside an `install_history_batch` commit can leave `store/scripthash.dirty`, in which case the next `--sh-index` start refuses with the "torn write" error until you rebuild with `RBITCOIN_SH_FORCE_REBUILD=1` (which clears the marker and runs the inline cold `ver=3` build).
+- **Subsequent starts and other modes:** once `store/scripthash.v3_upgrade` clears, later restarts have no extra pass. Datadirs with no existing durable SH index bump `meta` to `32` immediately; datadirs started without `--sh-index` that already have a durable SH index still write the marker and defer the upgrade until the first `--sh-index` start. A dirty index that still opens refuses `--sh-index` startup until `RBITCOIN_SH_FORCE_REBUILD=1` is set (an undecodable dirty index is wiped at open), and `RBITCOIN_SH_FORCE_REBUILD=1` clears the marker and runs the inline cold `ver=3` build directly.
+
+#### Pre-0.12 out-of-order Class A FKs
+
+0.12 prevents new out-of-order confirmed Class A FKs during reorgs. Very rarely, a pre-0.12 datadir that experienced a reorg before that fix can have a `>= 257`-create megakey whose confirmed `(height, fk)` order is inverted. During the schema `<= 31 -> 32` upgrade, the node logs:
+
+```text
+store: scripthash v3 partial upgrade skipped N key(s) with out-of-order Class A FKs (kept on ver=2)
+```
+
+Startup still completes normally: the skipped keys remain intact on `ver=2` (still governed by `--max-sh-creates`), other eligible megakeys upgrade to `ver=3` (rare `key16`-clashed keys also remain on `ver=2`), and `store/scripthash.v3_upgrade` clears when no candidates had missing fence heights (`missing_height=0`).
+
+**Remediation:** if an affected key needs `ver=3` paged or checkpointed serving, **wipe the datadir and redo IBD**. Running `RBITCOIN_SH_FORCE_REBUILD=1` or removing `store/scripthash*` only re-scans existing Class A and does **not** reorder Class A FKs.
+
 ### Abort / resume (tip materialize)
 
 Keep **`store/scripthash.unsorted/`** until every shard has `scripthash.head/NN.packed`. That mark is the pack commit. Pass-1 `.mphf`+`.val` without it is not sealed.
 
 Resume rules: [`docs/crash-recovery.md`](../crash-recovery.md) (scripthash cold resume).
 
-Extra disk during build is **`SHKSP01` spills** plus **`SHPST01` post spills**. Restart with the same `--datadir --sh-index`. Do not delete unsorted files to start over unless you intend a full Class A collect (`RBITCOIN_SH_FORCE_REBUILD`).
+Extra disk during build is **`SHKSP02` spills**, **`SHPST01` post spills**, and (when megakeys are present) **`SHMGA01` mega post spills**. Restart with the same `--datadir --sh-index`. Do not delete unsorted files to start over unless you intend a full Class A collect (`RBITCOIN_SH_FORCE_REBUILD`).
 
-A spill whose magic is not `SHKSP01` or `SHPST01` is Corrupt — wipe `store/scripthash.unsorted` and rematerialize.
+A spill whose magic is not `SHKSP02`, `SHPST01`, or `SHMGA01` is Corrupt — wipe `store/scripthash.unsorted` and rematerialize.
 
 | Stop | What restart does |
 |------|-------------------|

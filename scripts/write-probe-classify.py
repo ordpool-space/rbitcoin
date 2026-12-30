@@ -45,6 +45,12 @@ RULES = [
     (r"LEN_BEFORE_SYNC", r"scripthash\.body/",
      r"scripthash_materialize::pack_and_seal_unsorted_shard|ScriptHashTable::publish_packed_shard",
      "cold pack body: open trusts a shard only by its NN.packed mark, written after the body sync"),
+    # `push_history_slot` aligns to a 4 KiB page and returns the skipped tail
+    # bytes to the slab freelist; a subsequent `bulk_write_slab` fills that
+    # gap below the grown body end, still before `NN.packed` is written.
+    (r"MULTI_SECTOR", r"scripthash\.body/",
+     r"ScriptHashBulkSession::bulk_write_slab.*scripthash_materialize::pack_and_seal_unsorted_shard_with_v3",
+     "cold pack v3 slab gap fill: open trusts a shard only by its NN.packed mark, written after the body sync"),
     # A new head generation sets its length, zeroes its slot table (already
     # zero in a new sparse file), then syncs the file and its directory
     # before anything can name it. No byte below that length was durable.

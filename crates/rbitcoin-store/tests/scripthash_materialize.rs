@@ -48,16 +48,18 @@ fn key16_hasher_pack_map_fuse_and_constants() {
         "same-word repeat must keep the single"
     );
     insert_key_pack(&mut map, k1, Fk(11));
-    assert_eq!(map.get(&k1).copied(), Some(0));
+    assert!(is_multi_word(map.get(&k1).copied().unwrap()));
+    assert_eq!(multi_word_count(map.get(&k1).copied().unwrap()), 2);
     insert_key_pack(&mut map, k1, Fk(12));
-    assert_eq!(map.get(&k1).copied(), Some(0), "third hit must not write");
+    assert!(is_multi_word(map.get(&k1).copied().unwrap()));
+    assert_eq!(multi_word_count(map.get(&k1).copied().unwrap()), 3);
 
     let mixed = mix_key16(&prefix_key(9));
     let fuse = SealedFuse8::build(&[mixed]).unwrap();
     assert!(fuse.contains(mixed));
 
     assert_eq!(CLASS_A_CHUNK_FKS, 65536);
-    assert_eq!(KEYS_SPILL_MAGIC, b"SHKSP01\0");
+    assert_eq!(KEYS_SPILL_MAGIC, b"SHKSP02\0");
     assert_eq!(KEYS_COLLECT_BYTES_PER_KEY, 64);
     assert_eq!(SH_EXTRACT_WORKER_RAM_BYTES, 3 << 29);
     assert_eq!(KEYS_DONE_MAGIC, b"SHKEYS02");
@@ -165,7 +167,11 @@ fn keys_spill_encode_fold_and_mphf_roundtrip() {
     assert_eq!(&bytes[0..8], KEYS_SPILL_MAGIC);
     let mut got = Key16PackMap::default();
     fold_keys_spill_bytes(&mut got, &bytes).unwrap();
-    assert_eq!(got.get(&prefix_key(1)).copied(), Some(0));
+    assert!(is_multi_word(got.get(&prefix_key(1)).copied().unwrap()));
+    assert_eq!(
+        multi_word_count(got.get(&prefix_key(1)).copied().unwrap()),
+        2
+    );
     assert_eq!(got.get(&prefix_key(2)).copied(), Some(20));
     assert_eq!(got.get(&prefix_key(3)).copied(), Some(100));
 
@@ -174,7 +180,8 @@ fn keys_spill_encode_fold_and_mphf_roundtrip() {
     insert_key_pack(&mut reused, k7, Fk(1));
     insert_key_pack(&mut reused, k7, Fk(65_536));
     assert_eq!(reused.len(), 1);
-    assert_eq!(reused.get(&k7).copied(), Some(0));
+    assert!(is_multi_word(reused.get(&k7).copied().unwrap()));
+    assert_eq!(multi_word_count(reused.get(&k7).copied().unwrap()), 2);
     let rbytes = encode_keys_spill(&reused);
     assert_eq!(u32::from_le_bytes(rbytes[8..12].try_into().unwrap()), 1);
     assert_eq!(u32::from_le_bytes(rbytes[12..16].try_into().unwrap()), 0);
@@ -185,9 +192,11 @@ fn keys_spill_encode_fold_and_mphf_roundtrip() {
     hdr[12..16].copy_from_slice(&0u32.to_le_bytes());
     let key = std::array::from_fn(|i| (i as u8).wrapping_add(1));
     hdr.extend_from_slice(&key);
+    hdr.extend_from_slice(&5u16.to_le_bytes());
     let mut hmap = Key16PackMap::default();
     fold_keys_spill_bytes(&mut hmap, &hdr).unwrap();
-    assert_eq!(hmap.get(&key).copied(), Some(0));
+    assert!(is_multi_word(hmap.get(&key).copied().unwrap()));
+    assert_eq!(multi_word_count(hmap.get(&key).copied().unwrap()), 5);
     assert!(matches!(
         fold_keys_spill_bytes(&mut hmap, &hdr[..15]),
         Err(StoreError::Corrupt(_))
@@ -199,7 +208,7 @@ fn keys_spill_encode_fold_and_mphf_roundtrip() {
     insert_key_word(&mut mphf_map, prefix_key(3), 0);
     let mut recs = Vec::with_capacity(mphf_map.len());
     for (k, w) in &mphf_map {
-        recs.push((*k, *w));
+        recs.push((*k, if is_multi_word(*w) { 0 } else { *w }));
     }
     let dir = TempDir::labeled("sh-map-mphf").expect("temp");
     let base = dir.join("00");
@@ -260,11 +269,11 @@ fn keys_spill_channel_writer_two_spills_and_budget() {
     assert!(unsorted_keys_spill_path(dir_two.path(), 0, 1).is_file());
     assert!(unsorted_keys_path(dir_two.path(), 0).is_dir());
     let folded = load_keys_shard_map(dir_two.path(), 0).unwrap();
-    assert_eq!(
-        folded.get(&a).copied(),
-        Some(0),
+    assert!(
+        is_multi_word(folded.get(&a).copied().unwrap()),
         "cross-spill repeat is multi"
     );
+    assert_eq!(multi_word_count(folded.get(&a).copied().unwrap()), 2);
     assert_eq!(folded.get(&b).copied(), Some(5));
     assert_eq!(folded.len(), 2);
 
