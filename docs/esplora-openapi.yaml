@@ -684,6 +684,7 @@ paths:
         - { $ref: "#/components/parameters/AsOf" }
         - { $ref: "#/components/parameters/LimitTxs" }
         - { $ref: "#/components/parameters/Order" }
+        - { $ref: "#/components/parameters/Offset" }
       responses:
         "200": { $ref: "#/components/responses/TxList" }
         "400": { $ref: "#/components/responses/BadRequest" }
@@ -716,6 +717,7 @@ paths:
         - { $ref: "#/components/parameters/AsOf" }
         - { $ref: "#/components/parameters/LimitTxs" }
         - { $ref: "#/components/parameters/Order" }
+        - { $ref: "#/components/parameters/Offset" }
       responses:
         "200": { $ref: "#/components/responses/TxList" }
         "400": { $ref: "#/components/responses/BadRequest" }
@@ -1403,6 +1405,12 @@ components:
       required: false
       description: "Sort order for `/utxo` (rbitcoin extension). `asc` (default) emits confirmed coins in `(height, create_tx_fk, tx_pos)` order followed by mempool coins; `desc` emits the exact reverse (mempool first descending, then confirmed newest-first). For a BIP30 duplicate txid, `asc` resolves the cursor to the latest instance at or below the view height and `desc` resolves it to the oldest, so both walks terminate. Anything else is 400."
       schema: { type: string, enum: [asc, desc], default: asc }
+    Offset:
+      name: offset
+      in: query
+      required: false
+      description: Rows of the page's order to skip before it (rbitcoin extension). Past the end the page is empty. Not with a cursor, and only on `/txs/chain`; both are 400.
+      schema: { type: integer, minimum: 0, maximum: 4294967295, default: 0 }
     MaxTxs:
       name: max_txs
       in: query

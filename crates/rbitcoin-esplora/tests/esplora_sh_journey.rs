@@ -1319,6 +1319,102 @@ async fn limit_and_order_walk_the_whole_history_in_both_directions() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// `offset` on `/txs/chain` starts a page at that row of its order, for a short
+/// script and for one with a history list. Above `--max-sh-creates` the short
+/// script's page is 503 and the listed one's is served. A value that is not a
+/// decimal integer, an `offset` beside a cursor and one on another route are 400.
+#[tokio::test]
+async fn offset_starts_a_chain_page_at_a_row_number() {
+    let (addr, spk) = regtest_p2wpkh();
+    let key = script_hash(spk.as_bytes());
+    let sh = hex_encode(key);
+    for (pays, listed) in [(28u32, false), (300, true)] {
+        let Paid { dir, q, .. } = paid_address("esplora-page-offset", &spk, pays);
+        let q = Arc::new(q);
+        let cfg = EsploraConfig::with_network("127.0.0.1:0".parse().unwrap(), Network::Regtest);
+        let handle = run_esplora(cfg, Arc::clone(&q), None).await.expect("listen");
+        let at = handle.local_addr;
+        let (_, all) = http_get(at, &format!("/scripthash/{sh}/txs/summary?limit=5000")).await;
+        let newest_first = page_txids(&all);
+        let n = pays as usize + 2;
+        assert_eq!(newest_first.len(), n);
+        let mut oldest_first = newest_first.clone();
+        oldest_first.reverse();
+        if listed {
+            let rows: Vec<Fk> = oldest_first
+                .iter()
+                .map(|t| {
+                    let id = rbitcoin_primitives::hex::parse_display_hash32(t).unwrap();
+                    q.tx_fk_by_txid(&id).unwrap().unwrap()
+                })
+                .collect();
+            let stats = rbitcoin_store::scripthash_pages::ShHistoryStats {
+                tx_count: n as u32,
+                funded_txo_count: pays,
+                funded_txo_sum: 0,
+                spent_txo_count: 3,
+                spent_txo_sum: 0,
+            };
+            q.store
+                .scripthash
+                .install_history(&key, &rows, pays, &stats, None)
+                .unwrap();
+            q.set_max_sh_creates(14);
+        }
+        let chain = [
+            format!("/address/{addr}/txs/chain"),
+            format!("/scripthash/{sh}/txs/chain"),
+        ];
+        for r in &chain {
+            for (order, rows) in [("desc", &newest_first), ("asc", &oldest_first)] {
+                for offset in [0, 1, 7, n / 2, n - 1, n, n + 1, 4294967295] {
+                    let path = format!("{r}?order={order}&limit=4&offset={offset}");
+                    let (st, body) = http_get(at, &path).await;
+                    assert_eq!(st, 200, "{path}: {body}");
+                    let want: Vec<_> = rows.iter().skip(offset).take(4).cloned().collect();
+                    assert_eq!(page_txids(&body), want, "{path}");
+                }
+            }
+            let (_, body) = http_get(at, &format!("{r}?offset=2")).await;
+            assert_eq!(page_txids(&body), newest_first[2..27], "{r}: 25 rows by default");
+            for bad in ["-1", "%2B5", "abc", "", "2.5", "4294967296"] {
+                let (st, body) = http_get(at, &format!("{r}?offset={bad}")).await;
+                assert_eq!(
+                    (st, body.as_str()),
+                    (400, "offset must be an integer from 0 to 4294967295"),
+                    "{r}?offset={bad}"
+                );
+            }
+            let (st, body) = http_get(at, &format!("{r}/{}?offset=1", newest_first[3])).await;
+            assert_eq!(
+                (st, body.as_str()),
+                (400, "offset does not combine with a cursor"),
+                "{r}"
+            );
+        }
+        for r in ["txs", "txs/summary"] {
+            for script in [format!("/address/{addr}"), format!("/scripthash/{sh}")] {
+                let (st, body) = http_get(at, &format!("{script}/{r}?offset=1")).await;
+                assert_eq!(
+                    (st, body.as_str()),
+                    (400, "offset is supported on /txs/chain only"),
+                    "{script}/{r}"
+                );
+            }
+        }
+        if !listed {
+            q.set_max_sh_creates(14);
+            let (st, body) = http_get(at, &format!("{}?offset=1", chain[0])).await;
+            assert_eq!(
+                (st, body.as_str()),
+                (503, "scripthash join exceeds --max-sh-creates (28 creates, cap 14)")
+            );
+        }
+        handle.shutdown().await;
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
 /// A tx for the pool: it spends the coinbase of block 1 and pays `spk`.
 fn spend_first_coinbase(spk: &bitcoin::ScriptBuf) -> bitcoin::Transaction {
     use bitcoin::hashes::Hash;

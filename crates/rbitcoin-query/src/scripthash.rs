@@ -54,6 +54,26 @@ struct SeekWalk<'a> {
     cache: &'a mut [Option<Vec<Fk>>],
 }
 
+/// The place in `rows` chain-ordered rows of the `limit` rows after the first
+/// `offset` in `order`. Empty past the end.
+fn offset_window(
+    rows: usize,
+    order: HistoryOrder,
+    offset: usize,
+    limit: usize,
+) -> std::ops::Range<usize> {
+    match order {
+        HistoryOrder::HeightAsc => {
+            let start = offset.min(rows);
+            start..start.saturating_add(limit).min(rows)
+        }
+        HistoryOrder::NewestFirst => {
+            let end = rows.saturating_sub(offset);
+            end.saturating_sub(limit)..end
+        }
+    }
+}
+
 /// A limited page with no height window and no cursor reads only its edge.
 fn history_filter_is_edge(filter: &HistoryFilter) -> bool {
     filter.limit.is_some()
@@ -4032,6 +4052,147 @@ impl Query {
         })
     }
 
+    /// The confirmed rows `offset..offset + limit` of a history key in
+    /// `filter`'s order, `None` for any other key. The rows before the page
+    /// are counted by list page from the nearer end of the list, without
+    /// loading a tx. `filter` has a limit and neither cursor nor height window.
+    pub fn scripthash_history_offset_in(
+        &self,
+        scripthash: &[u8; 32],
+        filter: &HistoryFilter,
+        offset: usize,
+        view: &ChainView,
+    ) -> Result<Option<Vec<ScriptHashHistoryItem>>, QueryError> {
+        let Some(limit) = filter.limit else {
+            return Ok(None);
+        };
+        if self.history_stats_of(scripthash)?.is_none() {
+            return Ok(None);
+        }
+        let _admit = self.history_read_admit(scripthash, filter)?;
+        let mut fks = match self.seek_offset_fks(scripthash, filter.order, offset, limit, view) {
+            // The extent moved under the read: the whole list reads the head again.
+            Ok(None) | Err(StoreError::Stale(_)) => {
+                let fks = self.history_fks_through(scripthash, view)?;
+                let strong = self.history_strong_prefix(&fks, view, None)?;
+                strong[offset_window(strong.len(), filter.order, offset, limit)].to_vec()
+            }
+            Ok(Some(fks)) => fks,
+            Err(e) => return Err(e),
+        };
+        if filter.order == HistoryOrder::NewestFirst {
+            fks.reverse();
+        }
+        Ok(Some(self.history_items_of(&fks)?))
+    }
+
+    /// [`Self::scripthash_history_offset_in`] on the extent, in chain order.
+    /// `None` when the list is not one extent.
+    fn seek_offset_fks(
+        &self,
+        scripthash: &[u8; 32],
+        order: HistoryOrder,
+        offset: usize,
+        limit: usize,
+        view: &ChainView,
+    ) -> Result<Option<Vec<Fk>>, QueryError> {
+        let Some((span, pending)) = self.open_span_with_gap(scripthash, view)? else {
+            return Ok(None);
+        };
+        let Some(rows) = span.rows() else {
+            return Ok(None);
+        };
+        let rows = rows as usize;
+        let durable = self.strong_span_rows(scripthash, &span, rows, view)?;
+        let window = offset_window(durable + pending.len(), order, offset, limit);
+        let mut fks = Vec::with_capacity(window.len());
+        if window.start < durable.min(window.end) {
+            let want = window.end.min(durable) - window.start;
+            let (mut index, mut skip) =
+                self.span_page_of_row(scripthash, &span, rows, window.start)?;
+            while fks.len() < want {
+                let page = self.read_span_page(scripthash, &span, index)?;
+                let room = want - fks.len();
+                fks.extend(page.into_iter().skip(skip).take(room));
+                skip = 0;
+                index += 1;
+            }
+        }
+        let above = |row: usize| row.max(durable) - durable;
+        fks.extend_from_slice(&pending[above(window.start)..above(window.end)]);
+        Ok(Some(fks))
+    }
+
+    /// Rows of the extent on `view`. List order is chain order, so the rows
+    /// above the view are its end.
+    fn strong_span_rows(
+        &self,
+        scripthash: &[u8; 32],
+        span: &rbitcoin_store::scripthash::ShExtentSpan,
+        rows: usize,
+        view: &ChainView,
+    ) -> Result<usize, QueryError> {
+        let mut above = 0usize;
+        for index in (0..span.page_count()).rev() {
+            let page = self.read_span_page(scripthash, span, index)?;
+            let on_view = match page.first() {
+                Some(first) if self.confirmed_strong_in(*first, view)? => {
+                    self.rows_on_view(&page, view)?
+                }
+                _ => 0,
+            };
+            above += page.len() - on_view;
+            if on_view > 0 {
+                return rows
+                    .checked_sub(above)
+                    .ok_or(StoreError::Corrupt("scripthash history row count"));
+            }
+        }
+        Ok(0)
+    }
+
+    /// How many leading rows of a page are on `view`.
+    fn rows_on_view(&self, page: &[Fk], view: &ChainView) -> Result<usize, QueryError> {
+        let (mut low, mut high) = (0, page.len());
+        while low < high {
+            let mid = low + (high - low) / 2;
+            if self.confirmed_strong_in(page[mid], view)? {
+                low = mid + 1;
+            } else {
+                high = mid;
+            }
+        }
+        Ok(low)
+    }
+
+    /// The page that holds list row `row` (0 = oldest) and the row's place on
+    /// it, counted from the nearer end.
+    fn span_page_of_row(
+        &self,
+        scripthash: &[u8; 32],
+        span: &rbitcoin_store::scripthash::ShExtentSpan,
+        rows: usize,
+        row: usize,
+    ) -> Result<(u32, usize), QueryError> {
+        let from_oldest = row < rows / 2;
+        let last = span.page_count().saturating_sub(1);
+        let mut edge = if from_oldest { 0 } else { rows };
+        for i in 0..=last {
+            let index = if from_oldest { i } else { last - i };
+            let n = self.read_span_page(scripthash, span, index)?.len();
+            let start = if from_oldest {
+                edge
+            } else {
+                edge.saturating_sub(n)
+            };
+            if (start..start + n).contains(&row) {
+                return Ok((index, row - start));
+            }
+            edge = if from_oldest { start + n } else { start };
+        }
+        Err(StoreError::Corrupt("scripthash history row count"))
+    }
+
     /// A limited page with no height window. `None` when the list is not a
     /// contiguous extent, so the caller reads the whole chain.
     fn seek_limited_history(
@@ -4185,17 +4346,27 @@ impl Query {
         if let Some(Some(hit)) = walk.cache.get(index as usize) {
             return Ok(hit.clone());
         }
-        let key = walk.scripthash;
-        let span = walk.span;
-        // A torn page during an append retries once with the appender held.
-        // The success path reads the page once, so the page-read counter
-        // stays on the real reads.
-        let fks =
-            self.sh_read_latching(|| self.store.scripthash.extent_span_page(key, span, index))?;
+        let fks = self.read_span_page(walk.scripthash, walk.span, index)?;
         if let Some(slot) = walk.cache.get_mut(index as usize) {
             *slot = Some(fks.clone());
         }
         Ok(fks)
+    }
+
+    /// A torn page during an append retries once with the appender held. The
+    /// success path reads the page once, so the page-read counter stays on the
+    /// real reads.
+    fn read_span_page(
+        &self,
+        scripthash: &[u8; 32],
+        span: &rbitcoin_store::scripthash::ShExtentSpan,
+        index: u32,
+    ) -> Result<Vec<Fk>, QueryError> {
+        self.sh_read_latching(|| {
+            self.store
+                .scripthash
+                .extent_span_page(scripthash, span, index)
+        })
     }
 
     /// Limited page when queued blocks add rows newer than the durable list.
