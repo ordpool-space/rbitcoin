@@ -812,8 +812,8 @@ fn an_upgrade_stopped_after_the_tip_hole_cut_adopts_again() {
     drop(s);
     assert_eq!(
         rbitcoin_store::store::check_meta(&d).unwrap(),
-        31,
-        "the reopen publishes 31 after the adoption"
+        rbitcoin_primitives::SCHEMA_VERSION,
+        "the reopen publishes SCHEMA_VERSION (32) after the adoption"
     );
 }
 

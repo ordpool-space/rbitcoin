@@ -1073,17 +1073,33 @@ pub(crate) fn visit_packed_scripts_with_overflow(
     overflow: &mut Vec<u8>,
     mut f: impl FnMut(&[u8]) -> Result<(), StoreError>,
 ) -> Result<(), StoreError> {
+    visit_packed_outputs_with_overflow(raw, n_out, secret, overflow, |_vout, _val, script| {
+        f(script)
+    })
+}
+
+/// Decode every output `(vout, value_sat, script)` of one packed create, in vout order.
+#[inline]
+pub(crate) fn visit_packed_outputs_with_overflow(
+    raw: &[u8],
+    n_out: u32,
+    secret: Option<&crate::store_secret::StoreSecret>,
+    overflow: &mut Vec<u8>,
+    mut f: impl FnMut(u32, u64, &[u8]) -> Result<(), StoreError>,
+) -> Result<(), StoreError> {
     let (_meta, mut off) = TxRecord::decode_body_meta(raw)?;
-    for _ in 0..n_out {
+    for vout in 0..n_out {
         if off >= raw.len() {
             return Err(StoreError::Corrupt("packed outputs short"));
         }
         let (kind, exp) = split_output_flags(raw[off])?;
         let mut o = off + 1;
-        let (_v, n) = decode_output_amount(exp, &raw[o..])?;
+        let (val, n) = decode_output_amount(exp, &raw[o..])?;
         o += n;
         let used =
-            crate::compact::visit_script_kind_v17(kind, &raw[o..], secret, overflow, &mut f)?;
+            crate::compact::visit_script_kind_v17(kind, &raw[o..], secret, overflow, |script| {
+                f(vout, val, script)
+            })?;
         off = o + used;
     }
     check_trailing_zero_pad(raw, off)?;

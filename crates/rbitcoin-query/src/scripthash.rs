@@ -25,13 +25,7 @@ use std::sync::Arc;
 /// ([`rbitcoin_consensus::reason_is_warn_and_apply`]), so the spend side
 /// applies the same rule and the scripthash keeps no history.
 pub fn electrs_skips_script(script: &[u8]) -> bool {
-    use bitcoin::opcodes::{Class, ClassifyContext, Opcode};
-    script.first().is_some_and(|b| {
-        matches!(
-            Opcode::from(*b).classify(ClassifyContext::Legacy),
-            Class::ReturnOp | Class::IllegalOp
-        )
-    })
+    rbitcoin_store::sh_script_skipped(script)
 }
 
 thread_local! {

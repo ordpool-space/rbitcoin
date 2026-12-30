@@ -869,7 +869,7 @@ fn open_scripthash_corrupt_mark_and_dirty_torn_index_rebuilds() {
     }
 }
 
-/// Meta 30/31 refuses both widened 96-byte `header.body` and a modern body
+/// Meta 32 refuses both widened 96-byte `header.body` and a modern body
 /// forged to a single 96-byte row length, leaving `header.body` untouched.
 #[test]
 fn open_refuses_96_byte_or_forged_modern_header_body() {
@@ -883,13 +883,13 @@ fn open_refuses_96_byte_or_forged_modern_header_body() {
         s.flush().unwrap();
     }
     widen_header_body_to_96(&dir);
-    write_store_meta_ver(&dir, 31);
+    write_store_meta_ver(&dir, SCHEMA_VERSION);
     let before = std::fs::read(dir.join("header.body")).unwrap();
     assert_refuses_header_body_size(&dir);
     assert_eq!(std::fs::read(dir.join("header.body")).unwrap(), before);
-    assert_eq!(read_store_meta_ver(&dir), 31);
+    assert_eq!(read_store_meta_ver(&dir), SCHEMA_VERSION);
 
-    for ver in [30u16, 31] {
+    for ver in [30u16, 31, SCHEMA_VERSION] {
         let dir = tmp();
         {
             let s = Store::create_tiny(&dir).unwrap();
@@ -1001,7 +1001,7 @@ fn restamp_store(dir: &Path, ver: u16) {
 }
 
 /// Schema 24 (zero `txstat`), 27, and 30 (plain and before a later failure)
-/// all rewrite `meta` to `SCHEMA_VERSION` (31).
+/// all rewrite `meta` to `SCHEMA_VERSION` (32).
 #[test]
 fn schema_24_27_and_30_meta_upgrade_rewrites() {
     // 1. Occupied schema-24 store creates zero-filled txstat and upgrades meta.
@@ -1022,7 +1022,7 @@ fn schema_24_27_and_30_meta_upgrade_rewrites() {
     assert_eq!(read_store_meta_ver(&dir), SCHEMA_VERSION);
     assert!(dir.join("txstat.body").is_file());
 
-    // 2. Schema 27 and plain schema 30 restamp rewrite meta to 31.
+    // 2. Schema 27, plain schema 30, and schema 31 restamps rewrite meta to 32.
     let dir = tmp();
     Store::create_tiny(&dir).unwrap().flush().unwrap();
     write_store_meta_ver(&dir, 27);
@@ -1034,9 +1034,16 @@ fn schema_24_27_and_30_meta_upgrade_rewrites() {
     restamp_store(&dir, 30);
     assert_eq!(read_store_meta_ver(&dir), 30);
     drop(Store::open_tiny(&dir).unwrap());
-    assert_eq!((read_store_meta_ver(&dir), SCHEMA_VERSION), (31, 31));
+    assert_eq!((read_store_meta_ver(&dir), SCHEMA_VERSION), (32, 32));
 
-    // 3. Schema 30 rewrites meta to 31 before a later open failure.
+    let dir = tmp();
+    Store::create_tiny(&dir).unwrap().flush().unwrap();
+    restamp_store(&dir, 31);
+    assert_eq!(read_store_meta_ver(&dir), 31);
+    drop(Store::open_tiny(&dir).unwrap());
+    assert_eq!((read_store_meta_ver(&dir), SCHEMA_VERSION), (32, 32));
+
+    // 3. Schema 30 rewrites meta to 32 before a later open failure.
     let dir = tmp();
     Store::create_tiny(&dir).unwrap().flush().unwrap();
     write_store_meta_ver(&dir, 30);

@@ -3514,6 +3514,19 @@ impl TxTable {
         last: u64,
         mut f: impl FnMut(Fk, [u8; 32]) -> Result<(), StoreError>,
     ) -> Result<(), StoreError> {
+        self.for_each_outputs_in_fk_span(first, last, |fk, _vout, _val, script| {
+            f(fk, crate::scripthash::script_hash(script))
+        })
+    }
+
+    /// Visit every output `(create_fk, vout, value_sat, script)` in `first..=last`
+    /// using coalesced `txout.body` `with_bytes_at_pread` reads.
+    pub fn for_each_outputs_in_fk_span(
+        &self,
+        first: u64,
+        last: u64,
+        mut f: impl FnMut(Fk, u32, u64, &[u8]) -> Result<(), StoreError>,
+    ) -> Result<(), StoreError> {
         if last < first {
             return Ok(());
         }
@@ -3523,7 +3536,7 @@ impl TxTable {
         let mut n_outs = Vec::with_capacity(loc.len());
         for p in loc {
             let p = p.ok_or(StoreError::Corrupt(
-                "invariant: create.loc missing in script-hash span",
+                "invariant: create.loc missing in output span",
             ))?;
             ranges.push(p.txout);
             n_outs.push(p.n_out);
@@ -3553,12 +3566,12 @@ impl TxTable {
                         return Err(StoreError::Corrupt("txout span short for fk range"));
                     }
                     let fk = Fk(first.saturating_add(k as u64));
-                    packed::visit_packed_script_hashes_with_overflow(
+                    packed::visit_packed_outputs_with_overflow(
                         &buf[rel..end],
                         n_outs[k],
                         Some(&self.secret),
                         &mut overflow,
-                        |sh| f(fk, sh),
+                        |vout, val, script| f(fk, vout, val, script),
                     )?;
                 }
                 Ok(())
@@ -3566,6 +3579,17 @@ impl TxTable {
             i = j;
         }
         Ok(())
+    }
+
+    /// Lookup slots in the uncommitted spend delta (`spent.delta`). Callers
+    /// reading both delta and `spent.body` must query this first to avoid a
+    /// concurrent checkpoint-fold race.
+    #[inline]
+    pub(crate) fn spend_pages_slots_at(
+        &self,
+        abs: &[u64],
+    ) -> Result<Vec<Option<[u8; 8]>>, StoreError> {
+        self.spend_pages.slots_at(abs)
     }
 
     /// Sum of output values for each create in `first..=last`, in fk order.
