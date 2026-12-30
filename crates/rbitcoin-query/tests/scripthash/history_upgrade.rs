@@ -476,6 +476,98 @@ fn promotion_rescans_on_concurrent_reorg_during_scan() {
     );
 }
 
+/// More creates than one read-ahead chunk, and a chain switch between two
+/// chunks: the second chunk is read ahead with creates of the old tip in it.
+#[test]
+fn promotion_reads_creates_ahead_and_rescans_after_a_reorg_between_chunks() {
+    const FAN: u32 = 4200;
+    const TIP: u32 = 12;
+    let (_dir, q) = rbitcoin_query::testutil::tiny_query_labeled("sh-promote-ahead");
+    let script = vec![0x51];
+    let other = vec![0x62];
+    let sh = script_hash(&script);
+    q.set_genesis_coinbase_txid(make_txid(0, 0xcb));
+    q.set_sh_index_enabled(true);
+    q.set_spend_index(true);
+    q.enter_tip_index_mode();
+
+    // Block 1 funds FAN coins elsewhere, block 2 moves each of them to
+    // `script` in its own tx, and every later block pays `script` once and
+    // spends one of those outputs.
+    let mut prev_fk = Fk::NULL;
+    let mut prev_hash = None;
+    for h in 0..=TIP {
+        let hdr = make_header(h, prev_fk, prev_hash);
+        let cb_outs = match h {
+            1 => vec![OutputRecord::unspent(1000, other.clone()); FAN as usize],
+            3.. => vec![OutputRecord::unspent(700, script.clone())],
+            _ => vec![OutputRecord::unspent(1000, other.clone())],
+        };
+        let mut txs = vec![make_coinbase(h, make_txid(h, 0xcb), cb_outs)];
+        match h {
+            2 => txs.extend((0..FAN).map(|i| {
+                make_spend(
+                    make_txid_idx(2, 0x33, i),
+                    make_txid(1, 0xcb),
+                    i,
+                    vec![OutputRecord::unspent(1000, script.clone())],
+                )
+            })),
+            3.. => txs.push(make_spend(
+                make_txid(h, 0x44),
+                make_txid_idx(2, 0x33, h),
+                0,
+                vec![OutputRecord::unspent(900, other.clone())],
+            )),
+            _ => {}
+        }
+        prev_fk = connect_ver2_only(&q, h, &hdr, &txs);
+        prev_hash = Some(hdr.hash);
+    }
+    assert!(q.store.scripthash.history_stats(&sh).unwrap().is_none());
+    let creates = u64::from(FAN + TIP - 2);
+
+    let q = Arc::new(q);
+    let fired = Arc::new(AtomicBool::new(false));
+    let (q_hook, fired_hook) = (Arc::clone(&q), Arc::clone(&fired));
+    set_history_scan_hook(Some(Box::new(move |h| {
+        if h == 2 && !fired_hook.swap(true, Ordering::Relaxed) {
+            q_hook.disconnect_tip().unwrap();
+            let prev = q_hook.header_at_height(Height(TIP - 1)).unwrap().unwrap();
+            let alt = make_header_tagged(TIP, prev.0, Some(prev.1.hash), 0x8b);
+            let alt_cb = make_coinbase(
+                TIP,
+                make_txid(TIP, 0xee),
+                vec![OutputRecord::unspent(2500, vec![0x51])],
+            );
+            connect_ver2_only(&q_hook, TIP, &alt, &[alt_cb]);
+        }
+    })));
+    let _ = q.store.txs.sample_reset_body_decodes();
+    q.index_sh_spends().unwrap();
+    set_history_scan_hook(None);
+    let decodes = q.store.txs.sample_reset_body_decodes();
+
+    assert!(fired.load(Ordering::Relaxed));
+    let stats = q.store.scripthash.history_stats(&sh).unwrap().unwrap();
+    // The new tip pays 2500 and spends nothing.
+    assert_eq!(u64::from(stats.funded_txo_count), creates);
+    assert_eq!(
+        stats.funded_txo_sum,
+        i64::from(FAN) * 1000 + i64::from(TIP - 3) * 700 + 2500
+    );
+    assert_eq!(stats.spent_txo_count, TIP - 3);
+    assert_eq!(stats.spent_txo_sum, i64::from(TIP - 3) * 1000);
+    assert_eq!(stats.tx_count, FAN + (TIP - 3) * 2 + 1);
+
+    // Two walks (the switch restarts the key), each decoding every create
+    // once ahead and once in the collecting thread.
+    assert!(
+        decodes >= 4 * (creates - 1),
+        "{decodes} decodes for {creates} creates"
+    );
+}
+
 #[test]
 fn promotion_and_utxo_worker_defer_without_dropping_while_spend_annotate_pending() {
     let (_dir, q) = rbitcoin_query::testutil::tiny_query_labeled("sh-promote-spend-gate");

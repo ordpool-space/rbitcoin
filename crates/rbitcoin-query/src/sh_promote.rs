@@ -8,7 +8,7 @@
 //! persists progress immediately across restarts.
 
 use std::collections::{HashMap, HashSet};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
@@ -31,6 +31,13 @@ const PAYS_BIT: u64 = SH_FLAG_BIT;
 
 /// A key to promote and its creates.
 type PromoteCandidate = ([u8; 32], u32);
+
+/// Creates of one key read ahead at a time. Bounds how far the helpers run in
+/// front of the collecting thread, and how long a stop waits for them.
+const READ_AHEAD_CREATES: usize = 4096;
+
+/// Threads that read one chunk ahead.
+const READ_AHEAD_THREADS: usize = 8;
 
 /// Shortest time between two progress lines of a pass.
 const STATUS_INTERVAL: Duration = Duration::from_secs(10);
@@ -713,12 +720,16 @@ impl Query {
         #[cfg(all(debug_assertions, feature = "testutil"))]
         let mut last_hook_h: Option<u32> = None;
 
-        for (i, (fk, height)) in create_fks.into_iter().zip(heights).enumerate() {
+        for (i, (&fk, &height)) in create_fks.iter().zip(&heights).enumerate() {
             if i & 63 == 0 {
                 if stop.load(Ordering::Relaxed) {
                     return Ok(None);
                 }
                 pass.note_creates(i);
+            }
+            if i % READ_AHEAD_CREATES == 0 {
+                let end = create_fks.len().min(i + READ_AHEAD_CREATES);
+                self.read_creates_ahead(&state, &create_fks[i..end], &heights[i..end], stop);
             }
             let Some(c_height) = height else {
                 continue;
@@ -733,13 +744,65 @@ impl Query {
         Ok(Some(state.finish()))
     }
 
+    /// Read what [`Self::collect_key_tx`] is about to read for these creates
+    /// from several threads, so that the one collecting thread finds it in the
+    /// page cache instead of waiting for the disk once per read.
+    ///
+    /// The rows are dropped. An error or a panic in a helper, or a thread that
+    /// does not start, only leaves more reads to the collecting thread, which
+    /// reads every row itself and reports what is wrong with it.
+    fn read_creates_ahead(
+        &self,
+        state: &CollectState,
+        fks: &[Fk],
+        heights: &[Option<u32>],
+        stop: &AtomicBool,
+    ) {
+        let next = AtomicUsize::new(0);
+        let read = || {
+            while !stop.load(Ordering::Relaxed) {
+                let i = next.fetch_add(1, Ordering::Relaxed);
+                let (Some(&fk), Some(&height)) = (fks.get(i), heights.get(i)) else {
+                    return;
+                };
+                if height.is_some_and(|h| state.collects(fk, h)) {
+                    let _ = self.read_create_ahead(state, fk);
+                }
+            }
+        };
+        std::thread::scope(|scope| {
+            let helpers: Vec<_> = (0..READ_AHEAD_THREADS.min(fks.len()))
+                .filter_map(|_| {
+                    std::thread::Builder::new()
+                        .name("rbtc-sh-ahead".into())
+                        .spawn_scoped(scope, read)
+                        .ok()
+                })
+                .collect();
+            for helper in helpers {
+                let _ = helper.join();
+            }
+        });
+    }
+
+    /// The reads of [`Self::collect_key_tx`] for one create.
+    fn read_create_ahead(&self, state: &CollectState, fk: Fk) -> Result<(), StoreError> {
+        let (_tx, outs) = self.store.get_tx_meta_and_outputs(fk)?;
+        for (vout, out) in outs.iter().enumerate() {
+            if state.pays_key(&out.script) {
+                self.store.spenders_create(fk, vout as u32)?;
+            }
+        }
+        Ok(())
+    }
+
     fn collect_key_tx(
         &self,
         state: &mut CollectState,
         fk: Fk,
         c_height: u32,
     ) -> Result<(), QueryError> {
-        if c_height > state.through_h || Some(fk) == state.genesis {
+        if !state.collects(fk, c_height) {
             return Ok(());
         }
         let (_tx, outs) = self.store.get_tx_meta_and_outputs(fk)?;
@@ -771,9 +834,7 @@ impl Query {
         vout: usize,
         out: &rbitcoin_store::OutputRecord,
     ) -> Result<Option<bool>, QueryError> {
-        if !crate::scripthash::history_script_pays_script(&out.script)
-            || prefix_of(&script_hash(&out.script)) != state.prefix
-        {
+        if !state.pays_key(&out.script) {
             return Ok(None);
         }
         checked_history_fk(fk)?;
@@ -1221,6 +1282,17 @@ impl CollectState {
             pin_funded: 0,
             pin_spent: 0,
         }
+    }
+
+    /// Whether the walk covers the create `fk` at `c_height`.
+    fn collects(&self, fk: Fk, c_height: u32) -> bool {
+        c_height <= self.through_h && Some(fk) != self.genesis
+    }
+
+    /// Whether `script` is the script of this key.
+    fn pays_key(&self, script: &[u8]) -> bool {
+        crate::scripthash::history_script_pays_script(script)
+            && prefix_of(&script_hash(script)) == self.prefix
     }
 
     fn record_spend(
