@@ -338,11 +338,20 @@ fn promotion_resumes_cleanly_after_mid_pass_stop() {
             stop_hook.store(true, Ordering::Relaxed);
         }
     })));
+    rbitcoin_log::capture_logs(true);
     assert_eq!(
         q.index_sh_spends_until(&stop).unwrap(),
         PromoteOutcome::Stopped
     );
     set_history_row_hook(None);
+    let lines = rbitcoin_log::take_logs();
+    rbitcoin_log::capture_logs(false);
+    assert!(
+        lines
+            .iter()
+            .any(|(_, line)| line.contains("scripthash history upgrade paused keys=1/2 ")),
+        "{lines:?}"
+    );
 
     let done_count = [sh1, sh2]
         .iter()

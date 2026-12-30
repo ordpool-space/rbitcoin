@@ -895,7 +895,7 @@ body is the phase, `"stage":null`, and `finished`.
 | `scripthash keys merge` | `indexing` | Head shards sealed (a merge finishing key files an older build left starts at the shards that need no merge) | `scripthash keys merge shard=` (one line per shard) |
 | `scripthash postings collect` | `indexing` | Class A creates scanned (pass 2) | `scripthash postings collect scanned=` |
 | `scripthash pack` | `indexing` | Head shards packed and published | `scripthash unsorted pack shard= shards=` |
-| `scripthash history upgrade` | `indexing`, `following` | Creates read of the scripts with 257 or more creates that have no stored history list yet; a pass after a restart counts only the scripts still left | `scripthash history upgrade creates=` |
+| `scripthash history upgrade` | `indexing`, `following` | Creates read of the scripts with 257 or more creates that have no stored history list yet; a pass after a restart counts only the scripts still left. The search for them comes first and only logs `scripthash history upgrade search` | `scripthash history upgrade creates=` |
 | `blockfilter build` | `starting`, `indexing`, `following` | Heights with a BIP158 filter, from 0; `total` follows the tip while it builds | `index: build next= tip=` (both indexes on one line) |
 | `sp_tweaks build` | `starting`, `indexing`, `following` | Heights with BIP-352 tweaks, from the tweak origin (the taproot height by default); `total` follows the tip | `index: build next= tip=` |
 

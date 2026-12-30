@@ -15,6 +15,7 @@ thread_local! {
     static HEIGHT_CALLS: Cell<u32> = const { Cell::new(0) };
     static AFTER_HEIGHT_OF_HASH_HIT: RefCell<Option<HeightHitHook>> = const { RefCell::new(None) };
     static BEFORE_STILL_LIVE: RefCell<Option<HeightHitHook>> = const { RefCell::new(None) };
+    static AFTER_OFFSET_SPAN_OPEN: RefCell<Option<HeightHitHook>> = const { RefCell::new(None) };
 }
 
 /// Run `f` once right before the next [`ChainView::still_live`] on this
@@ -23,6 +24,21 @@ thread_local! {
 #[doc(hidden)]
 pub fn before_next_still_live(f: impl FnOnce(&Query) + 'static) {
     BEFORE_STILL_LIVE.with(|slot| *slot.borrow_mut() = Some(Box::new(f)));
+}
+
+/// Run `f` once right after the next page by offset on this thread opened its
+/// list, before it reads a page.
+#[cfg(debug_assertions)]
+#[doc(hidden)]
+pub fn after_next_offset_span_open(f: impl FnOnce(&Query) + 'static) {
+    AFTER_OFFSET_SPAN_OPEN.with(|slot| *slot.borrow_mut() = Some(Box::new(f)));
+}
+
+#[cfg(debug_assertions)]
+pub(crate) fn fire_after_offset_span_open(query: &Query) {
+    if let Some(f) = AFTER_OFFSET_SPAN_OPEN.with(|slot| slot.borrow_mut().take()) {
+        f(query);
+    }
 }
 
 /// Run `f` once right before the next `height_of_hash` hit on this thread

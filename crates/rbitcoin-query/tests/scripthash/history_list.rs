@@ -698,6 +698,42 @@ fn history_offset_pages_are_slices_of_the_full_list() {
     }
 }
 
+/// The list moves between the open and the page read. The page comes from the
+/// new list without a read of every page.
+#[test]
+fn history_offset_page_survives_a_moved_list() {
+    let (dir, q) = rbitcoin_query::testutil::tiny_query_labeled("sh-history-offset-moved");
+    let _keep = dir;
+    let (sh, txids) = connect_long(&q, 20_000);
+    install_long(&q, &sh, &txids);
+    let view = q.pin_sh_chain_view().unwrap().expect("view");
+    let filter = HistoryFilter {
+        limit: Some(25),
+        order: HistoryOrder::HeightAsc,
+        ..HistoryFilter::open()
+    };
+    let _ = q.store.scripthash.create_fks(&sh).unwrap();
+    rbitcoin_store::scripthash::reset_sh_body_page_reads();
+    let _ = q.store.scripthash.create_fks(&sh).unwrap();
+    let all_pages = rbitcoin_store::scripthash::sh_body_page_reads();
+    let moved = std::rc::Rc::new(std::cell::Cell::new(false));
+    let (hit, ids) = (moved.clone(), txids.clone());
+    rbitcoin_query::chain_view::after_next_offset_span_open(move |query| {
+        install_long(query, &sh, &ids);
+        rbitcoin_store::scripthash::reset_sh_body_page_reads();
+        hit.set(true);
+    });
+    let rows = q
+        .scripthash_history_offset_in(&sh, &filter, 0, &view)
+        .unwrap()
+        .expect("history key");
+    let reads = rbitcoin_store::scripthash::sh_body_page_reads();
+    assert!(moved.get(), "the list moved during the read");
+    let got: Vec<[u8; 32]> = rows.iter().map(|row| row.txid).collect();
+    assert_eq!(got, txids[..25]);
+    assert!(reads < all_pages, "read {reads} of {all_pages} pages");
+}
+
 /// Blocks above the watermark are a pending suffix of a history list. A
 /// limited page seeks that suffix instead of reading every body page.
 #[test]
