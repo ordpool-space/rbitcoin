@@ -514,6 +514,20 @@ pub struct NodeConfig {
     pub sptweaks_dust: u64,
     /// 0 = unlimited. Electrum + Esplora refuse SH joins above this create count.
     pub max_sh_creates: u32,
+    /// Unpaged Esplora `/utxo` HTTP 400 line. `0` returns the set. Paged
+    /// `/utxo` (`?limit=`) bypasses this cap; Electrum `listunspent` stays on
+    /// [`Self::max_sh_creates`].
+    pub utxos_limit: u32,
+    /// Live outputs a key may keep in a pack. `0` removes the absolute cap
+    /// (the history-row ratio band still applies). Default
+    /// [`rbitcoin_store::scripthash::SH_UTXO_TRACK_MAX_DEFAULT`]. When
+    /// [`Self::utxos_limit`] is set and this flag is not, the ceiling becomes
+    /// `0` if `utxos_limit == 0`, else `max(1024, utxos_limit)`.
+    pub utxo_track_max: u32,
+    /// Conf or CLI named `utxos_limit`.
+    utxos_limit_set: bool,
+    /// Conf or CLI named `utxo_track_max`.
+    utxo_track_max_set: bool,
     /// 0 = off. Unpaged SH joins above this create count run one at a time
     /// across the node.
     pub heavy_sh_creates: u32,
@@ -725,6 +739,10 @@ impl Default for NodeConfig {
             sptweaks: false,
             sptweaks_dust: rbitcoin_electrum::DEFAULT_TWEAKS_MIN_DUST,
             max_sh_creates: rbitcoin_query::DEFAULT_MAX_SH_CREATES,
+            utxos_limit: rbitcoin_query::DEFAULT_UTXOS_LIMIT,
+            utxo_track_max: rbitcoin_store::scripthash::SH_UTXO_TRACK_MAX_DEFAULT,
+            utxos_limit_set: false,
+            utxo_track_max_set: false,
             heavy_sh_creates: rbitcoin_query::DEFAULT_HEAVY_SH_CREATES,
             electrum_max_subs: rbitcoin_electrum::DEFAULT_MAX_SCRIPTHASH_SUBS,
             electrum_max_sp_subs: rbitcoin_electrum::DEFAULT_MAX_SP_SUBS,
@@ -1475,6 +1493,35 @@ impl NodeConfig {
         }
     }
 
+    /// An omitted `--utxo-track-max` follows a configured `--utxos-limit`
+    /// (`0` removes the absolute cap — the ratio band still applies; otherwise
+    /// `max(1024, utxos_limit)`). An explicit ceiling that does not cover
+    /// `--utxos-limit` stays, and is logged.
+    pub fn resolve_utxo_track_max(&mut self) {
+        if self.utxos_limit_set && !self.utxo_track_max_set {
+            self.utxo_track_max = if self.utxos_limit == 0 {
+                0
+            } else {
+                rbitcoin_store::scripthash::SH_UTXO_TRACK_MAX_DEFAULT.max(self.utxos_limit)
+            };
+            return;
+        }
+        if self.utxo_track_max > 0
+            && (self.utxos_limit == 0 || self.utxos_limit > self.utxo_track_max)
+        {
+            let limit_label = if self.utxos_limit == 0 {
+                "0 (unlimited)".to_string()
+            } else {
+                self.utxos_limit.to_string()
+            };
+            rbitcoin_log::warn!(
+                "--utxo-track-max {} does not cover --utxos-limit {}: Esplora can serve a key that keeps no UTXO pack",
+                self.utxo_track_max,
+                limit_label
+            );
+        }
+    }
+
     /// `{datadir}/rpc.token`.
     pub fn rpc_token_path(&self) -> PathBuf {
         self.rpc
@@ -1857,6 +1904,18 @@ impl NodeConfig {
                 self.max_sh_creates = val
                     .parse()
                     .map_err(|e| NodeError::Config(format!("conf max_sh_creates: {e}")))?;
+            }
+            "utxos_limit" => {
+                self.utxos_limit = val
+                    .parse()
+                    .map_err(|e| NodeError::Config(format!("conf utxos_limit: {e}")))?;
+                self.utxos_limit_set = true;
+            }
+            "utxo_track_max" => {
+                self.utxo_track_max = val
+                    .parse()
+                    .map_err(|e| NodeError::Config(format!("conf utxo_track_max: {e}")))?;
+                self.utxo_track_max_set = true;
             }
             "heavy_sh_creates" => {
                 self.heavy_sh_creates = val

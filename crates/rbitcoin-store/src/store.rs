@@ -1833,6 +1833,33 @@ impl Store {
         }))
     }
 
+    /// Like [`Self::get_fk_by_txid_tip_height_at`], returning the oldest
+    /// connected match at or below `max_height` (used by descending BIP30
+    /// cursor resolution so a duplicate-coinbase walk always terminates).
+    pub fn get_fk_by_txid_oldest_height_at(
+        &self,
+        txid: &[u8; 32],
+        max_height: Option<u32>,
+    ) -> Result<Option<(Fk, u32)>, StoreError> {
+        #[cfg(debug_assertions)]
+        self.tip_txid_lookups
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let mut best: Option<(Fk, u32)> = None;
+        let mixed = self.txs.secret.mix_txid(txid);
+        let _: Option<()> = self.txs.head.find_candidate(&mixed, |fk| {
+            if self.txs.body_txid(fk)? != *txid {
+                return Ok(None);
+            }
+            if let Some(h) = self.fence().height_of(fk) {
+                if max_height.is_none_or(|max| h <= max) && best.is_none_or(|(b, _)| fk.0 < b.0) {
+                    best = Some((fk, h));
+                }
+            }
+            Ok(None)
+        })?;
+        Ok(best)
+    }
+
     /// Batch head resolve for plan stamp: txid → (fk, body_range).
     ///
     /// Confirm uses **`TipOnly`**: unconnected first-hits are dropped; a connected

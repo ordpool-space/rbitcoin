@@ -3415,10 +3415,10 @@ async fn coin_reads_answer_the_old_tip_while_a_block_validates() {
     pad.close().await;
 }
 
-/// `/scripthash/:h` totals join the script once. The mempool stats read
-/// their confirmed coins from the slot the chain stats filled, and a script
-/// with no pooled tx reads no join for them at all. `FUNDED_SCRIPT` has no
-/// pooled tx; `0x51` has one, which spends the coinbase of height 2.
+/// `/scripthash/:h` totals join the script once. Mempool stats do not add a
+/// second join: a confirmed spend is one Class A output read, and a script
+/// with no pooled tx reads no join. `FUNDED_SCRIPT` has no pooled tx; `0x51`
+/// has one, which spends the coinbase of height 2.
 #[cfg(debug_assertions)]
 fn stats_read_one_join(pad: &ChainPad) {
     use rbitcoin_store::tx_table::{reset_spend_meta_read_counts, spend_meta_read_counts};
@@ -4255,4 +4255,192 @@ async fn txs_summary_page_is_electrs_5000() {
     }
     handle.shutdown().await;
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn utxo_cursor_paging_and_limits() {
+    use bitcoin::OutPoint;
+    let (_dir, mut pad, handle) = reorg_pad("utxo-cursor-paging").await;
+    for _ in 0..4 {
+        pad.connect(Vec::new());
+    }
+    let sh = hex_encode(script_hash(&[0x51]));
+
+    // Unpaged `/utxo` returns 400 when live UTXOs exceed `--utxos-limit`.
+    pad.hub.query.set_utxos_limit(2);
+    let (st, body) = http_get(pad.addr, &format!("/scripthash/{sh}/utxo")).await;
+    assert_eq!(st, 400, "{body}");
+    assert!(
+        body.contains("Too many unspent transaction outputs (>2)"),
+        "{body}"
+    );
+
+    // Bad query parameters answer 400.
+    for bad in [
+        format!("/scripthash/{sh}/utxo?limit=0"),
+        format!("/scripthash/{sh}/utxo?limit=501"),
+        format!("/scripthash/{sh}/utxo?limit=abc"),
+        format!("/scripthash/{sh}/utxo?limit=2&after_txid={}", "00".repeat(32)),
+        format!("/scripthash/{sh}/utxo?limit=2&after_vout=0"),
+        format!("/scripthash/{sh}/utxo?limit=2&after_txid=zz&after_vout=0"),
+        format!("/scripthash/{sh}/utxo?limit=2&order=foo"),
+    ] {
+        let (st, body) = http_get(pad.addr, &bad).await;
+        assert_eq!(st, 400, "{bad}: {body}");
+        if bad.ends_with("order=foo") {
+            assert_eq!(body, "order must be asc or desc");
+        }
+    }
+
+    // Unknown cursor answers 422.
+    let (st, body) = http_get(
+        pad.addr,
+        &format!(
+            "/scripthash/{sh}/utxo?limit=2&after_txid={}&after_vout=0",
+            "11".repeat(32)
+        ),
+    )
+    .await;
+    assert_eq!(st, 422, "{body}");
+
+    // Admit a mempool spend of coin 0 paying back to `0x51`:
+    // confirmed coin 0 must be skipped BEFORE counting `limit`, and the
+    // unconfirmed spend output must sort after the remaining confirmed coins.
+    let pool_sp = spend_tx(&pad, 0);
+    pad.hub.admit(&pool_sp).expect("admit pool spend");
+    let pool_op = OutPoint::new(pool_sp.compute_txid(), 0);
+    assert!(pad.hub.contains(&pool_op.txid));
+
+    // Walk ALL pages with limit=7 (bypassing `--utxos-limit=2` AND `--max-sh-creates`).
+    pad.hub.query.set_max_sh_creates(1);
+    let mut collected: Vec<(String, u32, bool)> = Vec::new();
+    let mut cursor: Option<(String, u32)> = None;
+    for _ in 0..200 {
+        let url = match &cursor {
+            None => format!("/scripthash/{sh}/utxo?limit=7"),
+            Some((txid, vout)) => {
+                format!("/scripthash/{sh}/utxo?limit=7&after_txid={txid}&after_vout={vout}")
+            }
+        };
+        let (st, body) = http_get(pad.addr, &url).await;
+        assert_eq!(st, 200, "{url}: {body}");
+        let rows: Vec<Value> = serde_json::from_str(&body).unwrap();
+        if rows.is_empty() {
+            break;
+        }
+        assert!(rows.len() <= 7, "{body}");
+        for r in &rows {
+            collected.push((
+                r["txid"].as_str().unwrap().to_owned(),
+                r["vout"].as_u64().unwrap() as u32,
+                r["status"]["confirmed"].as_bool().unwrap(),
+            ));
+        }
+        if rows.len() < 7 {
+            break;
+        }
+        let last = rows.last().unwrap();
+        cursor = Some((
+            last["txid"].as_str().unwrap().to_owned(),
+            last["vout"].as_u64().unwrap() as u32,
+        ));
+    }
+
+    // Confirm unpaged (with limit=0) returns the exact same set, and mempool coin is last.
+    pad.hub.query.set_utxos_limit(0);
+    pad.hub.query.set_max_sh_creates(0);
+    let (st, full_body) = http_get(pad.addr, &format!("/scripthash/{sh}/utxo")).await;
+    assert_eq!(st, 200, "{full_body}");
+    let full_rows: Vec<Value> = serde_json::from_str(&full_body).unwrap();
+    let expected: Vec<(String, u32, bool)> = full_rows
+        .iter()
+        .map(|r| {
+            (
+                r["txid"].as_str().unwrap().to_owned(),
+                r["vout"].as_u64().unwrap() as u32,
+                r["status"]["confirmed"].as_bool().unwrap(),
+            )
+        })
+        .collect();
+    assert_eq!(collected.len(), expected.len(), "paged vs full len");
+    assert!(
+        collected.iter().any(|(_, _, conf)| !*conf),
+        "paged walk must include unconfirmed mempool output"
+    );
+    assert!(
+        !collected.last().unwrap().2,
+        "mempool output must sort after confirmed coins"
+    );
+    let mut c_set = collected.clone();
+    let mut e_set = expected.clone();
+    c_set.sort();
+    e_set.sort();
+    assert_eq!(
+        c_set, e_set,
+        "paged walk must match unpaged UTXO set exactly"
+    );
+
+    // `order=desc` walks the exact reverse: mempool first descending, then
+    // confirmed newest-first (including across the mempool -> confirmed boundary).
+    pad.hub.query.set_utxos_limit(2);
+    pad.hub.query.set_max_sh_creates(1);
+    let mut desc_rows: Vec<(String, u32, bool)> = Vec::new();
+    let mut desc_cursor: Option<(String, u32)> = None;
+    for _ in 0..200 {
+        let url = match &desc_cursor {
+            None => format!("/scripthash/{sh}/utxo?limit=2&order=desc"),
+            Some((txid, vout)) => {
+                format!(
+                    "/scripthash/{sh}/utxo?limit=2&order=desc&after_txid={txid}&after_vout={vout}"
+                )
+            }
+        };
+        let (st, body) = http_get(pad.addr, &url).await;
+        assert_eq!(st, 200, "{url}: {body}");
+        let rows: Vec<Value> = serde_json::from_str(&body).unwrap();
+        if rows.is_empty() {
+            break;
+        }
+        assert!(rows.len() <= 2, "{body}");
+        for r in &rows {
+            desc_rows.push((
+                r["txid"].as_str().unwrap().to_owned(),
+                r["vout"].as_u64().unwrap() as u32,
+                r["status"]["confirmed"].as_bool().unwrap(),
+            ));
+        }
+        if rows.len() < 2 {
+            break;
+        }
+        let last = rows.last().unwrap();
+        desc_cursor = Some((
+            last["txid"].as_str().unwrap().to_owned(),
+            last["vout"].as_u64().unwrap() as u32,
+        ));
+    }
+    let asc_rev: Vec<_> = collected.iter().rev().cloned().collect();
+    assert_eq!(desc_rows, asc_rev, "order=desc must be exact reverse of asc");
+    assert!(
+        !desc_rows[0].2,
+        "mempool output must come first under order=desc"
+    );
+
+    // `?asof=` with `order=desc` omits mempool rows.
+    let (st, tip_hash) = http_get(pad.addr, "/blocks/tip/hash").await;
+    assert_eq!(st, 200, "{tip_hash}");
+    let (st, asof_body) = http_get(
+        pad.addr,
+        &format!("/scripthash/{sh}/utxo?asof={tip_hash}&order=desc"),
+    )
+    .await;
+    assert_eq!(st, 200, "{asof_body}");
+    let asof_rows: Vec<Value> = serde_json::from_str(&asof_body).unwrap();
+    assert!(
+        asof_rows
+            .iter()
+            .all(|r| r["status"]["confirmed"].as_bool().unwrap()),
+        "asof + order=desc must omit mempool rows"
+    );
+
+    handle.shutdown().await;
 }

@@ -114,6 +114,26 @@ electrs-shaped explorers can verify and sync.
 joins with more than N creates (transactions paying the script), more than N outputs paying
 the script, or one transaction paying the script with more than N outputs in total. Esplora answers HTTP **503**. Electrum answers the JSON-RPC error
 `scripthash join exceeds --max-sh-creates`. Stats stay full when under the cap.
+Electrum `blockchain.scripthash.listunspent` of a promoted key uses this same cap against
+the live output count when the history watermark covers the view.
+
+`--utxos-limit N` (default **500**; **0** = return the set) applies to unpaged Esplora
+`GET /utxo`. Over N the body is HTTP **400** `Too many unspent transaction outputs (>N). Contact
+support to raise limits.` It does not refuse Electrum `listunspent`, and it does not decide
+whether a key keeps a UTXO pack (`--utxo-track-max`, default **1024**; **0** = no absolute cap,
+ratio band still applies; when omitted and `--utxos-limit` is set, **0** if `--utxos-limit` is
+**0**, otherwise `max(1024, --utxos-limit)`). A warning is logged when `--utxo-track-max > 0` and
+`--utxos-limit` is **0** or above it. Dense `ver=3` keys (refusing pack entry when
+`U * 4 >= tx_count` and dropping a tracked pack when `U * 3 >= tx_count` or `U > 2 * track_max`)
+still serve unpaged `/utxo` when `U <= --utxos-limit`.
+
+Cursor-paginated Esplora `GET /address/:addr/utxo?limit=N[&after_txid=TXID&after_vout=VOUT][&order=asc|desc]` and
+`GET /scripthash/:hash/utxo?limit=N[&after_txid=TXID&after_vout=VOUT][&order=asc|desc]` (`1 <= N <= 500`) bypass
+`--utxos-limit` and `--max-sh-creates`. `order=asc` (default) returns confirmed coins in
+`(height, create_tx_fk, tx_pos)` order followed by unconfirmed mempool coins in `(txid, vout)` order;
+`order=desc` returns the exact reverse (mempool first descending, then confirmed newest-first).
+Mempool-spent coins are skipped before counting `limit`. Invalid/partial parameters answer HTTP **400**
+(including `order must be asc or desc`); an unknown cursor answers HTTP **422**.
 
 `--heavy-sh-creates N` (default **10000**; **0** = off) runs SH joins, paged
 history reads, and streaming history walks whose creates or accumulated decoded
@@ -857,7 +877,7 @@ Mempool rows are in txid order, highest first, on `/txs`, `/txs/mempool` and the
 With a `limit`, a page of more than 25 confirmed full transactions holds at most 4000000 bytes of reply, prevouts and the mempool rows of `/txs` included; above that it is **400** `the page's transactions are over 4000000 bytes, use a smaller limit`. A page without `limit` has no byte bound.
 `order=desc` is newest first, the default; `order=asc` is oldest first, the exact reverse, and a cursor gives the rows after that tx in that order.
 Rows of one block follow their position in the block, as in mempool/electrs (`TxHistoryKey.tx_position`): last first with `desc`, on the `POST` routes too.
-With `order=asc` a txid confirmed twice (BIP30, two on mainnet) has a row for each; as a cursor it stands for the later one, so a walk ends, and a page that ends at the first passes over the rows between the two.
+With `order=asc` a txid confirmed twice (BIP30, two on mainnet) has a row for each; as a cursor it stands for the later one, so a walk ends, and a page that ends at the first passes over the rows between the two. On `/utxo?after_txid=&after_vout=`, `order=asc` resolves to the latest instance at or below the view height and `order=desc` resolves to the oldest, so both walks terminate.
 Anything else is **400** `limit must be an integer from 1 to <max>` or `order must be asc or desc`.
 On `/txs`, `order=asc` pages the confirmed history only (the mempool rows are on `/txs/mempool`), and with `order=desc` `limit` sets the confirmed part; the mempool part stays up to 50.
 A longer `limit` does not lift `--max-sh-creates`.
