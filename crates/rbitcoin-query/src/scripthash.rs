@@ -1644,7 +1644,7 @@ impl Query {
                 create_tx_fk: rec.out.create_tx_fk,
             });
         }
-        out.sort_by(|a, b| a.height.cmp(&b.height).then(a.tx_pos.cmp(&b.tx_pos)));
+        sort_utxos_deterministic(&mut out);
         Ok(out)
     }
 
@@ -2902,6 +2902,23 @@ impl Query {
         self.scripthash_listunspent_in(scripthash, &view)
     }
 
+    /// Confirmed UTXOs as of `view`. `cap_live` applies `--max-sh-creates`
+    /// against covered `U` (Electrum `listunspent`). Esplora passes `false`
+    /// and enforces `--utxos-limit` separately.
+    #[doc(hidden)]
+    pub fn scripthash_confirmed_utxos(
+        &self,
+        scripthash: &[u8; 32],
+        slot: &mut Option<Arc<ShJoinSlot>>,
+        view: &ChainView,
+        cap_live: bool,
+    ) -> Result<Vec<ScriptHashUtxo>, QueryError> {
+        if self.history_stats_of(scripthash)?.is_some() {
+            return self.history_listunspent(scripthash, view, cap_live);
+        }
+        self.scripthash_listunspent_slot_in(scripthash, slot, view)
+    }
+
     /// Confirmed UTXOs as of `view`.
     pub fn scripthash_listunspent_in(
         &self,
@@ -2909,7 +2926,7 @@ impl Query {
         view: &ChainView,
     ) -> Result<Vec<ScriptHashUtxo>, QueryError> {
         if self.history_stats_of(scripthash)?.is_some() {
-            return self.history_listunspent_walk(scripthash, view);
+            return self.history_listunspent(scripthash, view, true);
         }
         let mut joined = self.sh_join(scripthash, ShJoinNeed::LISTUNSPENT, None, view)?;
         self.fill_create_txids(&mut joined, true)?;
@@ -2937,55 +2954,668 @@ impl Query {
         view: &ChainView,
     ) -> Result<Vec<ScriptHashUtxo>, QueryError> {
         if self.history_stats_of(scripthash)?.is_some() {
-            return self.history_listunspent_walk(scripthash, view);
+            return self.history_listunspent(scripthash, view, true);
         }
         self.ensure_sh_join_slot_in(scripthash, slot, view)?;
         self.scripthash_listunspent_from_slot(slot)
     }
 
-    /// Basic confirmed-UTXO walk for `ver=3` history keys (skips spend-only
-    /// rows and enforces `--max-sh-creates`). Checkpoint-backed serving, dense
-    /// key handling, `--utxos-limit`, and cursor paging land in the follow-up PR.
-    fn history_listunspent_walk(
+    /// Live outputs from the `ver=3` header when `view` is at or above the watermark.
+    #[doc(hidden)]
+    pub fn covered_history_utxo_count(
         &self,
         scripthash: &[u8; 32],
         view: &ChainView,
+    ) -> Result<Option<u32>, QueryError> {
+        if self.history_stats_of(scripthash)?.is_none() || !self.history_indexed_covers(view) {
+            return Ok(None);
+        }
+        let Some(stats) = self.history_shortcut(scripthash, view)? else {
+            return Ok(None);
+        };
+        Ok(Some(
+            stats.funded_txo_count.saturating_sub(stats.spent_txo_count),
+        ))
+    }
+
+    /// Unpaged Esplora `/utxo` refusal from covered `U` minus an upper bound
+    /// on mempool spends touching `scripthash`, before walking pack or pool.
+    #[doc(hidden)]
+    pub fn utxo_serve_refusal(
+        &self,
+        scripthash: &[u8; 32],
+        view: &ChainView,
+        max_pool_spends: u32,
+    ) -> Result<Option<String>, QueryError> {
+        let limit = self.utxos_limit();
+        if limit == 0 {
+            return Ok(None);
+        }
+        let Some(live) = self.covered_history_utxo_count(scripthash, view)? else {
+            return Ok(None);
+        };
+        if live.saturating_sub(max_pool_spends) > limit {
+            return Ok(Some(crate::utxos_limit_message(limit)));
+        }
+        Ok(None)
+    }
+
+    /// Full `ver=3` confirmed UTXO serving: O(1) `U == 0`, epoch-pinned
+    /// checkpoint pack + tail, and dense/hysteresis fallback bypassing
+    /// `--max-sh-creates` when `U` fits the serve limit.
+    fn history_listunspent(
+        &self,
+        scripthash: &[u8; 32],
+        view: &ChainView,
+        cap_live: bool,
     ) -> Result<Vec<ScriptHashUtxo>, QueryError> {
-        let _admit = self.creates_admit(self.history_admit_count(scripthash)?)?;
+        self.note_utxo_reseed(scripthash)?;
+        if let Some(live) = self.covered_history_utxo_count(scripthash, view)? {
+            if live == 0 {
+                return Ok(Vec::new());
+            }
+            if cap_live {
+                let cap = self.max_sh_creates();
+                if cap > 0 && live > cap {
+                    return Err(StoreError::ShCreatesCap { creates: live, cap });
+                }
+            }
+        }
+        if let Some(coins) = self.history_utxos_from_checkpoint(scripthash, view)? {
+            return Ok(coins);
+        }
+        // Dense / hysteresis-band / packless `ver=3` keys bypass `--max-sh-creates`
+        // once `U` fits the caller's serve limit (still holding `heavy_turn`).
+        let dense = self.dense_unspent_stats(scripthash, view, cap_live)?;
+        let _admit = if dense.is_some() {
+            self.heavy_turn(self.history_admit_count(scripthash)?)?
+        } else {
+            self.creates_admit(self.history_admit_count(scripthash)?)?
+        };
+        let skip_spent = dense.is_some_and(|stats| stats.spent_txo_count == 0);
         let items = self.history_confirmed_items(scripthash, view)?;
         let mut out = Vec::new();
         for item in &items {
-            let (tx, outputs) = self.store.get_tx_meta_and_outputs(item.tx_fk)?;
-            for (vout, output) in outputs.into_iter().enumerate() {
-                if !history_script_pays(scripthash, &output.script) {
-                    continue;
-                }
-                let vout = u32::try_from(vout).unwrap_or(u32::MAX);
+            self.push_unspent_output(
+                scripthash,
+                item.tx_fk,
+                item.height,
+                view.height.0,
+                skip_spent,
+                &mut out,
+            )?;
+        }
+        sort_utxos_deterministic(&mut out);
+        Ok(out)
+    }
+
+    /// Covered header stats when a dense or packless `ver=3` key (`U * 4 >= N`,
+    /// covering both the dense band and the `[N/4, N/3)` hysteresis band) may
+    /// serve without `--max-sh-creates`.
+    fn dense_unspent_stats(
+        &self,
+        scripthash: &[u8; 32],
+        view: &ChainView,
+        cap_live: bool,
+    ) -> Result<Option<ScriptHashChainStats>, QueryError> {
+        if !self.history_indexed_covers(view) {
+            return Ok(None);
+        }
+        let Some(stats) = self.history_shortcut(scripthash, view)? else {
+            return Ok(None);
+        };
+        let live = stats.funded_txo_count.saturating_sub(stats.spent_txo_count);
+        if u64::from(live) * 4 < u64::from(stats.tx_count) {
+            return Ok(None);
+        }
+        if cap_live {
+            let cap = self.max_sh_creates();
+            if cap > 0 && live > cap {
+                return Ok(None);
+            }
+        } else {
+            let limit = self.utxos_limit();
+            if limit > 0 && live > limit {
+                return Ok(None);
+            }
+        }
+        Ok(Some(stats))
+    }
+
+    /// Epoch-pinned checkpoint pack + tail + gap. `None` falls back to the
+    /// full history walk. A stale `ckpt_page` still serves and queues one
+    /// `RepairCkptPage`.
+    fn history_utxos_from_checkpoint(
+        &self,
+        scripthash: &[u8; 32],
+        view: &ChainView,
+    ) -> Result<Option<Vec<ScriptHashUtxo>>, QueryError> {
+        for _ in 0..4 {
+            let Some(guard) = self.sh_read_enter() else {
+                return Ok(None);
+            };
+            if self.sh_current_epoch() != guard.epoch() {
+                continue;
+            }
+            let snap = self.read_stable_sh_publish(|q| q.ckpt_publish_snap(scripthash))?;
+            if snap.stamp.height == u32::MAX || view.height.0 < snap.stamp.height {
+                return Ok(None);
+            }
+            if self.sh_current_epoch() != guard.epoch() {
+                continue;
+            }
+            if snap.stale_page {
+                self.utxo_ckpt
+                    .try_push(scripthash, crate::utxo_ckpt::UtxoCkptOp::RepairCkptPage);
+            }
+            let Some(tail) = snap.tail else {
+                self.utxo_ckpt
+                    .try_push(scripthash, crate::utxo_ckpt::UtxoCkptOp::RepairCkptPage);
+                return Ok(None);
+            };
+            let indexed = snap.watermark.unwrap_or(view.height.0);
+            let (gap, _) = self.history_gap_after(scripthash, indexed, view.height.0)?;
+            if gap.iter().any(|fk| fk.0 <= snap.last_fk) {
+                return Ok(None);
+            }
+            let pack = self.store.scripthash.read_utxo_pack_word(
+                scripthash,
+                snap.stamp.pack8,
+                snap.stamp.len,
+            )?;
+            return self.ckpt_utxos_from_parts(scripthash, view, snap.stamp.fk, &pack, &tail, &gap);
+        }
+        Ok(None)
+    }
+
+    fn ckpt_publish_snap(&self, scripthash: &[u8; 32]) -> Result<CkptPublish, QueryError> {
+        let stamp = self.store.scripthash.utxo_ckpt_stamp(scripthash)?;
+        let (tail, stale_page) = if stamp.height == u32::MAX {
+            (None, false)
+        } else {
+            match self
+                .store
+                .scripthash
+                .utxo_tail_fks(scripthash, stamp.fk, stamp.page)?
+            {
+                Some(read) => (Some(read.fks), read.stale_page),
+                None => (None, true),
+            }
+        };
+        let last_fk = self
+            .store
+            .scripthash
+            .last_create_fk(scripthash)?
+            .map(|fk| fk.0)
+            .unwrap_or(0);
+        Ok(CkptPublish {
+            stamp,
+            tail,
+            stale_page,
+            last_fk,
+            watermark: self.sh_indexed_through_height(),
+        })
+    }
+
+    fn ckpt_utxos_from_parts(
+        &self,
+        scripthash: &[u8; 32],
+        view: &ChainView,
+        ckpt_fk: u64,
+        pack: &[Fk],
+        tail: &[Fk],
+        gap: &[Fk],
+    ) -> Result<Option<Vec<ScriptHashUtxo>>, QueryError> {
+        let genesis = self.genesis_coinbase_fk()?;
+        let mut out = Vec::new();
+        for fk in pack {
+            if fk.0 > ckpt_fk || Some(*fk) == genesis || !self.store.strong_tx.is_strong(*fk)? {
+                continue;
+            }
+            let Some(height) = self.store.tx_height_get(*fk)? else {
+                continue;
+            };
+            if height > view.height.0 {
+                continue;
+            }
+            self.push_unspent_output(
+                scripthash,
+                *fk,
+                i64::from(height),
+                view.height.0,
+                false,
+                &mut out,
+            )?;
+        }
+        for fk in tail.iter().chain(gap.iter()) {
+            if Some(*fk) == genesis || !self.store.strong_tx.is_strong(*fk)? {
+                continue;
+            }
+            let Some(height) = self.store.tx_height_get(*fk)? else {
+                continue;
+            };
+            if height > view.height.0 {
+                continue;
+            }
+            self.push_unspent_output(
+                scripthash,
+                *fk,
+                i64::from(height),
+                view.height.0,
+                false,
+                &mut out,
+            )?;
+        }
+        sort_utxos_deterministic(&mut out);
+        Ok(Some(out))
+    }
+
+    fn push_unspent_output(
+        &self,
+        scripthash: &[u8; 32],
+        fk: Fk,
+        height: i64,
+        view_height: u32,
+        skip_spent: bool,
+        out: &mut Vec<ScriptHashUtxo>,
+    ) -> Result<(), QueryError> {
+        let (tx, outputs) = self.store.get_tx_meta_and_outputs(fk)?;
+        for (vout, output) in outputs.into_iter().enumerate() {
+            if !history_script_pays(scripthash, &output.script) {
+                continue;
+            }
+            let vout = u32::try_from(vout).unwrap_or(u32::MAX);
+            if !skip_spent {
                 let spent = self.store.has_confirmed_strong_spender_create_at(
-                    item.tx_fk,
+                    fk,
                     vout,
                     None,
-                    Some(view.height.0),
+                    Some(view_height),
                 )?;
                 if spent {
                     continue;
                 }
-                out.push(ScriptHashUtxo {
-                    tx_hash: tx.txid,
-                    tx_pos: vout,
-                    height: item.height,
-                    value: sats_i64(output.value)?,
-                    create_tx_fk: item.tx_fk,
-                });
+            }
+            out.push(ScriptHashUtxo {
+                tx_hash: tx.txid,
+                tx_pos: vout,
+                height,
+                value: sats_i64(output.value)?,
+                create_tx_fk: fk,
+            });
+        }
+        Ok(())
+    }
+
+    /// Cursor-paginated confirmed UTXOs as of `view` (#3084).
+    ///
+    /// Bypasses `--max-sh-creates` and `--utxos-limit`. Skips outputs for
+    /// which `is_pool_spent(&txid, vout)` returns `true` BEFORE counting
+    /// toward `limit`. Emits coins strictly in `(height, create_tx_fk, tx_pos)`
+    /// order.
+    pub fn scripthash_confirmed_utxos_paged<F>(
+        &self,
+        scripthash: &[u8; 32],
+        view: &ChainView,
+        after: Option<UtxoPageCursor>,
+        limit: usize,
+        mut is_pool_spent: F,
+    ) -> Result<Vec<ScriptHashUtxo>, UtxoPageError>
+    where
+        F: FnMut(&[u8; 32], u32) -> bool,
+    {
+        if limit == 0 {
+            return Ok(Vec::new());
+        }
+        let cursor = match after {
+            Some(c) => Some(self.resolve_utxo_cursor(scripthash, view, c)?),
+            None => None,
+        };
+        let genesis = self.genesis_coinbase_fk().map_err(UtxoPageError::Query)?;
+        let ctx = UtxoPageCtx {
+            scripthash,
+            view_height: view.height.0,
+            cursor,
+            limit,
+            skip_spent: false,
+            genesis,
+        };
+        if self
+            .history_stats_of(scripthash)
+            .map_err(UtxoPageError::Query)?
+            .is_some()
+        {
+            let skip_spent = self.history_indexed_covers(view)
+                && self
+                    .history_shortcut(scripthash, view)
+                    .map_err(UtxoPageError::Query)?
+                    .is_some_and(|s| s.spent_txo_count == 0);
+            let ver3_ctx = UtxoPageCtx { skip_spent, ..ctx };
+            if let Some(page) = self
+                .paged_utxos_from_checkpoint(&ver3_ctx, view, &mut is_pool_spent)
+                .map_err(UtxoPageError::Query)?
+            {
+                return Ok(page);
+            }
+            // Span walks can scan most of a packless extent; take the heavy turn.
+            let _admit = self
+                .heavy_turn(
+                    self.history_admit_count(scripthash)
+                        .map_err(UtxoPageError::Query)?,
+                )
+                .map_err(UtxoPageError::Query)?;
+            if let Some(page) = self
+                .paged_utxos_from_span(&ver3_ctx, view, &mut is_pool_spent)
+                .map_err(UtxoPageError::Query)?
+            {
+                return Ok(page);
+            }
+            return self
+                .paged_utxos_from_creates(&ctx, view, &mut is_pool_spent)
+                .map_err(UtxoPageError::Query);
+        }
+        // Non-`ver=3` fallback can walk large pending-promote or skipped keys.
+        let _admit = self
+            .heavy_turn(
+                self.scripthash_create_count(scripthash)
+                    .map_err(UtxoPageError::Query)?,
+            )
+            .map_err(UtxoPageError::Query)?;
+        self.paged_utxos_from_creates(&ctx, view, &mut is_pool_spent)
+            .map_err(UtxoPageError::Query)
+    }
+
+    fn resolve_utxo_cursor(
+        &self,
+        scripthash: &[u8; 32],
+        view: &ChainView,
+        cursor: UtxoPageCursor,
+    ) -> Result<ResolvedUtxoCursor, UtxoPageError> {
+        let fk = self
+            .store
+            .get_fk_by_txid_tip(&cursor.txid)
+            .map_err(UtxoPageError::Query)?
+            .ok_or(UtxoPageError::UnknownCursor)?;
+        let genesis = self.genesis_coinbase_fk().map_err(UtxoPageError::Query)?;
+        if Some(fk) == genesis {
+            return Err(UtxoPageError::UnknownCursor);
+        }
+        if !self
+            .store
+            .strong_tx
+            .is_strong(fk)
+            .map_err(UtxoPageError::Query)?
+        {
+            return Err(UtxoPageError::UnknownCursor);
+        }
+        let height = self
+            .store
+            .tx_height_get(fk)
+            .map_err(UtxoPageError::Query)?
+            .ok_or(UtxoPageError::UnknownCursor)?;
+        if height > view.height.0 {
+            return Err(UtxoPageError::UnknownCursor);
+        }
+        let (_tx, outputs) = self
+            .store
+            .get_tx_meta_and_outputs(fk)
+            .map_err(UtxoPageError::Query)?;
+        let Some(out) = outputs.get(cursor.vout as usize) else {
+            return Err(UtxoPageError::UnknownCursor);
+        };
+        if !history_script_pays(scripthash, &out.script) {
+            return Err(UtxoPageError::UnknownCursor);
+        }
+        Ok(ResolvedUtxoCursor {
+            height: i64::from(height),
+            fk,
+            vout: cursor.vout,
+        })
+    }
+
+    fn paged_utxos_from_checkpoint<F>(
+        &self,
+        ctx: &UtxoPageCtx<'_>,
+        view: &ChainView,
+        is_pool_spent: &mut F,
+    ) -> Result<Option<Vec<ScriptHashUtxo>>, QueryError>
+    where
+        F: FnMut(&[u8; 32], u32) -> bool,
+    {
+        for _ in 0..4 {
+            let Some(guard) = self.sh_read_enter() else {
+                return Ok(None);
+            };
+            if self.sh_current_epoch() != guard.epoch() {
+                continue;
+            }
+            let snap = self.read_stable_sh_publish(|q| q.ckpt_publish_snap(ctx.scripthash))?;
+            if snap.stamp.height == u32::MAX || view.height.0 < snap.stamp.height {
+                return Ok(None);
+            }
+            if self.sh_current_epoch() != guard.epoch() {
+                continue;
+            }
+            let Some(tail) = self.ckpt_tail_or_repair(ctx.scripthash, &snap) else {
+                return Ok(None);
+            };
+            let indexed = snap.watermark.unwrap_or(view.height.0);
+            let (gap, _) = self.history_gap_after(ctx.scripthash, indexed, view.height.0)?;
+            if gap.iter().any(|fk| fk.0 <= snap.last_fk) {
+                return Ok(None);
+            }
+            let pack = self.store.scripthash.read_utxo_pack_word(
+                ctx.scripthash,
+                snap.stamp.pack8,
+                snap.stamp.len,
+            )?;
+            let fks = merge_ckpt_fks(pack, snap.stamp.fk, tail, gap);
+            let mut out = Vec::with_capacity(ctx.limit.min(fks.len()));
+            self.emit_paged_fk_slice(ctx, &fks, false, is_pool_spent, &mut out)?;
+            return Ok(Some(out));
+        }
+        Ok(None)
+    }
+
+    fn ckpt_tail_or_repair(&self, scripthash: &[u8; 32], snap: &CkptPublish) -> Option<Vec<Fk>> {
+        if snap.stale_page || snap.tail.is_none() {
+            self.utxo_ckpt
+                .try_push(scripthash, crate::utxo_ckpt::UtxoCkptOp::RepairCkptPage);
+        }
+        snap.tail.clone()
+    }
+
+    fn paged_utxos_from_span<F>(
+        &self,
+        ctx: &UtxoPageCtx<'_>,
+        view: &ChainView,
+        is_pool_spent: &mut F,
+    ) -> Result<Option<Vec<ScriptHashUtxo>>, QueryError>
+    where
+        F: FnMut(&[u8; 32], u32) -> bool,
+    {
+        let Some((span, gap)) = self.open_span_with_gap(ctx.scripthash, view)? else {
+            return Ok(None);
+        };
+        let mut cache = vec![None; span.page_count() as usize];
+        let mut walk = SeekWalk {
+            scripthash: ctx.scripthash,
+            span: &span,
+            view,
+            cache: &mut cache,
+        };
+        let start_page = match ctx.cursor {
+            Some(c) => match self.seek_cursor_page(&mut walk, c.fk) {
+                Ok((page, _)) => page,
+                Err(StoreError::Stale(_)) => return Ok(None),
+                Err(e) => return Err(e),
+            },
+            None => 0,
+        };
+        let mut out = Vec::with_capacity(ctx.limit.min(64));
+        for p in start_page..span.page_count() {
+            let fks = match self.span_page(&mut walk, p) {
+                Ok(fks) => fks,
+                Err(StoreError::Stale(_)) => return Ok(None),
+                Err(e) => return Err(e),
+            };
+            if self.emit_paged_fk_slice(ctx, &fks, true, is_pool_spent, &mut out)? {
+                return Ok(Some(out));
             }
         }
-        out.sort_by(|a, b| {
-            a.height
-                .cmp(&b.height)
-                .then(a.create_tx_fk.0.cmp(&b.create_tx_fk.0))
-                .then(a.tx_pos.cmp(&b.tx_pos))
-        });
+        self.emit_paged_fk_slice(ctx, &gap, true, is_pool_spent, &mut out)?;
+        Ok(Some(out))
+    }
+
+    fn open_span_with_gap(
+        &self,
+        scripthash: &[u8; 32],
+        view: &ChainView,
+    ) -> Result<Option<(rbitcoin_store::scripthash::ShExtentSpan, Vec<Fk>)>, QueryError> {
+        let opened = self.read_stable_sh_publish(|q| {
+            let Some(span) =
+                q.sh_read_latching(|| q.store.scripthash.open_extent_span(scripthash))?
+            else {
+                return Ok(None);
+            };
+            let gap = match q.sh_indexed_through_height() {
+                Some(indexed) => q.history_gap_after(scripthash, indexed, view.height.0)?.0,
+                None => Vec::new(),
+            };
+            Ok(Some((span, gap)))
+        })?;
+        let Some((span, gap)) = opened else {
+            return Ok(None);
+        };
+        let durable_max = span.newest_fk().map(|fk| fk.0).unwrap_or(0);
+        if gap.iter().any(|fk| fk.0 <= durable_max) {
+            return Ok(None);
+        }
+        Ok(Some((span, gap)))
+    }
+
+    /// Emit unspent coins from a sorted slice of `Fk`s. Returns `true` when
+    /// `out.len() >= ctx.limit` or (when `stop_past_view`) a height past
+    /// `ctx.view_height` is reached.
+    fn emit_paged_fk_slice<F>(
+        &self,
+        ctx: &UtxoPageCtx<'_>,
+        fks: &[Fk],
+        stop_past_view: bool,
+        is_pool_spent: &mut F,
+        out: &mut Vec<ScriptHashUtxo>,
+    ) -> Result<bool, QueryError>
+    where
+        F: FnMut(&[u8; 32], u32) -> bool,
+    {
+        let start = match ctx.cursor {
+            Some(c) => fks.partition_point(|fk| fk.0 < c.fk.0),
+            None => 0,
+        };
+        for &fk in &fks[start..] {
+            if Some(fk) == ctx.genesis || !self.store.strong_tx.is_strong(fk)? {
+                continue;
+            }
+            let Some(h) = self.store.tx_height_get(fk)? else {
+                continue;
+            };
+            if h > ctx.view_height {
+                if stop_past_view {
+                    return Ok(true);
+                }
+                continue;
+            }
+            self.push_paged_unspent(ctx, fk, i64::from(h), is_pool_spent, out)?;
+            if out.len() >= ctx.limit {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
+    fn paged_utxos_from_creates<F>(
+        &self,
+        ctx: &UtxoPageCtx<'_>,
+        view: &ChainView,
+        is_pool_spent: &mut F,
+    ) -> Result<Vec<ScriptHashUtxo>, QueryError>
+    where
+        F: FnMut(&[u8; 32], u32) -> bool,
+    {
+        let fks = self.strong_sh_creates(ctx.scripthash, view)?;
+        let heights = self.store.tx_height_get_batch(&fks)?;
+        let mut rows: Vec<(i64, Fk)> = Vec::new();
+        for (fk, h) in fks.into_iter().zip(heights) {
+            let Some(h) = h else {
+                continue;
+            };
+            if h > ctx.view_height {
+                continue;
+            }
+            rows.push((i64::from(h), fk));
+        }
+        rows.sort_by(|a, b| a.0.cmp(&b.0).then(a.1 .0.cmp(&b.1 .0)));
+        let start = match ctx.cursor {
+            Some(c) => rows.partition_point(|&(h, fk)| (h, fk.0) < (c.height, c.fk.0)),
+            None => 0,
+        };
+        let mut out = Vec::with_capacity(ctx.limit.min(rows.len().saturating_sub(start)));
+        for &(h, fk) in &rows[start..] {
+            self.push_paged_unspent(ctx, fk, h, is_pool_spent, &mut out)?;
+            if out.len() >= ctx.limit {
+                break;
+            }
+        }
         Ok(out)
+    }
+
+    fn push_paged_unspent<F>(
+        &self,
+        ctx: &UtxoPageCtx<'_>,
+        fk: Fk,
+        height: i64,
+        is_pool_spent: &mut F,
+        out: &mut Vec<ScriptHashUtxo>,
+    ) -> Result<(), QueryError>
+    where
+        F: FnMut(&[u8; 32], u32) -> bool,
+    {
+        let (tx, outputs) = self.store.get_tx_meta_and_outputs(fk)?;
+        for (vout, output) in outputs.into_iter().enumerate() {
+            let vout = u32::try_from(vout).unwrap_or(u32::MAX);
+            if let Some(c) = ctx.cursor {
+                if fk == c.fk && vout <= c.vout {
+                    continue;
+                }
+            }
+            if !history_script_pays(ctx.scripthash, &output.script) {
+                continue;
+            }
+            if !ctx.skip_spent
+                && self.store.has_confirmed_strong_spender_create_at(
+                    fk,
+                    vout,
+                    None,
+                    Some(ctx.view_height),
+                )?
+            {
+                continue;
+            }
+            if is_pool_spent(&tx.txid, vout) {
+                continue;
+            }
+            out.push(ScriptHashUtxo {
+                tx_hash: tx.txid,
+                tx_pos: vout,
+                height,
+                value: sats_i64(output.value)?,
+                create_tx_fk: fk,
+            });
+            if out.len() >= ctx.limit {
+                break;
+            }
+        }
+        Ok(())
     }
 
     #[doc(hidden)]
@@ -3915,6 +4545,69 @@ impl Query {
         };
         self.chain_stats_from_joined(&recs.joined)
     }
+}
+
+/// Outpoint cursor for cursor-paginated `/utxo` (#3084).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct UtxoPageCursor {
+    pub txid: [u8; 32],
+    pub vout: u32,
+}
+
+/// Error from [`Query::scripthash_confirmed_utxos_paged`].
+#[derive(Debug)]
+pub enum UtxoPageError {
+    /// Cursor txid/vout does not exist, is unconfirmed at `view`, or does not
+    /// pay this scripthash (HTTP 422).
+    UnknownCursor,
+    /// Underlying store/query failure.
+    Query(QueryError),
+}
+
+#[derive(Clone, Copy, Debug)]
+struct ResolvedUtxoCursor {
+    height: i64,
+    fk: Fk,
+    vout: u32,
+}
+
+struct CkptPublish {
+    stamp: rbitcoin_store::scripthash::UtxoCkptStamp,
+    tail: Option<Vec<Fk>>,
+    stale_page: bool,
+    last_fk: u64,
+    watermark: Option<u32>,
+}
+
+fn sort_utxos_deterministic(out: &mut [ScriptHashUtxo]) {
+    out.sort_by(|a, b| {
+        a.height
+            .cmp(&b.height)
+            .then(a.create_tx_fk.0.cmp(&b.create_tx_fk.0))
+            .then(a.tx_pos.cmp(&b.tx_pos))
+    });
+}
+
+#[derive(Copy, Clone)]
+struct UtxoPageCtx<'a> {
+    scripthash: &'a [u8; 32],
+    view_height: u32,
+    cursor: Option<ResolvedUtxoCursor>,
+    limit: usize,
+    skip_spent: bool,
+    genesis: Option<Fk>,
+}
+
+fn merge_ckpt_fks(pack: Vec<Fk>, ckpt_fk: u64, tail: Vec<Fk>, gap: Vec<Fk>) -> Vec<Fk> {
+    let mut fks: Vec<Fk> = pack
+        .into_iter()
+        .filter(|fk| fk.0 <= ckpt_fk)
+        .chain(tail)
+        .chain(gap)
+        .collect();
+    fks.sort_by_key(|fk| fk.0);
+    fks.dedup_by_key(|fk| fk.0);
+    fks
 }
 
 struct HistoryTotalsHead {

@@ -288,6 +288,7 @@ pub fn finish_operator_config(
     config.rpc.wait_tip_idle |= env.rpc_wait_tip_idle;
     config.rpc.wait_received_blocks |= env.rpc_wait_received_blocks;
     config.resolve_listen_defaults();
+    config.resolve_utxo_track_max();
     if let Err(e) = config.seal_trust_peer() {
         eprintln!("error: {e}");
         return Err(ExitCode::from(2));
@@ -464,7 +465,7 @@ pub fn operator_usage() -> String {
     [--i2p-sam [HOST:PORT]] [--i2p-accept-incoming] \\\n\
     [--electrum-listen ADDR] [--esplora-listen ADDR] [--electrum-onion[=0|1]] [--esplora-onion[=0|1]] [--electrum-i2p[=0|1]] [--esplora-i2p[=0|1]] [--health-listen [ADDR]] [--metrics] \\\n\
     [--sv2-tp-listen ADDR] [--sv2-tp-authority-sec KEY] [--sv2-tp-authority-sec-file PATH] [--sv2-tp-cert-validity SECS] [--sv2-tp-stale-grace SECS] [--sv2-tp-idle-timeout SECS] [--sv2-tp-fee-delta SATS] [--sv2-tp-template-interval SECS] [--sv2-tp-netgroup-sessions N] \\\n\
-    [--sh-index] [--block-filter-index] [--prune-seqsigwit] [--prune-seqsigwit-keep-heights N] [--prune-seqsigwit-ram-threshold-bytes N] [--datadir-hdd] [--store-read-budget N] [--sp-tweaks] [--sp-tweaks-dust SATS] [--max-sh-creates N] [--heavy-sh-creates N] [--electrum-max-subs N] [--electrum-max-sp-subs N] [--electrum-idle-timeout SECS] [--electrum-max-conn-per-source N] [--esplora-max-inflight N] [--esplora-max-conn-per-source N] [--wallet-trusted-proxy ADDR] [--esplora-min-drain-rate BYTES] [--esplora-block-template] \\\n\
+    [--sh-index] [--block-filter-index] [--prune-seqsigwit] [--prune-seqsigwit-keep-heights N] [--prune-seqsigwit-ram-threshold-bytes N] [--datadir-hdd] [--store-read-budget N] [--sp-tweaks] [--sp-tweaks-dust SATS] [--max-sh-creates N] [--utxos-limit N] [--utxo-track-max N] [--heavy-sh-creates N] [--electrum-max-subs N] [--electrum-max-sp-subs N] [--electrum-idle-timeout SECS] [--electrum-max-conn-per-source N] [--esplora-max-inflight N] [--esplora-max-conn-per-source N] [--wallet-trusted-proxy ADDR] [--esplora-min-drain-rate BYTES] [--esplora-block-template] \\\n\
     [--rpc] [--rpc-listen [ADDR]] [--rest] [--rpc-socket PATH] [--rpc-token-file PATH] [--rpc-cookie-file PATH] [--rpc-cookie-perms owner|group|all] [--rpc-work-queue N] [--rpc-client-version N] \\\n\
     [--milestone HEIGHT] \\\n\
     [--max-outbound N] [--max-inbound N] \\\n\
@@ -536,7 +537,9 @@ Block filters: --block-filter-index (default off) builds BIP158 basic filters. I
     pruned start when that cut is allowed.\n\
     The decoded RAM cache stays at most 288 heights.\n\
   --prune-seqsigwit-ram-threshold-bytes N RAM cap for that cache (default 268435456; 0 keeps nothing in RAM).\n\
-  --max-sh-creates N refuses an unpaged Electrum/Esplora join with more than N creates, or more than N outputs paying the script, or one transaction paying the script with more than N outputs in total (default 10000; 0 = unlimited). A page, in either order, of a script with no more creates than the page limit (at most 25) is still served. Any other page, including the first page of a script above the cap, and a from_height window, take the cap: above it, Esplora answers 503.\n\
+  --max-sh-creates N refuses an unpaged Electrum/Esplora join with more than N creates, or more than N outputs paying the script, or one transaction paying the script with more than N outputs in total (default 10000; 0 = unlimited). A page, in either order, of a script with no more creates than the page limit (at most 25) is still served. Any other page, including the first page of a script above the cap, and a from_height window, take the cap: above it, Esplora answers 503. Electrum listunspent of a promoted key uses this cap against the live output count.\n\
+  --utxos-limit N is the unpaged Esplora /utxo HTTP 400 line (default 500; 0 = return the set). Paged /utxo (?limit=) bypasses it. It is not the Electrum listunspent cap and it does not choose which keys keep a UTXO pack.\n\
+  --utxo-track-max N is that choice (default 1024; 0 = no absolute cap). When this flag is omitted and --utxos-limit is set, the ceiling is max(1024, that limit). A key refuses pack entry when live outputs are at least a quarter of its history rows and drops a tracked pack at a third of them, or above 2*N.\n\
   --heavy-sh-creates N runs Electrum/Esplora SH joins, paged history reads, and streaming history walks whose creates or accumulated decoded outputs pass N one at a time across the node (default 10000; 0 = no limit). Lighter reads stay parallel.\n\
   --electrum-max-subs N caps blockchain.scripthash.subscribe per Electrum connection (default 10000; >= 1). Wallets subscribe every address up to their gap limit.\n\
   --electrum-max-sp-subs N caps blockchain.silentpayments.subscribe addresses per Electrum connection (default 16; >= 1). Each address scans every new block.\n\

@@ -1109,6 +1109,22 @@ fn check_sh_caps_overlay_and_read_budget() {
     // SH create caps, block-template switch, and wallet overlay switches.
     assert_eq!(ready(&["--max-sh-creates", "42"]).max_sh_creates, 42);
     assert_eq!(ready(&["--max-sh-creates=9"]).max_sh_creates, 9);
+    assert_eq!(ready(&["--utxo-track-max", "0"]).utxo_track_max, 0);
+    assert_eq!(ready(&["--utxo-track-max", "4096"]).utxo_track_max, 4096);
+    assert_eq!(
+        ready(&["--utxos-limit", "5000"]).utxo_track_max,
+        5000,
+        "an omitted track ceiling follows a higher Esplora limit"
+    );
+    assert_eq!(
+        ready(&["--utxos-limit", "5000", "--utxo-track-max", "2000"]).utxo_track_max,
+        2000,
+        "an explicit track ceiling stays"
+    );
+    assert_eq!(
+        NodeConfig::default().utxo_track_max,
+        rbitcoin_store::scripthash::SH_UTXO_TRACK_MAX_DEFAULT
+    );
     assert_eq!(ready(&["--heavy-sh-creates", "500"]).heavy_sh_creates, 500);
     assert!(ready(&["--esplora-block-template"]).esplora_block_template);
     assert!(ready(&["--esplora-block-template=1"]).esplora_block_template);

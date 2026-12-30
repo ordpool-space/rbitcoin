@@ -66,6 +66,10 @@ Esplora `/address/{addr}/utxo` status (`block_hash` / `block_time`) comes from j
 
 Esplora `/utxo` applies the same mempool overlay as Electrum `listunspent`. `listunspent` loads `txid.body` only for unspent creates. `sh_join` with a history `to_height` skips Class A expand for creates at or past that exclusive bound.
 
+Unpaged Esplora `/address/{addr}/utxo` and `/scripthash/{hash}/utxo` enforce `--utxos-limit N` (default **500**, **0** = unlimited; HTTP **400** when live UTXOs exceed N). `--utxo-track-max N` controls which `ver=3` keys maintain a UTXO checkpoint pack (default **1024**, or `max(1024, --utxos-limit)` when omitted; **0** = no absolute cap; warns if explicitly set below `--utxos-limit`). Dense `ver=3` keys (including `[N/4, N/3)`) still serve unpaged `/utxo` when `U <= --utxos-limit` (skipping spend-slot reads when `spent_txo_count == 0`).
+
+Cursor-paginated Esplora `/address/{addr}/utxo?limit=N[&after_txid=TXID&after_vout=VOUT]` and `/scripthash/{hash}/utxo?limit=N[&after_txid=TXID&after_vout=VOUT]` (`1 <= N <= 500`) bypass `--utxos-limit` and `--max-sh-creates`, seek directly via checkpoint packs or `ShExtentSpan` O(log P) lookups, skip mempool-spent coins before counting `limit`, return HTTP **400** on invalid or partial parameters, and HTTP **422** on an unknown cursor.
+
 Electrum subscribe tip restatus looks each subscribed hash up in the block's script hashes (the outputs it creates and spends, kept for the last 8 blocks and shared by every connection); a miss loads no posting list. Full status still runs on a hit.
 
 Each Electrum TCP connection keeps one last-scripthash join (outs + spentness) until tip height changes, so Casa `get_balance` → `get_history` → `listunspent` on the same socket pays Class A once. Not a process-global cache.

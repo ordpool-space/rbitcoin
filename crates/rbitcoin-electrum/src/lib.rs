@@ -33,4 +33,6 @@ pub use server::{
     LISTEN_DOWN, LISTEN_OFF, LISTEN_UP, MAX_ELECTRUM_IDLE_TIMEOUT_SECS, MIN_BLOCKING_POOL,
 };
 pub use tweaks::DEFAULT_TWEAKS_MIN_DUST;
-pub use unspent::{scripthash_mempool_stats_slot, scripthash_utxos, MempoolShStats};
+pub use unspent::{
+    scripthash_mempool_stats_slot, scripthash_utxos, scripthash_utxos_paged, MempoolShStats,
+};

@@ -251,6 +251,19 @@ pub use sh_degraded::{
 /// Default unpaged scripthash join cap. `0` stays unlimited.
 pub const DEFAULT_MAX_SH_CREATES: u32 = 10_000;
 
+/// Default unpaged Esplora `/utxo` limit. `0` returns the whole set.
+pub const DEFAULT_UTXOS_LIMIT: u32 = 500;
+
+/// Esplora HTTP 400 body when an unpaged `/utxo` reply exceeds `--utxos-limit`.
+pub fn utxos_limit_message(limit: u32) -> String {
+    format!("Too many unspent transaction outputs (>{limit}). Contact support to raise limits.")
+}
+
+/// Returns [`utxos_limit_message`] when `limit > 0 && count > limit`.
+pub fn utxos_over_limit_message(limit: u32, count: usize) -> Option<String> {
+    (limit > 0 && count > limit as usize).then(|| utxos_limit_message(limit))
+}
+
 /// Default create count above which an unpaged scripthash join waits for
 /// every other such join. It matters once `--max-sh-creates` is raised past
 /// it. `0` turns the wait off.
@@ -483,6 +496,7 @@ pub use in_flight::InFlight;
 pub use scripthash::{
     BlockTouch, FilteredHistory, HistoryFilter, HistoryOrder, ScriptHashBalance,
     ScriptHashChainStats, ScriptHashHistoryItem, ScriptHashTxSummary, ScriptHashUtxo, ShJoinSlot,
+    UtxoPageCursor, UtxoPageError,
 };
 pub use spend_sync::SpendSync;
 pub use stamp::{
@@ -771,6 +785,8 @@ pub struct Query {
     pub genesis_coinbase_fk: std::sync::OnceLock<Fk>,
     /// 0 = unlimited. Electrum + Esplora SH joins refuse above this create count.
     pub max_sh_creates: AtomicU32,
+    /// 0 = return the set. Unpaged Esplora `/utxo` refuses above this live count.
+    pub utxos_limit: AtomicU32,
     /// Absolute live-output cap for keeping a pack. `0` omits that cap.
     pub utxo_track_max: AtomicU32,
     /// Linked tail page count at which a `ver=3` history extent is queued for
@@ -1296,6 +1312,7 @@ impl Query {
             genesis_coinbase_txid: std::sync::OnceLock::new(),
             genesis_coinbase_fk: std::sync::OnceLock::new(),
             max_sh_creates: AtomicU32::new(DEFAULT_MAX_SH_CREATES),
+            utxos_limit: AtomicU32::new(DEFAULT_UTXOS_LIMIT),
             utxo_track_max: AtomicU32::new(rbitcoin_store::scripthash::SH_UTXO_TRACK_MAX_DEFAULT),
             history_repack_tail_pages: AtomicU32::new(utxo_ckpt::SH_HISTORY_REPACK_TAIL_PAGES),
             utxo_ckpt: utxo_ckpt::UtxoCkptQueue::default(),
@@ -3666,6 +3683,14 @@ impl Query {
 
     pub fn set_max_sh_creates(&self, n: u32) {
         self.max_sh_creates.store(n, AtomicOrdering::Relaxed);
+    }
+
+    pub fn set_utxos_limit(&self, n: u32) {
+        self.utxos_limit.store(n, AtomicOrdering::Relaxed);
+    }
+
+    pub fn utxos_limit(&self) -> u32 {
+        self.utxos_limit.load(AtomicOrdering::Relaxed)
     }
 
     pub fn max_sh_creates(&self) -> u32 {

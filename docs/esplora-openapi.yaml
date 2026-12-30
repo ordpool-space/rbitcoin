@@ -89,10 +89,12 @@ info:
 
     ## Scripthash index
     Address and scripthash routes need `--sh-index`. Without it they return
-    **503** `scripthash index disabled`. Unpaged stats and `/utxo` above
-    `--max-sh-creates` are **503**; a short paged history request is still
-    served, while a full newest-first page reads every create and takes the
-    cap. On the unix
+    **503** `scripthash index disabled`. Unpaged stats above
+    `--max-sh-creates` are **503**; unpaged `/utxo` above `--utxos-limit`
+    (default 500) is **400**, while cursor-paged `/utxo?limit=` bypasses both
+    `--utxos-limit` and `--max-sh-creates`. A short paged history request is
+    still served, while a full newest-first page reads every create and takes
+    the cap. On the unix
     socket, `/internal/address/{address}` and `/internal/scripthash/{scripthash}`
     answer those stats without the `--max-sh-creates` 503.
 
@@ -594,15 +596,28 @@ paths:
       description: |
         Live: matches Electrum `listunspent` (adds mempool funding and drops
         confirmed outputs spent in the mempool).
+        Without `limit` or cursor params, returns **400** when the live set
+        exceeds `--utxos-limit` (default 500; `0` = unlimited).
+        With `?limit=` (1–500) and optional `?after_txid=&after_vout=`, returns
+        a cursor-paginated slice in `(height, create_tx_fk, tx_pos)` order
+        (confirmed first, then mempool sorted by `(txid, vout)`), bypassing
+        `--utxos-limit` and `--max-sh-creates`. Pool-spent confirmed outputs
+        are skipped before counting `limit`.
         With `?asof=`: the UTXO set for this script as of that block, with no mempool.
-        A valid address with no unspent outputs is 200 `[]`. A bad address is 400; 404 is a bad `asof`.
+        A valid address with no unspent outputs is 200 `[]`. A bad address, invalid
+        `limit`, or partial/malformed cursor is 400; 404 is a bad `asof`; 422 is an
+        unknown cursor.
       parameters:
         - { $ref: "#/components/parameters/Address" }
         - { $ref: "#/components/parameters/AsOf" }
+        - { $ref: "#/components/parameters/LimitUtxo" }
+        - { $ref: "#/components/parameters/AfterUtxoTxid" }
+        - { $ref: "#/components/parameters/AfterUtxoVout" }
       responses:
         "200": { $ref: "#/components/responses/UtxoList" }
         "400": { $ref: "#/components/responses/BadRequest" }
         "404": { $ref: "#/components/responses/AsOfNotFound" }
+        "422": { $ref: "#/components/responses/BadRequest" }
         "503": { $ref: "#/components/responses/Unavailable" }
   /scripthash/{scripthash}/utxo:
     get:
@@ -612,10 +627,14 @@ paths:
       parameters:
         - { $ref: "#/components/parameters/Scripthash" }
         - { $ref: "#/components/parameters/AsOf" }
+        - { $ref: "#/components/parameters/LimitUtxo" }
+        - { $ref: "#/components/parameters/AfterUtxoTxid" }
+        - { $ref: "#/components/parameters/AfterUtxoVout" }
       responses:
         "200": { $ref: "#/components/responses/UtxoList" }
         "400": { $ref: "#/components/responses/BadRequest" }
         "404": { $ref: "#/components/responses/AsOfNotFound" }
+        "422": { $ref: "#/components/responses/BadRequest" }
         "503": { $ref: "#/components/responses/Unavailable" }
   /address/{address}/txs:
     get:
@@ -1338,6 +1357,24 @@ components:
         Skips through this tx (mempool, then chain). Unknown or unparseable → 422.
         An empty value is treated as omitted.
       schema: { $ref: "#/components/schemas/Hash" }
+    LimitUtxo:
+      name: limit
+      in: query
+      required: false
+      description: Max UTXOs on the page (rbitcoin extension, 1–500). Omitting `limit` while passing cursor params defaults to 500.
+      schema: { type: integer, minimum: 1, maximum: 500 }
+    AfterUtxoTxid:
+      name: after_txid
+      in: query
+      required: false
+      description: Last seen UTXO txid (must be paired with `after_vout`). Unknown cursor → 422.
+      schema: { $ref: "#/components/schemas/Hash" }
+    AfterUtxoVout:
+      name: after_vout
+      in: query
+      required: false
+      description: Last seen UTXO output index (must be paired with `after_txid`).
+      schema: { type: integer, minimum: 0 }
     LimitTxs:
       name: limit
       in: query

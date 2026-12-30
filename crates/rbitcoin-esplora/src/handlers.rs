@@ -1759,21 +1759,77 @@ pub fn sh_info_reply(
     }
 }
 
+/// Optional query parameters for cursor-paginated `/utxo` (#3084).
+#[derive(Deserialize, Default, Clone)]
+pub struct UtxoPageQuery {
+    pub limit: Option<String>,
+    pub after_txid: Option<String>,
+    pub after_vout: Option<String>,
+}
+
+const UTXO_PAGE_MAX_LIMIT: usize = 500;
+
+#[allow(clippy::result_large_err)]
+fn parse_utxo_page_query(
+    q: UtxoPageQuery,
+) -> Result<Option<(usize, Option<rbitcoin_query::UtxoPageCursor>)>, Response> {
+    if q.limit.is_none() && q.after_txid.is_none() && q.after_vout.is_none() {
+        return Ok(None);
+    }
+    let limit = match q.limit.as_deref() {
+        None => UTXO_PAGE_MAX_LIMIT,
+        Some(s) => match s.parse::<usize>() {
+            Ok(n) if (1..=UTXO_PAGE_MAX_LIMIT).contains(&n) => n,
+            _ => return Err(bad_request("limit must be an integer between 1 and 500")),
+        },
+    };
+    let cursor = match (q.after_txid.as_deref(), q.after_vout.as_deref()) {
+        (None, None) => None,
+        (Some(txid_s), Some(vout_s)) => {
+            let Ok(txid) = parse_hash32(txid_s) else {
+                return Err(bad_request("invalid after_txid"));
+            };
+            let Ok(vout) = vout_s.parse::<u32>() else {
+                return Err(bad_request("invalid after_vout"));
+            };
+            Some(rbitcoin_query::UtxoPageCursor { txid, vout })
+        }
+        _ => {
+            return Err(bad_request(
+                "after_txid and after_vout must both be specified",
+            ))
+        }
+    };
+    Ok(Some((limit, cursor)))
+}
+
 pub async fn address_utxo(
     State(st): State<AppState>,
     Path(addr_s): Path<String>,
+    axum::extract::Query(page_q): axum::extract::Query<UtxoPageQuery>,
     AsOf(asof): AsOf,
     JoinClient(client): JoinClient,
 ) -> Response {
-    match address_sh_or_400(&addr_s, st.network) {
-        Ok(sh) => spawn_join(move || utxo_response(&st, &sh, asof, client.as_deref())).await,
-        Err(r) => r,
+    let sh = match address_sh_or_400(&addr_s, st.network) {
+        Ok(sh) => sh,
+        Err(r) => return r,
+    };
+    let page = match parse_utxo_page_query(page_q) {
+        Ok(p) => p,
+        Err(r) => return r,
+    };
+    match page {
+        None => spawn_join(move || utxo_response(&st, &sh, asof, client.as_deref())).await,
+        Some((limit, after)) => {
+            spawn_join(move || utxo_paged_response(&st, &sh, asof, after, limit)).await
+        }
     }
 }
 
 pub async fn scripthash_utxo(
     State(st): State<AppState>,
     Path(sh_hex): Path<String>,
+    axum::extract::Query(page_q): axum::extract::Query<UtxoPageQuery>,
     AsOf(asof): AsOf,
     JoinClient(client): JoinClient,
 ) -> Response {
@@ -1781,7 +1837,16 @@ pub async fn scripthash_utxo(
         Ok(sh) => sh,
         Err(r) => return r,
     };
-    spawn_join(move || utxo_response(&st, &sh, asof, client.as_deref())).await
+    let page = match parse_utxo_page_query(page_q) {
+        Ok(p) => p,
+        Err(r) => return r,
+    };
+    match page {
+        None => spawn_join(move || utxo_response(&st, &sh, asof, client.as_deref())).await,
+        Some((limit, after)) => {
+            spawn_join(move || utxo_paged_response(&st, &sh, asof, after, limit)).await
+        }
+    }
 }
 
 #[doc(hidden)]
@@ -1791,18 +1856,82 @@ pub fn utxo_response(
     asof: Option<[u8; 32]>,
     client: Option<&str>,
 ) -> Response {
+    let limit = st.query.utxos_limit();
     let read = joined(st, ChainViewKind::ScriptHash, asof, |read| {
         if read.pin(ChainViewKind::ScriptHash)?.is_none() {
-            return Ok((Vec::new(), None));
+            return Ok((Vec::new(), None, None));
+        }
+        if let Some(view) = read.view() {
+            let pool_spends = max_pool_spends(read, sh);
+            if let Some(msg) = st.query.utxo_serve_refusal(sh, &view, pool_spends)? {
+                return Ok((Vec::new(), read.view(), Some(msg)));
+            }
         }
         st.with_sh_join(client, sh, |slot| {
-            rbitcoin_electrum::scripthash_utxos(read, sh, slot)
+            rbitcoin_electrum::scripthash_utxos(read, sh, slot, false)
         })
-        .map(|list| (list, read.view()))
+        .map(|list| {
+            let over = rbitcoin_query::utxos_over_limit_message(limit, list.len());
+            (list, read.view(), over)
+        })
     });
-    let (list, view) = match read {
+    let (list, view, refusal) = match read {
         Ok(Ok(x)) => x,
         Ok(Err(e)) => return store_err(e),
+        Err(refused) => return refused,
+    };
+    if let Some(msg) = refusal {
+        return (StatusCode::BAD_REQUEST, msg).into_response();
+    }
+    maybe_attach_view(
+        match utxo_list_body(&st.query, list) {
+            Ok(body) => crate::server::json_body_reply(body),
+            Err(e) => store_err(e),
+        },
+        view,
+    )
+}
+
+fn max_pool_spends(read: &rbitcoin_net::JoinedRead<'_>, sh: &[u8; 32]) -> u32 {
+    if read.is_at_block() {
+        return 0;
+    }
+    let mut n = 0usize;
+    for item in read.pool_script_txs(sh) {
+        let tid = bitcoin::Txid::from_byte_array(item.txid);
+        if let Some(tx) = read.pool_tx(&tid) {
+            n = n.saturating_add(tx.input.len());
+        }
+    }
+    u32::try_from(n).unwrap_or(u32::MAX)
+}
+
+#[doc(hidden)]
+pub fn utxo_paged_response(
+    st: &AppState,
+    sh: &[u8; 32],
+    asof: Option<[u8; 32]>,
+    after: Option<rbitcoin_query::UtxoPageCursor>,
+    limit: usize,
+) -> Response {
+    let read = joined(st, ChainViewKind::ScriptHash, asof, |read| {
+        if read.pin(ChainViewKind::ScriptHash)?.is_none() && after.is_none() {
+            return Ok(Ok((Vec::new(), None)));
+        }
+        match rbitcoin_electrum::scripthash_utxos_paged(read, sh, after, limit) {
+            Ok(list) => Ok(Ok((list, read.view()))),
+            Err(rbitcoin_query::UtxoPageError::UnknownCursor) => {
+                Ok(Err(rbitcoin_query::UtxoPageError::UnknownCursor))
+            }
+            Err(rbitcoin_query::UtxoPageError::Query(e)) => Err(e),
+        }
+    });
+    let (list, view) = match read {
+        Ok(Ok(Ok(x))) => x,
+        Ok(Ok(Err(rbitcoin_query::UtxoPageError::UnknownCursor))) => {
+            return (StatusCode::UNPROCESSABLE_ENTITY, "after cursor not found").into_response();
+        }
+        Ok(Ok(Err(rbitcoin_query::UtxoPageError::Query(e)))) | Ok(Err(e)) => return store_err(e),
         Err(refused) => return refused,
     };
     maybe_attach_view(

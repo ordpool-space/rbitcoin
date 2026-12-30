@@ -4,7 +4,7 @@ use bitcoin::hashes::Hash;
 use bitcoin::OutPoint;
 use rbitcoin_net::JoinedRead;
 use rbitcoin_primitives::Fk;
-use rbitcoin_query::{QueryError, ScriptHashUtxo, ShJoinSlot};
+use rbitcoin_query::{QueryError, ScriptHashUtxo, ShJoinSlot, UtxoPageCursor, UtxoPageError};
 use rbitcoin_store::script_hash;
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -16,15 +16,186 @@ pub fn scripthash_utxos(
     read: &JoinedRead<'_>,
     sh: &[u8; 32],
     slot: &mut Option<Arc<ShJoinSlot>>,
+    cap_live: bool,
 ) -> Result<Vec<ScriptHashUtxo>, QueryError> {
     let query = read.query();
     let mut out = match read.view() {
-        Some(view) if read.is_at_block() => return query.scripthash_listunspent_in(sh, &view),
-        Some(view) => query.scripthash_listunspent_slot_in(sh, slot, &view)?,
-        None => query.scripthash_listunspent_slot(sh, slot)?,
+        Some(view) if read.is_at_block() => {
+            return query.scripthash_confirmed_utxos(sh, slot, &view, cap_live);
+        }
+        Some(view) => query.scripthash_confirmed_utxos(sh, slot, &view, cap_live)?,
+        None => match query.pin_sh_chain_view()? {
+            Some(view) => query.scripthash_confirmed_utxos(sh, slot, &view, cap_live)?,
+            None => {
+                *slot = None;
+                Vec::new()
+            }
+        },
     };
     overlay_mempool_utxos(&mut out, read, sh)?;
     Ok(out)
+}
+
+/// Cursor-paginated UTXOs for Esplora `GET /utxo?limit=&after_txid=&after_vout=` (#3084).
+///
+/// Confirmed coins come first in `(height, create_tx_fk, tx_pos)` order
+/// (skipping mempool-spent coins before counting `limit`), followed by
+/// unconfirmed mempool coins sorted by `(tx_hash, tx_pos)`.
+pub fn scripthash_utxos_paged(
+    read: &JoinedRead<'_>,
+    sh: &[u8; 32],
+    after: Option<UtxoPageCursor>,
+    limit: usize,
+) -> Result<Vec<ScriptHashUtxo>, UtxoPageError> {
+    if limit == 0 {
+        return Ok(Vec::new());
+    }
+    let query = read.query();
+    let view = match read.view() {
+        Some(v) => Some(v),
+        None => query.pin_sh_chain_view().map_err(UtxoPageError::Query)?,
+    };
+    let view_height = view.as_ref().map(|v| v.height.0);
+    let mut out = match confirmed_utxos_paged(read, sh, view.as_ref(), after, limit) {
+        Ok(coins) => coins,
+        Err(UtxoPageError::UnknownCursor) => {
+            return mempool_page_after_cursor(read, sh, view_height, after, limit);
+        }
+        Err(e) => return Err(e),
+    };
+    if !read.is_at_block() && out.len() < limit {
+        append_mempool_utxos(read, sh, view_height, limit, &mut out)
+            .map_err(UtxoPageError::Query)?;
+    }
+    Ok(out)
+}
+
+fn confirmed_utxos_paged(
+    read: &JoinedRead<'_>,
+    sh: &[u8; 32],
+    view: Option<&rbitcoin_query::ChainView>,
+    after: Option<UtxoPageCursor>,
+    limit: usize,
+) -> Result<Vec<ScriptHashUtxo>, UtxoPageError> {
+    let Some(v) = view else {
+        if after.is_some() {
+            return Err(UtxoPageError::UnknownCursor);
+        }
+        return Ok(Vec::new());
+    };
+    read.query()
+        .scripthash_confirmed_utxos_paged(sh, v, after, limit, |txid, vout| {
+            read.pool_spender(&OutPoint {
+                txid: bitcoin::Txid::from_byte_array(*txid),
+                vout,
+            })
+            .is_some()
+        })
+}
+
+fn mempool_page_after_cursor(
+    read: &JoinedRead<'_>,
+    sh: &[u8; 32],
+    view_height: Option<u32>,
+    after: Option<UtxoPageCursor>,
+    limit: usize,
+) -> Result<Vec<ScriptHashUtxo>, UtxoPageError> {
+    if read.is_at_block() {
+        return Err(UtxoPageError::UnknownCursor);
+    }
+    let Some(c) = after else {
+        return Err(UtxoPageError::UnknownCursor);
+    };
+    if !pool_cursor_pays(read, sh, c, view_height).map_err(UtxoPageError::Query)? {
+        return Err(UtxoPageError::UnknownCursor);
+    }
+    let mem = mempool_utxos_sorted(read, sh, view_height, Some(c)).map_err(UtxoPageError::Query)?;
+    Ok(mem.into_iter().take(limit).collect())
+}
+
+fn append_mempool_utxos(
+    read: &JoinedRead<'_>,
+    sh: &[u8; 32],
+    view_height: Option<u32>,
+    limit: usize,
+    out: &mut Vec<ScriptHashUtxo>,
+) -> Result<(), QueryError> {
+    let confirmed_txids: std::collections::HashSet<[u8; 32]> =
+        out.iter().map(|u| u.tx_hash).collect();
+    for u in mempool_utxos_sorted(read, sh, view_height, None)? {
+        if out.len() >= limit {
+            break;
+        }
+        if confirmed_txids.contains(&u.tx_hash) {
+            continue;
+        }
+        out.push(u);
+    }
+    Ok(())
+}
+
+fn pool_cursor_pays(
+    read: &JoinedRead<'_>,
+    sh: &[u8; 32],
+    c: UtxoPageCursor,
+    view_height: Option<u32>,
+) -> Result<bool, QueryError> {
+    if read.query().sh_visible_confirm(&c.txid, view_height)?
+        == rbitcoin_query::ShVisibleConfirm::Covered
+    {
+        return Ok(false);
+    }
+    let tid = bitcoin::Txid::from_byte_array(c.txid);
+    let Some(tx) = read.pool_tx(&tid) else {
+        return Ok(false);
+    };
+    Ok(tx
+        .output
+        .get(c.vout as usize)
+        .is_some_and(|o| pays_coin_to(o, sh)))
+}
+
+fn mempool_utxos_sorted(
+    read: &JoinedRead<'_>,
+    sh: &[u8; 32],
+    view_height: Option<u32>,
+    after: Option<UtxoPageCursor>,
+) -> Result<Vec<ScriptHashUtxo>, QueryError> {
+    let query = read.query();
+    let mut mem = Vec::new();
+    for item in read.pool_script_txs(sh) {
+        if query.sh_visible_confirm(&item.txid, view_height)?
+            == rbitcoin_query::ShVisibleConfirm::Covered
+        {
+            continue;
+        }
+        let tid = bitcoin::Txid::from_byte_array(item.txid);
+        let Some(tx) = read.pool_tx(&tid) else {
+            continue;
+        };
+        for (vout, o) in tx.output.iter().enumerate() {
+            if !pays_coin_to(o, sh) {
+                continue;
+            }
+            let vout = vout as u32;
+            let op = OutPoint { txid: tid, vout };
+            if read.pool_spender(&op).is_some() {
+                continue;
+            }
+            mem.push(ScriptHashUtxo {
+                tx_hash: item.txid,
+                tx_pos: vout,
+                height: item.height,
+                value: o.value.to_sat() as i64,
+                create_tx_fk: Fk::NULL,
+            });
+        }
+    }
+    mem.sort_by(|a, b| a.tx_hash.cmp(&b.tx_hash).then(a.tx_pos.cmp(&b.tx_pos)));
+    if let Some(c) = after {
+        mem.retain(|u| (u.tx_hash, u.tx_pos) > (c.txid, c.vout));
+    }
+    Ok(mem)
 }
 
 fn overlay_mempool_utxos(
@@ -96,42 +267,26 @@ pub struct MempoolShStats {
     pub spent_txo_sum: i64,
 }
 
-///
 /// A pooled tx is indexed under the scripts of its outputs and of the coins
 /// it spends, so a script with no pooled tx has no pooled spend either: the
-/// stats are zero and the confirmed join is not read. Otherwise the join is
-/// read at `read`'s pinned view, so a `slot` the caller filled at that view
-/// is reused.
+/// stats are zero and no confirmed coin is read. A confirmed coin a pooled
+/// tx spends is one Class A output read, not a listunspent walk. `slot` is
+/// unused; the chain-stats caller may still pass the join it filled.
 pub fn scripthash_mempool_stats_slot(
     read: &JoinedRead<'_>,
     sh: &[u8; 32],
     slot: &mut Option<Arc<ShJoinSlot>>,
 ) -> Result<MempoolShStats, QueryError> {
+    let _ = slot;
     let query = read.query();
     let items = read.pool_script_txs(sh);
     let mut stats = MempoolShStats::default();
     if items.is_empty() {
         return Ok(stats);
     }
-    let confirmed = match read.view() {
-        Some(view) => query.scripthash_listunspent_slot_in(sh, slot, &view)?,
-        None => query.scripthash_listunspent_slot(sh, slot)?,
-    };
-    for u in confirmed {
-        let op = OutPoint {
-            txid: bitcoin::Txid::from_byte_array(u.tx_hash),
-            vout: u.tx_pos,
-        };
-        if read.pool_spender(&op).is_some() {
-            stats.spent_txo_count = stats.spent_txo_count.saturating_add(1);
-            stats.spent_txo_sum = stats.spent_txo_sum.saturating_add(u.value);
-        }
-    }
     let visible = query.sh_visible_through_height();
-    // Pooled txs of `sh` the view does not cover. A coin one of them pays is
-    // not in the confirmed listunspent above, so its pooled spend counts here.
-    // Each body is dropped once its coins of `sh` and its input outpoints are
-    // taken: the spend pass needs nothing else.
+    // Pooled txs of `sh` the view does not cover. A confirmed input spend is
+    // one Class A output read instead of a full listunspent walk.
     let mut coins = HashMap::new();
     let mut inputs = Vec::new();
     for item in items {
@@ -158,10 +313,37 @@ pub fn scripthash_mempool_stats_slot(
         inputs.extend(tx.input.iter().map(|input| input.previous_output));
     }
     for prev in &inputs {
-        if let Some(&value) = coins.get(prev) {
-            stats.spent_txo_count = stats.spent_txo_count.saturating_add(1);
-            stats.spent_txo_sum = stats.spent_txo_sum.saturating_add(value);
-        }
+        let value = if let Some(&value) = coins.get(prev) {
+            Some(value)
+        } else {
+            confirmed_prevout_value(query, sh, prev)?
+        };
+        let Some(value) = value else {
+            continue;
+        };
+        stats.spent_txo_count = stats.spent_txo_count.saturating_add(1);
+        stats.spent_txo_sum = stats.spent_txo_sum.saturating_add(value);
     }
     Ok(stats)
+}
+
+/// Value of a confirmed prevout that pays `sh`. `None` when the outpoint is
+/// not on the best chain or pays something else. One Class A output read.
+fn confirmed_prevout_value(
+    query: &rbitcoin_query::Query,
+    sh: &[u8; 32],
+    op: &OutPoint,
+) -> Result<Option<i64>, QueryError> {
+    let Some((_fk, _height, outs)) =
+        query.connected_tx_outputs_at(&op.txid.to_byte_array(), &[op.vout])?
+    else {
+        return Ok(None);
+    };
+    let Some((_, out)) = outs.into_iter().find(|(vout, _)| *vout == op.vout) else {
+        return Ok(None);
+    };
+    if script_hash(&out.script) != *sh || rbitcoin_consensus::policy::is_unspendable(&out.script) {
+        return Ok(None);
+    }
+    Ok(Some(i64::try_from(out.value).unwrap_or(i64::MAX)))
 }
