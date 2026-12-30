@@ -606,13 +606,14 @@ fn sh_wave_scan_accounts_decoded_n_out_and_escalates_short_page() {
         (hdr, tx)
     };
     let (h0, mut t0) = make_mixed(0, Fk::NULL, None);
-    // Give block 0 three and block 1 two outputs paying `target` (3+2+1 = 6 matching
+    // Give block 0 four and block 1 two outputs paying `target` (4+2+1 = 7 matching
     // across 3 creates, each tx n_out=4):
-    // - Part 1: matching (6) <= heavy (7), decoded (12) > 7 -> escalates on decoded n_out.
-    // - Part 2: cap=4, heavy=4; wave 2 crosses BOTH matching (5 > 4) and decoded (8 > 4)
-    //   and must return ShOutputsCap before taking the heavy turn.
+    // - Part 1: matching (7) <= heavy (7), decoded (12) > 7 -> escalates on decoded n_out.
+    // - Part 2: cap=3 (outputs bound 6), heavy=8; wave 3 crosses BOTH matching (7 > 6)
+    //   and decoded (12 > 8) and must return ShOutputsCap before taking the heavy turn.
     t0.outputs[1] = OutputRecord::unspent(1, target.to_vec());
     t0.outputs[2] = OutputRecord::unspent(1, target.to_vec());
+    t0.outputs[3] = OutputRecord::unspent(1, target.to_vec());
     let h0fk = q.connect_block(Height(0), &h0, &[t0]).unwrap();
     let (h1, mut t1) = make_mixed(1, h0fk, Some(h0.hash));
     t1.outputs[1] = OutputRecord::unspent(1, target.to_vec());
@@ -626,8 +627,8 @@ fn sh_wave_scan_accounts_decoded_n_out_and_escalates_short_page() {
     fks.extend(q.block_tx_fks(Height(1)).unwrap());
     fks.extend(q.block_tx_fks(Height(2)).unwrap());
 
-    // 1. Counted scan: 3 mixed creates (6 matching outputs, 12 total decoded n_out).
-    //    With cap=0, heavy=7, matching outputs (6) <= 7, so escalation comes strictly
+    // 1. Counted scan: 3 mixed creates (7 matching outputs, 12 total decoded n_out).
+    //    With cap=0, heavy=7, matching outputs (7) <= 7, so escalation comes strictly
     //    from total decoded n_out (12 > 7) and MUST happen before decoding the wave.
     q.set_max_sh_creates(0);
     q.set_heavy_sh_creates(7);
@@ -649,7 +650,7 @@ fn sh_wave_scan_accounts_decoded_n_out_and_escalates_short_page() {
     drop(held);
     let mut counted = ShWaveScan::admit(&q, &target_sh, &view).unwrap();
     let outs = counted.decode_outputs(&fks, ShJoinNeed::HISTORY).unwrap();
-    assert_eq!(outs.len(), 6);
+    assert_eq!(outs.len(), 7);
     assert!(
         counted.heavy_held(),
         "Counted scan must escalate to heavy turn on total decoded n_out (12 > 7)"
@@ -658,12 +659,12 @@ fn sh_wave_scan_accounts_decoded_n_out_and_escalates_short_page() {
     drop(counted);
     assert_eq!(q.heavy_sh_join.available_permits(), 1);
 
-    // 2. Counted scan doomed by max_sh_creates=4, heavy=4: passes create-count
-    //    admit (3 <= 4) and per-tx n_out cap (4 <= 4); wave 2 crosses both
-    //    matching (5 > 4) and decoded (8 > 4) and must return ShOutputsCap
+    // 2. Counted scan doomed by max_sh_creates=3, heavy=8: passes create-count
+    //    admit (3 <= 3) and the per-tx outputs bound (4 <= 6); wave 3 crosses both
+    //    matching (7 > 6) and decoded (12 > 8) and must return ShOutputsCap
     //    before taking the heavy turn even while the heavy turn is held.
-    q.set_max_sh_creates(4);
-    q.set_heavy_sh_creates(4);
+    q.set_max_sh_creates(3);
+    q.set_heavy_sh_creates(8);
     let held = std::sync::Arc::clone(&q.heavy_sh_join)
         .try_acquire_owned()
         .expect("turn free");
@@ -679,7 +680,7 @@ fn sh_wave_scan_accounts_decoded_n_out_and_escalates_short_page() {
     drop(held);
 
     // 3. ShortPage (NewestFirst) scan: 3 mixed creates carry 12 decoded n_out > heavy=6
-    //    with 3 matching extra outputs; must escalate to the heavy turn.
+    //    with 4 matching extra outputs; must escalate to the heavy turn.
     q.set_max_sh_creates(0);
     q.set_heavy_sh_creates(6);
     let held = std::sync::Arc::clone(&q.heavy_sh_join)
@@ -722,7 +723,7 @@ fn sh_wave_scan_accounts_decoded_n_out_and_escalates_short_page() {
     let (asc_rows, _, _) = q
         .join_page_waves(&target_sh, &fks, ShJoinNeed::HISTORY, &view, &asc)
         .expect("served once heavy turn is free");
-    assert_eq!(asc_rows.len(), 6);
+    assert_eq!(asc_rows.len(), 7);
     assert_eq!(q.heavy_sh_join.available_permits(), 1);
 
     // 5. ShHistoryWalk (UncappedHeavy): step 1 (4 <= 7) succeeds, step 2 (4 + 4 = 8 > 7)
@@ -754,23 +755,30 @@ fn sh_wave_scan_accounts_decoded_n_out_and_escalates_short_page() {
     );
     assert_eq!(q.heavy_sh_join.available_permits(), 1);
     // 6. Post-decode escalation path (active at default cap == heavy == 10000):
-    //    with cap=4, heavy=4 and 3 mixed creates each paying target ONCE (3 matching
-    //    <= cap=4, 12 total decoded n_out > heavy=4), escalate_before_decode defers
-    //    each wave because 4 <= 4 is not guaranteed past wave 1, and account_wave
-    //    must still escalate to the heavy turn after checking ShOutputsCap.
+    //    with cap=3 (outputs bound 6), heavy=6 and 3 mixed creates of 6 outputs each
+    //    paying target ONCE (3 matching <= 6, 18 total decoded n_out > heavy=6),
+    //    escalate_before_decode defers wave 2 because 1 + 6 may pass the bound, and
+    //    account_wave must still escalate to the heavy turn after checking ShOutputsCap.
     let (dir_pd, q_pd) = rbitcoin_query::testutil::tiny_query_labeled("sh-post-decode-heavy");
-    let (pd0, pd_t0) = make_mixed(0, Fk::NULL, None);
+    let make_wide = |h: u32, prev: Fk, parent_hash: Option<[u8; 32]>| {
+        let (hdr, mut tx) = make_mixed(h, prev, parent_hash);
+        tx.outputs
+            .resize(6, OutputRecord::unspent(1, other.to_vec()));
+        tx.tx.output_count = 6;
+        (hdr, tx)
+    };
+    let (pd0, pd_t0) = make_wide(0, Fk::NULL, None);
     let pd0fk = q_pd.connect_block(Height(0), &pd0, &[pd_t0]).unwrap();
-    let (pd1, pd_t1) = make_mixed(1, pd0fk, Some(pd0.hash));
+    let (pd1, pd_t1) = make_wide(1, pd0fk, Some(pd0.hash));
     let pd1fk = q_pd.connect_block(Height(1), &pd1, &[pd_t1]).unwrap();
-    let (pd2, pd_t2) = make_mixed(2, pd1fk, Some(pd1.hash));
+    let (pd2, pd_t2) = make_wide(2, pd1fk, Some(pd1.hash));
     q_pd.connect_block(Height(2), &pd2, &[pd_t2]).unwrap();
     let pd_view = q_pd.pin_sh_chain_view().unwrap().expect("pd_view");
     let mut pd_fks = q_pd.block_tx_fks(Height(0)).unwrap();
     pd_fks.extend(q_pd.block_tx_fks(Height(1)).unwrap());
     pd_fks.extend(q_pd.block_tx_fks(Height(2)).unwrap());
-    q_pd.set_max_sh_creates(4);
-    q_pd.set_heavy_sh_creates(4);
+    q_pd.set_max_sh_creates(3);
+    q_pd.set_heavy_sh_creates(6);
     let held_pd = std::sync::Arc::clone(&q_pd.heavy_sh_join)
         .try_acquire_owned()
         .expect("turn free");
@@ -791,6 +799,24 @@ fn sh_wave_scan_accounts_decoded_n_out_and_escalates_short_page() {
     assert!(pd_ok.heavy_held());
     drop(pd_ok);
     assert_eq!(q_pd.heavy_sh_join.available_permits(), 1);
+    // 7. cap=3, heavy=3: wave 1 (6 outputs) is past the cap and within the outputs
+    //    bound (6), so it cannot be refused and waits for the turn undecoded.
+    q_pd.set_heavy_sh_creates(3);
+    let held_pd = std::sync::Arc::clone(&q_pd.heavy_sh_join)
+        .try_acquire_owned()
+        .expect("turn free");
+    let _ = q_pd.sample_reset_sh_decode_wave_peak();
+    let counted = ShWaveScan::admit(&q_pd, &target_sh, &pd_view)
+        .unwrap()
+        .decode_outputs(&pd_fks, ShJoinNeed::HISTORY)
+        .map(|_| ());
+    let page = q_pd
+        .scripthash_history_summary_filtered_in(&target_sh, &filter, &pd_view)
+        .map(|_| ());
+    let answers = [counted, page].map(|r| r.unwrap_err().to_string());
+    assert_eq!(answers, ["heavy turn busy"; 2], "Counted, ShortPage");
+    assert_eq!(q_pd.sample_reset_sh_decode_wave_peak(), 0);
+    drop(held_pd);
     drop(q_pd);
     let _ = std::fs::remove_dir_all(&dir_pd);
     drop(q);
@@ -844,13 +870,15 @@ fn both_reads(
 
 /// A list no longer than a page is bounded alike in either order, live and
 /// at an `asof` view: the outputs beyond the first of each transaction
-/// count against the cap, and no transaction past it is decoded.
+/// count against the outputs bound of the cap, and no transaction past it
+/// is decoded.
 #[test]
 fn a_short_page_has_one_output_bound_in_both_orders() {
     use HistoryOrder::{HeightAsc, NewestFirst};
-    // Nine outputs, seven beyond the first of each transaction.
+    // Nine outputs, seven beyond the first of each transaction: within the
+    // bound of a cap of 4 (9), past that of a cap of 3 (6).
     let (_dir, q) = wide_chain("sh-page-short-bound", &[4, 5]);
-    q.set_max_sh_creates(8);
+    q.set_max_sh_creates(4);
     for limit in [2, 25, 1000] {
         let [a, b] = both_reads(&q, &esplora_page(NewestFirst, limit, None));
         let mut newest = a.unwrap();
@@ -863,9 +891,9 @@ fn a_short_page_has_one_output_bound_in_both_orders() {
             assert_eq!(rest.unwrap(), newest[1..], "limit={limit}");
         }
     }
-    q.set_max_sh_creates(6);
+    q.set_max_sh_creates(3);
     let (_dir, wide) = wide_chain("sh-page-wide-tx", &[1, 9]);
-    wide.set_max_sh_creates(8);
+    wide.set_max_sh_creates(3);
     for order in [NewestFirst, HeightAsc] {
         for r in both_reads(&q, &esplora_page(order, 25, None)) {
             let err = r.unwrap_err();
@@ -968,7 +996,8 @@ fn a_txid_confirmed_twice_is_paged_from_its_cursor() {
 #[test]
 fn an_oldest_first_walk_has_one_bound() {
     let (_dir, q) = wide_chain("sh-page-asc-bound", &[1, 1, 4, 4]);
-    q.set_max_sh_creates(8);
+    // Ten outputs, one past the outputs bound.
+    q.set_max_sh_creates(4);
     let first = both_reads(&q, &esplora_page(HistoryOrder::HeightAsc, 1, None));
     let id = coinbase(0, Fk::NULL, None).1.tx.txid;
     let second = both_reads(&q, &esplora_page(HistoryOrder::HeightAsc, 1, Some(id)));
