@@ -6,7 +6,9 @@
 //! ([`encode_fk_delta_stream_into`]).
 
 use crate::error::StoreError;
-use crate::scripthash_layout::{slab_bytes, slab_cap, SH_INLINE_CAP, SH_MAX_SLAB_CLASS};
+use crate::scripthash_layout::{
+    slab_bytes, slab_cap, SH_INLINE_CAP, SH_MAX_CLASS, SH_MAX_SLAB_CLASS, SH_PAGE_SLAB_CLASS,
+};
 use crate::scripthash_pages::SH_FLAG_BIT;
 use rbitcoin_primitives::{read_uleb128, write_uleb128_into, Fk};
 
@@ -19,6 +21,26 @@ const _: () = assert!(slab_bytes(0) == 16);
 const _: () = assert!(slab_bytes(SH_MAX_SLAB_CLASS) == 2048);
 #[doc(hidden)]
 const _: () = assert!(SH_MEGAKEY_MIN_FKS == 257);
+
+/// Smallest side-file class (`8..=24`) whose byte size holds `packed_len`.
+///
+/// A short payload still starts at class 8. `None` when empty or larger
+/// than class 24 (256 MiB).
+pub const fn utxo_side_class(packed_len: usize) -> Option<u8> {
+    if packed_len == 0 {
+        return None;
+    }
+    let mut class = SH_PAGE_SLAB_CLASS;
+    loop {
+        if (slab_bytes(class) as usize) >= packed_len {
+            return Some(class);
+        }
+        if class == SH_MAX_CLASS {
+            return None;
+        }
+        class += 1;
+    }
+}
 
 /// Smallest relocating class whose **byte** size holds `packed_len`.
 ///

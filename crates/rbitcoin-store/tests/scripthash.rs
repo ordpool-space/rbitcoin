@@ -33,8 +33,13 @@ use rbitcoin_store::scripthash_materialize::{
 };
 
 use rbitcoin_store::scripthash_pages::{
-    sh_page_pack_extent_last_fks, sh_page_set_extent, sh_page_set_extent_creates,
-    SH_PAGE_EXTENT_STREAM_MAX, SH_PAGE_OFF_N_FKS,
+    sh_page_entries, sh_page_extent_creates, sh_page_first_off, sh_page_history_stats,
+    sh_page_next, sh_page_pack_extent_last_fks, sh_page_pack_fks, sh_page_pack_history_last_fks,
+    sh_page_set_extent, sh_page_set_extent_creates, sh_page_set_history, ShHistoryStats,
+    ShStatDelta, SH_HISTORY_APPEND_NEEDS_DELTA, SH_HISTORY_REPACK_NEEDS_DELTA,
+    SH_HISTORY_UNLINK_CREATES, SH_HISTORY_UNLINK_DELTA_MISMATCH, SH_HISTORY_UNLINK_NOT_SUFFIX,
+    SH_PAGE_EXTENT_STREAM_MAX, SH_PAGE_EXTENT_VER, SH_PAGE_HISTORY_STREAM_MAX, SH_PAGE_HISTORY_VER,
+    SH_PAGE_OFF_N_FKS, SH_PAGE_OFF_VER,
 };
 
 fn tmp() -> rbitcoin_store::testutil::TempDir {
@@ -2193,6 +2198,31 @@ fn extent_with_tail_and_neighbour(
     (base, tail, neighbour, neighbour_ents, n)
 }
 
+/// A linked tail is still an index: page 0 is the extent base, and the last
+/// index is the tail page. A full-list read is not required to find the
+/// overflow fk.
+#[test]
+fn open_extent_span_indexes_a_linked_tail() {
+    let (_dir, t) = sh_tiny();
+    let mut sh = [0u8; 32];
+    sh[0] = 0x21;
+    sh[1] = 0xe1;
+    let (base, tail, _, _, n) = extent_with_tail_and_neighbour(&t, sh);
+    let span = t
+        .open_extent_span(&sh)
+        .unwrap()
+        .expect("a linked tail stays seekable");
+    assert_eq!(span.base, base);
+    assert_eq!(span.n_pages, 2, "extent_n does not swallow the tail");
+    assert!(span.page_count() > span.n_pages);
+    let last_index = span.page_count() - 1;
+    let last = t.extent_span_page(&sh, &span, last_index).unwrap();
+    assert_eq!(last, vec![Fk(n as u64 + 1)]);
+    assert_eq!(span.page_off(last_index), Some(tail));
+    let first = t.extent_span_page(&sh, &span, 0).unwrap();
+    assert_eq!(first.first().copied(), Some(Fk(1)));
+}
+
 /// The chain ends in a linked tail, and the page right after the extent is
 /// freed (a disconnect that empties the neighbour's list) and then taken by
 /// the next overflow page. That page links after the tail, so extent_n
@@ -4104,8 +4134,9 @@ fn dirty_mark_append_and_unlink_lifecycle() {
 }
 
 /// Dirty-mark fault contracts: failed first-ingest sync holds the mark across
-/// flush; a failed seed read leaves no mark; a failed stage after allocator move
-/// holds the mark across subsequent append and flush.
+/// flush; a failed seed read leaves no mark; a failed stage that rolled its
+/// allocator back leaves no mark; a later key whose read fails after an earlier
+/// key in the same batch moved the allocator holds the mark.
 #[cfg(debug_assertions)]
 #[test]
 fn dirty_mark_ingest_sync_seed_and_stage_failure_contracts() {
@@ -4149,7 +4180,8 @@ fn dirty_mark_ingest_sync_seed_and_stage_failure_contracts() {
     assert!(!marker2.exists());
     assert_eq!(create_fks(&t2, &sh2), vec![1]);
 
-    // 3. Failed stage after allocator move holds the mark across append + flush.
+    // 3. The stage read fails after this key's allocator move, and the move
+    // is rolled back. Nothing was published, so the mark stays clear.
     let dir3 = tmp();
     let sh3 = script_hash(&[0x63]);
     let marker3 = dir3.join(SH_DIRTY_NAME);
@@ -4158,16 +4190,46 @@ fn dirty_mark_ingest_sync_seed_and_stage_failure_contracts() {
         .unwrap();
     t3.flush().unwrap();
     assert!(!marker3.exists());
+    let count3 = t3.entry_count();
     let h3 = t3.ovf_file().io_handle();
     rbitcoin_store::io_handle::arm_fail_pread_after(h3, 1, 1);
     let err3 = t3.put_create_batch_append(&[rec(sh3, 3, 0)]);
     rbitcoin_store::io_handle::disarm_thread();
     assert!(matches!(err3, Err(StoreError::Io { .. })), "{err3:?}");
-    assert!(marker3.exists());
-    t3.put_create_batch_append(&[rec(script_hash(&[0x64]), 1, 0)])
+    assert!(!marker3.exists());
+    assert_eq!(t3.entry_count(), count3);
+    assert_eq!(create_fks(&t3, &sh3), vec![1, 2]);
+
+    // 4. An earlier key in the batch moved the allocator. The next key's
+    // read fails. That move is still in memory, so the mark stays.
+    let dir4 = tmp();
+    let existing = script_hash(&[0x65]);
+    let marker4 = dir4.join(SH_DIRTY_NAME);
+    let t4 = ScriptHashTable::create_tiny(&dir4).unwrap();
+    t4.put_create_batch_append(&[rec(existing, 1, 0), rec(existing, 2, 0)])
         .unwrap();
-    t3.flush().unwrap();
-    assert!(marker3.exists());
+    t4.flush().unwrap();
+    assert!(!marker4.exists());
+    let mut n = 0u32;
+    let fresh = loop {
+        let key = script_hash(&n.to_le_bytes());
+        if key < existing {
+            break key;
+        }
+        n += 1;
+    };
+    let slab = rbitcoin_store::scripthash_layout::slab_bytes(0) as usize;
+    rbitcoin_store::io_handle::arm_fail_pread_len(slab, 1);
+    let err4 = t4.put_create_batch_append(&[rec(fresh, 1, 0), rec(existing, 3, 0)]);
+    rbitcoin_store::io_handle::disarm_thread();
+    assert!(matches!(err4, Err(StoreError::Io { .. })), "{err4:?}");
+    assert!(marker4.exists());
+    t4.put_create_batch_append(&[rec(script_hash(&[0x66]), 1, 0)])
+        .unwrap();
+    t4.flush().unwrap();
+    assert!(marker4.exists());
+    assert_eq!(create_fks(&t4, &existing), vec![1, 2]);
+    assert!(create_fks(&t4, &fresh).is_empty());
 }
 
 /// Both a published append and `clear_dirty_after_wipe` sync the index
@@ -4944,12 +5006,16 @@ fn check_plan_extent_suffix_and_predecessor() {
     assert_eq!(predecessor(&linked, 0, 1, page).unwrap(), Some(0));
 
     let offgrid = TableFile::create(dir.join("offgrid.body"), TableKind::ScriptHash).unwrap();
-    offgrid.set_logical_len(page * 3).unwrap();
+    offgrid.set_logical_len(page * 4).unwrap();
+    let base = page + 1;
+    let mut start = [0u8; SH_PAGE_SIZE];
+    sh_page_init_empty(&mut start);
+    offgrid.write_at(base, &start).unwrap();
     let mut mid = [0u8; SH_PAGE_SIZE];
     sh_page_init_empty(&mut mid);
-    sh_page_set_next(&mut mid, page * 2).unwrap();
-    offgrid.write_at(page, &mid).unwrap();
-    assert_eq!(predecessor(&offgrid, 1, 1, page * 2).unwrap(), None);
+    sh_page_set_next(&mut mid, page * 3).unwrap();
+    offgrid.write_at(page * 2, &mid).unwrap();
+    assert_eq!(predecessor(&offgrid, base, 1, page * 3).unwrap(), None);
 
     let short = TableFile::create(dir.join("short.body"), TableKind::ScriptHash).unwrap();
     short.set_logical_len(1 + page).unwrap();
@@ -4957,6 +5023,765 @@ fn check_plan_extent_suffix_and_predecessor() {
     sh_page_init_empty(&mut at_one);
     short.write_at(1, &at_one).unwrap();
     assert!(predecessor(&short, 1, 1, 1 + page * 2).is_err());
+
+    let stats = ShHistoryStats {
+        tx_count: 2,
+        funded_txo_count: 1,
+        funded_txo_sum: 10,
+        spent_txo_count: 1,
+        spent_txo_sum: 4,
+    };
+    let hist = TableFile::create(dir.join("history.body"), TableKind::ScriptHash).unwrap();
+    hist.set_logical_len(page * 2).unwrap();
+    let mut hpage = [0u8; SH_PAGE_SIZE];
+    sh_page_pack_history_last_fks(&mut hpage, &[10, 30], page, 1, 0, &stats).unwrap();
+    hist.write_at(page, &hpage).unwrap();
+    match plan_extent_suffix(&hist, page, &BTreeSet::from([30])) {
+        Err(StoreError::Corrupt(m)) => assert_eq!(m, SH_HISTORY_REPACK_NEEDS_DELTA),
+        Ok(_) => panic!("history unlink must refuse"),
+        Err(e) => panic!("history unlink must name the stat delta, got {e}"),
+    }
+    let mut unchanged = [0u8; SH_PAGE_SIZE];
+    hist.read_at(page, &mut unchanged).unwrap();
+    assert_eq!(unchanged, hpage);
+
+    // base 0 skips the walk, so the geometric neighbour is accepted only
+    // when ver=3 still counts as a live page.
+    let hist_link =
+        TableFile::create(dir.join("history-link.body"), TableKind::ScriptHash).unwrap();
+    hist_link.set_logical_len(page * 3).unwrap();
+    let mut pred = [0u8; SH_PAGE_SIZE];
+    sh_page_pack_history_last_fks(&mut pred, &[1, 2], page, 1, page * 2, &stats).unwrap();
+    let mut nxt = [0u8; SH_PAGE_SIZE];
+    sh_page_pack_fks(&mut nxt, &[3], 0).unwrap();
+    hist_link.write_at(page, &pred).unwrap();
+    hist_link.write_at(page * 2, &nxt).unwrap();
+    assert_eq!(predecessor(&hist_link, 0, 1, page * 2).unwrap(), Some(page));
+}
+
+#[test]
+fn history_tail_append_keeps_stats_and_ver2_stays_create_only() {
+    let n = SH_PAGE_HISTORY_STREAM_MAX as u64;
+    let fks: Vec<u64> = (1..=n).collect();
+    let stats = ShHistoryStats {
+        tx_count: n as u32,
+        funded_txo_count: 11,
+        funded_txo_sum: 1100,
+        spent_txo_count: 7,
+        spent_txo_sum: -3,
+    };
+    let dir = tmp();
+    let t = ScriptHashTable::create_tiny(&dir).unwrap();
+    let body = &t.bodies[0];
+    let mut alloc = t.allocs[0].lock().unwrap();
+    let page_off = alloc.bump;
+    assert_eq!(page_off, SH_PREFIX_PAGE as u64);
+    let mut page = [0u8; SH_PAGE_SIZE];
+    sh_page_pack_history_last_fks(&mut page, &fks, page_off, 1, 0, &stats).unwrap();
+    sh_page_set_extent_creates(&mut page, n as u32);
+    body.write_at(page_off, &page).unwrap();
+    alloc.bump = page_off + SH_PAGE_SIZE as u64;
+    let mut staged = StagedSlabs::default();
+    let new_last = t
+        .append_fks_to_pages(
+            body,
+            &mut alloc,
+            page_off,
+            &[Fk(n + 1)],
+            &mut staged,
+            Some((1, ShStatDelta::default())),
+        )
+        .unwrap();
+    assert_eq!(new_last, page_off + SH_PAGE_SIZE as u64);
+    let old = staged.staged_page(page_off).unwrap();
+    assert_eq!(old[SH_PAGE_OFF_VER], SH_PAGE_HISTORY_VER);
+    assert_eq!(sh_page_history_stats(&old).unwrap(), stats);
+    assert_eq!(sh_page_next(&old).unwrap(), new_last);
+    let fresh = staged.staged_page(new_last).unwrap();
+    assert_eq!(fresh[SH_PAGE_OFF_VER], SH_PAGE_HISTORY_VER);
+    assert_eq!(sh_page_entries(&fresh).unwrap(), vec![Fk(n + 1)]);
+    let got = sh_page_history_stats(&fresh).unwrap();
+    assert_eq!(got.tx_count, stats.tx_count + 1);
+    assert_eq!(got.funded_txo_count, stats.funded_txo_count);
+    assert_eq!(got.funded_txo_sum, stats.funded_txo_sum);
+    assert_eq!(got.spent_txo_count, stats.spent_txo_count);
+    assert_eq!(got.spent_txo_sum, stats.spent_txo_sum);
+    assert_eq!(sh_page_extent(&fresh).unwrap(), Some((page_off, 2)));
+    assert_eq!(sh_page_extent_creates(&fresh), (n as u32) + 1);
+
+    drop(alloc);
+    let dir2 = tmp();
+    let t2 = ScriptHashTable::create_tiny(&dir2).unwrap();
+    let body2 = &t2.bodies[0];
+    let mut alloc2 = t2.allocs[0].lock().unwrap();
+    let off2 = alloc2.bump;
+    let wide: Vec<u64> = (1..=SH_PAGE_EXTENT_STREAM_MAX as u64).collect();
+    let mut create_only = [0u8; SH_PAGE_SIZE];
+    sh_page_pack_extent_last_fks(&mut create_only, &wide, off2, 1, 0).unwrap();
+    sh_page_set_extent_creates(&mut create_only, wide.len() as u32);
+    body2.write_at(off2, &create_only).unwrap();
+    alloc2.bump = off2 + SH_PAGE_SIZE as u64;
+    let mut staged2 = StagedSlabs::default();
+    let last2 = t2
+        .append_fks_to_pages(
+            body2,
+            &mut alloc2,
+            off2,
+            &[Fk(SH_PAGE_EXTENT_STREAM_MAX as u64 + 1)],
+            &mut staged2,
+            None,
+        )
+        .unwrap();
+    let created = staged2.staged_page(last2).unwrap();
+    assert_eq!(created[SH_PAGE_OFF_VER], SH_PAGE_EXTENT_VER);
+    assert_eq!(sh_page_history_stats(&created), None);
+    assert_eq!(
+        sh_page_entries(&created).unwrap(),
+        vec![Fk(SH_PAGE_EXTENT_STREAM_MAX as u64 + 1)]
+    );
+}
+
+#[test]
+fn history_extent_refuses_out_of_order_repack_and_appends_forward() {
+    use rbitcoin_store::scripthash_slabs::SH_MEGAKEY_MIN_FKS;
+    let dir = tmp();
+    let t = ScriptHashTable::create_tiny(&dir).unwrap();
+    let sh = script_hash(&[0x31]);
+    let n = SH_MEGAKEY_MIN_FKS as u64;
+    let recs: Vec<_> = (1..=n).map(|i| rec(sh, i * 2, 0)).collect();
+    put_create_batch(&t, &recs);
+    let ShHeadValue::Extent { last_page } = t.head_value(&sh).unwrap().unwrap() else {
+        panic!("257 creates must be an extent");
+    };
+    let mut page = [0u8; SH_PAGE_SIZE];
+    t.ovf_file().read_at(last_page, &mut page).unwrap();
+    let stats = ShHistoryStats {
+        tx_count: n as u32,
+        funded_txo_count: 3,
+        funded_txo_sum: 30,
+        spent_txo_count: 1,
+        spent_txo_sum: 4,
+    };
+    sh_page_set_history(&mut page, &stats).unwrap();
+    t.ovf_file().write_at(last_page, &page).unwrap();
+    let err = t
+        .put_create_batch_append(&[rec(sh, 1, 0)])
+        .expect_err("a lower fk must not repack history");
+    match err {
+        StoreError::Corrupt(m) => assert_eq!(m, SH_HISTORY_REPACK_NEEDS_DELTA),
+        other => panic!("expected stat-delta Corrupt, got {other}"),
+    }
+    let mut kept = [0u8; SH_PAGE_SIZE];
+    t.ovf_file().read_at(last_page, &mut kept).unwrap();
+    assert_eq!(kept, page);
+    let bare = t
+        .put_create_batch_append(&[rec(sh, n * 2 + 2, 0)])
+        .expect_err("a history tail needs a stat delta");
+    match bare {
+        StoreError::Corrupt(m) => assert_eq!(m, SH_HISTORY_APPEND_NEEDS_DELTA),
+        other => panic!("expected append-delta Corrupt, got {other}"),
+    }
+    t.ovf_file().read_at(last_page, &mut kept).unwrap();
+    assert_eq!(kept, page);
+}
+
+#[test]
+fn history_install_append_and_suffix_unlink_keep_stats() {
+    use rbitcoin_store::scripthash_slabs::SH_MEGAKEY_MIN_FKS;
+    let dir = tmp();
+    let t = ScriptHashTable::create_tiny(&dir).unwrap();
+    let sh = script_hash(&[0x41]);
+    let n = SH_MEGAKEY_MIN_FKS as u64;
+    let recs: Vec<_> = (1..=n).map(|i| rec(sh, i, 0)).collect();
+    put_create_batch(&t, &recs);
+    let old = t.head_value(&sh).unwrap().unwrap();
+    let ShHeadValue::Extent {
+        last_page: old_page,
+    } = old
+    else {
+        panic!("257 creates must be an extent");
+    };
+    let mut rows: Vec<Fk> = (1..=n).map(Fk).collect();
+    rows.push(Fk(n + 10));
+    let stats = ShHistoryStats {
+        tx_count: rows.len() as u32,
+        funded_txo_count: 9,
+        funded_txo_sum: 90,
+        spent_txo_count: 1,
+        spent_txo_sum: 5,
+    };
+    t.install_history(&sh, &rows, n as u32, &stats, None)
+        .unwrap();
+    assert_eq!(t.create_fks(&sh).unwrap(), rows);
+    let ShHeadValue::Extent { last_page } = t.head_value(&sh).unwrap().unwrap() else {
+        panic!("history install stays an extent");
+    };
+    assert_ne!(last_page, old_page);
+    let mut page = [0u8; SH_PAGE_SIZE];
+    t.ovf_file().read_at(last_page, &mut page).unwrap();
+    assert_eq!(page[SH_PAGE_OFF_VER], SH_PAGE_HISTORY_VER);
+    assert_eq!(sh_page_history_stats(&page).unwrap(), stats);
+    assert_eq!(sh_page_extent_creates(&page), n as u32);
+    let mut freed = [0u8; SH_PAGE_SIZE];
+    t.ovf_file().read_at(old_page, &mut freed).unwrap();
+    assert_eq!(
+        freed[SH_PAGE_OFF_VER], SH_PAGE_EXTENT_VER,
+        "the replaced page stays readable until its reader epoch is empty"
+    );
+    assert!(
+        t.tag_retired_utxo(1) > 0,
+        "the replaced page is on the retirement list"
+    );
+
+    let spend = ShStatDelta {
+        spent_txo_count: 1,
+        spent_txo_sum: 8,
+        ..ShStatDelta::default()
+    };
+    t.append_history(&sh, &[Fk(n + 20)], 0, &spend).unwrap();
+    let got = t.history_stats(&sh).unwrap().unwrap();
+    assert_eq!(got.tx_count, stats.tx_count + 1);
+    assert_eq!(got.funded_txo_sum, stats.funded_txo_sum);
+    assert_eq!(got.spent_txo_count, 2);
+    assert_eq!(got.spent_txo_sum, 13);
+    let ShHeadValue::Extent { last_page } = t.head_value(&sh).unwrap().unwrap() else {
+        panic!("append stays an extent");
+    };
+    t.ovf_file().read_at(last_page, &mut page).unwrap();
+    assert_eq!(sh_page_extent_creates(&page), n as u32);
+
+    expect_corrupt(
+        t.unlink_history(&sh, &[Fk(1)], 1, &ShStatDelta::default())
+            .expect_err("a hole is not a suffix"),
+        SH_HISTORY_UNLINK_NOT_SUFFIX,
+    );
+    assert_eq!(
+        t.history_stats(&sh).unwrap().unwrap().tx_count,
+        stats.tx_count + 1
+    );
+
+    let undo = ShStatDelta {
+        spent_txo_count: -1,
+        spent_txo_sum: -8,
+        ..ShStatDelta::default()
+    };
+    assert!(t.unlink_history(&sh, &[Fk(n + 20)], 0, &undo).unwrap());
+    assert_eq!(t.history_stats(&sh).unwrap().unwrap(), stats);
+    assert_eq!(t.create_fks(&sh).unwrap(), rows);
+
+    let bad = stats;
+    expect_corrupt(
+        t.install_history(
+            &sh,
+            &rows,
+            n as u32,
+            &ShHistoryStats { tx_count: 1, ..bad },
+            None,
+        )
+        .expect_err("tx_count must match"),
+        "scripthash history tx_count does not match the row list",
+    );
+    let mut flagged = rows.clone();
+    flagged.push(Fk(1u64 << 63));
+    expect_corrupt(
+        t.install_history(
+            &sh,
+            &flagged,
+            n as u32,
+            &ShHistoryStats {
+                tx_count: flagged.len() as u32,
+                ..bad
+            },
+            None,
+        )
+        .expect_err("bit 63 stays clear"),
+        "scripthash history row has bit 63 set",
+    );
+    assert_eq!(t.history_stats(&sh).unwrap().unwrap(), stats);
+
+    let overflow = ShStatDelta {
+        funded_txo_count: i64::from(u32::MAX),
+        ..ShStatDelta::default()
+    };
+    expect_corrupt(
+        t.append_history(&sh, &[Fk(n + 30)], 0, &overflow)
+            .expect_err("count overflow leaves the tail"),
+        "scripthash history stat overflow",
+    );
+    assert_eq!(t.history_stats(&sh).unwrap().unwrap(), stats);
+    drop(t);
+    let t = ScriptHashTable::open_tiny(&dir).unwrap();
+    assert_eq!(t.history_stats(&sh).unwrap().unwrap(), stats);
+    assert_eq!(t.create_fks(&sh).unwrap(), rows);
+}
+
+fn expect_corrupt(err: StoreError, msg: &str) {
+    match err {
+        StoreError::Corrupt(m) => assert_eq!(m, msg),
+        other => panic!("expected Corrupt {msg}, got {other}"),
+    }
+}
+
+fn install_one_history(
+    tag: u8,
+) -> (
+    rbitcoin_store::testutil::TempDir,
+    ScriptHashTable,
+    [u8; 32],
+    Vec<Fk>,
+    ShHistoryStats,
+) {
+    use rbitcoin_store::scripthash_slabs::SH_MEGAKEY_MIN_FKS;
+    let dir = tmp();
+    let t = ScriptHashTable::create_tiny(&dir).unwrap();
+    let sh = script_hash(&[tag]);
+    let n = SH_MEGAKEY_MIN_FKS as u64;
+    let recs: Vec<_> = (1..=n).map(|i| rec(sh, i, 0)).collect();
+    put_create_batch(&t, &recs);
+    let mut rows: Vec<Fk> = (1..=n).map(Fk).collect();
+    rows.push(Fk(n + 10));
+    let stats = ShHistoryStats {
+        tx_count: rows.len() as u32,
+        funded_txo_count: 9,
+        funded_txo_sum: 90,
+        spent_txo_count: 1,
+        spent_txo_sum: 5,
+    };
+    t.install_history(&sh, &rows, n as u32, &stats, None)
+        .unwrap();
+    (dir, t, sh, rows, stats)
+}
+
+#[test]
+fn history_unlink_refuses_a_delta_that_does_not_match_the_removed_rows() {
+    use rbitcoin_store::scripthash_slabs::SH_MEGAKEY_MIN_FKS;
+    let (_dir, t, sh, rows, stats) = install_one_history(0x42);
+    let n = SH_MEGAKEY_MIN_FKS as u64;
+    let undo = ShStatDelta {
+        spent_txo_count: -1,
+        spent_txo_sum: -5,
+        ..ShStatDelta::default()
+    };
+    expect_corrupt(
+        t.unlink_history(&sh, &[Fk(n + 10), Fk(n + 20)], 0, &undo)
+            .expect_err("an absent fk must not take the suffix delta"),
+        SH_HISTORY_UNLINK_DELTA_MISMATCH,
+    );
+    expect_corrupt(
+        t.unlink_history(&sh, &[Fk(n + 10)], 2, &undo)
+            .expect_err("creates cannot exceed the removed rows"),
+        SH_HISTORY_UNLINK_CREATES,
+    );
+    assert_eq!(t.history_stats(&sh).unwrap().unwrap(), stats);
+    assert_eq!(t.create_fks(&sh).unwrap(), rows);
+}
+
+#[test]
+fn history_unlink_of_an_empty_head_is_a_no_op() {
+    let (dir, t, sh, rows, _stats) = install_one_history(0x44);
+    assert!(t
+        .unlink_history(&sh, &rows, 0, &ShStatDelta::default())
+        .unwrap());
+    t.flush().unwrap();
+    assert!(!dir.join(SH_DIRTY_NAME).exists());
+    assert!(!t
+        .unlink_history(&sh, &rows, 0, &ShStatDelta::default())
+        .unwrap());
+    t.flush().unwrap();
+    assert!(
+        !dir.join(SH_DIRTY_NAME).exists(),
+        "a repeat unlink must not hold the dirty mark"
+    );
+    assert!(t.create_fks(&sh).unwrap().is_empty());
+}
+
+#[test]
+fn history_install_seals_a_full_ingest_before_it_names_the_home() {
+    use rbitcoin_store::scripthash_head::{occ_sidecar_path, ScriptHashHead, OCC_SCAN_BYTE_CAP};
+    use rbitcoin_store::scripthash_layout::{head_key_from_full, SH_HEAD_SLOT_SIZE};
+    use rbitcoin_store::scripthash_slabs::SH_MEGAKEY_MIN_FKS;
+    use rbitcoin_store::scripthash_sorted_head::SortedHead;
+
+    let dir = tmp();
+    {
+        let _t = ScriptHashTable::create_tiny(&dir).unwrap();
+    }
+    let sh = script_hash(&[0x45]);
+    let slots = ((OCC_SCAN_BYTE_CAP / SH_HEAD_SLOT_SIZE as u64) + 1).next_power_of_two();
+    let path = ingest_path(&dir);
+    let head = ScriptHashHead::create_with_slots(&path, slots).unwrap();
+    head.insert(
+        &rbitcoin_store::testutil::sh_marked(),
+        &sh,
+        &ShHeadValue::inline_one(Fk(1)),
+    )
+    .unwrap();
+    drop(head);
+    std::fs::remove_file(occ_sidecar_path(&path)).unwrap();
+
+    let t = ScriptHashTable::open_tiny(&dir).unwrap();
+    let n = SH_MEGAKEY_MIN_FKS as u64;
+    let rows: Vec<Fk> = (1..=n).map(Fk).collect();
+    let stats = ShHistoryStats {
+        tx_count: rows.len() as u32,
+        funded_txo_count: 1,
+        funded_txo_sum: 1,
+        spent_txo_count: 0,
+        spent_txo_sum: 0,
+    };
+    t.install_history(&sh, &rows, n as u32, &stats, None)
+        .unwrap();
+    assert_eq!(t.create_fks(&sh).unwrap(), rows);
+
+    let sealed = SortedHead::open(sealed_ovf_path(&dir, 0)).unwrap();
+    let stored = sealed.get(&head_key_from_full(&sh)).unwrap().unwrap();
+    assert!(
+        stored.is_paged(),
+        "the sealed home must name the new extent"
+    );
+    if let Some(ingest) = ScriptHashHead::open(ingest_path(&dir)).unwrap() {
+        assert!(ingest.get(&sh).unwrap().is_none());
+    }
+}
+
+#[test]
+fn history_full_unlink_on_the_disconnect_path_waits_for_the_tip_shrink() {
+    let (_dir, t, sh, rows, stats) = install_one_history(0x43);
+    let funded = ShStatDelta {
+        funded_txo_count: -i64::from(stats.funded_txo_count),
+        funded_txo_sum: -stats.funded_txo_sum,
+        spent_txo_count: -i64::from(stats.spent_txo_count),
+        spent_txo_sum: -stats.spent_txo_sum,
+    };
+    t.unlink_creates_batch_delta(&[(sh, rows.clone(), funded, None)])
+        .unwrap();
+    assert!(t.deferred_empty(&sh));
+    assert_eq!(t.create_fks(&sh).unwrap(), rows);
+    t.commit_deferred_empty_heads().unwrap();
+    assert!(!t.deferred_empty(&sh));
+    assert!(t.create_fks(&sh).unwrap().is_empty());
+}
+
+/// A full unlink of a packed history key retires the pack and the pages.
+/// It does not overwrite the page the header just stopped naming.
+#[test]
+fn history_drop_all_retires_the_pack_and_the_pages() {
+    use rbitcoin_store::scripthash_slabs::SH_MEGAKEY_MIN_FKS;
+    let dir = tmp();
+    let t = ScriptHashTable::create_tiny(&dir).unwrap();
+    let sh = script_hash(&[0x46]);
+    let n = u64::from(SH_MEGAKEY_MIN_FKS);
+    let rows: Vec<Fk> = (1..=n).map(Fk).collect();
+    let stats = ShHistoryStats {
+        tx_count: n as u32,
+        funded_txo_count: n as u32,
+        funded_txo_sum: n as i64,
+        spent_txo_count: 0,
+        spent_txo_sum: 0,
+    };
+    t.install_history(&sh, &rows, n as u32, &stats, None)
+        .unwrap();
+    let packed: Vec<u64> = (1..=n).collect();
+    t.replace_utxo_checkpoint(&sh, &packed, n, 1, n as u32)
+        .unwrap();
+    let pack = t.read_utxo_checkpoint(&sh).unwrap();
+    assert!(pack.side_file, "257 fks spill");
+    let ShHeadValue::Extent { last_page } = t.head_value(&sh).unwrap().unwrap() else {
+        panic!("history stays an extent");
+    };
+    let home = t.key_home(&sh).unwrap();
+    let body = t.body_for(&sh, home);
+    let funded = ShStatDelta {
+        funded_txo_count: -i64::from(stats.funded_txo_count),
+        funded_txo_sum: -stats.funded_txo_sum,
+        spent_txo_count: 0,
+        spent_txo_sum: 0,
+    };
+    t.unlink_creates_batch_delta(&[(sh, rows, funded, None)])
+        .unwrap();
+    t.commit_deferred_empty_heads().unwrap();
+    assert!(t.create_fks(&sh).unwrap().is_empty());
+    let mut page = [0u8; SH_PAGE_SIZE];
+    body.read_at(last_page, &mut page).unwrap();
+    assert_eq!(
+        page[SH_PAGE_OFF_VER], SH_PAGE_HISTORY_VER,
+        "the unlinked history page stays readable until its epoch is empty"
+    );
+    assert!(
+        t.tag_retired_utxo(1) > 0,
+        "the pack and the pages are on the retirement list"
+    );
+    t.reclaim_retired_utxo(|_| true).unwrap();
+    let side = TableFile::open(
+        dir.join(rbitcoin_store::scripthash::SH_UTXO_FILE),
+        TableKind::ScriptHash,
+    )
+    .unwrap();
+    let (alloc, _) = rbitcoin_store::scripthash::read_alloc_header(&side).unwrap();
+    assert_eq!(alloc.live_count, 0, "reclaim drops the side-file pack");
+}
+
+/// A stale `ckpt_page` that does not hold `ckpt_fk` still serves the later
+/// rows. The fk sits on a page after the first, so the first page's range
+/// does not contain it.
+#[test]
+fn stale_page_on_a_later_page_serves_the_tail() {
+    let dir = tmp();
+    let t = ScriptHashTable::create_tiny(&dir).unwrap();
+    let sh = script_hash(&[0x47]);
+    let n = SH_PAGE_HISTORY_STREAM_MAX as u64 + 64;
+    let rows: Vec<Fk> = (1..=n).map(Fk).collect();
+    let stats = ShHistoryStats {
+        tx_count: n as u32,
+        funded_txo_count: n as u32,
+        funded_txo_sum: n as i64,
+        spent_txo_count: 0,
+        spent_txo_sum: 0,
+    };
+    t.install_history(&sh, &rows, n as u32, &stats, None)
+        .unwrap();
+    let early = t.utxo_page_word_for_fk(&sh, rows[8].0).unwrap().unwrap();
+    let late = rows[rows.len() - 8].0;
+    let late_word = t.utxo_page_word_for_fk(&sh, late).unwrap().unwrap();
+    assert_ne!(
+        early, late_word,
+        "the packed fk and an early fk are on different pages"
+    );
+    t.replace_utxo_checkpoint(&sh, &[1, 2], late, 1, 2).unwrap();
+    t.set_utxo_ckpt_page(&sh, early).unwrap();
+    let tail = t
+        .utxo_tail_fks(&sh, late, early)
+        .unwrap()
+        .expect("a stale page still has a tail");
+    assert!(tail.stale_page);
+    assert!(tail.fks.iter().all(|fk| fk.0 > late));
+    assert!(!tail.fks.is_empty());
+}
+
+/// `ckpt_fk == 0` walks from the first page. A page that does not decode is
+/// not an empty tail: the caller walks history and surfaces the failed read.
+#[test]
+fn torn_first_page_with_zero_ckpt_fk_is_not_an_empty_tail() {
+    let dir = tmp();
+    let t = ScriptHashTable::create_tiny(&dir).unwrap();
+    let sh = script_hash(&[0x49]);
+    let n = SH_PAGE_HISTORY_STREAM_MAX as u64 + 8;
+    let rows: Vec<Fk> = (1..=n).map(Fk).collect();
+    let stats = ShHistoryStats {
+        tx_count: n as u32,
+        funded_txo_count: n as u32,
+        funded_txo_sum: n as i64,
+        spent_txo_count: 0,
+        spent_txo_sum: 0,
+    };
+    t.install_history(&sh, &rows, n as u32, &stats, None)
+        .unwrap();
+    t.replace_utxo_checkpoint(&sh, &[1], 0, 1, 1).unwrap();
+    let ShHeadValue::Extent { last_page } = t.head_value(&sh).unwrap().unwrap() else {
+        panic!("history stays an extent");
+    };
+    let home = t.key_home(&sh).unwrap();
+    let body = t.body_for(&sh, home);
+    let mut last = [0u8; SH_PAGE_SIZE];
+    body.read_at(last_page, &mut last).unwrap();
+    let first = sh_page_first_off(&last).unwrap();
+    assert_ne!(first, 0, "the torn page is not the last page");
+    let intact = t
+        .utxo_tail_fks(&sh, 0, first)
+        .unwrap()
+        .expect("a readable first page still has a tail");
+    assert!(!intact.fks.is_empty());
+    let mut torn_page = [0u8; SH_PAGE_SIZE];
+    body.read_at(first, &mut torn_page).unwrap();
+    torn_page[SH_PAGE_OFF_VER] = 0x7f;
+    body.write_at(first, &torn_page).unwrap();
+    let torn = t.utxo_tail_fks(&sh, 0, first).unwrap();
+    assert!(
+        torn.is_none(),
+        "a first page that does not decode is not an empty tail"
+    );
+}
+
+/// A full unlink of a history list that spilled past one page retires every
+/// page. The first page is ver=1. The last page is ver=3.
+#[test]
+fn history_drop_all_of_a_multipage_key_retires_every_page() {
+    let dir = tmp();
+    let t = ScriptHashTable::create_tiny(&dir).unwrap();
+    let sh = script_hash(&[0x48]);
+    let n = SH_PAGE_HISTORY_STREAM_MAX as u64 + 64;
+    let rows: Vec<Fk> = (1..=n).map(Fk).collect();
+    let stats = ShHistoryStats {
+        tx_count: n as u32,
+        funded_txo_count: n as u32,
+        funded_txo_sum: n as i64,
+        spent_txo_count: 0,
+        spent_txo_sum: 0,
+    };
+    t.install_history(&sh, &rows, n as u32, &stats, None)
+        .unwrap();
+    t.replace_utxo_checkpoint(&sh, &[1, 2], n, 1, 2).unwrap();
+    let ShHeadValue::Extent { last_page } = t.head_value(&sh).unwrap().unwrap() else {
+        panic!("history stays an extent");
+    };
+    let home = t.key_home(&sh).unwrap();
+    let body = t.body_for(&sh, home);
+    let funded = ShStatDelta {
+        funded_txo_count: -i64::from(stats.funded_txo_count),
+        funded_txo_sum: -stats.funded_txo_sum,
+        spent_txo_count: 0,
+        spent_txo_sum: 0,
+    };
+    t.unlink_creates_batch_delta(&[(sh, rows, funded, None)])
+        .unwrap();
+    t.commit_deferred_empty_heads().unwrap();
+    let mut page = [0u8; SH_PAGE_SIZE];
+    body.read_at(last_page, &mut page).unwrap();
+    assert_eq!(
+        page[SH_PAGE_OFF_VER], SH_PAGE_HISTORY_VER,
+        "a multipage unlink keeps the last history page until the epoch is empty"
+    );
+    assert!(
+        t.tag_retired_utxo(1) > 0,
+        "the pack and every history page are retired"
+    );
+}
+
+/// A restart leaves the side file closed. Replacing that pack still returns
+/// the slab to the freelist.
+#[test]
+fn reopen_reclaims_a_side_pack_before_the_file_is_opened() {
+    use rbitcoin_store::scripthash_slabs::SH_MEGAKEY_MIN_FKS;
+    let dir = tmp();
+    let sh = script_hash(&[0x49]);
+    let n = u64::from(SH_MEGAKEY_MIN_FKS);
+    let rows: Vec<Fk> = (1..=n).map(Fk).collect();
+    let stats = ShHistoryStats {
+        tx_count: n as u32,
+        funded_txo_count: n as u32,
+        funded_txo_sum: n as i64,
+        spent_txo_count: 0,
+        spent_txo_sum: 0,
+    };
+    {
+        let t = ScriptHashTable::create_tiny(&dir).unwrap();
+        t.install_history(&sh, &rows, n as u32, &stats, None)
+            .unwrap();
+        let packed: Vec<u64> = (1..=n).collect();
+        t.replace_utxo_checkpoint(&sh, &packed, n, 1, n as u32)
+            .unwrap();
+        assert!(t.read_utxo_checkpoint(&sh).unwrap().side_file);
+    }
+    let t = ScriptHashTable::open_tiny(&dir).unwrap();
+    t.replace_utxo_checkpoint(&sh, &[1, 2], 2, 1, 2).unwrap();
+    assert!(t.tag_retired_utxo(1) > 0, "the old side slab is retired");
+    t.reclaim_retired_utxo(|_| true).unwrap();
+    let side = TableFile::open(
+        dir.join(rbitcoin_store::scripthash::SH_UTXO_FILE),
+        TableKind::ScriptHash,
+    )
+    .unwrap();
+    let (alloc, _) = rbitcoin_store::scripthash::read_alloc_header(&side).unwrap();
+    assert_eq!(
+        alloc.live_count, 0,
+        "reclaim frees a side slab opened on demand"
+    );
+}
+
+/// A reclaim that fails after linking the slab does not leave that offset on
+/// the freelist. The next pack of the same class gets a different block.
+#[test]
+fn failed_reclaim_does_not_hand_the_slab_out() {
+    use rbitcoin_store::scripthash_slabs::SH_MEGAKEY_MIN_FKS;
+    let dir = tmp();
+    let t = ScriptHashTable::create_tiny(&dir).unwrap();
+    let sh = script_hash(&[0x4a]);
+    let n = u64::from(SH_MEGAKEY_MIN_FKS);
+    let rows: Vec<Fk> = (1..=n).map(Fk).collect();
+    let stats = ShHistoryStats {
+        tx_count: n as u32,
+        funded_txo_count: n as u32,
+        funded_txo_sum: n as i64,
+        spent_txo_count: 0,
+        spent_txo_sum: 0,
+    };
+    t.install_history(&sh, &rows, n as u32, &stats, None)
+        .unwrap();
+    let packed: Vec<u64> = (1..=n).collect();
+    t.replace_utxo_checkpoint(&sh, &packed, n, 1, n as u32)
+        .unwrap();
+    let off = t.read_utxo_checkpoint(&sh).unwrap().off;
+    t.replace_utxo_checkpoint(&sh, &[1, 2], 2, 1, 2).unwrap();
+    assert!(t.tag_retired_utxo(1) > 0, "the side slab is retired");
+    fail_next_utxo_reclaim();
+    let err = t.reclaim_retired_utxo(|_| true).unwrap_err();
+    assert!(
+        matches!(err, StoreError::Corrupt(_)),
+        "the armed reclaim fails: {err}"
+    );
+    let again: Vec<u64> = (1..=n).collect();
+    let slot = t.reserve_utxo_pack(&sh, &again).unwrap().unwrap();
+    assert_ne!(
+        slot.off, off,
+        "a failed reclaim must not hand the retired slab to the next pack"
+    );
+}
+
+#[test]
+fn history_append_rejects_a_bad_delta_before_allocating() {
+    let n = SH_PAGE_HISTORY_STREAM_MAX as u64;
+    let fks: Vec<u64> = (1..=n).collect();
+    let stats = ShHistoryStats {
+        tx_count: n as u32,
+        funded_txo_count: u32::MAX,
+        funded_txo_sum: 1,
+        spent_txo_count: 0,
+        spent_txo_sum: 0,
+    };
+    let dir = tmp();
+    let t = ScriptHashTable::create_tiny(&dir).unwrap();
+    let body = &t.bodies[0];
+    let mut alloc = t.allocs[0].lock().unwrap();
+    let page_off = alloc.bump;
+    let mut page = [0u8; SH_PAGE_SIZE];
+    sh_page_pack_history_last_fks(&mut page, &fks, page_off, 1, 0, &stats).unwrap();
+    body.write_at(page_off, &page).unwrap();
+    alloc.bump = page_off + SH_PAGE_SIZE as u64;
+    let bump = alloc.bump;
+    let mut staged = StagedSlabs::default();
+    let overflow = ShStatDelta {
+        funded_txo_count: 1,
+        ..ShStatDelta::default()
+    };
+    expect_corrupt(
+        t.append_fks_to_pages(
+            body,
+            &mut alloc,
+            page_off,
+            &[Fk(n + 1)],
+            &mut staged,
+            Some((1, overflow)),
+        )
+        .expect_err("a sum that overflows must not allocate"),
+        "scripthash history stat overflow",
+    );
+    expect_corrupt(
+        t.append_fks_to_pages(
+            body,
+            &mut alloc,
+            page_off,
+            &[Fk(n + 1)],
+            &mut staged,
+            Some((2, ShStatDelta::default())),
+        )
+        .expect_err("create count is checked before the page is linked"),
+        "scripthash history create count exceeds the row list",
+    );
+    assert_eq!(alloc.bump, bump);
+    assert!(staged.staged_page(page_off).is_none());
+    let mut disk = [0u8; SH_PAGE_SIZE];
+    body.read_at(page_off, &mut disk).unwrap();
+    assert_eq!(disk, page);
 }
 
 /// Page at `off` linking to `next` (0 ends the list).
@@ -5503,4 +6328,415 @@ fn extent_last_page_unlinks_of_one_batch_share_one_sync() {
     let _disarm = rbitcoin_store::io_handle::FaultGuard::handle(body);
     rbitcoin_store::io_handle::arm_fail_sync_after(body, 0, 1);
     assert!(t.unlink_creates_batch(&last_rows(PER - 4)).is_err());
+}
+
+/// `put_create_batch_append_with_spills` reports the exact key crossing
+/// `256 -> 257`, and does not report it again on later extent appends.
+/// `extent_tail_page_count` tracks linked tail pages past the contiguous run.
+#[test]
+fn put_create_batch_append_with_spills_and_extent_tail_count() {
+    use rbitcoin_store::scripthash_pages::{ShHistoryStats, ShStatDelta};
+    use rbitcoin_store::scripthash_slabs::SH_MEGAKEY_MIN_FKS;
+
+    let (_dir, t) = sh_tiny();
+    let key = script_hash(&[0x51, 0x99]);
+    let batch256: Vec<ScriptHashRecord> = (1..SH_MEGAKEY_MIN_FKS)
+        .map(|i| rec(key, u64::from(i), 0))
+        .collect();
+    let (_, _, spilled0) = t.put_create_batch_append_with_spills(&batch256).unwrap();
+    assert!(spilled0.is_empty(), "256 creates stay in Slab");
+
+    let (_, _, spilled1) = t
+        .put_create_batch_append_with_spills(&[rec(key, u64::from(SH_MEGAKEY_MIN_FKS), 0)])
+        .unwrap();
+    assert_eq!(spilled1, vec![key], "257th create spills to Extent");
+
+    let (_, _, spilled2) = t
+        .put_create_batch_append_with_spills(&[rec(key, u64::from(SH_MEGAKEY_MIN_FKS) + 1, 0)])
+        .unwrap();
+    assert!(spilled2.is_empty(), "already-Extent key is not re-reported");
+
+    let rows: Vec<Fk> = (1..=u64::from(SH_MEGAKEY_MIN_FKS)).map(Fk).collect();
+    let stats = ShHistoryStats {
+        tx_count: SH_MEGAKEY_MIN_FKS,
+        funded_txo_count: SH_MEGAKEY_MIN_FKS,
+        funded_txo_sum: i64::from(SH_MEGAKEY_MIN_FKS),
+        spent_txo_count: 0,
+        spent_txo_sum: 0,
+    };
+    t.install_history(&key, &rows, SH_MEGAKEY_MIN_FKS, &stats, None)
+        .unwrap();
+    assert_eq!(t.extent_tail_page_count(&key).unwrap(), 0);
+
+    // Append enough wide-gap fks while allocating a second key's page
+    // between spills so `key`'s new pages are linked tail pages (not glued).
+    let spacer = script_hash(&[0x51, 0x98]);
+    let mut next_fk = 10_000u64;
+    let chunk = 500;
+    let mut saw_tail = false;
+    for i in 0..10 {
+        let mut part = Vec::with_capacity(chunk);
+        for _ in 0..chunk {
+            next_fk += 1_000_000_000_000;
+            part.push(Fk(next_fk));
+        }
+        let d = ShStatDelta {
+            funded_txo_count: chunk as i64,
+            funded_txo_sum: chunk as i64,
+            spent_txo_count: 0,
+            spent_txo_sum: 0,
+        };
+        t.append_history(&key, &part, chunk as u32, &d).unwrap();
+        // Force a different key to take the next contiguous page on disk.
+        let mut sk = spacer;
+        sk[0] = i as u8;
+        let srows: Vec<Fk> = (1..=u64::from(SH_MEGAKEY_MIN_FKS)).map(Fk).collect();
+        t.install_history(&sk, &srows, SH_MEGAKEY_MIN_FKS, &stats, None)
+            .unwrap();
+        if t.extent_tail_page_count(&key).unwrap() >= 2 {
+            saw_tail = true;
+            break;
+        }
+    }
+    assert!(saw_tail, "expected at least 2 linked tail pages");
+}
+
+#[test]
+fn history_and_utxo_fault_hooks_and_page_read_counter() {
+    use rbitcoin_store::scripthash_slabs::SH_MEGAKEY_MIN_FKS;
+
+    let (dir, t) = sh_tiny();
+    let key = script_hash(&[0x62, 0x01]);
+    let n = SH_MEGAKEY_MIN_FKS;
+    let rows: Vec<Fk> = (1..=u64::from(n)).map(Fk).collect();
+    let stats = ShHistoryStats {
+        tx_count: n,
+        funded_txo_count: n,
+        funded_txo_sum: i64::from(n),
+        spent_txo_count: 0,
+        spent_txo_sum: 0,
+    };
+    t.install_history(&key, &rows, n, &stats, None).unwrap();
+
+    // Page-read counter increments when reading the extent span and resets cleanly.
+    reset_sh_body_page_reads();
+    assert_eq!(sh_body_page_reads(), 0);
+    let span = t.open_extent_span(&key).unwrap().expect("extent span");
+    let _ = t.extent_span_page(&key, &span, 0).unwrap();
+    assert!(sh_body_page_reads() > 0);
+    reset_sh_body_page_reads();
+    assert_eq!(sh_body_page_reads(), 0);
+
+    #[cfg(debug_assertions)]
+    {
+        // fail_next_history_stats fails once then succeeds.
+        fail_next_history_stats();
+        assert!(t.history_stats(&key).is_err());
+        assert_eq!(t.history_stats(&key).unwrap(), Some(stats));
+
+        // fail_next_utxo_publish fails before updating the header checkpoint.
+        let ckpt = utxo_install_ckpt(None, &[1], 1, 1, 1).unwrap();
+        fail_next_utxo_publish();
+        assert!(t.publish_reserved_utxo(&key, &ckpt, 0).is_err());
+        assert_eq!(t.utxo_ckpt_height(&key).unwrap(), u32::MAX);
+
+        // fail_next_utxo_stamp_clear fails after stamping and leaves dirty held.
+        fail_next_utxo_stamp_clear();
+        assert!(t.publish_reserved_utxo(&key, &ckpt, 0).is_err());
+        assert_eq!(t.utxo_ckpt_height(&key).unwrap(), 1);
+        assert!(dir.join(SH_DIRTY_NAME).exists());
+
+        // fail_next_history_install_clear fails after publishing the new head.
+        fail_next_history_install_clear();
+        assert!(t.install_history(&key, &rows, n, &stats, None).is_err());
+        assert!(dir.join(SH_DIRTY_NAME).exists());
+    }
+    let _ = dir;
+}
+
+#[test]
+fn for_each_head_and_packed_extent_inspection() {
+    let (_dir, t) = sh_tiny();
+
+    // Pack one wide extent key into sorted_main shard 0.
+    let packed_key = script_hash(&[0x63, 0x01]);
+    let mut session = t.pack_shard_session(0).unwrap();
+    let wide: Vec<u64> = (1..=300).map(|i| i * (1u64 << 49)).collect();
+    for &fk in &wide {
+        session.push_sorted_fk(packed_key, Fk(fk)).unwrap();
+    }
+    session.finish_key().unwrap();
+    let pack = session.finish_pack().unwrap();
+    t.publish_packed_shard(0, pack).unwrap();
+
+    // Also add an ingest key and verify for_each_head visits it.
+    let ingest_key = script_hash(&[0x63, 0x02]);
+    put_create_batch(&t, [rec(ingest_key, 7, 0)]);
+    let mut seen_ingest = false;
+    t.for_each_head(|k, _val| {
+        if k[..16] == ingest_key[..16] && k[16..] == [0u8; 16] {
+            seen_ingest = true;
+        }
+        Ok(())
+    })
+    .unwrap();
+    assert!(seen_ingest, "for_each_head must visit ingest keys");
+
+    // Inspect packed extents in sorted_main.
+    let mut packed_extents = Vec::new();
+    t.for_each_packed_extent(|ext| {
+        packed_extents.push(ext);
+        Ok(())
+    })
+    .unwrap();
+    assert_eq!(packed_extents.len(), 1);
+    let ext = &packed_extents[0];
+    assert!(t.same_packed_extent(&packed_key, ext).unwrap());
+    assert!(!t.same_packed_extent(&ingest_key, ext).unwrap());
+    assert!(
+        !t.packed_page_is_history(ext).unwrap(),
+        "ver=2 packed extent is not history"
+    );
+
+    // Promote the key to ver=3; head moves to a new page so same_packed_extent is false.
+    let rows: Vec<Fk> = wide.iter().map(|&fk| Fk(fk)).collect();
+    let stats = ShHistoryStats {
+        tx_count: rows.len() as u32,
+        funded_txo_count: rows.len() as u32,
+        funded_txo_sum: rows.len() as i64,
+        spent_txo_count: 0,
+        spent_txo_sum: 0,
+    };
+    t.install_history(&packed_key, &rows, rows.len() as u32, &stats, None)
+        .unwrap();
+    assert!(!t.same_packed_extent(&packed_key, ext).unwrap());
+    assert!(!t.packed_page_is_history(ext).unwrap());
+}
+
+#[test]
+fn utxo_reseed_ready_and_reserve_promoted_pack() {
+    use rbitcoin_store::scripthash_slabs::SH_MEGAKEY_MIN_FKS;
+
+    let (_dir, t) = sh_tiny();
+    let n = SH_MEGAKEY_MIN_FKS;
+
+    // Sparse ver=3 key with no checkpoint is ready to reseed.
+    let sparse_key = script_hash(&[0x64, 0x01]);
+    let rows: Vec<Fk> = (1..=u64::from(n)).map(Fk).collect();
+    let sparse_stats = ShHistoryStats {
+        tx_count: n,
+        funded_txo_count: 10,
+        funded_txo_sum: 100,
+        spent_txo_count: 5,
+        spent_txo_sum: 50,
+    };
+    t.install_history(&sparse_key, &rows, n, &sparse_stats, None)
+        .unwrap();
+    assert!(t.utxo_reseed_ready(&sparse_key, 1024).unwrap());
+
+    // Dense ver=3 key (live * 4 >= tx_count) is not ready to reseed.
+    let dense_key = script_hash(&[0x64, 0x02]);
+    let dense_stats = ShHistoryStats {
+        tx_count: n,
+        funded_txo_count: n,
+        funded_txo_sum: i64::from(n),
+        spent_txo_count: 0,
+        spent_txo_sum: 0,
+    };
+    t.install_history(&dense_key, &rows, n, &dense_stats, None)
+        .unwrap();
+    assert!(!t.utxo_reseed_ready(&dense_key, 1024).unwrap());
+
+    // Pre-ver=3 extent key promoted with reserve_promoted_pack + write_reserved_utxo.
+    let promo_key = script_hash(&[0x64, 0x03]);
+    let recs: Vec<_> = (1..=u64::from(n)).map(|i| rec(promo_key, i, 0)).collect();
+    put_create_batch(&t, &recs);
+    let live_fks = vec![2u64, 5, 9, 12];
+    let slot = t
+        .reserve_promoted_pack(&promo_key, &live_fks)
+        .unwrap()
+        .expect("4 live fks reserve a pack");
+    t.write_reserved_utxo(&promo_key, &slot, &live_fks).unwrap();
+    let ckpt = utxo_install_ckpt(Some(&slot), &live_fks, 12, 7, 12).unwrap();
+    t.install_history(&promo_key, &rows, n, &sparse_stats, Some(&ckpt))
+        .unwrap();
+
+    assert_eq!(t.utxo_ckpt_height(&promo_key).unwrap(), 7);
+    assert!(
+        !t.utxo_reseed_ready(&promo_key, 1024).unwrap(),
+        "already-checkpointed key is not ready to reseed"
+    );
+    let expected_fks: Vec<Fk> = live_fks.iter().copied().map(Fk).collect();
+    assert_eq!(
+        t.read_utxo_checkpoint(&promo_key).unwrap().fks,
+        expected_fks
+    );
+}
+
+#[test]
+fn unlink_batch_error_does_not_retire_earlier_key_pack() {
+    use rbitcoin_store::scripthash_slabs::SH_MEGAKEY_MIN_FKS;
+
+    let (_dir, t) = sh_tiny();
+    let n = SH_MEGAKEY_MIN_FKS;
+    let rows: Vec<Fk> = (1..=u64::from(n)).map(Fk).collect();
+    let stats = ShHistoryStats {
+        tx_count: n,
+        funded_txo_count: n,
+        funded_txo_sum: i64::from(n),
+        spent_txo_count: 0,
+        spent_txo_sum: 0,
+    };
+
+    let key_a = script_hash(&[0x65, 0x01]);
+    t.install_history(&key_a, &rows, n, &stats, None).unwrap();
+    let live_a = vec![40u64, u64::from(n) - 1];
+    t.replace_utxo_checkpoint(&key_a, &live_a, u64::from(n) - 1, 3, n - 1)
+        .unwrap();
+
+    let key_b = script_hash(&[0x65, 0x02]);
+    t.install_history(&key_b, &rows, n, &stats, None).unwrap();
+
+    // Key A trims the last page in place and would retire its pack; key B fails
+    // as a non-suffix before finish_unlink_batch writes key A's tail.
+    let drop_a = vec![Fk(u64::from(n) - 1), Fk(u64::from(n))];
+    let delta_a = ShStatDelta {
+        funded_txo_count: -2,
+        funded_txo_sum: -(i64::from(n) - 1 + i64::from(n)),
+        ..ShStatDelta::default()
+    };
+    let delta_b = ShStatDelta {
+        funded_txo_count: -1,
+        funded_txo_sum: -1,
+        ..ShStatDelta::default()
+    };
+    let err = t
+        .unlink_creates_batch_delta(&[
+            (key_a, drop_a, delta_a, None),
+            (key_b, vec![Fk(1)], delta_b, None),
+        ])
+        .expect_err("key B non-suffix must fail the batch");
+    expect_corrupt(err, SH_HISTORY_UNLINK_NOT_SUFFIX);
+
+    assert_eq!(
+        t.tag_retired_utxo(1),
+        0,
+        "aborted unlink batch must not retire key A's checkpoint pack"
+    );
+    assert_eq!(
+        t.read_utxo_checkpoint(&key_a).unwrap().fks,
+        vec![Fk(40), Fk(u64::from(n) - 1)]
+    );
+}
+
+#[test]
+fn reclaim_skips_untagged_retired_slabs() {
+    use rbitcoin_store::scripthash_slabs::SH_MEGAKEY_MIN_FKS;
+
+    let (dir, t) = sh_tiny();
+    let key = script_hash(&[0x66, 0x01]);
+    let n = SH_MEGAKEY_MIN_FKS;
+    let rows: Vec<Fk> = (1..=u64::from(n)).map(Fk).collect();
+    let stats = ShHistoryStats {
+        tx_count: n,
+        funded_txo_count: n,
+        funded_txo_sum: i64::from(n),
+        spent_txo_count: 0,
+        spent_txo_sum: 0,
+    };
+    t.install_history(&key, &rows, n, &stats, None).unwrap();
+
+    // Place a side-file checkpoint (257 fks), then replace it so the old slab
+    // is queued with epoch = None.
+    let first_fks: Vec<u64> = (1..=u64::from(SH_MEGAKEY_MIN_FKS)).collect();
+    t.replace_utxo_checkpoint(&key, &first_fks, u64::from(n), 2, n)
+        .unwrap();
+    t.replace_utxo_checkpoint(&key, &[1], 1, 3, 1).unwrap();
+
+    // Reclaim before tagging must leave the untagged slab live.
+    t.reclaim_retired_utxo(|_| true).unwrap();
+    let side = TableFile::open(
+        dir.join(rbitcoin_store::scripthash::SH_UTXO_FILE),
+        TableKind::ScriptHash,
+    )
+    .unwrap();
+    assert_eq!(
+        rbitcoin_store::scripthash::read_alloc_header(&side)
+            .unwrap()
+            .0
+            .live_count,
+        1,
+        "untagged retired slab must not be reclaimed before tag_retired_utxo"
+    );
+
+    assert!(t.tag_retired_utxo(1) > 0);
+    t.reclaim_retired_utxo(|_| true).unwrap();
+    let side = TableFile::open(
+        dir.join(rbitcoin_store::scripthash::SH_UTXO_FILE),
+        TableKind::ScriptHash,
+    )
+    .unwrap();
+    assert_eq!(
+        rbitcoin_store::scripthash::read_alloc_header(&side)
+            .unwrap()
+            .0
+            .live_count,
+        0,
+        "tagged retired slab must be freed once ready"
+    );
+}
+
+#[test]
+fn replace_utxo_checkpoint_abandons_reserved_slot_on_page_lookup_error() {
+    let (dir, t) = sh_tiny();
+    let key = script_hash(&[0x67, 0x01]);
+    // Wide gaps force a multi-page ver=3 history extent so first != last_page.
+    let rows: Vec<Fk> = (1..=600u64).map(|i| Fk(i * (1u64 << 49))).collect();
+    let n = rows.len() as u32;
+    let stats = ShHistoryStats {
+        tx_count: n,
+        funded_txo_count: n,
+        funded_txo_sum: i64::from(n),
+        spent_txo_count: 0,
+        spent_txo_sum: 0,
+    };
+    t.install_history(&key, &rows, n, &stats, None).unwrap();
+
+    let ShHeadValue::Extent { last_page } = t.head_value(&key).unwrap().unwrap() else {
+        panic!("expected extent head");
+    };
+    let home = t.key_home(&key).unwrap();
+    let body = t.body_for(&key, home);
+    let mut last_buf = [0u8; SH_PAGE_SIZE];
+    body.read_at(last_page, &mut last_buf).unwrap();
+    let first = sh_page_first_off(sh_page_as_array(&last_buf).unwrap()).unwrap();
+    assert!(
+        first != 0 && first != last_page,
+        "expected multi-page chain"
+    );
+
+    // Corrupt page 0's ULEB stream (unterminated varint bytes) so
+    // utxo_page_word_for_fk fails on page 0 before publish_reserved_utxo runs.
+    body.write_sector(first + 24, &[0x80; 24]).unwrap();
+    body.flush().unwrap();
+
+    let live_fks = vec![rows[0].0, rows[rows.len() - 1].0];
+    let err = t
+        .replace_utxo_checkpoint(&key, &live_fks, rows[rows.len() - 1].0, 5, n)
+        .expect_err("corrupt page 0 must fail utxo_page_word_for_fk");
+    assert!(matches!(err, StoreError::Corrupt(_)), "got {err:?}");
+    assert_eq!(
+        t.tag_retired_utxo(1),
+        1,
+        "reserved slot must be abandoned onto retired_utxo"
+    );
+    assert_eq!(
+        t.utxo_ckpt_height(&key).unwrap(),
+        u32::MAX,
+        "checkpoint stamp must remain unchanged"
+    );
+    assert!(
+        !dir.join(SH_DIRTY_NAME).exists(),
+        "abandon must clear scripthash.dirty"
+    );
 }

@@ -117,6 +117,10 @@ pub const STORE_MAGIC: [u8; 4] = *b"RBT1";
 /// Current on-disk schema version. Live layout: workspace `SCHEMA.md`.
 /// Historic versions: `SCHEMA_HISTORY.md`.
 ///
+/// **32:** Scripthash `ver=3` history pages and `scripthash.utxo` side-file
+///         slabs. No table rewrite on open; `meta` upgrades from 22–31 to 32.
+///         Existing megakeys (`>= 257` creates) upgrade in the background on
+///         first startup with `--sh-index`. A 31 (v0.11) binary refuses 32.
 /// **31:** A page-guard mark may exist under `store/guard/`. No table
 ///         rewrite. Open rewrites 22–30 `meta` to 31, and a new store is
 ///         created at 31. Files keep the stamp they were written with. A 30
@@ -161,15 +165,15 @@ pub const STORE_MAGIC: [u8; 4] = *b"RBT1";
 ///         this binary opens.
 /// **21 and older:** not opened. Meta below 22 is one wipe-and-IBD refuse.
 ///         Those layouts are archaeology in `SCHEMA_HISTORY.md`.
-pub const SCHEMA_VERSION: u16 = 31;
+pub const SCHEMA_VERSION: u16 = 32;
 
 /// True if `ver` may appear in store `meta` / table headers this binary can open.
 ///
-/// Schema **31** is current. Meta **22** through **31** opens. Occupied **22**
+/// Schema **32** is current. Meta **22** through **32** opens. Occupied **22**
 /// rewrites `create.loc.ovf` 12 B rows to 16 B. Occupied **24/25** strips
-/// trailing size/weight from 96 B `header.body` rows. Any meta below **31**
-/// is rewritten to 31; a short `txstat.body` is aligned to the loc count.
-/// An older binary refuses 31 `meta`.
+/// trailing size/weight from 96 B `header.body` rows. Any meta below **32**
+/// is rewritten to 32; a short `txstat.body` is aligned to the loc count.
+/// An older binary refuses 32 `meta`.
 /// Meta older than **22** is not
 /// openable: those Class A bodies (`tx.body`, `txout.body`, `inwit.body` /
 /// `seqsigwit.body`) were wiped, not rewritten.

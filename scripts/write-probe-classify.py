@@ -59,6 +59,18 @@ RULES = [
     (r"MULTI_SECTOR", r"scripthash",
      r"ScriptHashTable::dirty_(write|publish)|ShDirty::mark_and_run",
      "scripthash write under scripthash.dirty: a crash refuses the index until it is rebuilt"),
+    # `write_utxo_side_pack` writes the payload, calls `batch.reserve(alloc.bump)`,
+    # and syncs before `publish_len()`. Nothing reads the slab until the caller
+    # stamps a history page, and that stamp is after this call returns.
+    (r"LEN_BEFORE_SYNC", r"scripthash\.utxo$",
+     r"ScriptHashTable::write_utxo_side_pack",
+     "utxo side length: no history page names the new slab until the caller stamps it after this call returns"),
+    # `write_reserved_utxo` overwrites a slot whose length the reserve already
+    # published, then syncs, and only then does the caller stamp the page.
+    # A tear in this write leaves the previous page word.
+    (r"MULTI_SECTOR", r"scripthash\.utxo$",
+     r"ScriptHashTable::write_reserved_utxo",
+     "utxo side payload: synced before a history page names the offset; a tear leaves the previous page word"),
     (r"MULTI_SECTOR", r"scripthash", r"unlink::restore_page|unlink::arm_undo|recover_unlink_undos",
      "legacy unlink undo replay at open, or its test hook"),
     (r"MULTI_SECTOR", r"blockfilter\.body", r"repair_body|repaired_filter_body",

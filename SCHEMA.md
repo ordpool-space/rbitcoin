@@ -1,7 +1,7 @@
 # On-disk schema (current)
 
-**Version:** `SCHEMA_VERSION = 31` (`rbitcoin_primitives`).
-**Status:** 31 adds page-guard marks under `store/guard/` and changes no table. Opening a 22–30 datadir rewrites `meta` to 31, so a 30 binary refuses it. 30 replaces the `spend.pages` image log with a schema-30 spend delta that records every spend slot. `spent.body` keeps its layout but is sparse: Class A writes none of its bytes, and only a fold writes its pages. `store/spent.delta/` holds page records in capped segments, a page directory written as a base plus a log of one batch per generation, and the commit that names the snapshot. Old segments fold into `spent.body`. A 29 binary would read stale `spent.body` and miss the delta, so it refuses 30 `meta`. Opening any 22–29 datadir here rewrites `meta` to 29, publishes its dense `spent.body` as the delta's first generation, rewrites `meta` to 31, and then removes the 29 files. A 29 binary then refuses the directory. No release wrote a `spend.pages` log; a committed leftover from a development build is refused, because it may hold spends the body does not. Open that datadir once with 0.10 to adopt it. Uncommitted images name no spends and are removed. 28 rewrites `meta` only. `--prune-seqsigwit` can leave `seqsigwit` at a header while creates remain. A 26 binary treats that empty locator as damage and truncates the chain. A 27 binary refuses 28 `meta`. A 0.9.0 binary refuses it too. 26 is `header.body` 88 B (consensus fields only). Occupied 24/25
+**Version:** `SCHEMA_VERSION = 32` (`rbitcoin_primitives`).
+**Status:** 32 adds `ver=3` scripthash history pages (88 B header with chain stats and a UTXO checkpoint) and the `scripthash.utxo` side file (SHAL v3, slab classes `8..=24`). Opening a 22–31 datadir rewrites `meta` to 32 with no table rewrite; a 31 (v0.11) binary refuses 32. Existing megakeys (`>= 257` creates) upgrade automatically in the background on first startup with `--sh-index`. 31 adds page-guard marks under `store/guard/` and changes no table. Opening a 22–30 datadir rewrites `meta` to 32, so a 30 or 31 binary refuses it. 30 replaces the `spend.pages` image log with a schema-30 spend delta that records every spend slot. `spent.body` keeps its layout but is sparse: Class A writes none of its bytes, and only a fold writes its pages. `store/spent.delta/` holds page records in capped segments, a page directory written as a base plus a log of one batch per generation, and the commit that names the snapshot. Old segments fold into `spent.body`. A 29 binary would read stale `spent.body` and miss the delta, so it refuses 30 `meta`. Opening any 22–29 datadir here rewrites `meta` to 29, publishes its dense `spent.body` as the delta's first generation, rewrites `meta` to 32, and then removes the 29 files. A 29 binary then refuses the directory. No release wrote a `spend.pages` log; a committed leftover from a development build is refused, because it may hold spends the body does not. Open that datadir once with 0.10 to adopt it. Uncommitted images name no spends and are removed. 28 rewrites `meta` only. `--prune-seqsigwit` can leave `seqsigwit` at a header while creates remain. A 26 binary treats that empty locator as damage and truncates the chain. A 27 binary refuses 28 `meta`. A 0.9.0 binary refuses it too. 26 is `header.body` 88 B (consensus fields only). Occupied 24/25
 rewrites each 96 B row down to 88 B (`header.body.grow` then rename), dropping
 the trailing `size:u32` + `weight:u32`. Block size and weight are summed from
 `txstat` for that header's create range. A 25 binary refuses 26 `meta`.
@@ -23,7 +23,7 @@ divisible by 10 is Corrupt; zero is `e=0`, mantissa 0). Meta older than 22
 is one refuse, empty or occupied: `schema before 22 refuses this datadir;
 wipe datadir and redo IBD`. That is the last time `tx.body`, `txout.body`,
 or `inwit.body` / `seqsigwit.body` had to be deleted rather than rewritten.
-`schema_file_openable` is 22 through 31. A 23 binary refuses 24 `meta`. A 26 binary refuses 27 `meta`. A 27 binary refuses 28 `meta`. A 28 binary refuses 29 `meta`. A 29 binary refuses 30 `meta`. A 30 binary refuses 31 `meta`.
+`schema_file_openable` is 22 through 32. A 23 binary refuses 24 `meta`. A 26 binary refuses 27 `meta`. A 27 binary refuses 28 `meta`. A 28 binary refuses 29 `meta`. A 29 binary refuses 30 `meta`. A 30 binary refuses 31 `meta`. A 31 binary refuses 32 `meta`.
 
 Operator copy-paste (which dirs to wipe; kill-9 is not a migrate):
 [`docs/operator/storage.md`](./docs/operator/storage.md#schema-upgrade).
@@ -86,16 +86,17 @@ index refuses flat tx.head.meta; wipe store/tx.head then restart (Class A kept; 
 index refuses Shared (file) scripthash.body; wipe store/scripthash* then restart (Class A kept; SH rematerializes with --sh-index)
 index refuses pack8 Paged (mode 10) scripthash heads; wipe store/scripthash* then restart (Class A kept; SH rematerializes with --sh-index)
 ```  
-Table file headers **22–31** remain `schema_file_openable`. A 22 binary refuses 23 `meta`.
-**22→23 open:** occupied Class A rewrites `create.loc.ovf` 12 B rows (`fk:u64` + two u16) to 16 B (`fk:u64` + two u32) and `store/meta` to 31. Empty 22 rewrites `meta`. A 22 binary refuses 23 `meta`. Spent vin stays u16 (stripped input ≥ ~41 B ⇒ ≲24k vins in a 1 MB block; widening would bump the 8 B spent slot).
-**23→24 open** (schema 24/25 binaries): rewrote `header.body` 88 B rows to 96 B. This binary does not expand. An 88 B body stays 88 B and `meta` rewrites to 31.
-**24/25→26 open:** rewrite each 96 B `header.body` row to 88 B (drop trailing `size`/`weight`) via `header.body.grow` then rename; rewrite `meta` to 31. A body that is already 88 B is unchanged. A 25 binary refuses 26 `meta`. Crash with leftover `.grow` discards it and retries.
-**Pre-30 spend adoption:** an older `meta` first moves to 29 (synced), so every binary older than 29 refuses the datadir. Create `spent.delta/`, sync `store/`, write an empty `spent.delta/commit`, then create `seg.1`, `idx.0` and `log.0`. Then, when the opened `meta` is below 30 and `spent.body` reaches its published end, read it once: any pre-30 Class A filled it (a 22–28 store goes through this step too). A schema-30 `meta` with a populated `spent.body` and no `spent.delta/` refuses to open whatever the file's length, since a sparse schema-30 body can reach its end too. Then: each page wholly below the published end with a nonzero slot becomes a page that reads `spent.body`, with its count, and the page the end straddles becomes a record over zeroes of its nonzero slots below the end. All of it is one generation. `spent.body` is not written. A leftover `spend.pages.commit` is from a development build and is refused: its images may hold spends the body does not, so open the datadir once with 0.10 to adopt them. Uncommitted `spend.pages` images name no spends and are removed without being read. A delta that already published a generation skips the publish and only removes the 29 files. Right after that publish, rewrite `store/meta` to 31 and sync its directory, then remove `spend.pages.commit`, sync the directory, and remove the image files: a crash before the publish opens as pre-30 and adopts again, and once the delta has published no schema-29 binary can open the datadir and write spends it would not read. No Class A rewrite. A 29 binary refuses 30 `meta`.
-**27→28 open:** rewrite `store/meta` to 28 and sync its directory. No table rewrite. A 27 binary refuses 28 `meta`. That binary does not read `spend.pages`, so leaving it on 27 would let it write spends under a live log. This binary continues from 28 to 31.
-**26→27 open** (schema 27 binaries): rewrote `store/meta` to 27. No table rewrite. A 26 binary refuses 27 `meta`. The sync lands before a witness stem cut, so a crash cannot leave schema 26 beside an empty witness locator. This binary continues from 27 to 31.
-**24→25 open:** rewrite `meta` to 31; create or zero-extend `txstat.body` to `create.loc` count. Do **not** rewrite `txout.body`. Unlink leftover `txfixed.body`. A 24 binary refuses 25 `meta`.
-**Sealed scripthash `.mphf` `SHMX` footer (no `SCHEMA_VERSION` bump; stays 31):** newly written `scripthash.head/NN.mphf` and `scripthash.ovf/NNNNNN.mphf` append a 24 B `SHMX` footer (magic, version `1u32` LE, SipHash-2-4 `k0, k1` u64 LE) after the `n` tag words. Existing footerless files soft-open with a `warn!` and the legacy unkeyed `lo ^ hi` mix; a file stays footerless until the index is rebuilt, and only newly written files get `SHMX`. Older v0.10.x binaries reject a footered file as `Corrupt("sh mphf: tag length")` on clean open (fail-closed); if `scripthash.dirty` is also present after an unclean stop, `open_scripthash` wipes and rebuilds the scripthash index only (Class A is kept), and that older binary's rebuild still uses the unkeyed mix.
-**Scripthash ingest OA `SHMX` footer and `BF8R` v3 `.fuse8` (no `SCHEMA_VERSION` bump; stays 31):** newly created `ScriptHashHead` ingest files append the same 24 B `SHMX` footer after the `slots × 24 B` slot table for per-file SipHash-2-4 slot hashing; existing footerless files soft-open with a `warn!` and legacy FNV-1a slots, and older v0.10.x binaries reject footered files fail-closed (`slots + 1` is not a power of two). Newly written `SortedHead` L0 `.fuse8` and Pass-1 `scripthash.unsorted/multi/NN.fuse8` write `BF8R` version `3` with the 24 B `SHMX` footer inside `body_len` (`28 + fp_len + 24`); existing `BF8R` v2 files soft-open with a `warn!` and the legacy unkeyed `lo ^ hi` mix, and older v0.10.x binaries reject v3 fail-closed on `tx.head fuse version`. `tx.head` and L1 ovf `.fuse8` remain on `BF8R` v2.
+Table file headers **22–32** remain `schema_file_openable`. A 22 binary refuses 23 `meta`.
+**22→23 open:** occupied Class A rewrites `create.loc.ovf` 12 B rows (`fk:u64` + two u16) to 16 B (`fk:u64` + two u32) and `store/meta` to 32. Empty 22 rewrites `meta`. A 22 binary refuses 23 `meta`. Spent vin stays u16 (stripped input ≥ ~41 B ⇒ ≲24k vins in a 1 MB block; widening would bump the 8 B spent slot).
+**23→24 open** (schema 24/25 binaries): rewrote `header.body` 88 B rows to 96 B. This binary does not expand. An 88 B body stays 88 B and `meta` rewrites to 32.
+**24/25→26 open:** rewrite each 96 B `header.body` row to 88 B (drop trailing `size`/`weight`) via `header.body.grow` then rename; rewrite `meta` to 32. A body that is already 88 B is unchanged. A 25 binary refuses 26 `meta`. Crash with leftover `.grow` discards it and retries.
+**Pre-30 spend adoption:** an older `meta` first moves to 29 (synced), so every binary older than 29 refuses the datadir. Create `spent.delta/`, sync `store/`, write an empty `spent.delta/commit`, then create `seg.1`, `idx.0` and `log.0`. Then, when the opened `meta` is below 30 and `spent.body` reaches its published end, read it once: any pre-30 Class A filled it (a 22–28 store goes through this step too). A schema-30 `meta` with a populated `spent.body` and no `spent.delta/` refuses to open whatever the file's length, since a sparse schema-30 body can reach its end too. Then: each page wholly below the published end with a nonzero slot becomes a page that reads `spent.body`, with its count, and the page the end straddles becomes a record over zeroes of its nonzero slots below the end. All of it is one generation. `spent.body` is not written. A leftover `spend.pages.commit` is from a development build and is refused: its images may hold spends the body does not, so open the datadir once with 0.10 to adopt them. Uncommitted `spend.pages` images name no spends and are removed without being read. A delta that already published a generation skips the publish and only removes the 29 files. Right after that publish, rewrite `store/meta` to 32 and sync its directory, then remove `spend.pages.commit`, sync the directory, and remove the image files: a crash before the publish opens as pre-30 and adopts again, and once the delta has published no schema-29 binary can open the datadir and write spends it would not read. No Class A rewrite. A 29 binary refuses 30 `meta`.
+**27→28 open:** rewrite `store/meta` to 28 and sync its directory. No table rewrite. A 27 binary refuses 28 `meta`. That binary does not read `spend.pages`, so leaving it on 27 would let it write spends under a live log. This binary continues from 28 to 32.
+**26→27 open** (schema 27 binaries): rewrote `store/meta` to 27. No table rewrite. A 26 binary refuses 27 `meta`. The sync lands before a witness stem cut, so a crash cannot leave schema 26 beside an empty witness locator. This binary continues from 27 to 32.
+**24→25 open:** rewrite `meta` to 32; create or zero-extend `txstat.body` to `create.loc` count. Do **not** rewrite `txout.body`. Unlink leftover `txfixed.body`. A 24 binary refuses 25 `meta`.
+**31→32 open:** rewrite `store/meta` to 32 and sync its directory. No Class A rewrite. Existing `ver=2` scripthash megakeys promote to `ver=3` history pages in the background on first `--sh-index` startup; `store/scripthash.utxo` is created atomically via temp file + rename before the first `ver=3` page is written. A 31 binary refuses 32 `meta`.
+**Sealed scripthash `.mphf` `SHMX` footer (introduced in schema 31 with no bump):** newly written `scripthash.head/NN.mphf` and `scripthash.ovf/NNNNNN.mphf` append a 24 B `SHMX` footer (magic, version `1u32` LE, SipHash-2-4 `k0, k1` u64 LE) after the `n` tag words. Existing footerless files soft-open with a `warn!` and the legacy unkeyed `lo ^ hi` mix; a file stays footerless until the index is rebuilt, and only newly written files get `SHMX`. Older v0.10.x binaries reject a footered file as `Corrupt("sh mphf: tag length")` on clean open (fail-closed); if `scripthash.dirty` is also present after an unclean stop, `open_scripthash` wipes and rebuilds the scripthash index only (Class A is kept), and that older binary's rebuild still uses the unkeyed mix.
+**Scripthash ingest OA `SHMX` footer and `BF8R` v3 `.fuse8` (introduced in schema 31 with no bump):** newly created `ScriptHashHead` ingest files append the same 24 B `SHMX` footer after the `slots × 24 B` slot table for per-file SipHash-2-4 slot hashing; existing footerless files soft-open with a `warn!` and legacy FNV-1a slots, and older v0.10.x binaries reject footered files fail-closed (`slots + 1` is not a power of two). Newly written `SortedHead` L0 `.fuse8` and Pass-1 `scripthash.unsorted/multi/NN.fuse8` write `BF8R` version `3` with the 24 B `SHMX` footer inside `body_len` (`28 + fp_len + 24`); existing `BF8R` v2 files soft-open with a `warn!` and the legacy unkeyed `lo ^ hi` mix, and older v0.10.x binaries reject v3 fail-closed on `tx.head fuse version`. `tx.head` and L1 ovf `.fuse8` remain on `BF8R` v2.
 **Endianness:** little-endian for all multi-byte integers.
 
 Older versions and migration notes live in [`SCHEMA_HISTORY.md`](./SCHEMA_HISTORY.md).
@@ -105,8 +106,8 @@ Older versions and migration notes live in [`SCHEMA_HISTORY.md`](./SCHEMA_HISTOR
 ## Schema 17 freeze
 
 Class A shape settled here at schema 17 and is still the live layout under
-the `SCHEMA_VERSION` at the top of this file (31). Schemas 18–31 already
-shipped. Meta 22–31 is what this binary opens (rules above). Earlier
+the `SCHEMA_VERSION` at the top of this file (32). Schemas 18–32 already
+shipped. Meta 22–32 is what this binary opens (rules above). Earlier
 layouts are history in
 [`SCHEMA_HISTORY.md`](./SCHEMA_HISTORY.md). A byte-incompatible change bumps
 from that live constant
@@ -262,6 +263,7 @@ itself changed.
     header_txs_count.body        # header_fk-1 → tx count
     scripthash.body                  # 17 file variant: one shared TableFile
     scripthash.body/NN               # 17 dir variant: one TableFile per main shard
+    scripthash.utxo                  # class 8..=24 side-file slabs for ver=3 scripthash UTXO checkpoints
     scripthash.ovf/body              # dir variant: ingest + all sealed ovf
     scripthash.head/NN.mphf + NN.val + NN.packed # Class B MPHF main; `.packed` is the pack commit (pass-1 BDZ has no mark)
     scripthash.ovf/ingest                                # global OA ingest (key16+pack8, 2^25)
@@ -313,7 +315,7 @@ and cuts it). `txout`, `txstat`, `input`, block filters, and tweaks are not prun
 | Offset | Size | Field |
 |--------|------|-------|
 | 0 | 4 | Magic `RBT1` |
-| 4 | 2 | Schema version (u16) — live **31** (`SCHEMA_VERSION`). Occupied files keep the version they were written; **22–31** remain `schema_file_openable` |
+| 4 | 2 | Schema version (u16) — live **32** (`SCHEMA_VERSION`). Occupied files keep the version they were written; **22–32** remain `schema_file_openable` |
 | 6 | 2 | Table kind (u16) |
 | 8 | 8 | Logical length (bytes), including this header |
 
@@ -872,8 +874,24 @@ compact still merges **heads only** — all ovf keys share
 - Megakey **pages** (4 KiB): `ver=1` header is 8 B `ver:u8 | n_fks:u16 | LAST|page_index u40`
   then ULEB128 `fk0` + ULEB128 gaps. LAST=1 → index is **first** page; LAST=0 →
   **next**. `ver=2` last-in-extent / chain-last adds 16 B: `extent_base:u64` +
-  `extent_n:u32` + reserved (stream starts at 24, max 4072 B). Last-page chunks
-  use that cap; `ver=1` intermediates still fill 4088 B. Mode 11 pack8 stores **last**
+  `extent_n:u32` + create count u32 (`0` = unknown; stream starts at 24, max
+  4072 B). `ver=3` is that same 24 B prefix plus 28 B of chain stats at byte 24:
+  `tx_count:u32`, `funded_txo_count:u32`, `funded_txo_sum:i64`,
+  `spent_txo_count:u32`, `spent_txo_sum:i64`, then a 36 B UTXO checkpoint at
+  52..88 (`utxo_pack8:u64`, `utxo_ckpt_fk:u64`, `utxo_ckpt_height:u32` with
+  `u32::MAX` meaning none, `utxo_ckpt_rows:u32`, `utxo_ckpt_len:u32`,
+  `utxo_ckpt_page:u64`). A class `8..=24` pack is one slab in
+  `scripthash.utxo` (its own SHAL v3 header), storing the raw ULEB128 delta
+  stream with no `u16` count (`used = 2` in pack8; true count in
+  `utxo_ckpt_len`). The history stream starts at 88 (max 4008 B) and is one fk
+  per transaction, create or spend, with no per-entry tag (bit 63 stays clear).
+  `install_history` creates and syncs `scripthash.utxo` before writing any
+  `ver=3` page, writes the CoW chain, swings the head, and retires replaced
+  pages and pack slabs until reader epochs drain. A forward append keeps `ver=3`
+  and requires a stat delta; a suffix unlink with a delta rewrites the tail and
+  keeps `ver=3` (retaining the checkpoint if all removed fks sit above
+  `ckpt_fk`). Last-page chunks use the ver=2 cap; a history chain uses the
+  4008 B cap; `ver=1` intermediates still fill 4088 B. Mode 11 pack8 stores **last**
   page off; that page holds `(extent_base, extent_n)`. Query span-reads `extent_n`
   pages then linked-walks a 4 KiB tail. Span pread is capped at 64 MiB; a larger
   or past-EOF `extent_n` falls back to the linked walk so disconnect/unlink can

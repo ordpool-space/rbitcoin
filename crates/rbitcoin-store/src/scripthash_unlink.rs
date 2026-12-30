@@ -14,8 +14,13 @@ use crate::file::{BatchSynced, WriteBatch, FILE_HEADER_LEN};
 use crate::scripthash_dirty::ShMarked;
 use crate::scripthash_layout::ShHeadValue;
 use crate::scripthash_pages::{
-    sh_page_entries_into, sh_page_extent_creates, sh_page_set_extent_creates, SH_PAGE_DELTA_VER,
-    SH_PAGE_EXTENT_VER, SH_PAGE_OFF_VER,
+    sh_history_apply, sh_page_checkpoint_is_none, sh_page_chunk_ranges_history,
+    sh_page_entries_into, sh_page_extent_creates, sh_page_history_stats,
+    sh_page_pack_history_last_fks, sh_page_set_extent_creates, ShHistoryStats, ShStatDelta,
+    SH_HISTORY_REPACK_NEEDS_DELTA, SH_HISTORY_UNLINK_CREATES, SH_HISTORY_UNLINK_DELTA_MISMATCH,
+    SH_HISTORY_UNLINK_NOT_SUFFIX, SH_PAGE_DELTA_VER, SH_PAGE_EXTENT_VER,
+    SH_PAGE_HISTORY_HEADER_LEN, SH_PAGE_HISTORY_VER, SH_PAGE_OFF_UTXO_CKPT_FK,
+    SH_PAGE_OFF_UTXO_CKPT_PAGE, SH_PAGE_OFF_UTXO_PACK8, SH_PAGE_OFF_VER,
 };
 use crate::step_proof::HeadsSynced;
 use rbitcoin_primitives::{le_u16, le_u64, Fk};
@@ -91,6 +96,21 @@ pub struct DeferredTail {
     pub at: u64,
     pub bytes: Box<[u8; SH_PAGE_SIZE]>,
     pub removed: u64,
+    pub(super) retire_pack: Option<super::RetiredUtxoSlab>,
+}
+
+struct SuffixRewriteCtx<'a> {
+    scripthash: &'a [u8; 32],
+    home: LocatedHome,
+    old_last: u64,
+    boundary: u64,
+    removed: u64,
+    is_history: bool,
+    pack: BoundaryPack,
+    prepared: PreparedTail,
+    drop_pages: Vec<u64>,
+    gaps: Vec<(u8, u64)>,
+    retire_pack: Option<super::RetiredUtxoSlab>,
 }
 
 /// A full-list unlink. The empty head and the page free wait until the
@@ -123,7 +143,21 @@ pub enum SuffixPlan {
         old_n: u32,
         creates: u32,
         removed: u64,
+        /// Post-unlink stats. `None` is a create-only tail.
+        history: Option<ShHistoryStats>,
     },
+}
+
+/// One scripthash's removals. `dropped_creates` is `None` when every removed
+/// row is a create.
+#[doc(hidden)]
+pub type ShUnlinkGroup = ([u8; 32], Vec<Fk>, ShStatDelta, Option<u32>);
+
+#[doc(hidden)]
+pub struct HistoryAdjust {
+    pub delta: ShStatDelta,
+    /// `None` subtracts one create per row the plan actually removed.
+    pub dropped_creates: Option<u32>,
 }
 
 impl ScriptHashTable {
@@ -148,7 +182,7 @@ impl ScriptHashTable {
         }
         self.dirty_write(|mark| {
             let mut batch = UnlinkBatch::default();
-            let changed = self.unlink_one(mark, scripthash, create_tx_fks, &mut batch)?;
+            let changed = self.unlink_one(mark, scripthash, create_tx_fks, &mut batch, None)?;
             self.finish_unlink_batch(mark, batch)?;
             // The queue was empty on entry, so this publishes only a full drop
             // this call just deferred.
@@ -175,9 +209,126 @@ impl ScriptHashTable {
         self.dirty_write(|mark| {
             let mut batch = UnlinkBatch::default();
             for (scripthash, fks) in &merged {
-                self.unlink_one(mark, scripthash, fks, &mut batch)?;
+                self.unlink_one(mark, scripthash, fks, &mut batch, None)?;
             }
             self.finish_unlink_batch(mark, batch)
+        })
+    }
+
+    /// Unlink creates. A history key applies `delta` and keeps its ver=3 tail.
+    /// A create-only key ignores `delta` and uses the existing unlink.
+    pub fn unlink_creates_batch_delta(&self, groups: &[ShUnlinkGroup]) -> Result<(), StoreError> {
+        if groups.is_empty() {
+            return Ok(());
+        }
+        let mut merged: BTreeMap<[u8; 32], (Vec<Fk>, ShStatDelta, Option<u32>)> = BTreeMap::new();
+        for (scripthash, fks, delta, dropped) in groups {
+            let entry = merged.entry(*scripthash).or_default();
+            let fresh = entry.0.is_empty();
+            entry.0.extend_from_slice(fks);
+            add_delta(&mut entry.1, delta)?;
+            entry.2 = if fresh {
+                *dropped
+            } else {
+                match (entry.2, *dropped) {
+                    (None, None) => None,
+                    (Some(a), Some(b)) => Some(
+                        a.checked_add(b)
+                            .ok_or(StoreError::Corrupt("scripthash history stat overflow"))?,
+                    ),
+                    _ => {
+                        return Err(StoreError::Corrupt(
+                            "scripthash history unlink create count is mixed",
+                        ))
+                    }
+                }
+            };
+        }
+        self.dirty_write(|mark| {
+            let mut batch = UnlinkBatch::default();
+            for (scripthash, (fks, delta, dropped)) in &merged {
+                let adjust = HistoryAdjust {
+                    delta: *delta,
+                    dropped_creates: *dropped,
+                };
+                self.unlink_one(mark, scripthash, fks, &mut batch, Some(&adjust))?;
+            }
+            self.finish_unlink_batch(mark, batch)
+        })
+    }
+
+    fn extent_is_history(&self, body: &TableFile, last_page: u64) -> Result<bool, StoreError> {
+        let mut page = [0u8; SH_PAGE_SIZE];
+        body.read_at(last_page, &mut page)?;
+        Ok(sh_page_history_stats(sh_page_as_array(&page)?).is_some())
+    }
+
+    fn history_suffix_plan(
+        &self,
+        scripthash: &[u8; 32],
+        home: LocatedHome,
+        val: &ShHeadValue,
+        remove: &BTreeSet<u64>,
+        adjust: &HistoryAdjust,
+    ) -> Result<SuffixPlan, StoreError> {
+        let ShHeadValue::Extent { last_page } = val else {
+            return Err(StoreError::Corrupt(
+                "scripthash history unlink on a key with no extent",
+            ));
+        };
+        let body = self.body_for(scripthash, super::KeyHome::from(home));
+        plan_history_suffix(body, *last_page, remove, Some(adjust))
+    }
+
+    /// Remove a suffix of a history key and apply `delta` to its output totals.
+    /// `dropped_creates` of the removed rows are creates. A hole in the tail
+    /// stops instead of rewriting the chain.
+    pub fn unlink_history(
+        &self,
+        scripthash: &[u8; 32],
+        remove_fks: &[Fk],
+        dropped_creates: u32,
+        delta: &ShStatDelta,
+    ) -> Result<bool, StoreError> {
+        let mut remove = BTreeSet::new();
+        for fk in remove_fks {
+            if !fk.is_null() {
+                remove.insert(fk.0);
+            }
+        }
+        if remove.is_empty() {
+            return Ok(false);
+        }
+        let adjust = HistoryAdjust {
+            delta: *delta,
+            dropped_creates: Some(dropped_creates),
+        };
+        self.dirty_write(|mark| {
+            let Some((val, home)) = self.locate_head(scripthash)? else {
+                return Ok(false);
+            };
+            // An emptied main or sealed slot is still located. A repeat
+            // unlink is a no-op. An error here would hold the dirty mark.
+            if val.is_empty() {
+                return Ok(false);
+            }
+            match self.history_suffix_plan(scripthash, home, &val, &remove, &adjust)? {
+                SuffixPlan::Absent => Ok(false),
+                SuffixPlan::NotSuffix => Err(StoreError::Corrupt(SH_HISTORY_UNLINK_NOT_SUFFIX)),
+                // No tip shrink follows this call, so the empty head publishes now.
+                SuffixPlan::DropAll { removed } => {
+                    self.defer_full_unlink(scripthash, home, val, removed);
+                    self.commit_deferred_for(scripthash)?;
+                    Ok(removed > 0)
+                }
+                plan => {
+                    let mut batch = UnlinkBatch::default();
+                    let changed =
+                        self.apply_suffix_plan(mark, scripthash, home, &val, plan, &mut batch)?;
+                    self.finish_unlink_batch(mark, batch)?;
+                    Ok(changed)
+                }
+            }
         })
     }
 
@@ -188,6 +339,7 @@ impl ScriptHashTable {
         scripthash: &[u8; 32],
         create_tx_fks: &[Fk],
         batch: &mut UnlinkBatch,
+        adjust: Option<&HistoryAdjust>,
     ) -> Result<bool, StoreError> {
         let mut remove = BTreeSet::new();
         for fk in create_tx_fks {
@@ -208,6 +360,17 @@ impl ScriptHashTable {
             return self.unlink_by_rewrite(scripthash, home, &val, &remove, batch);
         };
         let body = self.body_for(scripthash, super::KeyHome::from(home));
+        if self.extent_is_history(body, last_page)? {
+            let Some(adjust) = adjust else {
+                return Err(StoreError::Corrupt(SH_HISTORY_REPACK_NEEDS_DELTA));
+            };
+            // A full drop stays queued. Disconnect publishes it after the tip shrink.
+            return match self.history_suffix_plan(scripthash, home, &val, &remove, adjust)? {
+                SuffixPlan::Absent => Ok(false),
+                SuffixPlan::NotSuffix => Err(StoreError::Corrupt(SH_HISTORY_UNLINK_NOT_SUFFIX)),
+                plan => self.apply_suffix_plan(mark, scripthash, home, &val, plan, batch),
+            };
+        }
         match plan_extent_suffix(body, last_page, &remove)? {
             SuffixPlan::Absent => Ok(false),
             SuffixPlan::NotSuffix => self.unlink_by_rewrite(scripthash, home, &val, &remove, batch),
@@ -285,6 +448,9 @@ impl ScriptHashTable {
         batch: &mut UnlinkBatch,
     ) -> Result<bool, StoreError> {
         let body = self.body_for(scripthash, super::KeyHome::from(home));
+        if let ShHeadValue::Extent { last_page } = old {
+            self.refuse_history_repack(body, *last_page)?;
+        }
         let mut live = self.collect_entries_from(body, old)?;
         let before = live.len();
         live.retain(|fk| !remove.contains(&fk.0));
@@ -324,9 +490,10 @@ impl ScriptHashTable {
     pub fn finish_unlink_batch(
         &self,
         mark: &ShMarked<'_>,
-        batch: UnlinkBatch,
+        mut batch: UnlinkBatch,
     ) -> Result<(), StoreError> {
-        self.land_unlink_tails(mark, &batch.tails)?;
+        let tails = std::mem::take(&mut batch.tails);
+        self.land_unlink_tails(mark, tails)?;
         if batch.rewrites.is_empty() {
             return Ok(());
         }
@@ -334,14 +501,16 @@ impl ScriptHashTable {
     }
 
     /// Write the shorter last pages with one sync per body. No head changes and
-    /// no page is freed, so nothing here waits for another key. A crash before
-    /// the sync leaves `mark`, and the next open refuses the index.
+    /// no page is freed, so nothing here waits for another key. Any replaced
+    /// checkpoint pack is pushed to `retired_utxo` only after that body's tail
+    /// sync lands. A crash before the sync leaves `mark`, and the next open
+    /// refuses the index.
     fn land_unlink_tails(
         &self,
         mark: &ShMarked<'_>,
-        tails: &[DeferredTail],
+        tails: Vec<DeferredTail>,
     ) -> Result<(), StoreError> {
-        let mut by_body: BTreeMap<usize, Vec<&DeferredTail>> = BTreeMap::new();
+        let mut by_body: BTreeMap<usize, Vec<DeferredTail>> = BTreeMap::new();
         for tail in tails {
             let body = self.body_for(&tail.scripthash, super::KeyHome::from(tail.home));
             by_body
@@ -349,13 +518,13 @@ impl ScriptHashTable {
                 .or_default()
                 .push(tail);
         }
-        for group in by_body.values() {
+        for group in by_body.into_values() {
             let home = super::KeyHome::from(group[0].home);
             let body = self.body_for(&group[0].scripthash, home);
             let mut alloc = self.alloc_for(&group[0].scripthash, home).lock().unwrap();
             super::publish_bump(body, &alloc)?;
             let mut pages = body.batch();
-            for tail in group {
+            for tail in &group {
                 pages.overwrite(mark, tail.at, &tail.bytes[..])?;
                 note_readable(body, tail.at);
             }
@@ -363,6 +532,11 @@ impl ScriptHashTable {
             let removed = group.iter().map(|tail| tail.removed).sum();
             alloc.live_count = alloc.live_count.saturating_sub(removed);
             write_alloc_header(&pages, &alloc)?;
+            drop(alloc);
+            let retired: Vec<_> = group.into_iter().filter_map(|t| t.retire_pack).collect();
+            if !retired.is_empty() {
+                self.retired_utxo.lock().unwrap().extend(retired);
+            }
         }
         Ok(())
     }
@@ -623,7 +797,9 @@ impl ScriptHashTable {
     }
 
     /// Publish empty heads for `scripthash` only. Jobs for other keys stay queued.
-    #[cfg(debug_assertions)]
+    ///
+    /// `unlink_history` calls this. Disconnect does not: a full drop stays
+    /// queued until the tip shrink is durable.
     fn commit_deferred_for(&self, scripthash: &[u8; 32]) -> Result<(), StoreError> {
         let mine = {
             let mut q = self.pending_empty.lock().unwrap();
@@ -679,6 +855,9 @@ impl ScriptHashTable {
             }
         };
         let mut pages = job.pages_left.take().unwrap_or_default();
+        if self.unlinked_pages_are_history(body, &pages)? {
+            return self.retire_unlinked_history(job, body, pages);
+        }
         let alloc_mu = self.alloc_for(&job.scripthash, super::KeyHome::from(job.home));
         let mut alloc = alloc_mu.lock().unwrap();
         let mut links = body.batch();
@@ -697,6 +876,54 @@ impl ScriptHashTable {
             job.live_applied = true;
         }
         write_alloc_header(&links.sync()?, &alloc)
+    }
+
+    fn unlinked_pages_are_history(
+        &self,
+        body: &TableFile,
+        pages: &[(u8, u64)],
+    ) -> Result<bool, StoreError> {
+        for (class, off) in pages {
+            if *class != SH_PAGE_SLAB_CLASS {
+                continue;
+            }
+            let mut buf = [0u8; SH_PAGE_SIZE];
+            super::read_sh_page_bytes(body, *off, &mut buf)?;
+            if buf[SH_PAGE_OFF_VER] == SH_PAGE_HISTORY_VER {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
+    /// The head is already empty. Keep the history pages and the pack until
+    /// the reader epoch that saw them is empty, instead of tearing byte 0.
+    fn retire_unlinked_history(
+        &self,
+        job: &mut PendingEmpty,
+        body: &TableFile,
+        pages: Vec<(u8, u64)>,
+    ) -> Result<(), StoreError> {
+        let pack = self.checkpoint_slab_at(body, &job.old)?;
+        let alloc_mu = self.alloc_for(&job.scripthash, super::KeyHome::from(job.home));
+        let mut alloc = alloc_mu.lock().unwrap();
+        if !job.live_applied {
+            alloc.live_count = alloc.live_count.saturating_sub(job.removed);
+            job.live_applied = true;
+        }
+        let links = body.batch();
+        if let Err(e) = write_alloc_header(&links.sync()?, &alloc) {
+            job.pages_left = Some(pages);
+            return Err(e);
+        }
+        drop(alloc);
+        let body_id = std::ptr::from_ref(body) as usize;
+        if let Some(pack) = pack {
+            self.retired_utxo.lock().unwrap().push(pack);
+        }
+        self.enqueue_retired(body_id, false, &pages);
+        job.pages_left = Some(Vec::new());
+        Ok(())
     }
 
     /// Page offsets, read before any freelist write. A later free error
@@ -761,6 +988,7 @@ impl ScriptHashTable {
                 old_n,
                 creates,
                 removed,
+                history,
             } => {
                 let body = self.body_for(scripthash, super::KeyHome::from(home));
                 let alloc_mu = self.alloc_for(scripthash, super::KeyHome::from(home));
@@ -770,81 +998,155 @@ impl ScriptHashTable {
                     _ => boundary,
                 };
                 let extent_n = new_extent_n(base, old_n, boundary);
-                let creates = new_creates(creates, removed);
+                let creates = if history.is_some() {
+                    creates
+                } else {
+                    new_creates(creates, removed)
+                };
                 let pack = BoundaryPack {
                     base,
                     extent_n,
                     boundary,
                     creates,
+                    history,
                 };
                 let mut gaps = Vec::new();
-                let prepared = prepare_boundary(self, body, &mut alloc, &pack, &keep, &mut gaps)?;
+                let mut prepared =
+                    prepare_boundary(self, body, &mut alloc, &pack, &keep, &mut gaps)?;
+                let old_pack = self.checkpoint_slab_at(body, old)?;
+                carry_suffix_checkpoint(body, old_last, &keep, &drop_pages, &mut prepared)?;
+                let header = match prepared.extra.as_ref() {
+                    Some((_, bytes)) => bytes,
+                    None => &prepared.bytes,
+                };
+                let retire_pack = old_pack.filter(|_| sh_page_checkpoint_is_none(header));
                 if prepared.new_last == old_last && drop_pages.is_empty() {
+                    drop(alloc);
                     batch.tails.push(DeferredTail {
                         scripthash: *scripthash,
                         home,
                         at: prepared.at,
                         bytes: Box::new(prepared.bytes),
                         removed,
+                        retire_pack,
                     });
                     return Ok(true);
                 }
-                let new_head = Some(ShHeadValue::extent(prepared.new_last));
-                super::publish_bump(body, &alloc)?;
-                if boundary != old_last {
-                    let page = retired_head_page(&pack)?;
-                    self.commit_tail_page(
-                        mark,
-                        body,
-                        &mut alloc,
-                        scripthash,
-                        home,
-                        TailWrite {
-                            target: old_last,
-                            bytes: &page,
-                            new_head: None,
-                            head_page: old_last,
-                            removed: 0,
-                            _extra: None,
-                        },
-                    )?;
-                }
-                let extra = match prepared.extra {
-                    Some((off, bytes)) => {
-                        let mut page = body.batch();
-                        page.overwrite(mark, off, &bytes)?;
-                        Some(page.sync()?)
-                    }
-                    None => None,
-                };
-                let heads = self.commit_tail_page(
+                self.finish_suffix_rewrite(
                     mark,
                     body,
                     &mut alloc,
-                    scripthash,
-                    home,
-                    TailWrite {
-                        target: prepared.at,
-                        bytes: &prepared.bytes,
-                        new_head,
-                        head_page: old_last,
+                    SuffixRewriteCtx {
+                        scripthash,
+                        home,
+                        old_last,
+                        boundary,
                         removed,
-                        _extra: extra.as_ref(),
+                        is_history: history.is_some(),
+                        pack,
+                        prepared,
+                        drop_pages,
+                        gaps,
+                        retire_pack,
                     },
-                )?;
-                let mut links = body.batch();
-                for off in drop_pages {
-                    self.free_unnamed(&heads, &mut links, &mut alloc, SH_PAGE_SLAB_CLASS, off)?;
-                }
-                for (class, off) in gaps {
-                    self.free_slab(&mut links, &mut alloc, class, off)?;
-                }
-                write_alloc_header(&links.sync()?, &alloc)?;
-                drop(alloc);
-                Ok(true)
+                )
             }
             SuffixPlan::Absent | SuffixPlan::NotSuffix => Ok(false),
         }
+    }
+
+    fn finish_suffix_rewrite(
+        &self,
+        mark: &ShMarked<'_>,
+        body: &TableFile,
+        alloc: &mut AllocState,
+        ctx: SuffixRewriteCtx<'_>,
+    ) -> Result<bool, StoreError> {
+        let new_head = Some(ShHeadValue::extent(ctx.prepared.new_last));
+        super::publish_bump(body, alloc)?;
+        if ctx.boundary != ctx.old_last {
+            let page = retired_head_page(&ctx.pack)?;
+            self.commit_tail_page(
+                mark,
+                body,
+                alloc,
+                ctx.scripthash,
+                ctx.home,
+                TailWrite {
+                    target: ctx.old_last,
+                    bytes: &page,
+                    new_head: None,
+                    head_page: ctx.old_last,
+                    removed: 0,
+                    _extra: None,
+                },
+            )?;
+        }
+        let extra = match ctx.prepared.extra {
+            Some((off, bytes)) => {
+                let mut page = body.batch();
+                page.overwrite(mark, off, &bytes)?;
+                Some(page.sync()?)
+            }
+            None => None,
+        };
+        let _heads = self.commit_tail_page(
+            mark,
+            body,
+            alloc,
+            ctx.scripthash,
+            ctx.home,
+            TailWrite {
+                target: ctx.prepared.at,
+                bytes: &ctx.prepared.bytes,
+                new_head,
+                head_page: ctx.old_last,
+                removed: ctx.removed,
+                _extra: extra.as_ref(),
+            },
+        )?;
+        self.release_suffix_pages(
+            body,
+            alloc,
+            &ctx.drop_pages,
+            ctx.gaps,
+            ctx.is_history,
+            ctx.retire_pack,
+        )?;
+        Ok(true)
+    }
+
+    fn release_suffix_pages(
+        &self,
+        body: &TableFile,
+        alloc: &mut AllocState,
+        drop_pages: &[u64],
+        gaps: Vec<(u8, u64)>,
+        is_history: bool,
+        retire_pack: Option<super::RetiredUtxoSlab>,
+    ) -> Result<(), StoreError> {
+        let mut links = body.batch();
+        if !is_history {
+            for off in drop_pages {
+                self.free_slab(&mut links, alloc, SH_PAGE_SLAB_CLASS, *off)?;
+            }
+        }
+        for (class, off) in gaps {
+            self.free_slab(&mut links, alloc, class, off)?;
+        }
+        write_alloc_header(&links.sync()?, alloc)?;
+        if is_history {
+            let body_id = std::ptr::from_ref(body) as usize;
+            let dropped: Vec<(u8, u64)> = drop_pages
+                .iter()
+                .map(|off| (SH_PAGE_SLAB_CLASS, *off))
+                .collect();
+            self.enqueue_retired(body_id, false, &dropped);
+            if let Some(pack) = retire_pack {
+                self.retired_utxo.lock().unwrap().push(pack);
+            }
+        }
+        Ok(())
     }
 
     #[doc(hidden)]
@@ -884,18 +1186,6 @@ impl ScriptHashTable {
     ) -> Result<HeadsSynced, StoreError> {
         self.unlink_write_home(scripthash, home, val)?;
         self.sync_home(home, scripthash)
-    }
-
-    /// Free a page no durable head names any more.
-    fn free_unnamed(
-        &self,
-        _heads: &HeadsSynced,
-        links: &mut WriteBatch<'_>,
-        alloc: &mut AllocState,
-        class: u8,
-        off: u64,
-    ) -> Result<(), StoreError> {
-        self.free_slab(links, alloc, class, off)
     }
 
     /// Returns the batch that links the image page, for the header that names
@@ -1093,6 +1383,7 @@ pub struct BoundaryPack {
     pub extent_n: u32,
     pub boundary: u64,
     pub creates: u32,
+    pub history: Option<ShHistoryStats>,
 }
 
 #[doc(hidden)]
@@ -1114,9 +1405,154 @@ pub struct TailWrite<'a> {
 /// not an interior-link break.
 fn retired_head_page(pack: &BoundaryPack) -> Result<[u8; SH_PAGE_SIZE], StoreError> {
     let mut page = [0u8; SH_PAGE_SIZE];
-    sh_page_pack_extent_last_fks(&mut page, &[], pack.base, pack.extent_n, 0)?;
+    if let Some(stats) = &pack.history {
+        sh_page_pack_history_last_fks(&mut page, &[], pack.base, pack.extent_n, 0, stats)?;
+    } else {
+        sh_page_pack_extent_last_fks(&mut page, &[], pack.base, pack.extent_n, 0)?;
+    }
     sh_page_set_extent_creates(&mut page, pack.creates);
     Ok(page)
+}
+
+fn add_delta(into: &mut ShStatDelta, delta: &ShStatDelta) -> Result<(), StoreError> {
+    into.funded_txo_count = into
+        .funded_txo_count
+        .checked_add(delta.funded_txo_count)
+        .ok_or(StoreError::Corrupt("scripthash history stat overflow"))?;
+    into.funded_txo_sum = into
+        .funded_txo_sum
+        .checked_add(delta.funded_txo_sum)
+        .ok_or(StoreError::Corrupt("scripthash history stat overflow"))?;
+    into.spent_txo_count = into
+        .spent_txo_count
+        .checked_add(delta.spent_txo_count)
+        .ok_or(StoreError::Corrupt("scripthash history stat overflow"))?;
+    into.spent_txo_sum = into
+        .spent_txo_sum
+        .checked_add(delta.spent_txo_sum)
+        .ok_or(StoreError::Corrupt("scripthash history stat overflow"))?;
+    Ok(())
+}
+
+/// `ckpt_fk` stands in for block height. A removed fk at or below it is
+/// `h <= ckpt_height`: the new tail stays `NONE` and the pack waits for
+/// epoch reclaim. Every removed fk above it keeps the pack, and `ckpt_page`
+/// follows the page that still holds `ckpt_fk`.
+fn carry_suffix_checkpoint(
+    body: &TableFile,
+    old_last: u64,
+    keep: &[u64],
+    drop_pages: &[u64],
+    prepared: &mut PreparedTail,
+) -> Result<(), StoreError> {
+    let old = read_page(body, old_last)?;
+    if old[SH_PAGE_OFF_VER] != SH_PAGE_HISTORY_VER || sh_page_checkpoint_is_none(&old) {
+        return Ok(());
+    }
+    let ckpt_fk = u64::from_le_bytes(
+        old[SH_PAGE_OFF_UTXO_CKPT_FK..SH_PAGE_OFF_UTXO_CKPT_FK + 8]
+            .try_into()
+            .unwrap(),
+    );
+    let old_page = u64::from_le_bytes(
+        old[SH_PAGE_OFF_UTXO_CKPT_PAGE..SH_PAGE_OFF_UTXO_CKPT_PAGE + 8]
+            .try_into()
+            .unwrap(),
+    );
+    let min_removed = min_removed_fk(body, prepared.at, keep, drop_pages)?;
+    let Some(cut) = min_removed else {
+        return Ok(());
+    };
+    if cut <= ckpt_fk {
+        return Ok(());
+    }
+    let Some(page_word) = suffix_ckpt_page(ckpt_fk, old_page, keep, prepared)? else {
+        return Ok(());
+    };
+    let dest = new_last_page(prepared);
+    dest[SH_PAGE_OFF_UTXO_PACK8..SH_PAGE_HISTORY_HEADER_LEN]
+        .copy_from_slice(&old[SH_PAGE_OFF_UTXO_PACK8..SH_PAGE_HISTORY_HEADER_LEN]);
+    dest[SH_PAGE_OFF_UTXO_CKPT_PAGE..SH_PAGE_OFF_UTXO_CKPT_PAGE + 8]
+        .copy_from_slice(&page_word.to_le_bytes());
+    Ok(())
+}
+
+fn min_removed_fk(
+    body: &TableFile,
+    boundary: u64,
+    keep: &[u64],
+    drop_pages: &[u64],
+) -> Result<Option<u64>, StoreError> {
+    let mut min: Option<u64> = None;
+    let have: BTreeSet<u64> = keep.iter().copied().collect();
+    for fk in page_fks(&read_page(body, boundary)?)? {
+        if !have.contains(&fk.0) {
+            min = Some(min.map_or(fk.0, |cur| cur.min(fk.0)));
+        }
+    }
+    for off in drop_pages {
+        for fk in page_fks(&read_page(body, *off)?)? {
+            min = Some(min.map_or(fk.0, |cur| cur.min(fk.0)));
+        }
+    }
+    Ok(min)
+}
+
+fn range_holds(fks: &[u64], ckpt_fk: u64) -> bool {
+    match (fks.first(), fks.last()) {
+        (Some(&first), Some(&last)) => first <= ckpt_fk && ckpt_fk <= last,
+        _ => false,
+    }
+}
+
+fn suffix_ckpt_page(
+    ckpt_fk: u64,
+    old_page: u64,
+    keep: &[u64],
+    prepared: &PreparedTail,
+) -> Result<Option<u64>, StoreError> {
+    let rows: Vec<Fk> = keep.iter().copied().map(Fk).collect();
+    let chunks = sh_page_chunk_ranges_history(&rows)?;
+    let new_last = if chunks.len() == 2 {
+        let (start, end) = chunks[1];
+        &keep[start..end]
+    } else {
+        keep
+    };
+    if range_holds(new_last, ckpt_fk) {
+        return Ok(Some(0));
+    }
+    if chunks.len() == 2 {
+        let (start, end) = chunks[0];
+        if range_holds(&keep[start..end], ckpt_fk) {
+            return Ok(Some(prepared.at));
+        }
+    }
+    if old_page != 0 {
+        return Ok(Some(old_page));
+    }
+    Ok(None)
+}
+
+fn new_last_page(prepared: &mut PreparedTail) -> &mut [u8; SH_PAGE_SIZE] {
+    match prepared.extra.as_mut() {
+        Some((_, bytes)) => bytes,
+        None => &mut prepared.bytes,
+    }
+}
+
+fn pack_suffix_last(
+    page: &mut [u8; SH_PAGE_SIZE],
+    keep: &[u64],
+    pack: &BoundaryPack,
+) -> Result<(), StoreError> {
+    if let Some(stats) = &pack.history {
+        sh_page_pack_history_last_fks(page, keep, pack.base, pack.extent_n, 0, stats)?;
+    } else {
+        sh_page_pack_extent_last_fks(page, keep, pack.base, pack.extent_n, 0)?;
+    }
+    sh_page_set_extent_creates(page, pack.creates);
+    Ok(())
 }
 
 #[doc(hidden)]
@@ -1132,7 +1568,10 @@ pub fn prepare_boundary(
         return Err(StoreError::Corrupt("scripthash suffix keep is empty"));
     }
     let fks: Vec<Fk> = keep.iter().copied().map(Fk).collect();
-    let chunks = sh_page_chunk_ranges(&fks)?;
+    let chunks = match &pack.history {
+        Some(_) => sh_page_chunk_ranges_history(&fks)?,
+        None => sh_page_chunk_ranges(&fks)?,
+    };
     if chunks.len() > 2 {
         return Err(StoreError::Corrupt(
             "scripthash suffix keep exceeds two pages",
@@ -1140,8 +1579,7 @@ pub fn prepare_boundary(
     }
     if chunks.len() == 1 {
         let mut page = [0u8; SH_PAGE_SIZE];
-        sh_page_pack_extent_last_fks(&mut page, keep, pack.base, pack.extent_n, 0)?;
-        sh_page_set_extent_creates(&mut page, pack.creates);
+        pack_suffix_last(&mut page, keep, pack)?;
         return Ok(PreparedTail {
             at: pack.boundary,
             bytes: page,
@@ -1153,8 +1591,7 @@ pub fn prepare_boundary(
     let (s1, e1) = chunks[1];
     let tail_off = table.alloc_page(body, alloc, gaps)?;
     let mut tail = [0u8; SH_PAGE_SIZE];
-    sh_page_pack_extent_last_fks(&mut tail, &keep[s1..e1], pack.base, pack.extent_n, 0)?;
-    sh_page_set_extent_creates(&mut tail, pack.creates);
+    pack_suffix_last(&mut tail, &keep[s1..e1], pack)?;
     let mut mid = [0u8; SH_PAGE_SIZE];
     sh_page_pack_fks(&mut mid, &keep[s0..e0], tail_off)?;
     Ok(PreparedTail {
@@ -1195,13 +1632,85 @@ pub fn plan_extent_suffix(
     last_page: u64,
     remove: &BTreeSet<u64>,
 ) -> Result<SuffixPlan, StoreError> {
+    plan_history_suffix(body, last_page, remove, None)
+}
+
+pub(super) fn plan_history_suffix(
+    body: &TableFile,
+    last_page: u64,
+    remove: &BTreeSet<u64>,
+    adjust: Option<&HistoryAdjust>,
+) -> Result<SuffixPlan, StoreError> {
+    let mut plan = plan_extent_suffix_inner(body, last_page, remove, adjust.is_some())?;
+    let Some(adjust) = adjust else {
+        return Ok(plan);
+    };
+    let SuffixPlan::Rewrite {
+        creates,
+        removed,
+        history,
+        ..
+    } = &mut plan
+    else {
+        return Ok(plan);
+    };
+    let old = (*history).ok_or(StoreError::Corrupt(
+        "scripthash history unlink on a create-only extent",
+    ))?;
+    let removed_n = u32::try_from(*removed)
+        .map_err(|_| StoreError::Corrupt("scripthash history stat overflow"))?;
+    let drop_creates = adjust.dropped_creates.unwrap_or(removed_n);
+    if drop_creates > removed_n {
+        return Err(StoreError::Corrupt(SH_HISTORY_UNLINK_CREATES));
+    }
+    // The delta is one total for the whole request. A partial tail match
+    // would apply sums for rows that stay on the key.
+    if *removed != remove.len() as u64 {
+        return Err(StoreError::Corrupt(SH_HISTORY_UNLINK_DELTA_MISMATCH));
+    }
+    let mut next = sh_history_apply(&old, &adjust.delta)?;
+    next.tx_count = old
+        .tx_count
+        .checked_sub(removed_n)
+        .ok_or(StoreError::Corrupt("scripthash history stat overflow"))?;
+    *creates = creates
+        .checked_sub(drop_creates)
+        .ok_or(StoreError::Corrupt("scripthash history stat overflow"))?;
+    if u64::from(*creates) > u64::from(next.tx_count) {
+        return Err(StoreError::Corrupt(
+            "scripthash history create count exceeds the row list",
+        ));
+    }
+    *history = Some(next);
+    Ok(plan)
+}
+
+fn plan_extent_suffix_inner(
+    body: &TableFile,
+    last_page: u64,
+    remove: &BTreeSet<u64>,
+    keep_history: bool,
+) -> Result<SuffixPlan, StoreError> {
     if remove.is_empty() {
         return Ok(SuffixPlan::Absent);
     }
     let last = read_page(body, last_page)?;
-    let Some((base, old_n)) = sh_page_extent(sh_page_as_array(&last)?)? else {
+    let last_arr = sh_page_as_array(&last)?;
+    let Some((base, old_n)) = sh_page_extent(last_arr)? else {
         return Err(StoreError::Corrupt("scripthash extent last page not ver=2"));
     };
+    // A history tail's sums live only in its header. Repacking ver=2 would
+    // drop them, and this pass has no output-value delta to apply.
+    let old_stats = sh_page_history_stats(last_arr);
+    match (old_stats, keep_history) {
+        (Some(_), false) => return Err(StoreError::Corrupt(SH_HISTORY_REPACK_NEEDS_DELTA)),
+        (None, true) => {
+            return Err(StoreError::Corrupt(
+                "scripthash history unlink on a create-only extent",
+            ));
+        }
+        _ => {}
+    }
     let creates = sh_page_extent_creates(sh_page_as_array(&last)?);
     let mut off = last_page;
     let mut dropped_pages = Vec::new();
@@ -1258,6 +1767,7 @@ pub fn plan_extent_suffix(
                 old_n,
                 creates,
                 removed: found.len() as u64,
+                history: old_stats,
             });
         }
         dropped_pages.push(off);
@@ -1265,12 +1775,15 @@ pub fn plan_extent_suffix(
         if !more_below {
             return finish_dropped_page(
                 body,
-                base,
-                old_n,
-                creates,
-                off,
-                dropped_pages,
-                found.len() as u64,
+                DroppedTail {
+                    base,
+                    old_n,
+                    creates,
+                    off,
+                    dropped_pages,
+                    removed: found.len() as u64,
+                    history: old_stats,
+                },
             );
         }
         let Some(pred) = predecessor(body, base, old_n, off)? else {
@@ -1288,15 +1801,27 @@ pub fn plan_extent_suffix(
 }
 
 #[doc(hidden)]
-pub fn finish_dropped_page(
-    body: &TableFile,
-    base: u64,
-    old_n: u32,
-    creates: u32,
-    off: u64,
-    dropped_pages: Vec<u64>,
-    removed: u64,
-) -> Result<SuffixPlan, StoreError> {
+pub struct DroppedTail {
+    pub base: u64,
+    pub old_n: u32,
+    pub creates: u32,
+    pub off: u64,
+    pub dropped_pages: Vec<u64>,
+    pub removed: u64,
+    pub history: Option<ShHistoryStats>,
+}
+
+#[doc(hidden)]
+pub fn finish_dropped_page(body: &TableFile, tail: DroppedTail) -> Result<SuffixPlan, StoreError> {
+    let DroppedTail {
+        base,
+        old_n,
+        creates,
+        off,
+        dropped_pages,
+        removed,
+        history,
+    } = tail;
     let Some(pred) = predecessor(body, base, old_n, off)? else {
         return Ok(SuffixPlan::DropAll { removed });
     };
@@ -1315,6 +1840,7 @@ pub fn finish_dropped_page(
         old_n,
         creates,
         removed,
+        history,
     })
 }
 
@@ -1371,12 +1897,12 @@ pub fn predecessor(
 }
 
 /// The entries of a page that can sit on a live list: a current page
-/// version (`ver` 1 or 2) whose entries decode. `None` otherwise, as for a
+/// version (`ver` 1, 2, or 3) whose entries decode. `None` otherwise, as for a
 /// freed page: a page-aligned freelist link always puts 0 in `ver`.
 fn live_page_fks(bytes: &[u8; SH_PAGE_SIZE]) -> Option<Vec<Fk>> {
     if !matches!(
         bytes[SH_PAGE_OFF_VER],
-        SH_PAGE_DELTA_VER | SH_PAGE_EXTENT_VER
+        SH_PAGE_DELTA_VER | SH_PAGE_EXTENT_VER | SH_PAGE_HISTORY_VER
     ) {
         return None;
     }
