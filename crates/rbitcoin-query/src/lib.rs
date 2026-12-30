@@ -38,6 +38,8 @@ pub mod sh_builder;
 #[doc(hidden)]
 pub mod sh_degraded;
 #[doc(hidden)]
+pub mod sh_promote;
+#[doc(hidden)]
 pub mod soft_densify;
 #[doc(hidden)]
 pub mod sp_tweaks;
@@ -777,6 +779,10 @@ pub struct Query {
     /// Re-seed, compaction, checkpoint-page repair, and extent-repack jobs.
     /// Connect and queries only enqueue.
     pub utxo_ckpt: utxo_ckpt::UtxoCkptQueue,
+    /// Number of `ver=2` megakeys promoted to `ver=3` since open.
+    pub sh_promote_keys_promoted: AtomicU64,
+    /// Wakeup latch for [`sh_promote::spawn_sh_promote_supervisor`].
+    pub sh_promote_trigger: sh_promote::ShPromoteTrigger,
     /// 0 = off. SH joins, paged history reads, and streaming history walks
     /// whose creates or accumulated decoded outputs pass this hold
     /// [`Self::heavy_sh_join`] for the rest of the read.
@@ -1293,6 +1299,8 @@ impl Query {
             utxo_track_max: AtomicU32::new(rbitcoin_store::scripthash::SH_UTXO_TRACK_MAX_DEFAULT),
             history_repack_tail_pages: AtomicU32::new(utxo_ckpt::SH_HISTORY_REPACK_TAIL_PAGES),
             utxo_ckpt: utxo_ckpt::UtxoCkptQueue::default(),
+            sh_promote_keys_promoted: AtomicU64::new(0),
+            sh_promote_trigger: sh_promote::ShPromoteTrigger::new_pending(),
             heavy_sh_creates: AtomicU32::new(DEFAULT_HEAVY_SH_CREATES),
             api_read_budget: std::sync::Mutex::new(ApiReadBudget::new(
                 tokio::sync::Semaphore::MAX_PERMITS,
@@ -3679,6 +3687,20 @@ impl Query {
 
     pub fn history_repack_tail_pages(&self) -> u32 {
         self.history_repack_tail_pages.load(AtomicOrdering::Relaxed)
+    }
+
+    #[doc(hidden)]
+    pub fn sh_promote_keys_promoted(&self) -> u64 {
+        self.sh_promote_keys_promoted.load(AtomicOrdering::Relaxed)
+    }
+
+    /// Arm the background `ver=2 -> ver=3` promotion supervisor.
+    pub fn request_sh_promote(&self) {
+        self.sh_promote_trigger.request();
+    }
+
+    pub(crate) fn wake_sh_promote(&self) {
+        self.sh_promote_trigger.wake();
     }
 
     pub fn set_heavy_sh_creates(&self, n: u32) {

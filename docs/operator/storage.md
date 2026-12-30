@@ -166,6 +166,8 @@ An older `store/meta` either rewrites `meta` (payload-only) or **refuses** with 
 
 Schema 32 adds `ver=3` scripthash history pages (88 B header with `utxo_ckpt_page`) and `store/scripthash.utxo` side-file slabs for large UTXO checkpoints. No Class A rewrite is needed; meta **31** is rewritten to 32 before anything else is written.
 
+On first startup with `--sh-index` (and automatically after IBD finalize or a rebuild), the node runs a single-phase background promotion pass (`rbtc-sh-promote`) that upgrades existing `ver=2` megakeys (`>= 257` creates) to `ver=3` one key at a time. Each key reads only its own `create_fks` list, outputs, and `spenders_create` slots (no full-chain scans across non-megakey transactions), holds only one key in RAM (`8 B/row` final accumulator, with transient `16 B/row` sort marks plus the key's `create_fks` list during collection), and builds the initial UTXO checkpoint pack in the same pass. No extra flag is required. Tip follow, RPC, Electrum, and Esplora keep serving throughout; progress persists per key so stopping mid-pass resumes immediately on the next startup by skipping already-promoted keys. Schema 31 (v0.11) binaries refuse schema 32, so the upgrade is one-way.
+
 Schema 31 added page-guard marks under `store/guard/` and changed no table. Meta **30** is rewritten to 32 before anything else is written.
 
 Meta **below 29** is rewritten to 29 before the spend delta adopts `spent.body`, and to 32 only after that adoption. A kill before the second rewrite opens again and adopts again. After it, a 31 binary refuses the directory.

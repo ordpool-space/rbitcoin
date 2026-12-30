@@ -453,6 +453,7 @@ fn write_phase_inner(
         spindle_mark("ann-end");
         if let Some(token) = pending_token {
             query.store().clear_spend_annotate_pending(token);
+            query.wake_sh_promote();
         }
         if let Some(tip) = query.tip_height() {
             query.store().note_spend_snapshot(tip.0);
@@ -607,6 +608,7 @@ fn finish_post_commit_hashes_checked(
             .is_some_and(|&(h, _)| query.tip_height().is_some_and(|tip| h >= tip.0));
         if all_active && contiguous && covers_start && covers_tip {
             query.store().clear_spend_annotate_pending(pending_token);
+            query.wake_sh_promote();
         }
     }
     Ok(all_active)
@@ -745,6 +747,7 @@ pub fn annotate_pending_spends(query: &Query) -> Result<(), ConfirmError> {
         }
     }
     query.store().clear_spend_annotate_pending(token);
+    query.wake_sh_promote();
     Ok(())
 }
 

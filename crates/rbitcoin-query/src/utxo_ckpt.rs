@@ -34,6 +34,24 @@ pub enum UtxoCkptOp {
     RepackExtent,
 }
 
+enum CkptJobResult {
+    Done,
+    Defer,
+}
+
+enum PinCheck {
+    Hold,
+    Stale,
+    Defer,
+}
+
+struct CompactInput {
+    stamp_fk: u64,
+    stamp_rows: u32,
+    tail: Option<Vec<Fk>>,
+    pack: Vec<Fk>,
+}
+
 struct PendingCkpt<'a> {
     fks: &'a [u64],
     ckpt_fk: u64,
@@ -105,6 +123,16 @@ impl UtxoCkptQueue {
         let job = inner.jobs.pop_front()?;
         inner.seen.remove(&(job.0, op_tag(job.1)));
         Some(job)
+    }
+
+    /// Re-insert a just-popped deferred job at the front without dropping it
+    /// even if other producers filled the queue cap in the meantime.
+    fn requeue_front(&self, key: &[u8; 32], op: UtxoCkptOp) {
+        let mut inner = self.inner.lock().unwrap();
+        let tag = (*key, op_tag(op));
+        if inner.seen.insert(tag) {
+            inner.jobs.push_front((*key, op));
+        }
     }
 
     /// Block a new job and wait until the current one returns.
@@ -179,8 +207,15 @@ impl Query {
     /// rebuild holds the worker. The Class A walk does not hold the appender.
     #[doc(hidden)]
     pub fn run_utxo_ckpt_once(&self) -> Result<bool, QueryError> {
+        self.run_utxo_ckpt_once_until(&AtomicBool::new(false))
+    }
+
+    /// Like [`Self::run_utxo_ckpt_once`], passing `stop` into long Class A
+    /// walks so shutdown and rebuild drain return promptly.
+    #[doc(hidden)]
+    pub fn run_utxo_ckpt_once_until(&self, stop: &AtomicBool) -> Result<bool, QueryError> {
         let _exec = self.utxo_ckpt.exec.lock().unwrap();
-        if self.utxo_ckpt.pause.load(Ordering::Acquire) {
+        if self.utxo_ckpt.pause.load(Ordering::Acquire) || stop.load(Ordering::Relaxed) {
             return Ok(false);
         }
         // Rebuild drains readers before it takes `exec` and the appender.
@@ -193,15 +228,30 @@ impl Query {
             return Ok(false);
         };
         let result = match op {
-            UtxoCkptOp::Reseed => self.reseed_utxo_key(&key),
-            UtxoCkptOp::Compact => self.compact_utxo_key(&key),
-            UtxoCkptOp::RepairCkptPage => self.repair_ckpt_page_key(&key),
-            UtxoCkptOp::RepackExtent => self.repack_history_extent_key(&key),
+            UtxoCkptOp::Reseed => self.reseed_utxo_key(&key, stop),
+            UtxoCkptOp::Compact => self.compact_utxo_key(&key, stop),
+            UtxoCkptOp::RepairCkptPage => self
+                .repair_ckpt_page_key(&key)
+                .map(|()| CkptJobResult::Done),
+            UtxoCkptOp::RepackExtent => self
+                .repack_history_extent_key(&key)
+                .map(|()| CkptJobResult::Done),
         };
+        if matches!(result, Ok(CkptJobResult::Defer)) {
+            self.utxo_ckpt.requeue_front(&key, op);
+        }
         drop(_reader);
-        result?;
+        let outcome = result?;
         self.finish_utxo_slab_retirement()?;
-        Ok(true)
+        Ok(matches!(outcome, CkptJobResult::Done))
+    }
+
+    fn utxo_ckpt_cancelled(&self, stop: &AtomicBool) -> bool {
+        stop.load(Ordering::Relaxed) || self.utxo_ckpt.pause.load(Ordering::Acquire)
+    }
+
+    fn utxo_can_read_spends(&self, pin: u32) -> bool {
+        self.spend_index_enabled() && self.store.spend_annotate_pending().is_none_or(|h| h > pin)
     }
 
     fn utxo_worker_pin(&self) -> Option<u32> {
@@ -211,18 +261,22 @@ impl Query {
     }
 
     /// Unspent create fks at or below `pin`, plus the history fk and row
-    /// count the stamp records. No appender.
+    /// count the stamp records. No appender. Returns `Ok(None)` if cancelled.
     fn reseed_unspent_at(
         &self,
         key: &[u8; 32],
         pin: u32,
-    ) -> Result<(Vec<u64>, u64, u32), QueryError> {
+        stop: &AtomicBool,
+    ) -> Result<Option<(Vec<u64>, u64, u32)>, QueryError> {
         let fks = self.sh_create_fks(key)?;
         let heights = self.store.tx_height_get_batch(&fks)?;
         let mut kept = Vec::new();
         let mut ckpt_fk = 0u64;
         let mut rows = 0u32;
-        for (fk, height) in fks.iter().zip(heights) {
+        for (i, (fk, height)) in fks.iter().zip(heights).enumerate() {
+            if i & 63 == 0 && self.utxo_ckpt_cancelled(stop) {
+                return Ok(None);
+            }
             let Some(height) = height else {
                 continue;
             };
@@ -236,7 +290,7 @@ impl Query {
             }
             kept.push(fk.0);
         }
-        Ok((kept, ckpt_fk, rows))
+        Ok(Some((kept, ckpt_fk, rows)))
     }
 
     pub(crate) fn output_unspent_for_key(
@@ -263,32 +317,43 @@ impl Query {
         Ok(false)
     }
 
-    fn reseed_utxo_key(&self, key: &[u8; 32]) -> Result<(), QueryError> {
+    fn reseed_utxo_key(
+        &self,
+        key: &[u8; 32],
+        stop: &AtomicBool,
+    ) -> Result<CkptJobResult, QueryError> {
         let gen = self.disconnect_gen.load(Ordering::Acquire);
         let Some(pin) = self.utxo_worker_pin() else {
-            return Ok(());
+            return Ok(CkptJobResult::Done);
         };
+        if !self.utxo_can_read_spends(pin) {
+            return Ok(CkptJobResult::Defer);
+        }
         let before = self
             .header_at_height(Height(pin))?
             .map(|(_, header)| header.hash);
-        let (fks, ckpt_fk, rows) = self.reseed_unspent_at(key, pin)?;
+        let Some((fks, ckpt_fk, rows)) = self.reseed_unspent_at(key, pin, stop)? else {
+            return Ok(CkptJobResult::Defer);
+        };
         let slot = {
             let _appender = self.sh.appender.lock().unwrap();
-            if !self.reseed_pin_holds(key, pin, gen, before)? {
-                return Ok(());
+            match self.reseed_pin_holds(key, pin, gen, before)? {
+                PinCheck::Hold => self.reserve_pack_or_degrade(key, &fks)?,
+                PinCheck::Defer => return Ok(CkptJobResult::Defer),
+                PinCheck::Stale => return Ok(CkptJobResult::Done),
             }
-            self.reserve_pack_or_degrade(key, &fks)?
         };
         if let Some(slot) = &slot {
             self.write_pack_or_degrade(key, slot, &fks)?;
         }
-        {
+        let outcome = {
             let _appender = self.sh.appender.lock().unwrap();
-            let keep = self.recheck_pack_keep(
+            let check = self.recheck_pin_check(
                 key,
                 slot.as_ref(),
                 self.reseed_pin_holds(key, pin, gen, before),
             )?;
+            let keep = matches!(check, PinCheck::Hold);
             self.finish_reserved_pack(
                 key,
                 PendingCkpt {
@@ -300,8 +365,13 @@ impl Query {
                 },
                 keep,
             )?;
-        }
-        Ok(())
+            if matches!(check, PinCheck::Defer) {
+                CkptJobResult::Defer
+            } else {
+                CkptJobResult::Done
+            }
+        };
+        Ok(outcome)
     }
 
     /// Stamp a reserved pack. The caller holds `sh.appender`. The page walk
@@ -408,28 +478,32 @@ impl Query {
     fn compact_candidates(
         &self,
         key: &[u8; 32],
-        stamp_fk: u64,
-        stamp_rows: u32,
-        tail: Option<Vec<Fk>>,
-        pack: Vec<Fk>,
+        input: CompactInput,
         pin: u32,
-    ) -> Result<(Vec<u64>, u64, u32), QueryError> {
-        let Some(tail) = tail else {
-            return self.reseed_unspent_at(key, pin);
+        stop: &AtomicBool,
+    ) -> Result<Option<(Vec<u64>, u64, u32)>, QueryError> {
+        let Some(tail) = input.tail else {
+            return self.reseed_unspent_at(key, pin, stop);
         };
         let mut kept = Vec::new();
-        for fk in pack {
-            if fk.0 > stamp_fk {
+        for (i, fk) in input.pack.into_iter().enumerate() {
+            if i & 63 == 0 && self.utxo_ckpt_cancelled(stop) {
+                return Ok(None);
+            }
+            if fk.0 > input.stamp_fk {
                 continue;
             }
             if self.output_unspent_for_key(key, fk, pin)? {
                 kept.push(fk.0);
             }
         }
-        let mut ckpt_fk = stamp_fk;
-        let mut rows = stamp_rows;
+        let mut ckpt_fk = input.stamp_fk;
+        let mut rows = input.stamp_rows;
         let heights = self.store.tx_height_get_batch(&tail)?;
-        for (fk, height) in tail.iter().zip(heights) {
+        for (i, (fk, height)) in tail.iter().zip(heights).enumerate() {
+            if i & 63 == 0 && self.utxo_ckpt_cancelled(stop) {
+                return Ok(None);
+            }
             let Some(height) = height else {
                 continue;
             };
@@ -444,10 +518,14 @@ impl Query {
         }
         kept.sort_unstable();
         kept.dedup();
-        Ok((kept, ckpt_fk, rows))
+        Ok(Some((kept, ckpt_fk, rows)))
     }
 
-    fn compact_utxo_key(&self, key: &[u8; 32]) -> Result<(), QueryError> {
+    fn compact_utxo_key(
+        &self,
+        key: &[u8; 32],
+        stop: &AtomicBool,
+    ) -> Result<CkptJobResult, QueryError> {
         let gen = self.disconnect_gen.load(Ordering::Acquire);
         let tip = self.tip_height();
         let tip_hash = match tip {
@@ -457,8 +535,11 @@ impl Query {
             None => None,
         };
         let Some(pin) = self.compact_cutoff(key)? else {
-            return Ok(());
+            return Ok(CkptJobResult::Done);
         };
+        if !self.utxo_can_read_spends(pin) {
+            return Ok(CkptJobResult::Defer);
+        }
         let copied = self.read_stable_sh_publish(|q| {
             let stamp = q.store.scripthash.utxo_ckpt_stamp(key)?;
             if stamp.height == u32::MAX || pin <= stamp.height {
@@ -475,7 +556,7 @@ impl Query {
             Ok(Some((stamp, tail, stale_page)))
         })?;
         let Some((stamp, tail, stale_page)) = copied else {
-            return Ok(());
+            return Ok(CkptJobResult::Done);
         };
         if stale_page {
             self.utxo_ckpt.try_push(key, UtxoCkptOp::RepairCkptPage);
@@ -490,25 +571,39 @@ impl Query {
             .store
             .scripthash
             .read_utxo_pack_word(key, stamp.pack8, stamp.len)?;
-        let (fks, ckpt_fk, rows) =
-            self.compact_candidates(key, stamp.fk, stamp.rows, tail, pack, pin)?;
+        let Some((fks, ckpt_fk, rows)) = self.compact_candidates(
+            key,
+            CompactInput {
+                stamp_fk: stamp.fk,
+                stamp_rows: stamp.rows,
+                tail,
+                pack,
+            },
+            pin,
+            stop,
+        )?
+        else {
+            return Ok(CkptJobResult::Defer);
+        };
         let slot = {
             let _appender = self.sh.appender.lock().unwrap();
-            if !self.compact_pin_holds(key, pin, gen, before)? {
-                return Ok(());
+            match self.compact_pin_holds(key, pin, gen, before)? {
+                PinCheck::Hold => self.reserve_pack_or_degrade(key, &fks)?,
+                PinCheck::Defer => return Ok(CkptJobResult::Defer),
+                PinCheck::Stale => return Ok(CkptJobResult::Done),
             }
-            self.reserve_pack_or_degrade(key, &fks)?
         };
         if let Some(slot) = &slot {
             self.write_pack_or_degrade(key, slot, &fks)?;
         }
-        {
+        let outcome = {
             let _appender = self.sh.appender.lock().unwrap();
-            let keep = self.recheck_pack_keep(
+            let check = self.recheck_pin_check(
                 key,
                 slot.as_ref(),
                 self.compact_pin_holds(key, pin, gen, before),
             )?;
+            let keep = matches!(check, PinCheck::Hold);
             self.finish_reserved_pack(
                 key,
                 PendingCkpt {
@@ -520,8 +615,13 @@ impl Query {
                 },
                 keep,
             )?;
-        }
-        Ok(())
+            if matches!(check, PinCheck::Defer) {
+                CkptJobResult::Defer
+            } else {
+                CkptJobResult::Done
+            }
+        };
+        Ok(outcome)
     }
 
     /// Point `ckpt_page` at the page that holds `ckpt_fk`. Writes no pack bytes.
@@ -648,28 +748,39 @@ impl Query {
         pin: u32,
         gen: u64,
         before: Option<[u8; 32]>,
-    ) -> Result<bool, QueryError> {
+    ) -> Result<PinCheck, QueryError> {
         if self.sh_degraded() || self.disconnect_gen.load(Ordering::Acquire) != gen {
-            return Ok(false);
+            return Ok(PinCheck::Stale);
+        }
+        if !self.utxo_can_read_spends(pin) {
+            return Ok(PinCheck::Defer);
         }
         if before.is_none() {
-            return Ok(false);
+            return Ok(PinCheck::Stale);
         }
         let after = self
             .header_at_height(Height(pin))?
             .map(|(_, header)| header.hash);
         if before != after {
-            return Ok(false);
+            return Ok(PinCheck::Stale);
         }
         let Some(through) = self.sh_indexed_through_height() else {
-            return Ok(false);
+            return Ok(PinCheck::Stale);
         };
         if through < pin {
-            return Ok(false);
+            return Ok(PinCheck::Stale);
         }
-        self.store
-            .scripthash
-            .utxo_reseed_ready(key, self.utxo_track_max())
+        Ok(
+            if self
+                .store
+                .scripthash
+                .utxo_reseed_ready(key, self.utxo_track_max())?
+            {
+                PinCheck::Hold
+            } else {
+                PinCheck::Stale
+            },
+        )
     }
 
     /// The pin header is unchanged and the key still wants a pack.
@@ -679,18 +790,21 @@ impl Query {
         pin: u32,
         gen: u64,
         before: Option<[u8; 32]>,
-    ) -> Result<bool, QueryError> {
+    ) -> Result<PinCheck, QueryError> {
         if self.sh_degraded() || self.disconnect_gen.load(Ordering::Acquire) != gen {
-            return Ok(false);
+            return Ok(PinCheck::Stale);
+        }
+        if !self.utxo_can_read_spends(pin) {
+            return Ok(PinCheck::Defer);
         }
         let after = self
             .header_at_height(Height(pin))?
             .map(|(_, header)| header.hash);
         if before != after {
-            return Ok(false);
+            return Ok(PinCheck::Stale);
         }
         let Some(stats) = self.store.scripthash.history_stats(key)? else {
-            return Ok(false);
+            return Ok(PinCheck::Stale);
         };
         let live = stats.funded_txo_count.saturating_sub(stats.spent_txo_count);
         if !rbitcoin_store::scripthash::utxo_track_keeps_pack(
@@ -699,9 +813,13 @@ impl Query {
             stats.tx_count,
             self.utxo_track_max(),
         ) {
-            return Ok(false);
+            return Ok(PinCheck::Stale);
         }
-        Ok(pin > self.store.scripthash.utxo_ckpt_height(key)?)
+        Ok(if pin > self.store.scripthash.utxo_ckpt_height(key)? {
+            PinCheck::Hold
+        } else {
+            PinCheck::Stale
+        })
     }
 
     fn reserve_pack_or_degrade(
@@ -733,14 +851,14 @@ impl Query {
     }
 
     /// `still` ran under the appender the caller is holding.
-    fn recheck_pack_keep(
+    fn recheck_pin_check(
         &self,
         key: &[u8; 32],
         slot: Option<&rbitcoin_store::scripthash::ReservedUtxo>,
-        still: Result<bool, QueryError>,
-    ) -> Result<bool, QueryError> {
+        still: Result<PinCheck, QueryError>,
+    ) -> Result<PinCheck, QueryError> {
         match still {
-            Ok(keep) => Ok(keep),
+            Ok(check) => Ok(check),
             Err(e) => {
                 self.degrade_reserved_utxo(key, slot, &format!("scripthash utxo recheck: {e}"))?;
                 Err(e)
@@ -805,7 +923,7 @@ impl Query {
 /// Background drain. Stops when `stop` is set, between jobs.
 pub fn utxo_ckpt_worker(query: &Query, stop: &AtomicBool) {
     while !stop.load(Ordering::Relaxed) {
-        match query.run_utxo_ckpt_once() {
+        match query.run_utxo_ckpt_once_until(stop) {
             Ok(true) => {}
             Ok(false) => std::thread::sleep(Duration::from_millis(50)),
             Err(e) => {

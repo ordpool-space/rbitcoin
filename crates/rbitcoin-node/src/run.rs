@@ -1029,6 +1029,12 @@ pub async fn run_p2p(config: NodeConfig) -> Result<(), NodeError> {
             Arc::clone(&shutdown.flag),
         )
     });
+    let sh_promote = config.shindex.then(|| {
+        rbitcoin_query::sh_promote::spawn_sh_promote_supervisor(
+            Arc::clone(&node.hub.query),
+            Arc::clone(&shutdown.flag),
+        )
+    });
     let sh_utxo_ckpt = config.shindex.then(|| {
         rbitcoin_query::utxo_ckpt::spawn_utxo_ckpt_worker(
             Arc::clone(&node.hub.query),
@@ -2045,6 +2051,9 @@ pub async fn run_p2p(config: NodeConfig) -> Result<(), NodeError> {
         step = Instant::now();
         took
     };
+    if let Some(h) = sh_promote {
+        let _ = h.join();
+    }
     if let Some(h) = sh_utxo_ckpt {
         let _ = h.join();
     }

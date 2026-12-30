@@ -894,6 +894,7 @@ impl ShRebuild<'_> {
             "scripthash index: rebuild done in {:?}; address routes serve again",
             self.t0.elapsed()
         );
+        q.request_sh_promote();
         Ok(())
     }
 }

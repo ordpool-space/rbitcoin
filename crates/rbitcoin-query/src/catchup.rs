@@ -406,6 +406,7 @@ impl Query {
             // The rebuild finished; a crash before this wipes and rebuilds again.
             rbitcoin_store::scripthash::clear_sh_rebuild(self.store.path())?;
         }
+        self.request_sh_promote();
         Ok(n)
     }
 

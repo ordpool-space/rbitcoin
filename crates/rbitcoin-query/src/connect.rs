@@ -1378,6 +1378,7 @@ impl Query {
         drop(self.bf_wb.wake.lock().unwrap_or_else(|e| e.into_inner()));
         self.bf_wb.wake_cv.notify_all();
         self.wake_sh_supervisor();
+        self.wake_sh_promote();
     }
 
     /// Last height durable apply is allowed to run (`None` until first release).
@@ -1686,12 +1687,15 @@ impl Query {
         sh: &[u8; 32],
         through_height: u32,
     ) -> Result<(), QueryError> {
-        if !self.spend_index_enabled()
-            || self
-                .store
-                .spend_annotate_pending()
-                .is_some_and(|h| h <= through_height)
+        if !self.spend_index_enabled() {
+            return Ok(());
+        }
+        if self
+            .store
+            .spend_annotate_pending()
+            .is_some_and(|h| h <= through_height)
         {
+            self.request_sh_promote();
             return Ok(());
         }
         if self.store.scripthash.history_stats(sh)?.is_some() {
@@ -1787,7 +1791,7 @@ impl Query {
         Ok(Some((fks, creates, stats)))
     }
 
-    fn active_spender_through(
+    pub(crate) fn active_spender_through(
         &self,
         create_fk: Fk,
         vout: u32,
