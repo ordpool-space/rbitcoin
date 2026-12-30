@@ -1897,6 +1897,15 @@ async fn utxo_and_stats_above_the_cap_answer_from_the_spend_index() {
     }
     let stats: Value = serde_json::from_str(&read[2].1).unwrap();
     assert_eq!(stats["mempool_stats"]["funded_txo_count"], 1, "{stats}");
+    // Kept totals answer the chain half and leave the shared join empty.
+    // Without the tx index the mempool half reads the confirmed coins itself.
+    q.set_sh_totals(true);
+    while q.sh_totals_seed_next(Default::default(), &mut NoPace).unwrap().is_some() {}
+    assert!(!q.sh_totals.snapshot().records.is_empty(), "kept");
+    q.set_tx_index(false);
+    for (p, (st, body)) in routes.iter().zip(&read).skip(2) {
+        assert_eq!(http_get(at, p).await, (*st, body.clone()), "{p} kept totals, no tx index");
+    }
     handle.shutdown().await;
     let _ = std::fs::remove_dir_all(&dir);
 }
