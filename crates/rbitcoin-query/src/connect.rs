@@ -26,7 +26,7 @@ pub fn index_sh_ram_head(head: &mut HashMap<[u8; 32], Vec<Fk>>, job: &ShPendingJ
     }
 }
 
-struct ShPublishGuard<'a>(&'a std::sync::atomic::AtomicU64);
+pub(crate) struct ShPublishGuard<'a>(&'a std::sync::atomic::AtomicU64);
 
 impl<'a> ShPublishGuard<'a> {
     fn enter(seq: &'a std::sync::atomic::AtomicU64) -> Self {
@@ -41,6 +41,94 @@ impl Drop for ShPublishGuard<'_> {
         std::sync::atomic::fence(Ordering::Release);
         self.0.fetch_add(1, Ordering::Release);
     }
+}
+
+impl Query {
+    /// Odd `publish_seq` for one header write. Drop turns it even again.
+    pub(crate) fn enter_sh_publish(&self) -> ShPublishGuard<'_> {
+        ShPublishGuard::enter(&self.sh.publish_seq)
+    }
+}
+
+/// Outputs removed from one scripthash on disconnect, plus spends of a history key.
+#[derive(Default)]
+struct UnlinkAcc {
+    fks: Vec<Fk>,
+    /// Transaction fks that pay this script in the disconnected block.
+    pays: Vec<u64>,
+    funded_n: i64,
+    funded_sum: i64,
+    spent_n: i64,
+    spent_sum: i64,
+}
+
+/// One history key's rows in a single connected block.
+#[derive(Default)]
+struct HistoryBlock {
+    rows: std::collections::BTreeMap<u64, bool>,
+    funded_n: i64,
+    funded_sum: i64,
+    spent_n: i64,
+    spent_sum: i64,
+}
+
+fn note_history_fund(row: &mut HistoryBlock, fk: Fk, value: u64) -> Result<(), StoreError> {
+    row.rows.insert(fk.0, true);
+    row.funded_n = row
+        .funded_n
+        .checked_add(1)
+        .ok_or(StoreError::Corrupt("scripthash history stat overflow"))?;
+    let value = i64::try_from(value).map_err(|_| StoreError::Corrupt("output value too large"))?;
+    row.funded_sum = row
+        .funded_sum
+        .checked_add(value)
+        .ok_or(StoreError::Corrupt("scripthash history stat overflow"))?;
+    Ok(())
+}
+
+fn note_history_spend(row: &mut HistoryBlock, fk: Fk, value: u64) -> Result<(), StoreError> {
+    row.rows.entry(fk.0).or_insert(false);
+    row.spent_n = row
+        .spent_n
+        .checked_add(1)
+        .ok_or(StoreError::Corrupt("scripthash history stat overflow"))?;
+    let value = i64::try_from(value).map_err(|_| StoreError::Corrupt("output value too large"))?;
+    row.spent_sum = row
+        .spent_sum
+        .checked_add(value)
+        .ok_or(StoreError::Corrupt("scripthash history stat overflow"))?;
+    Ok(())
+}
+
+fn build_unlink_groups(
+    by_sh: HashMap<[u8; 32], UnlinkAcc>,
+) -> Vec<rbitcoin_store::scripthash::unlink::ShUnlinkGroup> {
+    let mut groups = Vec::with_capacity(by_sh.len());
+    for (sh, acc) in by_sh {
+        let mut fks = acc.fks;
+        fks.sort_by_key(|fk| fk.0);
+        fks.dedup();
+        let mut pays = acc.pays;
+        pays.sort_unstable();
+        pays.dedup();
+        let pay_rows = fks
+            .iter()
+            .filter(|fk| pays.binary_search(&fk.0).is_ok())
+            .count() as u32;
+        let dropped = (pay_rows != fks.len() as u32).then_some(pay_rows);
+        groups.push((
+            sh,
+            fks,
+            rbitcoin_store::scripthash_pages::ShStatDelta {
+                funded_txo_count: acc.funded_n,
+                funded_txo_sum: acc.funded_sum,
+                spent_txo_count: acc.spent_n,
+                spent_txo_sum: acc.spent_sum,
+            },
+            dropped,
+        ));
+    }
+    groups
 }
 
 /// A pending scripthash job at `from` or above is dropped on a reorg.
@@ -1475,34 +1563,41 @@ impl Query {
     /// returned for the write-behind loop to requeue and halt on.
     #[doc(hidden)]
     pub fn apply_sh_job_inner(&self, job: &ShPendingJob) -> Result<bool, QueryError> {
-        let _appender = self.sh.appender.lock().unwrap();
-        if !self.enqueues_sh_writebehind() {
-            return Ok(false);
+        let appended = {
+            let _appender = self.sh.appender.lock().unwrap();
+            if !self.enqueues_sh_writebehind() {
+                return Ok(false);
+            }
+            if self
+                .sh_indexed_through_height()
+                .is_some_and(|t| job.height.0 <= t)
+            {
+                return Ok(false);
+            }
+            if self.store.confirmed.get(job.height)? != Some(job.header_fk) {
+                return Ok(false);
+            }
+            self.append_sh_job(job)
+        };
+        // Reclaim takes the appender itself. An error marks the index degraded
+        // and still settles the job, so a freelist I/O fault does not stop the node.
+        if appended.is_ok() {
+            if let Err(e) = self.finish_utxo_slab_retirement() {
+                self.mark_sh_degraded(&format!(
+                    "scripthash apply at height {} retire pages: {e}",
+                    job.height.0
+                ));
+            }
         }
-        if self
-            .sh_indexed_through_height()
-            .is_some_and(|t| job.height.0 <= t)
-        {
-            return Ok(false);
-        }
-        if self.store.confirmed.get(job.height)? != Some(job.header_fk) {
-            return Ok(false);
-        }
-
-        let r = self.append_sh_job(job);
-        self.settle_sh_apply(job.height, r)
+        self.settle_sh_apply(job.height, appended)
     }
 
-    /// The scripthash half of a write-behind job: append the creates, move the
-    /// watermark, advance `include_hwm`. Every error here is the SH tables'
-    /// (the Class C read that picks the job is outside it).
+    /// The scripthash half of a write-behind job: collect Class A history rows
+    /// while `publish_seq` is even, publish creates + history writes + watermark
+    /// under one odd `publish_seq` window, then enqueue worker jobs and
+    /// auto-promote live `256 -> 257` spills.
     fn append_sh_job(&self, job: &ShPendingJob) -> Result<(), QueryError> {
-        // Odd across the append and the RAM drop. Readers that sampled an
-        // even seq before this cannot pair that durable list with the
-        // post-drop RAM list. The inclusion sync stays outside this window.
-        let publish = ShPublishGuard::enter(&self.sh.publish_seq);
         let sh_creates = &job.records;
-
         if !sh_creates.is_empty() {
             crate::note_confirm(&self.confirm_stats().sh_create_n, sh_creates.len() as u64);
             let mut uniq = std::collections::HashSet::with_capacity(sh_creates.len());
@@ -1512,12 +1607,37 @@ impl Query {
             crate::note_confirm(&self.confirm_stats().sh_unique_n, uniq.len() as u64);
         }
 
+        let has_history = self.store.scripthash.utxo_side_exists();
         let mut tip_sh_max_fk = 0u64;
+        let mut plain = Vec::new();
         if !sh_creates.is_empty() {
+            let mut history = HashMap::new();
             for r in sh_creates {
                 tip_sh_max_fk = tip_sh_max_fk.max(r.create_tx_fk.0);
+                if has_history && self.history_key(&mut history, &r.scripthash)? {
+                    continue;
+                }
+                plain.push(ScriptHashRecord::from_fk(r.scripthash, r.create_tx_fk));
             }
-            let (n, timing) = self.store.scripthash.put_create_batch_append(sh_creates)?;
+        }
+        // Decode block outputs and cached parent outputs BEFORE publish_seq goes odd.
+        let history_rows = if has_history {
+            self.collect_history_block(job.header_fk)?
+        } else {
+            HashMap::new()
+        };
+
+        // Odd across the append, history flush, RAM drop, and watermark move.
+        // Readers that sampled an even seq before this cannot pair the old
+        // durable list with the post-drop RAM list or new watermark.
+        let publish = ShPublishGuard::enter(&self.sh.publish_seq);
+        let mut spilled = Vec::new();
+        if !plain.is_empty() {
+            let (n, timing, got_spills) = self
+                .store
+                .scripthash
+                .put_create_batch_append_with_spills(&plain)?;
+            spilled = got_spills;
             crate::note_confirm(&self.confirm_stats().sh_written_n, n as u64);
             let st = self.confirm_stats();
             st.add_sh_part(&st.sh_sort_ns, timing.sort_ns);
@@ -1525,14 +1645,378 @@ impl Query {
             st.add_sh_part(&st.sh_body_ns, timing.body_ns);
             st.add_sh_part(&st.sh_head_ns, timing.head_ns);
         }
-
+        let mut updated_history = Vec::with_capacity(history_rows.len());
+        for (sh, row) in &history_rows {
+            if self.flush_history_block_write(sh, row)? {
+                updated_history.push(*sh);
+            }
+        }
         unindex_sh_ram_head(&mut self.sh.ram_head.lock().unwrap(), job);
-        drop(publish);
         self.set_sh_indexed_through_height(Some(job.height.0));
+        drop(publish);
+
+        for sh in &updated_history {
+            self.note_utxo_reseed(sh)?;
+            self.note_utxo_compact(sh)?;
+            self.note_history_repack(sh)?;
+        }
+        self.promote_spilled_extents(&spilled, job.height.0)?;
         self.sh
             .applied_max_fk
             .fetch_max(tip_sh_max_fk, Ordering::AcqRel);
         self.advance_sh_include_hwm()
+    }
+
+    /// Auto-promote keys that spilled from `Slab` (256) to `Extent` (257+) in
+    /// this live block directly to `ver=3` history pages (leaving `ckpt = None`
+    /// and queueing a background reseed if sparse).
+    fn promote_spilled_extents(
+        &self,
+        spilled: &[[u8; 32]],
+        through_height: u32,
+    ) -> Result<(), QueryError> {
+        for sh in spilled {
+            self.promote_one_spilled_extent(sh, through_height)?;
+        }
+        Ok(())
+    }
+
+    fn promote_one_spilled_extent(
+        &self,
+        sh: &[u8; 32],
+        through_height: u32,
+    ) -> Result<(), QueryError> {
+        if !self.spend_index_enabled()
+            || self
+                .store
+                .spend_annotate_pending()
+                .is_some_and(|h| h <= through_height)
+        {
+            return Ok(());
+        }
+        if self.store.scripthash.history_stats(sh)?.is_some() {
+            return Ok(());
+        }
+        let Some((fks, creates, stats)) = self.collect_spilled_history(sh, through_height)? else {
+            return Ok(());
+        };
+        self.store.scripthash.install_history_around(
+            sh,
+            &fks,
+            creates,
+            &stats,
+            None,
+            &mut |publish| {
+                let _seq = self.enter_sh_publish();
+                publish()
+            },
+        )?;
+        self.note_utxo_reseed(sh)?;
+        Ok(())
+    }
+
+    fn collect_spilled_history(
+        &self,
+        sh: &[u8; 32],
+        through_height: u32,
+    ) -> Result<
+        Option<(
+            Vec<Fk>,
+            u32,
+            rbitcoin_store::scripthash_pages::ShHistoryStats,
+        )>,
+        QueryError,
+    > {
+        let create_fks = self.store.scripthash.create_fks(sh)?;
+        let heights = self.store.tx_height_get_batch(&create_fks)?;
+        let genesis = self.genesis_coinbase_fk()?;
+        let mut block = HistoryBlock::default();
+        let mut heights_by_fk: HashMap<u64, u32> = HashMap::new();
+        for (fk, height) in create_fks.into_iter().zip(heights) {
+            let Some(c_height) = height else {
+                continue;
+            };
+            if c_height > through_height || Some(fk) == genesis {
+                continue;
+            }
+            let (_tx, outs) = self.store.get_tx_meta_and_outputs(fk)?;
+            for (vout, out) in outs.iter().enumerate() {
+                if script_hash(&out.script) != *sh
+                    || !crate::scripthash::history_script_pays_script(&out.script)
+                {
+                    continue;
+                }
+                note_history_fund(&mut block, fk, out.value)?;
+                heights_by_fk.insert(fk.0, c_height);
+                if let Some((s_fk, s_height)) =
+                    self.active_spender_through(fk, vout as u32, through_height, genesis)?
+                {
+                    note_history_spend(&mut block, s_fk, out.value)?;
+                    heights_by_fk.insert(s_fk.0, s_height);
+                }
+            }
+        }
+        if (block.rows.len() as u32) < rbitcoin_store::scripthash_slabs::SH_MEGAKEY_MIN_FKS {
+            return Ok(None);
+        }
+        let mut prev_height: Option<u32> = None;
+        for fk in block.rows.keys() {
+            if let Some(&h) = heights_by_fk.get(fk) {
+                if prev_height.is_some_and(|p| p > h) {
+                    return Ok(None);
+                }
+                prev_height = Some(h);
+            }
+        }
+        let fks: Vec<Fk> = block.rows.keys().copied().map(Fk).collect();
+        let creates = u32::try_from(block.rows.values().filter(|pays| **pays).count())
+            .map_err(|_| StoreError::Corrupt("scripthash history stat overflow"))?;
+        let tx_count = u32::try_from(fks.len())
+            .map_err(|_| StoreError::Corrupt("scripthash history stat overflow"))?;
+        let funded_txo_count = u32::try_from(block.funded_n)
+            .map_err(|_| StoreError::Corrupt("scripthash history stat overflow"))?;
+        let spent_txo_count = u32::try_from(block.spent_n)
+            .map_err(|_| StoreError::Corrupt("scripthash history stat overflow"))?;
+        let stats = rbitcoin_store::scripthash_pages::ShHistoryStats {
+            tx_count,
+            funded_txo_count,
+            funded_txo_sum: block.funded_sum,
+            spent_txo_count,
+            spent_txo_sum: block.spent_sum,
+        };
+        Ok(Some((fks, creates, stats)))
+    }
+
+    fn active_spender_through(
+        &self,
+        create_fk: Fk,
+        vout: u32,
+        through_height: u32,
+        genesis: Option<Fk>,
+    ) -> Result<Option<(Fk, u32)>, QueryError> {
+        for s_fk in self.store.spenders_create(create_fk, vout)? {
+            if Some(s_fk) == genesis || !self.store.strong_tx.is_strong(s_fk)? {
+                continue;
+            }
+            if let Some(s_height) = self
+                .store
+                .tx_height_get(s_fk)?
+                .filter(|&h| h <= through_height)
+            {
+                return Ok(Some((s_fk, s_height)));
+            }
+        }
+        Ok(None)
+    }
+
+    /// Collect this block's paying and spending rows for existing `ver=3`
+    /// history keys. Called while `publish_seq` is even; caches parent output
+    /// runs per `create_fk`.
+    fn collect_history_block(
+        &self,
+        header_fk: Fk,
+    ) -> Result<HashMap<[u8; 32], HistoryBlock>, QueryError> {
+        let mut rows: HashMap<[u8; 32], HistoryBlock> = HashMap::new();
+        let Some((first, n)) = self.store.header_txs.get_range(header_fk)? else {
+            return Ok(rows);
+        };
+        let genesis = self.genesis_coinbase_fk()?;
+        let mut is_history: HashMap<[u8; 32], bool> = HashMap::new();
+        let mut parent_cache: HashMap<Fk, Vec<rbitcoin_store::OutputRecord>> = HashMap::new();
+        for i in 0..n {
+            let tx_fk = Fk(first.0.saturating_add(u64::from(i)));
+            if Some(tx_fk) == genesis {
+                continue;
+            }
+            for (sh, pays, value) in self.tx_history_touches(tx_fk, &mut parent_cache)? {
+                if !self.history_key(&mut is_history, &sh)? {
+                    continue;
+                }
+                let row = rows.entry(sh).or_default();
+                if pays {
+                    note_history_fund(row, tx_fk, value)?;
+                } else {
+                    note_history_spend(row, tx_fk, value)?;
+                }
+            }
+        }
+        Ok(rows)
+    }
+
+    /// Paying and spending outputs of one tx. The bool is true when this tx
+    /// creates the output. Parent edges come from the input table, which
+    /// prune does not drop. The witness stem does, and a `NotFound` from it
+    /// is not an index fault, so write-behind would requeue the block and halt.
+    fn tx_history_touches(
+        &self,
+        tx_fk: Fk,
+        parent_cache: &mut HashMap<Fk, Vec<rbitcoin_store::OutputRecord>>,
+    ) -> Result<Vec<([u8; 32], bool, u64)>, QueryError> {
+        let mut touches = Vec::new();
+        let (_tx, outs) = self.store.get_tx_meta_and_outputs(tx_fk)?;
+        for out in &outs {
+            if !crate::scripthash::history_script_pays_script(&out.script) {
+                continue;
+            }
+            touches.push((script_hash(&out.script), true, out.value));
+        }
+        let (_meta, prevs) = self.store.get_tx_meta_and_prevouts(tx_fk)?;
+        for (create_fk, vout) in prevs {
+            if create_fk.is_null() {
+                continue;
+            }
+            let parent = match parent_cache.entry(create_fk) {
+                std::collections::hash_map::Entry::Occupied(e) => e.into_mut(),
+                std::collections::hash_map::Entry::Vacant(e) => {
+                    e.insert(self.tx_output_run_class_a(create_fk)?)
+                }
+            };
+            let Some(out) = parent.get(vout as usize) else {
+                return Err(StoreError::Corrupt("scripthash history spend vout"));
+            };
+            if !crate::scripthash::history_script_pays_script(&out.script) {
+                continue;
+            }
+            touches.push((script_hash(&out.script), false, out.value));
+        }
+        Ok(touches)
+    }
+
+    /// Rows in `(indexed, view_height]`. `indexed` is the watermark copied
+    /// with the history header. This does not read the live watermark.
+    pub(crate) fn history_gap_after(
+        &self,
+        scripthash: &[u8; 32],
+        indexed: u32,
+        view_height: u32,
+    ) -> Result<(Vec<Fk>, rbitcoin_store::scripthash_pages::ShStatDelta), QueryError> {
+        let empty = rbitcoin_store::scripthash_pages::ShStatDelta::default();
+        if view_height <= indexed {
+            return Ok((Vec::new(), empty));
+        }
+        let genesis = self.genesis_coinbase_fk()?;
+        let mut row = HistoryBlock::default();
+        let mut parent_cache: HashMap<Fk, Vec<rbitcoin_store::OutputRecord>> = HashMap::new();
+        for h in indexed.saturating_add(1)..=view_height {
+            let Some(header_fk) = self.store.confirmed.get(Height(h))? else {
+                return Err(StoreError::Stale(
+                    "scripthash history view height disconnected",
+                ));
+            };
+            let Some((first, n)) = self.store.header_txs.get_range(header_fk)? else {
+                return Err(StoreError::Corrupt(
+                    "scripthash history view height has no txs",
+                ));
+            };
+            for i in 0..n {
+                let tx_fk = Fk(first.0.saturating_add(u64::from(i)));
+                if Some(tx_fk) == genesis {
+                    continue;
+                }
+                for (sh, pays, value) in self.tx_history_touches(tx_fk, &mut parent_cache)? {
+                    if sh != *scripthash {
+                        continue;
+                    }
+                    if pays {
+                        note_history_fund(&mut row, tx_fk, value)?;
+                    } else {
+                        note_history_spend(&mut row, tx_fk, value)?;
+                    }
+                }
+            }
+        }
+        let fks = row.rows.keys().copied().map(Fk).collect();
+        let delta = rbitcoin_store::scripthash_pages::ShStatDelta {
+            funded_txo_count: row.funded_n,
+            funded_txo_sum: row.funded_sum,
+            spent_txo_count: row.spent_n,
+            spent_txo_sum: row.spent_sum,
+        };
+        Ok((fks, delta))
+    }
+
+    fn history_key(
+        &self,
+        cache: &mut HashMap<[u8; 32], bool>,
+        sh: &[u8; 32],
+    ) -> Result<bool, QueryError> {
+        if let Some(known) = cache.get(sh) {
+            return Ok(*known);
+        }
+        let known = self.store.scripthash.history_stats(sh)?.is_some();
+        cache.insert(*sh, known);
+        Ok(known)
+    }
+
+    /// `None` after a scripthash read fault: the index is degraded and the
+    /// caller must not unlink. A Class A error is not handled here.
+    fn history_key_or_degrade(
+        &self,
+        cache: &mut HashMap<[u8; 32], bool>,
+        sh: &[u8; 32],
+        height: Height,
+    ) -> Result<Option<bool>, QueryError> {
+        match self.history_key(cache, sh) {
+            Ok(known) => Ok(Some(known)),
+            Err(e) if crate::sh_degraded::is_sh_fault(&e) => {
+                self.mark_sh_degraded(&format!("disconnect h={} history read: {e}", height.0));
+                Ok(None)
+            }
+            Err(e) => Err(e),
+        }
+    }
+
+    /// Write one history block while `publish_seq` is odd. Returns `true` when
+    /// a forward append landed and the caller should check worker queues after
+    /// dropping the publish guard.
+    fn flush_history_block_write(
+        &self,
+        sh: &[u8; 32],
+        row: &HistoryBlock,
+    ) -> Result<bool, QueryError> {
+        if row.rows.is_empty() {
+            return Ok(false);
+        }
+        // ver=2 keys never reach this function. A forward block is every fk
+        // above the last page's last fk: one page read, then append. A block
+        // at or below that tail is a replay when every row is already stored.
+        // Splicing a missing lower fk would put it before newer rows, so
+        // newest-first seek would skip it, and carrying the old pack would
+        // omit the coin. That block is a fault. The chain confirm stands.
+        let delta = rbitcoin_store::scripthash_pages::ShStatDelta {
+            funded_txo_count: row.funded_n,
+            funded_txo_sum: row.funded_sum,
+            spent_txo_count: row.spent_n,
+            spent_txo_sum: row.spent_sum,
+        };
+        let new_creates = u32::try_from(row.rows.values().filter(|pays| **pays).count())
+            .map_err(|_| StoreError::Corrupt("scripthash history stat overflow"))?;
+        let tail = self.store.scripthash.last_create_fk(sh)?;
+        let forward = match tail {
+            None => true,
+            Some(last) => row.rows.keys().all(|fk| *fk > last.0),
+        };
+        if forward {
+            let fks: Vec<Fk> = row.rows.keys().copied().map(Fk).collect();
+            self.store
+                .scripthash
+                .append_history(sh, &fks, new_creates, &delta)?;
+            self.store
+                .scripthash
+                .sync_utxo_track(sh, self.utxo_track_max())?;
+            return Ok(true);
+        }
+        let have = self.store.scripthash.create_fks(sh)?;
+        let missing = row
+            .rows
+            .keys()
+            .any(|fk| have.binary_search_by_key(fk, |stored| stored.0).is_err());
+        if !missing {
+            return Ok(false);
+        }
+        Err(StoreError::Corrupt(
+            "scripthash history block is not a forward suffix",
+        ))
     }
 
     /// Sync the SH tables, then advance `include_hwm` (and SEAL) to the
@@ -1619,7 +2103,10 @@ impl Query {
             return Ok(());
         }
         let _appender = self.sh.appender.lock().unwrap();
-        if self.store.scripthash.has_durable_index() {
+        // A packed head clamps a watermark that survived a tip cut. A ver=3
+        // page does too: its totals still count the cut block, and the next
+        // archive of that block would append the delta again.
+        if self.store.scripthash.has_durable_index() || self.store.scripthash.utxo_side_exists() {
             self.clamp_sh_watermark_at_open();
             if self.sh_degraded() {
                 return Ok(());
@@ -1642,6 +2129,15 @@ impl Query {
                 // `discard_unproven_scripthash_head` to wipe and recollect.
                 let max_wm = hwm.max(seal);
                 if max_wm > cap && max_wm <= count {
+                    // The ver=3 header still counts the cut block. A reader
+                    // would answer from those totals, and the re-archived
+                    // block would append the same delta again. ver=2 checks
+                    // confirmation as it walks, so only a history store degrades.
+                    if self.store.scripthash.utxo_side_exists() {
+                        self.mark_sh_degraded(
+                            "open clamp: history pages still include a block above the tip",
+                        );
+                    }
                     self.clamp_sh_inclusion_watermark_at(cap, "open");
                 }
             }
@@ -1919,31 +2415,113 @@ impl Query {
         height: Height,
         tx_fks: &[Fk],
     ) -> Result<crate::sh_degraded::ShFreeze<'_>, QueryError> {
-        let mut by_sh: HashMap<[u8; 32], Vec<Fk>> = HashMap::new();
-        for &tx_fk in tx_fks {
-            let outputs = self.tx_output_run_class_a(tx_fk)?;
-            for o in &outputs {
-                by_sh.entry(script_hash(&o.script)).or_default().push(tx_fk);
-            }
+        let genesis = self.genesis_coinbase_fk()?;
+        let mut is_history: HashMap<[u8; 32], bool> = HashMap::new();
+        let mut by_sh: HashMap<[u8; 32], UnlinkAcc> = HashMap::new();
+        if !self.collect_unlink_creates(height, tx_fks, genesis, &mut is_history, &mut by_sh)? {
+            return Ok(self.freeze_sh_readers());
         }
-        let mut groups: Vec<([u8; 32], Vec<Fk>)> = Vec::with_capacity(by_sh.len());
-        for (sh, mut fks) in by_sh {
-            fks.sort_by_key(|fk| fk.0);
-            fks.dedup();
-            groups.push((sh, fks));
+        if !self.collect_unlink_spends(height, tx_fks, genesis, &mut is_history, &mut by_sh)? {
+            return Ok(self.freeze_sh_readers());
         }
+        let groups = build_unlink_groups(by_sh);
         let freeze = self.freeze_sh_readers();
         self.apply_sh_unlink_batch(height, &groups, &freeze);
         Ok(freeze)
     }
 
+    fn collect_unlink_creates(
+        &self,
+        height: Height,
+        tx_fks: &[Fk],
+        genesis: Option<Fk>,
+        is_history: &mut HashMap<[u8; 32], bool>,
+        by_sh: &mut HashMap<[u8; 32], UnlinkAcc>,
+    ) -> Result<bool, QueryError> {
+        for &tx_fk in tx_fks {
+            let outputs = self.tx_output_run_class_a(tx_fk)?;
+            let skip_genesis = Some(tx_fk) == genesis;
+            for o in &outputs {
+                let sh = script_hash(&o.script);
+                let Some(is_hist) = self.history_key_or_degrade(is_history, &sh, height)? else {
+                    return Ok(false);
+                };
+                // A history key never stored an unspendable or skipped script,
+                // so disconnect must not subtract one.
+                if is_hist
+                    && (skip_genesis || !crate::scripthash::history_script_pays_script(&o.script))
+                {
+                    continue;
+                }
+                let value = i64::try_from(o.value)
+                    .map_err(|_| StoreError::Corrupt("output value too large"))?;
+                let acc = by_sh.entry(sh).or_default();
+                acc.fks.push(tx_fk);
+                acc.pays.push(tx_fk.0);
+                acc.funded_n -= 1;
+                acc.funded_sum = acc
+                    .funded_sum
+                    .checked_sub(value)
+                    .ok_or(StoreError::Corrupt("scripthash history stat overflow"))?;
+            }
+        }
+        Ok(true)
+    }
+
+    fn collect_unlink_spends(
+        &self,
+        height: Height,
+        tx_fks: &[Fk],
+        genesis: Option<Fk>,
+        is_history: &mut HashMap<[u8; 32], bool>,
+        by_sh: &mut HashMap<[u8; 32], UnlinkAcc>,
+    ) -> Result<bool, QueryError> {
+        for &tx_fk in tx_fks {
+            if Some(tx_fk) == genesis {
+                continue;
+            }
+            let (_meta, prevs) = self.store.get_tx_meta_and_prevouts(tx_fk)?;
+            for (create_fk, vout) in prevs {
+                if create_fk.is_null() {
+                    continue;
+                }
+                let parent = self.tx_output_run_class_a(create_fk)?;
+                let Some(out) = parent.get(vout as usize) else {
+                    return Err(StoreError::Corrupt("scripthash history spend vout"));
+                };
+                if !crate::scripthash::history_script_pays_script(&out.script) {
+                    continue;
+                }
+                let sh = script_hash(&out.script);
+                let Some(is_hist) = self.history_key_or_degrade(is_history, &sh, height)? else {
+                    return Ok(false);
+                };
+                if !is_hist {
+                    continue;
+                }
+                let value = i64::try_from(out.value)
+                    .map_err(|_| StoreError::Corrupt("output value too large"))?;
+                let acc = by_sh.entry(sh).or_default();
+                if !acc.pays.contains(&tx_fk.0) {
+                    acc.fks.push(tx_fk);
+                }
+                acc.spent_n -= 1;
+                acc.spent_sum = acc
+                    .spent_sum
+                    .checked_sub(value)
+                    .ok_or(StoreError::Corrupt("scripthash history stat overflow"))?;
+            }
+        }
+        Ok(true)
+    }
+
     fn apply_sh_unlink_batch(
         &self,
         height: Height,
-        groups: &[([u8; 32], Vec<Fk>)],
+        groups: &[rbitcoin_store::scripthash::unlink::ShUnlinkGroup],
         _freeze: &crate::sh_degraded::ShFreeze<'_>,
     ) {
-        if let Err(e) = self.store.scripthash.unlink_creates_batch(groups) {
+        if let Err(e) = self.store.scripthash.unlink_creates_batch_delta(groups) {
             self.mark_sh_degraded(&format!("disconnect h={} unlink: {e}", height.0));
         }
     }
@@ -2102,6 +2680,8 @@ impl Query {
         if !self.sh_degraded() {
             if let Err(e) = self.store.scripthash.commit_deferred_empty_heads() {
                 self.mark_sh_degraded(&format!("disconnect h={} empty heads: {e}", height.0));
+            } else if let Err(e) = self.retire_utxo_slabs_locked() {
+                self.mark_sh_degraded(&format!("disconnect h={} retire pages: {e}", height.0));
             }
         }
         if sh_active && !self.sh_degraded() {

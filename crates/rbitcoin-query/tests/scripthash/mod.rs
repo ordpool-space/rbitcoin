@@ -1,2 +1,3 @@
 mod history_filter_tests;
+mod history_list;
 mod page_walk;

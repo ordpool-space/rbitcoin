@@ -49,6 +49,8 @@ pub mod stamp;
 #[doc(hidden)]
 pub mod testutil;
 #[doc(hidden)]
+pub mod utxo_ckpt;
+#[doc(hidden)]
 pub mod wave_prevout;
 #[doc(hidden)]
 pub mod write_create_loc;
@@ -767,6 +769,14 @@ pub struct Query {
     pub genesis_coinbase_fk: std::sync::OnceLock<Fk>,
     /// 0 = unlimited. Electrum + Esplora SH joins refuse above this create count.
     pub max_sh_creates: AtomicU32,
+    /// Absolute live-output cap for keeping a pack. `0` omits that cap.
+    pub utxo_track_max: AtomicU32,
+    /// Linked tail page count at which a `ver=3` history extent is queued for
+    /// background repack (`0` disables repack).
+    pub history_repack_tail_pages: AtomicU32,
+    /// Re-seed, compaction, checkpoint-page repair, and extent-repack jobs.
+    /// Connect and queries only enqueue.
+    pub utxo_ckpt: utxo_ckpt::UtxoCkptQueue,
     /// 0 = off. SH joins, paged history reads, and streaming history walks
     /// whose creates or accumulated decoded outputs pass this hold
     /// [`Self::heavy_sh_join`] for the rest of the read.
@@ -1280,6 +1290,9 @@ impl Query {
             genesis_coinbase_txid: std::sync::OnceLock::new(),
             genesis_coinbase_fk: std::sync::OnceLock::new(),
             max_sh_creates: AtomicU32::new(DEFAULT_MAX_SH_CREATES),
+            utxo_track_max: AtomicU32::new(rbitcoin_store::scripthash::SH_UTXO_TRACK_MAX_DEFAULT),
+            history_repack_tail_pages: AtomicU32::new(utxo_ckpt::SH_HISTORY_REPACK_TAIL_PAGES),
+            utxo_ckpt: utxo_ckpt::UtxoCkptQueue::default(),
             heavy_sh_creates: AtomicU32::new(DEFAULT_HEAVY_SH_CREATES),
             api_read_budget: std::sync::Mutex::new(ApiReadBudget::new(
                 tokio::sync::Semaphore::MAX_PERMITS,
@@ -3651,6 +3664,23 @@ impl Query {
         self.max_sh_creates.load(AtomicOrdering::Relaxed)
     }
 
+    pub fn set_utxo_track_max(&self, n: u32) {
+        self.utxo_track_max.store(n, AtomicOrdering::Relaxed);
+    }
+
+    pub fn utxo_track_max(&self) -> u32 {
+        self.utxo_track_max.load(AtomicOrdering::Relaxed)
+    }
+
+    pub fn set_history_repack_tail_pages(&self, n: u32) {
+        self.history_repack_tail_pages
+            .store(n, AtomicOrdering::Relaxed);
+    }
+
+    pub fn history_repack_tail_pages(&self) -> u32 {
+        self.history_repack_tail_pages.load(AtomicOrdering::Relaxed)
+    }
+
     pub fn set_heavy_sh_creates(&self, n: u32) {
         self.heavy_sh_creates.store(n, AtomicOrdering::Relaxed);
     }
@@ -3764,9 +3794,11 @@ impl Query {
             rbitcoin_log::warn!("store: shutdown flush — the tip is not sealable: {e}");
         }
         let pins = self.persist_dirty_seqsigwit_pins();
+        let retired = self.finish_utxo_slab_retirement();
         let flushed = self.store.flush_for_shutdown(sealable.is_ok());
         sealable?;
         pins?;
+        retired?;
         flushed?;
         match self.trim_side_indexes_prealloc(false) {
             Ok(0) => {}
