@@ -1885,9 +1885,16 @@ pub struct ShExtentSpan {
     pub n_pages: u32,
     pub(crate) tail_pages: Vec<u64>,
     pub(crate) last_fks: Vec<Fk>,
+    pub(crate) rows: Option<u32>,
 }
 
 impl ShExtentSpan {
+    /// Rows of the whole list, from the last page's `ver=3` header. `None` on
+    /// a create-only list.
+    pub fn rows(&self) -> Option<u32> {
+        self.rows
+    }
+
     /// Newest fk on the last page. [`ScriptHashTable::open_extent_span`]
     /// already read that page.
     pub fn newest_fk(&self) -> Option<Fk> {
@@ -3322,6 +3329,7 @@ impl ScriptHashTable {
             n_pages: n,
             tail_pages,
             last_fks,
+            rows: sh_page_history_stats(page).map(|stats| stats.tx_count),
         }))
     }
 

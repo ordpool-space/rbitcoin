@@ -626,6 +626,78 @@ fn history_list_pages_seek_instead_of_reading_the_extent() {
     }
 }
 
+/// Every offset page of `all` (chain order) in both orders, by any page length.
+fn assert_offset_pages(
+    q: &rbitcoin_query::Query,
+    sh: &[u8; 32],
+    view: &rbitcoin_query::ChainView,
+    all: &[[u8; 32]],
+    offsets: &[usize],
+) {
+    let mut newest = all.to_vec();
+    newest.reverse();
+    for (order, rows) in [
+        (HistoryOrder::HeightAsc, all),
+        (HistoryOrder::NewestFirst, &newest[..]),
+    ] {
+        for &offset in offsets {
+            for limit in [1, 25, 700] {
+                let filter = HistoryFilter {
+                    limit: Some(limit),
+                    order,
+                    ..HistoryFilter::open()
+                };
+                let got: Vec<_> = q
+                    .scripthash_history_offset_in(sh, &filter, offset, view)
+                    .unwrap()
+                    .expect("a history key")
+                    .iter()
+                    .map(|row| row.txid)
+                    .collect();
+                let want: Vec<_> = rows.iter().skip(offset).take(limit).copied().collect();
+                assert_eq!(got, want, "{order:?} offset {offset} limit {limit}");
+            }
+        }
+    }
+}
+
+/// `offset` starts a page at a row number: every page is the same slice of
+/// the full list, across list pages and past the end, with the create cap
+/// below the list, and a page near either end reads few list pages.
+#[test]
+fn history_offset_pages_are_slices_of_the_full_list() {
+    let (dir, q) = rbitcoin_query::testutil::tiny_query_labeled("sh-history-offset");
+    let _keep = dir;
+    let n = 20_000u32;
+    let (sh, txids) = connect_long(&q, n);
+    install_long(&q, &sh, &txids);
+    q.set_max_sh_creates(100);
+    let view = q.pin_sh_chain_view().unwrap().expect("view");
+    let end = n as usize;
+    let mut offsets = vec![0, 1, end / 2 - 1, end / 2, end - 1, end, end + 1];
+    offsets.extend((0..end).step_by(1997));
+    assert_offset_pages(&q, &sh, &view, &txids, &offsets);
+    rbitcoin_store::scripthash::reset_sh_body_page_reads();
+    let _ = q.store.scripthash.create_fks(&sh).unwrap();
+    let all_pages = rbitcoin_store::scripthash::sh_body_page_reads();
+    assert!(all_pages > 4, "the list spans pages ({all_pages})");
+    for order in [HistoryOrder::HeightAsc, HistoryOrder::NewestFirst] {
+        rbitcoin_store::scripthash::reset_sh_body_page_reads();
+        let filter = HistoryFilter {
+            limit: Some(25),
+            order,
+            ..HistoryFilter::open()
+        };
+        q.scripthash_history_offset_in(&sh, &filter, end - 25, &view)
+            .unwrap();
+        let reads = rbitcoin_store::scripthash::sh_body_page_reads();
+        assert!(
+            reads <= 3,
+            "{order:?}: the far end read {reads} of {all_pages} pages"
+        );
+    }
+}
+
 /// Blocks above the watermark are a pending suffix of a history list. A
 /// limited page seeks that suffix instead of reading every body page.
 #[test]
@@ -770,6 +842,18 @@ fn history_page_seeks_across_a_pending_suffix() {
     assert_eq!(txids_of(&early.rows), vec![txid(1)]);
     let back = page(HistoryOrder::NewestFirst, 3, Some(txid(20)), false);
     assert_eq!(txids_of(&back.rows), vec![txid(19), txid(18), txid(17)]);
+    let offsets: Vec<usize> = (0..=ids.len() + 1).collect();
+    assert_offset_pages(&q, &sh, &view, &ids, &offsets);
+    // A view below the tip ends the list at its height, inside the list or in
+    // the pending suffix.
+    for height in [100u32, 257, 258] {
+        let at = rbitcoin_query::ChainView {
+            height: Height(height),
+            ..view
+        };
+        let cut = (0..=height).filter(|h| *h != 5).count();
+        assert_offset_pages(&q, &sh, &at, &ids[..cut], &[0, 1, cut / 2, cut - 1, cut]);
+    }
 }
 
 /// The coinbase pays the script. Every later row spends that coin and pays it
