@@ -3938,8 +3938,14 @@ impl Query {
             return Ok(None);
         }
         let _admit = self.history_read_admit(scripthash, filter)?;
-        let mut fks = match self.seek_offset_fks(scripthash, filter.order, offset, limit, view) {
-            // The extent moved under the read: the whole list reads the head again.
+        let seek = || self.seek_offset_fks(scripthash, filter.order, offset, limit, view);
+        // The extent can move under the read. One more try reads the new head.
+        let sought = match seek() {
+            Err(StoreError::Stale(_)) => seek(),
+            other => other,
+        };
+        let mut fks = match sought {
+            // The whole list reads the head again on its own.
             Ok(None) | Err(StoreError::Stale(_)) => {
                 let fks = self.history_fks_through(scripthash, view)?;
                 let strong = self.history_strong_prefix(&fks, view, None)?;
@@ -3967,6 +3973,8 @@ impl Query {
         let Some((span, pending)) = self.open_span_with_gap(scripthash, view)? else {
             return Ok(None);
         };
+        #[cfg(debug_assertions)]
+        crate::chain_view::fire_after_offset_span_open(self);
         let Some(rows) = span.rows() else {
             return Ok(None);
         };

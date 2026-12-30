@@ -35,6 +35,33 @@ type PromoteCandidate = ([u8; 32], u32);
 /// Shortest time between two progress lines of a pass.
 const STATUS_INTERVAL: Duration = Duration::from_secs(10);
 
+/// Log line of the search for keys to promote. The number of keys is unknown
+/// until the search ends, so it has no `/progress` stage.
+struct SearchStatus {
+    started: Instant,
+    last_status: Instant,
+}
+
+impl SearchStatus {
+    fn begin() -> Self {
+        let now = Instant::now();
+        Self {
+            started: now,
+            last_status: now,
+        }
+    }
+
+    fn note(&mut self, step: &str, lists: usize) {
+        if self.last_status.elapsed() >= STATUS_INTERVAL {
+            self.last_status = Instant::now();
+            rbitcoin_log::info!(
+                "scripthash history upgrade search {step}={lists} elapsed={:?}",
+                self.started.elapsed()
+            );
+        }
+    }
+}
+
 /// `/progress` stage and log lines of one pass over the keys to promote. The
 /// unit is the create, since a key's work grows with its creates.
 struct PassProgress {
@@ -87,6 +114,16 @@ impl PassProgress {
         self.creates_done = self.creates_done.saturating_add(u64::from(creates));
         self.keys_done += 1;
         self.note_creates(0);
+    }
+
+    /// The pass ended with keys left. The next pass counts only those.
+    fn paused(self) {
+        rbitcoin_log::info!(
+            "scripthash history upgrade paused keys={}/{} elapsed={:?}",
+            self.keys_done,
+            self.keys,
+            self.started.elapsed()
+        );
     }
 
     fn complete(self) {
@@ -407,18 +444,31 @@ impl Query {
             return Ok(PromoteOutcome::Complete);
         }
         let mut pass = PassProgress::begin(&candidates);
+        let outcome = self.promote_candidates(candidates, stop, &mut pass)?;
+        match outcome {
+            PromoteOutcome::Complete => pass.complete(),
+            PromoteOutcome::Deferred | PromoteOutcome::Stopped => pass.paused(),
+        }
+        Ok(outcome)
+    }
+
+    fn promote_candidates(
+        &self,
+        candidates: Vec<PromoteCandidate>,
+        stop: &AtomicBool,
+        pass: &mut PassProgress,
+    ) -> Result<PromoteOutcome, QueryError> {
         for (key, creates) in candidates {
             #[cfg(all(debug_assertions, feature = "testutil"))]
             run_history_row_hook();
             if self.sh_degraded() || stop.load(Ordering::Relaxed) {
                 return Ok(PromoteOutcome::Stopped);
             }
-            match self.promote_one_key(&key, stop, &mut pass)? {
+            match self.promote_one_key(&key, stop, pass)? {
                 PromoteOutcome::Complete => pass.note_key(creates),
                 other => return Ok(other),
             }
         }
-        pass.complete();
         Ok(PromoteOutcome::Complete)
     }
 
@@ -427,25 +477,28 @@ impl Query {
         &self,
         stop: &AtomicBool,
     ) -> Result<Option<Vec<PromoteCandidate>>, QueryError> {
-        let Some(keys) = self.collect_paged_head_keys(stop)? else {
+        let mut search = SearchStatus::begin();
+        let Some(keys) = self.collect_paged_head_keys(stop, &mut search)? else {
             return Ok(None);
         };
-        let Some(packed) = self.collect_packed_extents(stop)? else {
+        let Some(packed) = self.collect_packed_extents(stop, &mut search)? else {
             return Ok(None);
         };
         let mut by_prefix: HashMap<[u8; 16], PromoteCandidate> = HashMap::new();
-        for key in keys {
+        for (i, key) in keys.into_iter().enumerate() {
             if stop.load(Ordering::Relaxed) {
                 return Ok(None);
             }
+            search.note("checked", i);
             if let Some(creates) = self.head_key_needs_promote(&key)? {
                 by_prefix.insert(prefix_of(&key), (key, creates));
             }
         }
-        for ext in packed {
+        for (i, ext) in packed.into_iter().enumerate() {
             if stop.load(Ordering::Relaxed) {
                 return Ok(None);
             }
+            search.note("checked", i);
             if let Some((key, creates)) = self.packed_extent_needs_promote(&ext)? {
                 by_prefix.entry(prefix_of(&key)).or_insert((key, creates));
             }
@@ -458,14 +511,20 @@ impl Query {
     fn collect_paged_head_keys(
         &self,
         stop: &AtomicBool,
+        search: &mut SearchStatus,
     ) -> Result<Option<Vec<[u8; 32]>>, QueryError> {
         let mut keys = Vec::new();
+        let mut heads = 0usize;
         let res = self.store.scripthash.for_each_head(|key, val| {
             if stop.load(Ordering::Relaxed) {
                 return Err(StoreError::Cancelled("scripthash history upgrade stopped"));
             }
             if val.is_paged() {
                 keys.push(*key);
+            }
+            heads += 1;
+            if heads & 4095 == 0 {
+                search.note("heads", heads);
             }
             Ok(())
         });
@@ -483,6 +542,7 @@ impl Query {
     fn collect_packed_extents(
         &self,
         stop: &AtomicBool,
+        search: &mut SearchStatus,
     ) -> Result<Option<Vec<PackedExtent>>, QueryError> {
         let mut packed = Vec::new();
         let res = self.store.scripthash.for_each_packed_extent(|ext| {
@@ -490,6 +550,7 @@ impl Query {
                 return Err(StoreError::Cancelled("scripthash history upgrade stopped"));
             }
             packed.push(ext);
+            search.note("lists", packed.len());
             Ok(())
         });
         match res {
