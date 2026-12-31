@@ -606,6 +606,45 @@ async fn follower_applies_removals_and_reconnects() {
     drop(follower);
 }
 
+/// With no room for another report the follower applies a removal at once, and
+/// leaves an added tx alone. The wait is an hour here, so nothing else removes
+/// a tx.
+#[tokio::test]
+async fn follower_applies_a_removal_at_once_when_too_many_reports_wait() {
+    use crate::zmq_sequence::{message, publisher};
+    let (dir, hub, coins) = coin_hub("core-removal-follow-full", 2);
+    let txs = [0, 1].map(|i| pool_tx(coins[i]));
+    let [gone, added] = txs.each_ref().map(|t| t.compute_txid());
+    let mp = loaded_pool(&dir, &hub, &txs.each_ref());
+    let mut announces = mp.subscribe_announces();
+    let core = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let follower = CoreRemovals::spawn(
+        Arc::new(hub),
+        PeerHub::new(),
+        core.local_addr().unwrap(),
+        FollowTiming {
+            settle: Duration::from_secs(3600),
+            ..FAST
+        },
+    );
+    let (conn, _) = core.accept().await.unwrap();
+    let waiting = sequence_body(Txid::from_byte_array([9; 32]), b'R');
+    let stream = std::iter::repeat_n(waiting, MAX_REPORTS)
+        .chain([sequence_body(added, b'A'), sequence_body(gone, b'R')])
+        .zip(0..)
+        .flat_map(|(body, n)| message(&body, n))
+        .collect();
+    publisher(conn, stream).await;
+    let ann = tokio::time::timeout(Duration::from_secs(10), announces.recv())
+        .await
+        .expect("the removal is applied")
+        .unwrap();
+    assert_eq!(ann.txid, gone);
+    assert_eq!(removed(&mp), [(gone, "peerdropped")]);
+    assert!(mp.contains(&added));
+    drop(follower);
+}
+
 /// The next fee and tx list requests must not be answered from a snapshot
 /// that still holds the dropped tx.
 #[test]
