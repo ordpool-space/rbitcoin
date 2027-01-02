@@ -17,7 +17,9 @@
 //! - `RBITCOIN_IO=pread` — force libc `pread`/`pwrite` fallback (see `io_backend`).
 //! - `RBITCOIN_BULK_IO_WORKERS` — parallel pread workers when uring is off
 //!   (default `min(CPUs, 16)`; `1` = serial). A batch starts them only once it
-//!   has read for 200 µs. Writes fall back to serial pwrite.
+//!   has read for 200 µs on the calling thread and at least eight reads are
+//!   left, so a batch of eight or fewer never does. Writes fall back to serial
+//!   pwrite.
 //!
 //! Ring entries: [`crate::uring_session::DEFAULT_ENTRIES`] (128). Large waves
 //! keep the ring full: submit up to depth outstanding ops, then refill as CQEs
@@ -736,14 +738,14 @@ pub fn pread_batch_spread(
     if rest.is_empty() {
         return 0;
     }
-    let pieces = rest.chunks_mut(rest.len().div_ceil(workers));
-    let threads = pieces.len();
+    let chunk = rest.len().div_ceil(workers);
     std::thread::scope(|scope| {
-        for piece in pieces {
-            scope.spawn(|| piece.iter_mut().for_each(pread_one));
-        }
-    });
-    threads
+        let started: Vec<_> = rest
+            .chunks_mut(chunk)
+            .map(|piece| scope.spawn(|| piece.iter_mut().for_each(pread_one)))
+            .collect();
+        started.len()
+    })
 }
 
 #[doc(hidden)]
