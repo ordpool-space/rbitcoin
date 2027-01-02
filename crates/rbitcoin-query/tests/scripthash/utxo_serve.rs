@@ -6,6 +6,7 @@ use rbitcoin_primitives::{Fk, Height};
 use rbitcoin_query::scripthash::HistoryOrder;
 use rbitcoin_query::testutil::FixtureChain;
 use rbitcoin_query::{TxApply, UtxoPageCursor, UtxoPageError};
+use rbitcoin_store::file::RawWrites as _;
 use rbitcoin_store::scripthash_slabs::SH_MEGAKEY_MIN_FKS;
 use rbitcoin_store::{script_hash, HeaderRecord, InputParent, InputRecord, OutputRecord, TxRecord};
 
@@ -117,6 +118,7 @@ fn dense_ver3_with_zero_spends_serves_unpaged_and_paged_past_create_cap() {
             make_txid(h, 0xcb),
             vec![
                 OutputRecord::unspent(1000, cb_script.clone()),
+                OutputRecord::unspent(7, vec![0x52]),
                 OutputRecord::unspent(2000, cb_script),
             ],
         );
@@ -194,8 +196,9 @@ fn dense_ver3_with_zero_spends_serves_unpaged_and_paged_past_create_cap() {
         got.extend(page);
     }
     let expected: Vec<_> = unpaged
-        .into_iter()
+        .iter()
         .filter(|u| !(u.tx_hash == skip_txid && u.tx_pos == skip_vout))
+        .cloned()
         .collect();
     assert_eq!(got, expected);
 
@@ -310,6 +313,16 @@ fn dense_ver3_with_zero_spends_serves_unpaged_and_paged_past_create_cap() {
         matches!(busy, Err(UtxoPageError::Query(_))),
         "span walk must take heavy_turn when creates exceed --heavy-sh-creates"
     );
+
+    // With the spend indexed, the dense history walk reads in waves. The view
+    // pinned before the spend still lists the spent coin.
+    q.set_heavy_sh_creates(0);
+    q.set_max_sh_creates(0);
+    q.release_index_writebehind(Height(h_gap));
+    q.apply_sh_pending().unwrap();
+    #[cfg(debug_assertions)]
+    assert_utxos_read_in_waves(&q, &sh, &view_gap);
+    assert_coins_at(&q, &sh, &view, &unpaged);
 }
 
 #[test]
@@ -360,6 +373,9 @@ fn sparse_checkpoint_zero_live_and_stale_page_repair_and_paging() {
         .scripthash_confirmed_utxos(&sh, &mut None, &view, false)
         .unwrap();
     assert!(!full.is_empty());
+    #[cfg(debug_assertions)]
+    assert_utxos_read_in_waves(&q, &sh, &view);
+    assert_unreadable_spend_slot_is_an_error(&q, &sh, &view, &full[full.len() - 1]);
 
     // Corrupt `ckpt_page` to force stale-page recovery: still serves and queues RepairCkptPage.
     q.store.scripthash.set_utxo_ckpt_page(&sh, 999_999).unwrap();
@@ -438,6 +454,7 @@ fn sparse_checkpoint_zero_live_and_stale_page_repair_and_paging() {
     let h_last = make_header(n_blocks + 1, prev_fk, prev_hash);
     connect_sh(&q, n_blocks + 1, &h_last, &spend_txs);
     let view2 = q.pin_sh_chain_view().unwrap().unwrap();
+    assert_coins_at(&q, &sh, &view, &full);
     q.set_max_sh_creates(1);
     assert_eq!(q.covered_history_utxo_count(&sh, &view2).unwrap(), Some(0));
     assert!(q
@@ -592,7 +609,6 @@ fn bip30_duplicate_coinbase_pages_terminate_in_both_orders_and_asof() {
     }
 }
 
-#[cfg(debug_assertions)]
 fn utxo_page(
     q: &rbitcoin_query::Query,
     sh: &[u8; 32],
@@ -664,162 +680,86 @@ fn assert_pages_read_in_waves(
     assert_eq!(rows, unpooled, "{order:?}: pool spends");
 }
 
-/// The unpaged list and a page of it decode their creates and read their
-/// spend slots in waves, from the checkpoint pack and from the dense history
-/// walk alike.
-#[test]
+/// The unpaged list of `sh` and its pages decode their creates and read their
+/// spend slots in waves, and list the same coins with the spend index off.
 #[cfg(debug_assertions)]
-fn utxos_read_creates_and_spend_slots_in_waves() {
-    for dense in [false, true] {
-        let (_dir, q) = rbitcoin_query::testutil::tiny_query_labeled("sh-utxo-waves");
-        q.set_sh_index_enabled(true);
-        q.set_spend_index(true);
-        q.set_genesis_coinbase_txid(make_txid(0, 0xcb));
-        q.enter_tip_index_mode();
+fn assert_utxos_read_in_waves(
+    q: &rbitcoin_query::Query,
+    sh: &[u8; 32],
+    view: &rbitcoin_query::ChainView,
+) {
+    let _ = q.store.txs.sample_reset_body_decodes();
+    let _ = q.sample_reset_sh_decode_wave_peak();
+    rbitcoin_store::tx_table::reset_spend_meta_read_counts();
+    let coins = q
+        .scripthash_confirmed_utxos(sh, &mut None, view, false)
+        .unwrap();
+    assert_eq!(
+        q.store.txs.sample_reset_body_decodes(),
+        0,
+        "no create is read on its own"
+    );
+    assert!(
+        q.sample_reset_sh_decode_wave_peak() > 3,
+        "one decode holds more than one create"
+    );
+    assert_eq!(
+        rbitcoin_store::tx_table::spend_meta_read_counts().0,
+        1,
+        "one batch reads every spend slot"
+    );
+    let newest_first: Vec<_> = coins.iter().rev().cloned().collect();
+    assert_pages_read_in_waves(q, sh, view, HistoryOrder::HeightAsc, &coins);
+    assert_pages_read_in_waves(q, sh, view, HistoryOrder::NewestFirst, &newest_first);
+    assert_coins_at(q, sh, view, &coins);
+}
 
-        let script = vec![0x51];
-        let other = vec![0x52];
-        let sh = script_hash(&script);
-        let n_blocks = SH_MEGAKEY_MIN_FKS + 10;
-        let mut prev_fk = Fk::NULL;
-        let mut prev_hash = None;
-        let mut expected = Vec::new();
-        for h in 0..=n_blocks {
-            let hdr = make_header(h, prev_fk, prev_hash);
-            let cb = make_txid(h, 0xcb);
-            // The script is paid at vouts 0 and 2, never at vout 1.
-            let mut txs = vec![make_coinbase(
-                h,
-                cb,
-                vec![
-                    OutputRecord::unspent(1000 + u64::from(h), script.clone()),
-                    OutputRecord::unspent(7, other.clone()),
-                    OutputRecord::unspent(2000 + u64::from(h), script.clone()),
-                ],
-            )];
-            if h >= 1 {
-                expected.push((cb, 0u32, i64::from(h), 1000 + i64::from(h)));
-                expected.push((cb, 2u32, i64::from(h), 2000 + i64::from(h)));
-            }
-            let spends: &[u32] = match (dense, h) {
-                (_, 0 | 1) => &[],
-                (true, 2) => &[0],
-                (true, _) => &[],
-                (false, h) if h % 8 == 0 => &[0],
-                (false, _) => &[0, 2],
-            };
-            for &vout in spends {
-                let prev = make_txid(h - 1, 0xcb);
-                txs.push(make_spend(
-                    make_txid(h, 0x50 + vout as u8),
-                    prev,
-                    vout,
-                    vec![OutputRecord::unspent(5, other.clone())],
-                ));
-                expected.retain(|(txid, v, _, _)| !(*txid == prev && *v == vout));
-            }
-            prev_fk = connect_sh(&q, h, &hdr, &txs);
-            prev_hash = Some(hdr.hash);
-        }
-        while q.run_utxo_ckpt_once().unwrap() {}
-        assert_eq!(
-            q.store.scripthash.utxo_ckpt_height(&sh).unwrap() == u32::MAX,
-            dense,
-            "dense {dense}: only the sparse key has a checkpoint pack"
-        );
-
-        let view = q.pin_sh_chain_view().unwrap().unwrap();
-        let _ = q.store.txs.sample_reset_body_decodes();
-        let _ = q.sample_reset_sh_decode_wave_peak();
-        rbitcoin_store::tx_table::reset_spend_meta_read_counts();
-        let coins = q
-            .scripthash_confirmed_utxos(&sh, &mut None, &view, false)
+/// `coins` is the list of `sh` at `view`, unpaged and as one page in both
+/// orders, with the spend index on and off.
+fn assert_coins_at(
+    q: &rbitcoin_query::Query,
+    sh: &[u8; 32],
+    view: &rbitcoin_query::ChainView,
+    coins: &[rbitcoin_query::ScriptHashUtxo],
+) {
+    let newest_first: Vec<_> = coins.iter().rev().cloned().collect();
+    for spend_index in [false, true] {
+        q.set_spend_index(spend_index);
+        let unpaged = q
+            .scripthash_confirmed_utxos(sh, &mut None, view, false)
             .unwrap();
-        assert_eq!(
-            q.store.txs.sample_reset_body_decodes(),
-            0,
-            "dense {dense}: no create is read on its own"
-        );
+        assert_eq!(unpaged, coins, "spend index {spend_index}");
+        let page = |order| utxo_page(q, sh, view, None, coins.len() + 1, order);
+        assert_eq!(page(HistoryOrder::HeightAsc), coins);
+        assert_eq!(page(HistoryOrder::NewestFirst), newest_first);
+    }
+}
+
+/// A coin whose spend slot cannot be read fails the list instead of being
+/// listed as unspent.
+fn assert_unreadable_spend_slot_is_an_error(
+    q: &rbitcoin_query::Query,
+    sh: &[u8; 32],
+    view: &rbitcoin_query::ChainView,
+    coin: &rbitcoin_query::ScriptHashUtxo,
+) {
+    let spent = &q.store.txs.spent;
+    let end = spent.body_published_len();
+    let (off, _) = q.store.tx_spent_range(coin.create_tx_fk).unwrap();
+    let cut = rbitcoin_store::spent_abs(off, coin.tx_pos);
+    spent.truncate_body_to(spent.count(), cut).unwrap();
+    assert!(
+        q.scripthash_confirmed_utxos(sh, &mut None, view, false)
+            .is_err(),
+        "the unpaged list"
+    );
+    for order in [HistoryOrder::HeightAsc, HistoryOrder::NewestFirst] {
         assert!(
-            q.sample_reset_sh_decode_wave_peak() > 3,
-            "dense {dense}: one decode holds more than one create"
-        );
-        assert_eq!(
-            rbitcoin_store::tx_table::spend_meta_read_counts().0,
-            1,
-            "dense {dense}: one batch reads every spend slot"
-        );
-        let got: Vec<_> = coins
-            .iter()
-            .map(|c| (c.tx_hash, c.tx_pos, c.height, c.value))
-            .collect();
-        assert_eq!(got, expected, "dense {dense}");
-
-        let newest_first: Vec<_> = coins.iter().rev().cloned().collect();
-        let page = |view: &_, after, limit, order| utxo_page(&q, &sh, view, after, limit, order);
-        assert_pages_read_in_waves(&q, &sh, &view, HistoryOrder::HeightAsc, &coins);
-        assert_pages_read_in_waves(&q, &sh, &view, HistoryOrder::NewestFirst, &newest_first);
-
-        q.set_spend_index(false);
-        let unindexed = q
-            .scripthash_confirmed_utxos(&sh, &mut None, &view, false)
-            .unwrap();
-        assert_eq!(unindexed, coins, "dense {dense}: spend index off");
-        assert_eq!(
-            page(&view, None, coins.len() + 1, HistoryOrder::HeightAsc),
-            coins,
-            "dense {dense}: a page with the spend index off"
-        );
-        q.set_spend_index(true);
-
-        // A spend above the pinned view leaves the coin in that view's list.
-        let h = n_blocks + 1;
-        let hdr = make_header(h, prev_fk, prev_hash);
-        let txs = [
-            make_coinbase(
-                h,
-                make_txid(h, 0xcb),
-                vec![OutputRecord::unspent(1, script.clone())],
-            ),
-            make_spend(
-                make_txid(h, 0x50),
-                coins[0].tx_hash,
-                coins[0].tx_pos,
-                vec![OutputRecord::unspent(5, other.clone())],
-            ),
-        ];
-        connect_sh(&q, h, &hdr, &txs);
-        let older = q
-            .scripthash_confirmed_utxos(&sh, &mut None, &view, false)
-            .unwrap();
-        assert_eq!(older, coins, "dense {dense}: the pinned view");
-        for spend_index in [false, true] {
-            q.set_spend_index(spend_index);
-            let all = coins.len() + 1;
-            assert_eq!(
-                page(&view, None, all, HistoryOrder::HeightAsc),
-                coins,
-                "dense {dense}: an ascending page of the pinned view"
-            );
-            assert_eq!(
-                page(&view, None, all, HistoryOrder::NewestFirst),
-                newest_first,
-                "dense {dense}: a newest-first page of the pinned view"
-            );
-            let unpaged = q
-                .scripthash_confirmed_utxos(&sh, &mut None, &view, false)
-                .unwrap();
-            assert_eq!(unpaged, coins, "dense {dense}: spend index {spend_index}");
-        }
-        let tip = q.pin_sh_chain_view().unwrap().unwrap();
-        let newest = q
-            .scripthash_confirmed_utxos(&sh, &mut None, &tip, false)
-            .unwrap();
-        assert_eq!(newest.len(), coins.len(), "one spent, one new");
-        assert_eq!(
-            newest[..coins.len() - 1],
-            coins[1..],
-            "dense {dense}: the tip"
+            q.scripthash_confirmed_utxos_paged(sh, view, None, 500, order, |_, _| false)
+                .is_err(),
+            "{order:?}"
         );
     }
+    spent.body.set_logical_len(end).unwrap();
+    spent.truncate_body_to(spent.count(), end).unwrap();
 }

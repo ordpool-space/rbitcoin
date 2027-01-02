@@ -3228,6 +3228,7 @@ impl Query {
 
     /// The outputs of one create wave that pay `scripthash` and have no
     /// confirmed spender at `view`, in the order of `wave`.
+    /// A coin whose spend slot cannot be read is an error, not unspent.
     fn unspent_in_wave(
         &self,
         scripthash: &[u8; 32],
@@ -3250,9 +3251,20 @@ impl Query {
             }
             return Ok(live);
         }
-        for rec in self.join_spends_wave(&creates, need, view)? {
-            if !rec.spent {
-                live.push(rec.out);
+        let slots = self
+            .spend_abs_offs(&creates)?
+            .into_iter()
+            .collect::<Option<Vec<u64>>>()
+            .ok_or(StoreError::NotFound)?;
+        let metas = self.store.get_spender_meta_at_abs_batch(&slots)?;
+        if metas.iter().any(Option::is_none) {
+            return Err(StoreError::Corrupt("spent slot OOB"));
+        }
+        let slot_at: Vec<_> = (0..slots.len()).map(Some).collect();
+        let spenders = self.join_spends_wave_fks(&creates, &slot_at, &metas, view)?;
+        for (create, spenders) in creates.into_iter().zip(spenders) {
+            if spenders.is_empty() {
+                live.push(create);
             }
         }
         Ok(live)
