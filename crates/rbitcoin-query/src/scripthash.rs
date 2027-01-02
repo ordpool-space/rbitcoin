@@ -3065,20 +3065,12 @@ impl Query {
             self.creates_admit(self.history_admit_count(scripthash)?)?
         };
         let skip_spent = dense.is_some_and(|stats| stats.spent_txo_count == 0);
-        let items = self.history_confirmed_items(scripthash, view)?;
-        let mut out = Vec::new();
-        for item in &items {
-            self.push_unspent_output(
-                scripthash,
-                item.tx_fk,
-                item.height,
-                view.height.0,
-                skip_spent,
-                &mut out,
-            )?;
-        }
-        sort_utxos_deterministic(&mut out);
-        Ok(out)
+        let fks: Vec<Fk> = self
+            .history_confirmed_items(scripthash, view)?
+            .iter()
+            .map(|item| item.tx_fk)
+            .collect();
+        self.unspent_outputs_of(scripthash, &fks, view, skip_spent)
     }
 
     /// Covered header stats when a dense or packless `ver=3` key (`U * 4 >= N`,
@@ -3199,84 +3191,74 @@ impl Query {
         gap: &[Fk],
     ) -> Result<Option<Vec<ScriptHashUtxo>>, QueryError> {
         let genesis = self.genesis_coinbase_fk()?;
-        let mut out = Vec::new();
-        for fk in pack {
-            if fk.0 > ckpt_fk || Some(*fk) == genesis || !self.store.strong_tx.is_strong(*fk)? {
-                continue;
-            }
-            let Some(height) = self.store.tx_height_get(*fk)? else {
-                continue;
-            };
-            if height > view.height.0 {
-                continue;
-            }
-            self.push_unspent_output(
-                scripthash,
-                *fk,
-                i64::from(height),
-                view.height.0,
-                false,
-                &mut out,
-            )?;
-        }
-        for fk in tail.iter().chain(gap.iter()) {
+        let packed = pack.iter().filter(|fk| fk.0 <= ckpt_fk);
+        let mut fks = Vec::with_capacity(pack.len() + tail.len() + gap.len());
+        for fk in packed.chain(tail).chain(gap) {
             if Some(*fk) == genesis || !self.store.strong_tx.is_strong(*fk)? {
                 continue;
             }
             let Some(height) = self.store.tx_height_get(*fk)? else {
                 continue;
             };
-            if height > view.height.0 {
-                continue;
+            if height <= view.height.0 {
+                fks.push(*fk);
             }
-            self.push_unspent_output(
-                scripthash,
-                *fk,
-                i64::from(height),
-                view.height.0,
-                false,
-                &mut out,
-            )?;
         }
-        sort_utxos_deterministic(&mut out);
-        Ok(Some(out))
+        self.unspent_outputs_of(scripthash, &fks, view, false)
+            .map(Some)
     }
 
-    fn push_unspent_output(
+    /// The outputs of `fks` that pay `scripthash` and have no confirmed
+    /// spender at `view`, sorted. Creates and spend slots are read a wave at
+    /// a time ([`Self::for_each_create_wave`]). `skip_spent` leaves the spend
+    /// slots unread for a key that has no spend.
+    fn unspent_outputs_of(
         &self,
         scripthash: &[u8; 32],
-        fk: Fk,
-        height: i64,
-        view_height: u32,
+        fks: &[Fk],
+        view: &ChainView,
         skip_spent: bool,
-        out: &mut Vec<ScriptHashUtxo>,
-    ) -> Result<(), QueryError> {
-        let (tx, outputs) = self.store.get_tx_meta_and_outputs(fk)?;
-        for (vout, output) in outputs.into_iter().enumerate() {
-            if !history_script_pays(scripthash, &output.script) {
-                continue;
-            }
-            let vout = u32::try_from(vout).unwrap_or(u32::MAX);
-            if !skip_spent {
-                let spent = self.store.has_confirmed_strong_spender_create_at(
-                    fk,
-                    vout,
-                    None,
-                    Some(view_height),
-                )?;
-                if spent {
-                    continue;
+    ) -> Result<Vec<ScriptHashUtxo>, QueryError> {
+        let need = ShJoinNeed::LISTUNSPENT;
+        let mut live = Vec::new();
+        self.for_each_create_wave(
+            fks,
+            |_| Ok(()),
+            |chunk, _| {
+                let mut creates = self.expand_create_fks_wave(scripthash, chunk, need)?;
+                creates.retain(|c| !c.unspendable);
+                if skip_spent {
+                    live.extend(creates);
+                    return Ok(());
                 }
-            }
-            out.push(ScriptHashUtxo {
-                tx_hash: tx.txid,
-                tx_pos: vout,
-                height,
-                value: sats_i64(output.value)?,
-                create_tx_fk: fk,
-            });
-        }
-        Ok(())
+                for rec in self.join_spends_wave(&creates, need, view)? {
+                    if !self.join_out_spent(&rec)? {
+                        live.push(rec.out);
+                    }
+                }
+                Ok(())
+            },
+        )?;
+        let mut creates: Vec<Fk> = live.iter().map(|c| c.create_tx_fk).collect();
+        creates.sort_unstable_by_key(|fk| fk.0);
+        creates.dedup();
+        let txids: HashMap<Fk, [u8; 32]> = creates
+            .iter()
+            .copied()
+            .zip(self.txids_checked(&creates)?)
+            .collect();
+        let mut out: Vec<ScriptHashUtxo> = live
+            .iter()
+            .map(|c| ScriptHashUtxo {
+                tx_hash: txids[&c.create_tx_fk],
+                tx_pos: c.vout,
+                height: i64::from(c.create_height),
+                value: c.value,
+                create_tx_fk: c.create_tx_fk,
+            })
+            .collect();
+        sort_utxos_deterministic(&mut out);
+        Ok(out)
     }
 
     /// Cursor-paginated confirmed UTXOs as of `view` (#3084).
