@@ -179,7 +179,7 @@ fn bulk_io_edges_empty_serial_rmw_workers() {
     pwrite_batch(&mut wops);
     assert_eq!(wops[0].result, 0);
 
-    // Force fallback multi-worker path: many preads (≥8)
+    // Fallback over many preads
     let mut bufs: Vec<[u8; 64]> = vec![[0u8; 64]; 16];
     let mut read_ops: Vec<ReadOp<'_>> = Vec::new();
     for (i, b) in bufs.iter_mut().enumerate() {
@@ -615,6 +615,61 @@ fn pread_batch_fallback_matches() {
         pread_batch_fallback(&mut ops);
     }
     assert_eq!(&b, b"hello");
+}
+
+/// The fallback starts no thread for a batch it finishes within its inline
+/// time, for one worker, or for fewer than eight unread ops. Once the time is
+/// up the workers take the rest. Every op gets its own bytes and result.
+#[test]
+fn pread_fallback_starts_workers_only_for_a_slow_batch() {
+    use std::time::Duration;
+    let dir = rbitcoin_store::testutil::TempDir::labeled("pread-spread").unwrap();
+    let path = dir.path().join("blob");
+    let data: Vec<u8> = (0..41u8).flat_map(|i| [i; 16]).collect();
+    std::fs::write(&path, &data).unwrap();
+    let f = std::fs::File::open(&path).unwrap();
+    let fd = rbitcoin_store::io_handle::IoHandle::from_file(&f);
+    for (n, workers, inline, threads) in [
+        (41usize, 4usize, Duration::MAX, 0usize),
+        (41, 1, Duration::ZERO, 0),
+        (8, 4, Duration::ZERO, 0),
+        (9, 4, Duration::ZERO, 4),
+        (9, 16, Duration::ZERO, 8),
+        (41, 4, Duration::ZERO, 4),
+        (0, 4, Duration::ZERO, 0),
+    ] {
+        let mut bufs = vec![[0xffu8; 16]; n];
+        let mut ops: Vec<ReadOp<'_>> = bufs
+            .iter_mut()
+            .enumerate()
+            .map(|(i, buf)| ReadOp {
+                fd,
+                // The last op of the longest batch reads past the end.
+                offset: if i == 40 {
+                    data.len() as u64
+                } else {
+                    i as u64 * 16
+                },
+                buf,
+                result: i32::MIN,
+            })
+            .collect();
+        let case = format!("{n} ops, {workers} workers, {inline:?} inline");
+        assert_eq!(
+            pread_batch_spread(&mut ops, workers, inline),
+            threads,
+            "{case}"
+        );
+        let results: Vec<i32> = ops.iter().map(|op| op.result).collect();
+        for i in 0..n {
+            let want = if i == 40 { (0, 0xff) } else { (16, i as u8) };
+            assert_eq!(
+                (results[i], bufs[i]),
+                (want.0, [want.1; 16]),
+                "{case}: op {i}"
+            );
+        }
+    }
 }
 
 #[test]

@@ -16,7 +16,8 @@
 //!
 //! - `RBITCOIN_IO=pread` — force libc `pread`/`pwrite` fallback (see `io_backend`).
 //! - `RBITCOIN_BULK_IO_WORKERS` — parallel pread workers when uring is off
-//!   (default `min(CPUs, 16)`; `1` = serial). Writes fall back to serial pwrite.
+//!   (default `min(CPUs, 16)`; `1` = serial). A batch starts them only once it
+//!   has read for 200 µs. Writes fall back to serial pwrite.
 //!
 //! Ring entries: [`crate::uring_session::DEFAULT_ENTRIES`] (128). Large waves
 //! keep the ring full: submit up to depth outstanding ops, then refill as CQEs
@@ -701,30 +702,48 @@ pub fn finish_pwrite_wave(ops: &mut [WriteOp<'_>]) -> bool {
     !any_fail
 }
 
+/// How long a fallback batch reads on the calling thread before it starts
+/// workers. Starting them costs more than a small batch of cached reads; a
+/// batch that waits on the disk passes this within a few reads.
+const PREAD_INLINE: std::time::Duration = std::time::Duration::from_micros(200);
+
+/// Fewest unread ops worth a worker start.
+const PREAD_SPREAD_MIN: usize = 8;
+
 #[doc(hidden)]
 pub fn pread_batch_fallback(ops: &mut [ReadOp<'_>]) {
-    for op in ops.iter_mut() {
-        op.result = i32::MIN;
-    }
-    let n = ops.len();
-    let workers = bulk_io_workers();
-    if n < 8 || workers <= 1 {
-        for op in ops.iter_mut() {
-            pread_one(op);
+    pread_batch_spread(ops, bulk_io_workers(), PREAD_INLINE);
+}
+
+/// Read on the calling thread for `inline`, then split what is left over
+/// `workers` threads. Returns the threads started.
+#[doc(hidden)]
+pub fn pread_batch_spread(
+    ops: &mut [ReadOp<'_>],
+    workers: usize,
+    inline: std::time::Duration,
+) -> usize {
+    let started = std::time::Instant::now();
+    let mut next = 0;
+    while let Some(op) = ops.get_mut(next) {
+        pread_one(op);
+        next += 1;
+        if workers > 1 && ops.len() - next >= PREAD_SPREAD_MIN && started.elapsed() >= inline {
+            break;
         }
-        return;
     }
-    let threads = workers.min(n);
-    let chunk = n.div_ceil(threads);
+    let rest = &mut ops[next..];
+    if rest.is_empty() {
+        return 0;
+    }
+    let pieces = rest.chunks_mut(rest.len().div_ceil(workers));
+    let threads = pieces.len();
     std::thread::scope(|scope| {
-        for piece in ops.chunks_mut(chunk) {
-            scope.spawn(|| {
-                for op in piece.iter_mut() {
-                    pread_one(op);
-                }
-            });
+        for piece in pieces {
+            scope.spawn(|| piece.iter_mut().for_each(pread_one));
         }
     });
+    threads
 }
 
 #[doc(hidden)]
