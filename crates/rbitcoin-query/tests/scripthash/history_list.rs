@@ -624,9 +624,10 @@ fn history_list_pages_seek_instead_of_reading_the_extent() {
             "limit 0 does not walk the extent"
         );
     }
+    assert_offset_seeks(&q, &sh, &view, &txids, full_pages);
 }
 
-/// Every offset page of `all` (chain order) in both orders, by any page length.
+/// The pages at `offsets` of `all` (chain order) in both orders.
 fn assert_offset_pages(
     q: &rbitcoin_query::Query,
     sh: &[u8; 32],
@@ -641,7 +642,7 @@ fn assert_offset_pages(
         (HistoryOrder::NewestFirst, &newest[..]),
     ] {
         for &offset in offsets {
-            for limit in [1, 25, 700] {
+            for limit in [1, 25] {
                 let filter = HistoryFilter {
                     limit: Some(limit),
                     order,
@@ -661,40 +662,53 @@ fn assert_offset_pages(
     }
 }
 
-/// `offset` starts a page at a row number: every page is the same slice of
-/// the full list, across list pages and past the end, with the create cap
-/// below the list, and a page near either end reads few list pages.
-#[test]
-fn history_offset_pages_are_slices_of_the_full_list() {
-    let (dir, q) = rbitcoin_query::testutil::tiny_query_labeled("sh-history-offset");
-    let _keep = dir;
-    let n = 20_000u32;
-    let (sh, txids) = connect_long(&q, n);
-    install_long(&q, &sh, &txids);
+/// `offset` starts a page at a row number: a walk over every list page is the
+/// full list, with the create cap below it, and a page near either end reads
+/// fewer list pages than the list has.
+fn assert_offset_seeks(
+    q: &rbitcoin_query::Query,
+    sh: &[u8; 32],
+    view: &rbitcoin_query::ChainView,
+    all: &[[u8; 32]],
+    full_pages: usize,
+) {
     q.set_max_sh_creates(100);
-    let view = q.pin_sh_chain_view().unwrap().expect("view");
-    let end = n as usize;
-    let mut offsets = vec![0, 1, end / 2 - 1, end / 2, end - 1, end, end + 1];
-    offsets.extend((0..end).step_by(1997));
-    assert_offset_pages(&q, &sh, &view, &txids, &offsets);
-    rbitcoin_store::scripthash::reset_sh_body_page_reads();
-    let _ = q.store.scripthash.create_fks(&sh).unwrap();
-    let all_pages = rbitcoin_store::scripthash::sh_body_page_reads();
-    assert!(all_pages > 4, "the list spans pages ({all_pages})");
+    let end = all.len();
+    assert_offset_pages(q, sh, view, all, &[0, 1, end / 2, end - 1, end, end + 1]);
     for order in [HistoryOrder::HeightAsc, HistoryOrder::NewestFirst] {
-        rbitcoin_store::scripthash::reset_sh_body_page_reads();
-        let filter = HistoryFilter {
-            limit: Some(25),
-            order,
-            ..HistoryFilter::open()
+        let page = |offset: usize, limit: usize| {
+            let filter = HistoryFilter {
+                limit: Some(limit),
+                order,
+                ..HistoryFilter::open()
+            };
+            rbitcoin_store::scripthash::reset_sh_body_page_reads();
+            q.scripthash_history_offset_in(sh, &filter, offset, view)
+                .unwrap()
+                .expect("a history key")
         };
-        q.scripthash_history_offset_in(&sh, &filter, end - 25, &view)
-            .unwrap();
-        let reads = rbitcoin_store::scripthash::sh_body_page_reads();
-        assert!(
-            reads <= 3,
-            "{order:?}: the far end read {reads} of {all_pages} pages"
-        );
+        let mut walked: Vec<[u8; 32]> = (0..end)
+            .step_by(1000)
+            .flat_map(|offset| page(offset, 1000))
+            .map(|row| row.txid)
+            .collect();
+        if order == HistoryOrder::NewestFirst {
+            walked.reverse();
+        }
+        assert_eq!(walked, all, "{order:?}");
+        // The newest list page comes with the head read, the oldest is one more.
+        let ends = match order {
+            HistoryOrder::HeightAsc => [(0, 2), (end - 25, 1)],
+            HistoryOrder::NewestFirst => [(0, 1), (end - 25, 2)],
+        };
+        for (offset, most) in ends {
+            page(offset, 25);
+            let reads = rbitcoin_store::scripthash::sh_body_page_reads();
+            assert!(
+                reads <= most && reads < full_pages,
+                "{order:?} offset {offset} read {reads} of {full_pages} list pages"
+            );
+        }
     }
 }
 

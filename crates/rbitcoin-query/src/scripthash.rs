@@ -4108,14 +4108,14 @@ impl Query {
         let mut fks = Vec::with_capacity(window.len());
         if window.start < durable.min(window.end) {
             let want = window.end.min(durable) - window.start;
-            let (mut index, mut skip) =
+            let (mut index, skip, page) =
                 self.span_page_of_row(scripthash, &span, rows, window.start)?;
+            fks.extend(page.into_iter().skip(skip).take(want));
             while fks.len() < want {
+                index += 1;
                 let page = self.read_span_page(scripthash, &span, index)?;
                 let room = want - fks.len();
-                fks.extend(page.into_iter().skip(skip).take(room));
-                skip = 0;
-                index += 1;
+                fks.extend(page.into_iter().take(room));
             }
         }
         let above = |row: usize| row.max(durable) - durable;
@@ -4165,28 +4165,29 @@ impl Query {
         Ok(low)
     }
 
-    /// The page that holds list row `row` (0 = oldest) and the row's place on
-    /// it, counted from the nearer end.
+    /// The index of the page that holds list row `row` (0 = oldest), the row's
+    /// place on it, and the page. Pages are counted from the nearer end.
     fn span_page_of_row(
         &self,
         scripthash: &[u8; 32],
         span: &rbitcoin_store::scripthash::ShExtentSpan,
         rows: usize,
         row: usize,
-    ) -> Result<(u32, usize), QueryError> {
+    ) -> Result<(u32, usize, Vec<Fk>), QueryError> {
         let from_oldest = row < rows / 2;
         let last = span.page_count().saturating_sub(1);
         let mut edge = if from_oldest { 0 } else { rows };
         for i in 0..=last {
             let index = if from_oldest { i } else { last - i };
-            let n = self.read_span_page(scripthash, span, index)?.len();
+            let page = self.read_span_page(scripthash, span, index)?;
+            let n = page.len();
             let start = if from_oldest {
                 edge
             } else {
                 edge.saturating_sub(n)
             };
             if (start..start + n).contains(&row) {
-                return Ok((index, row - start));
+                return Ok((index, row - start, page));
             }
             edge = if from_oldest { start + n } else { start };
         }
