@@ -591,3 +591,134 @@ fn bip30_duplicate_coinbase_pages_terminate_in_both_orders_and_asof() {
             .is_ok());
     }
 }
+
+/// The unpaged list decodes its creates and reads their spend slots in
+/// waves, from the checkpoint pack and from the dense history walk alike.
+#[test]
+#[cfg(debug_assertions)]
+fn unpaged_utxos_read_creates_and_spend_slots_in_waves() {
+    for dense in [false, true] {
+        let (_dir, q) = rbitcoin_query::testutil::tiny_query_labeled("sh-utxo-waves");
+        q.set_sh_index_enabled(true);
+        q.set_spend_index(true);
+        q.set_genesis_coinbase_txid(make_txid(0, 0xcb));
+        q.enter_tip_index_mode();
+
+        let script = vec![0x51];
+        let other = vec![0x52];
+        let sh = script_hash(&script);
+        let n_blocks = SH_MEGAKEY_MIN_FKS + 10;
+        let mut prev_fk = Fk::NULL;
+        let mut prev_hash = None;
+        let mut expected = Vec::new();
+        for h in 0..=n_blocks {
+            let hdr = make_header(h, prev_fk, prev_hash);
+            let cb = make_txid(h, 0xcb);
+            // The script is paid at vouts 0 and 2, never at vout 1.
+            let mut txs = vec![make_coinbase(
+                h,
+                cb,
+                vec![
+                    OutputRecord::unspent(1000 + u64::from(h), script.clone()),
+                    OutputRecord::unspent(7, other.clone()),
+                    OutputRecord::unspent(2000 + u64::from(h), script.clone()),
+                ],
+            )];
+            if h >= 1 {
+                expected.push((cb, 0u32, i64::from(h), 1000 + i64::from(h)));
+                expected.push((cb, 2u32, i64::from(h), 2000 + i64::from(h)));
+            }
+            let spends: &[u32] = match (dense, h) {
+                (_, 0 | 1) => &[],
+                (true, 2) => &[0],
+                (true, _) => &[],
+                (false, h) if h % 8 == 0 => &[0],
+                (false, _) => &[0, 2],
+            };
+            for &vout in spends {
+                let prev = make_txid(h - 1, 0xcb);
+                txs.push(make_spend(
+                    make_txid(h, 0x50 + vout as u8),
+                    prev,
+                    vout,
+                    vec![OutputRecord::unspent(5, other.clone())],
+                ));
+                expected.retain(|(txid, v, _, _)| !(*txid == prev && *v == vout));
+            }
+            prev_fk = connect_sh(&q, h, &hdr, &txs);
+            prev_hash = Some(hdr.hash);
+        }
+        while q.run_utxo_ckpt_once().unwrap() {}
+        assert_eq!(
+            q.store.scripthash.utxo_ckpt_height(&sh).unwrap() == u32::MAX,
+            dense,
+            "dense {dense}: only the sparse key has a checkpoint pack"
+        );
+
+        let view = q.pin_sh_chain_view().unwrap().unwrap();
+        let _ = q.store.txs.sample_reset_body_decodes();
+        let _ = q.sample_reset_sh_decode_wave_peak();
+        rbitcoin_store::tx_table::reset_spend_meta_read_counts();
+        let coins = q
+            .scripthash_confirmed_utxos(&sh, &mut None, &view, false)
+            .unwrap();
+        assert_eq!(
+            q.store.txs.sample_reset_body_decodes(),
+            0,
+            "dense {dense}: no create is read on its own"
+        );
+        assert!(
+            q.sample_reset_sh_decode_wave_peak() > 3,
+            "dense {dense}: one decode holds more than one create"
+        );
+        assert_eq!(
+            rbitcoin_store::tx_table::spend_meta_read_counts().0,
+            1,
+            "dense {dense}: one batch reads every spend slot"
+        );
+        let got: Vec<_> = coins
+            .iter()
+            .map(|c| (c.tx_hash, c.tx_pos, c.height, c.value))
+            .collect();
+        assert_eq!(got, expected, "dense {dense}");
+
+        q.set_spend_index(false);
+        let unindexed = q
+            .scripthash_confirmed_utxos(&sh, &mut None, &view, false)
+            .unwrap();
+        assert_eq!(unindexed, coins, "dense {dense}: spend index off");
+        q.set_spend_index(true);
+
+        // A spend above the pinned view leaves the coin in that view's list.
+        let h = n_blocks + 1;
+        let hdr = make_header(h, prev_fk, prev_hash);
+        let txs = [
+            make_coinbase(
+                h,
+                make_txid(h, 0xcb),
+                vec![OutputRecord::unspent(1, script.clone())],
+            ),
+            make_spend(
+                make_txid(h, 0x50),
+                coins[0].tx_hash,
+                coins[0].tx_pos,
+                vec![OutputRecord::unspent(5, other.clone())],
+            ),
+        ];
+        connect_sh(&q, h, &hdr, &txs);
+        let older = q
+            .scripthash_confirmed_utxos(&sh, &mut None, &view, false)
+            .unwrap();
+        assert_eq!(older, coins, "dense {dense}: the pinned view");
+        let tip = q.pin_sh_chain_view().unwrap().unwrap();
+        let newest = q
+            .scripthash_confirmed_utxos(&sh, &mut None, &tip, false)
+            .unwrap();
+        assert_eq!(newest.len(), coins.len(), "one spent, one new");
+        assert_eq!(
+            newest[..coins.len() - 1],
+            coins[1..],
+            "dense {dense}: the tip"
+        );
+    }
+}
